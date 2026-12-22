@@ -3,7 +3,9 @@ set -euo pipefail
 
 # Production launcher for WenFeng 4-Node CX-7 Ring4 Cluster.
 # Configured via /etc/wenfeng/cluster.env (no hardcoded host IPs in repo).
+set -a
 source /etc/wenfeng/cluster.env
+set +a
 
 BIN="${WENFENG_BIN:-/opt/wenfeng/bin/wenfeng}"
 MODEL_DIR="${WENFENG_MODEL_DIR:-/data/models/ds41-pack-tp4}"
