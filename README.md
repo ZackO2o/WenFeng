@@ -23,6 +23,18 @@
 
 ![WenFeng v1.0.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
 
+### Official Showcase Trailer (`1080p`)
+
+<p align="center">
+  <a href="https://github.com/ZackO2o/WenFeng/releases/download/v1.0.0/wenfeng_v1_blockbuster_1080p.mp4">
+    <img src="assets/wenfeng_trailer_poster.png" alt="Watch WenFeng v1.0.0 Official Trailer (1080p MP4)" width="100%" />
+  </a>
+  <br/>
+  <a href="https://github.com/ZackO2o/WenFeng/releases/download/v1.0.0/wenfeng_v1_blockbuster_1080p.mp4"><strong>&#9654; Watch / Download 1080p Blockbuster Trailer (Release Asset)</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="assets/wenfeng_v1_blockbuster_1080p.mp4">Repo Copy (<code>assets/wenfeng_v1_blockbuster_1080p.mp4</code>)</a>
+</p>
+
 ---
 
 ## Why WenFeng v1.0.0?
@@ -169,7 +181,9 @@ RUSTFLAGS="-D warnings" cargo test --release --workspace
 # 3. Enforce strict 0 LOCAL / 0 STACK SASS spill gate (227/227 production kernels)
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
 
-# 4. 1-command 4-node cluster build, hardware tune & launch (raw HF Safetensors or .ds41)
+# 4. 1-command 4-node cluster build, firmware parity check, hardware tune & launch (raw HF Safetensors or .ds41)
+NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100.13 \
+  ./scripts/launch_cluster.sh check-fw
 NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100.13 \
   ./scripts/launch_cluster.sh build
 NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100.13 \
@@ -182,6 +196,47 @@ NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete low-level hardware, plugin, and kernel architecture specification, and [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md) for the 1M-context paged KV capacity ledger and high-concurrency anti-OOM guarantees.
+
+---
+
+## Cluster Firmware, Driver &amp; Upgrade Policy (`4× DGX Spark GB10`)
+
+### Do All 4 Nodes Need Identical Firmware &amp; Driver Versions?
+
+**Short answer: OS/Kernel, NVIDIA Driver, and ConnectX-7 NIC Firmware MUST match across all 4 nodes; OEM Motherboard SBIOS &amp; GPU VBIOS may differ safely across mixed-vendor GB10 units.**
+
+Our live 4&times; GB10 production cluster is certified on a **mixed-OEM topology** (`2× NVIDIA DGX Spark OEM` + `2× FusionXpark GB10`) running 100% seamlessly at `9.29 µs` Ring4 latency and `0` Xids:
+
+| Layer | Certified Reference Version (`v1.0.0`) | Must Match Across All 4 Nodes? | Why It Matters |
+|---|---|---|---|
+| **DGX OS / OTA** | Ubuntu `24.04.5 LTS` &middot; **DGX OTA `7.6.0`** | **YES (Mandatory)** | Keeps `libibverbs`, `liburing`, systemd, and glibc ABI identical across all 4 ranks |
+| **Linux Kernel** | **`7.0.0-1019-nvidia-64k`** | **YES (Mandatory)** | 64K-page GB10 UMA/UVM memory policy and inbox `mlx5_ib` RoCEv2 driver parity |
+| **NVIDIA Driver** | **`580.178.04`** (CUDA Driver `13.0+`) | **YES (Mandatory)** | Ensures identical `sm_121a` cubin execution, CUDA Graph capture, and `ClockGuard <= 2,200 MHz` lock |
+| **ConnectX-7 NIC FW** | **`28.45.4028`** (`NVD0000000087`) | **YES (Mandatory)** | Eliminates RoCEv2 MTU/GID/Thread-Domain drift across all 16&times; 200GbE switchless rails |
+| **RDMA / OFED Stack** | **DGX OS Inbox RDMA** (`mlx5_ib`) | **YES (Mandatory)** | Never mix external `MLNX_OFED` on some nodes and inbox RDMA on others |
+| **CUDA Toolkit (`nvcc`)** | **`13.5` (`V13.5.79`)** *(min `13.0`)* | **Build host only** | Only Rank 0 / build node compiles `wenfeng`; Workers run the synced binary directly |
+| **SBIOS / VBIOS** | NVIDIA OEM: `5.36_0ACUM028` / `9A.0B.34.00.00`<br/>Partner OEM (e.g. FusionXpark): `01.53.05.01` / `9A.0B.2D.00.00` | **OEM-Specific (Mixed OEM Verified OK)** | Keep each vendor's box on its own official latest BIOS/VBIOS — **never cross-flash** across OEMs |
+
+### Verify Parity &amp; Upgrade Safely Across All 4 Nodes
+
+```bash
+# 1. Verify 4-node DGX OTA, Kernel, Driver, VBIOS, Clock & ConnectX-7 FW parity in one command
+NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100.13 \
+  ./scripts/launch_cluster.sh check-fw
+
+# 2. Safe rolling upgrade procedure (run on ALL 4 nodes together during maintenance)
+./scripts/launch_cluster.sh stop
+# On each node (as root):
+sudo apt-get update && sudo apt-get full-upgrade -y   # aligns DGX OTA (7.6.0+), Kernel (7.0.0-1019-nvidia-64k+), Driver (580.178.04+) & CX-7 FW
+sudo fwupdmgr refresh --force && sudo fwupdmgr update # applies official OEM SBIOS/EC/NIC firmware updates if pending
+sudo reboot
+
+# 3. After reboot: re-verify parity, re-apply <=2,200 MHz ClockGuard + RoCE MTU 9000, and rebuild if CUDA Toolkit upgraded
+./scripts/launch_cluster.sh check-fw
+./scripts/launch_cluster.sh tune
+./scripts/launch_cluster.sh build   # only needed if nvcc/CUDA major version changed
+./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
+```
 
 ---
 
@@ -205,7 +260,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete low-level hardware, plug
 
 ## Contributors
 
-All **27** WenFeng maintainers, collaborators, and community contributors (see [CONTRIBUTORS.md](CONTRIBUTORS.md) for the full roster &amp; 1-click GitHub sidebar check-in):
+All **30** WenFeng maintainers, collaborators, and community contributors (see [CONTRIBUTORS.md](CONTRIBUTORS.md) for the full roster &amp; 1-click GitHub sidebar check-in):
 
 <p align="left">
   <a href="https://github.com/ZackO2o"><img src="https://avatars.githubusercontent.com/u/132591805?s=64" width="44" title="ZackO2o (Owner)" alt="ZackO2o" /></a>
@@ -215,6 +270,7 @@ All **27** WenFeng maintainers, collaborators, and community contributors (see [
   <a href="https://github.com/xxuuzhen"><img src="https://avatars.githubusercontent.com/u/30979281?s=64" width="44" title="xxuuzhen" alt="xxuuzhen" /></a>
   <a href="https://github.com/hurrydown"><img src="https://avatars.githubusercontent.com/u/39252580?s=64" width="44" title="hurrydown" alt="hurrydown" /></a>
   <a href="https://github.com/DulyHao"><img src="https://avatars.githubusercontent.com/u/78410098?s=64" width="44" title="DulyHao" alt="DulyHao" /></a>
+  <a href="https://github.com/sunqian-CN"><img src="https://avatars.githubusercontent.com/u/96754457?s=64" width="44" title="sunqian-CN" alt="sunqian-CN" /></a>
   <a href="https://github.com/5JXZY"><img src="https://avatars.githubusercontent.com/u/127080243?s=64" width="44" title="5JXZY" alt="5JXZY" /></a>
   <a href="https://github.com/gudalang"><img src="https://avatars.githubusercontent.com/u/130445925?s=64" width="44" title="gudalang" alt="gudalang" /></a>
   <a href="https://github.com/unholySora"><img src="https://avatars.githubusercontent.com/u/136414227?s=64" width="44" title="unholySora" alt="unholySora" /></a>
@@ -225,13 +281,15 @@ All **27** WenFeng maintainers, collaborators, and community contributors (see [
   <a href="https://github.com/qimaosan"><img src="https://avatars.githubusercontent.com/u/184077650?s=64" width="44" title="qimaosan" alt="qimaosan" /></a>
   <a href="https://github.com/yongj6948-lgtm"><img src="https://avatars.githubusercontent.com/u/250461497?s=64" width="44" title="yongj6948-lgtm" alt="yongj6948-lgtm" /></a>
   <a href="https://github.com/hdjnh122-max"><img src="https://avatars.githubusercontent.com/u/254143381?s=64" width="44" title="hdjnh122-max" alt="hdjnh122-max" /></a>
+  <a href="https://github.com/chenchenw42-cpu"><img src="https://avatars.githubusercontent.com/u/258721715?s=64" width="44" title="chenchenw42-cpu" alt="chenchenw42-cpu" /></a>
   <a href="https://github.com/chenbinbin3838-cell"><img src="https://avatars.githubusercontent.com/u/267310411?s=64" width="44" title="chenbinbin3838-cell" alt="chenbinbin3838-cell" /></a>
   <a href="https://github.com/JoaotianJostar"><img src="https://avatars.githubusercontent.com/u/282812409?s=64" width="44" title="JoaotianJostar" alt="JoaotianJostar" /></a>
   <a href="https://github.com/newnewmoka001"><img src="https://avatars.githubusercontent.com/u/289095375?s=64" width="44" title="newnewmoka001" alt="newnewmoka001" /></a>
+  <a href="https://github.com/solopole"><img src="https://avatars.githubusercontent.com/u/11937438?s=64" width="44" title="solopole" alt="solopole" /></a>
   <a href="https://github.com/ddszhi"><img src="https://avatars.githubusercontent.com/u/30747408?s=64" width="44" title="ddszhi" alt="ddszhi" /></a>
   <a href="https://github.com/youluo1230"><img src="https://avatars.githubusercontent.com/u/65381585?s=64" width="44" title="youluo1230" alt="youluo1230" /></a>
   <a href="https://github.com/wylgl"><img src="https://avatars.githubusercontent.com/u/184334380?s=64" width="44" title="wylgl" alt="wylgl" /></a>
-  <a href="https://github.com/chenchenw42-cpu"><img src="https://avatars.githubusercontent.com/u/258721715?s=64" width="44" title="chenchenw42-cpu" alt="chenchenw42-cpu" /></a>
+  <a href="https://github.com/gzsy8"><img src="https://avatars.githubusercontent.com/u/271654790?s=64" width="44" title="gzsy8" alt="gzsy8" /></a>
   <a href="https://github.com/chaosuwang"><img src="https://avatars.githubusercontent.com/u/371732470?s=64" width="44" title="chaosuwang" alt="chaosuwang" /></a>
   <a href="https://github.com/DCH126-coder"><img src="https://avatars.githubusercontent.com/u/371752278?s=64" width="44" title="DCH126-coder" alt="DCH126-coder" /></a>
   <a href="https://github.com/a181463454-art"><img src="https://avatars.githubusercontent.com/u/371763990?s=64" width="44" title="a181463454-art" alt="a181463454-art" /></a>

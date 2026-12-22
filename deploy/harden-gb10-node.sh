@@ -15,7 +15,7 @@ echo "[2/6] Applying LPDDR5X unified-memory VM sysctl hardening..."
 install -m 0644 "${SCRIPT_DIR}/99-wenfeng-vm.conf" /etc/sysctl.d/99-wenfeng-vm.conf
 sysctl --system >/dev/null
 
-echo "[3/6] Setting Hybrid Grace CPU governor (TDP budget -> GPU 2450+ MHz) & THP=madvise..."
+echo "[3/6] Setting Hybrid Grace CPU governor (<=2200 MHz ClockGuard thermal headroom) & THP=madvise..."
 # Pin 8 hot cores (A725 0..4 + X925 9,18,19 for HTTP/RDMA/Tok/CUDA) to performance;
 # park remaining 12 idle cores in powersave to donate ~8-12W Grace TDP headroom to GB10 GPU!
 for c in $(seq 0 19); do

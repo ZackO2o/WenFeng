@@ -3,16 +3,14 @@
 # Run as root on all 4 DGX Spark (GB10) nodes before starting the cluster.
 # Flags:
 # (default) 24/7 thermally & UMA stable GPU clock lock (2200 MHz, 0 Xids, prevents >2200 MHz OOM-crash)
-# --unsafe-2400 Experimental 2400 MHz clock (NOT recommended on GB10 UMA — may trigger thermal/UMA crash!)
-# --unlock Reset GPU clocks to driver default
+# --unlock  Reset GPU clocks to driver default (maintenance only)
 set -euo pipefail
 
 CLOCK_MODE="${1:-stable}"
 CLOCK_RANGE="2200,2200"
 case "$CLOCK_MODE" in
-  --unsafe-2400) CLOCK_RANGE="2400,2400" ;;
-  --unlock)      CLOCK_RANGE="unlock" ;;
-  *)             CLOCK_RANGE="2200,2200" ;;
+  --unlock) CLOCK_RANGE="unlock" ;;
+  *)        CLOCK_RANGE="2200,2200" ;;
 esac
 
 # 1. GB10 UMA / ATS VM Memory Policy (prevents kswapd storms & UVM page-fault stalls)
