@@ -658,7 +658,7 @@ impl Drop for SlotLease {
         if let Ok(mut p) = self.pool.lock() {
             p.free_slot(self.slot_id);
         }
-        self.slot_cv.notify_one();
+        self.slot_cv.notify_all();
     }
 }
 
@@ -894,36 +894,47 @@ impl BatchScheduler {
         let deadline = Instant::now() + Duration::from_secs(q_secs);
         let (slot_id, prefix_match) = {
             let mut p = self.kv_pool.lock().unwrap();
-            let sid = if let Some(s) = p.alloc_slot() {
-                s
-            } else {
-                let _wait_guard = WaitingGuard::enter(&self.metrics.waiting_requests);
-                loop {
-                    if let Some(s) = p.alloc_slot() {
-                        break s;
+            let mut wait_guard: Option<WaitingGuard<'_>> = None;
+            loop {
+                if let Some(sid) = p.alloc_slot() {
+                    let res = if allow_prefix_cache {
+                        p.attach_prefix_and_reserve_tagged(sid, prompt_tokens, plugin.kv_salt, plugin.swa_tag)
+                    } else {
+                        p.reserve_uncached_slot(sid, prompt_tokens.len())
+                    };
+                    match res {
+                        Ok(pm) => break (sid, pm),
+                        Err(e) => {
+                            // Release slot and wait on `slot_cv` if KV pages are temporarily full
+                            // (e.g., 7x1M cold sessions filling 6.71M pages while < max_concurrency slots active!)
+                            p.free_slot(sid);
+                            let now = Instant::now();
+                            // If no other slots are active, waiting cannot free any more pages -> fail fast!
+                            if p.active_slots() == 0 || now >= deadline {
+                                self.slot_cv.notify_all();
+                                self.metrics.requests_backpressured.fetch_add(1, Ordering::Relaxed);
+                                return Err(AcquireError::Overloaded(e));
+                            }
+                            if wait_guard.is_none() {
+                                wait_guard = Some(WaitingGuard::enter(&self.metrics.waiting_requests));
+                            }
+                            let wait_for = (deadline - now).min(Duration::from_millis(250));
+                            let (guard_p, _) = self.slot_cv.wait_timeout(p, wait_for).unwrap();
+                            p = guard_p;
+                            continue;
+                        }
                     }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        self.metrics.requests_backpressured.fetch_add(1, Ordering::Relaxed);
-                        return Err(AcquireError::Overloaded("max_concurrency queue wait timeout"));
-                    }
-                    let (guard_p, _) = self.slot_cv.wait_timeout(p, deadline - now).unwrap();
-                    p = guard_p;
                 }
-            };
-            let res = if allow_prefix_cache {
-                p.attach_prefix_and_reserve_tagged(sid, prompt_tokens, plugin.kv_salt, plugin.swa_tag)
-            } else {
-                p.reserve_uncached_slot(sid, prompt_tokens.len())
-            };
-            match res {
-                Ok(pm) => (sid, pm),
-                Err(e) => {
-                    p.free_slot(sid);
-                    self.slot_cv.notify_one();
+                let now = Instant::now();
+                if now >= deadline {
                     self.metrics.requests_backpressured.fetch_add(1, Ordering::Relaxed);
-                    return Err(AcquireError::Overloaded(e));
+                    return Err(AcquireError::Overloaded("max_concurrency queue wait timeout"));
                 }
+                if wait_guard.is_none() {
+                    wait_guard = Some(WaitingGuard::enter(&self.metrics.waiting_requests));
+                }
+                let (guard_p, _) = self.slot_cv.wait_timeout(p, deadline - now).unwrap();
+                p = guard_p;
             }
         };
         let guard = RequestThinkingGuard::new(
@@ -987,5 +998,62 @@ impl BatchScheduler {
             3 => 106239, // "Tokyo"
             _ => TOKEN_EOS,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_kv_full_smooth_wait_queue_zero_429() {
+        // 4 concurrency slots, 30 KV pages total.
+        // Slot 0 consumes 20 pages (400 tokens -> 4+4+4+8 = 20 pages), leaving only 10 pages free.
+        // Request 2 also needs 20 pages -> 3 concurrency slots are still free, but KV pages are temporarily full!
+        // Instead of instant HTTP 429, Request 2 MUST block smoothly on `slot_cv` and succeed
+        // immediately once Slot 0 drops after 60 ms.
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 30;
+        let sched = Arc::new(BatchScheduler::new(cfg));
+        let params = SamplingParams::normalized(
+            0.0,
+            1.0,
+            0,
+            None,
+            64,
+            false,
+            None,
+            None,
+            Vec::new(),
+            &ThinkingGuardConfig::default(),
+        );
+        let prompt_a: Vec<i32> = (1..=400).collect(); // 20 pages total
+        let prompt_b: Vec<i32> = (1001..=1400).collect(); // disjoint, also needs 20 pages
+
+        let lease1 = sched
+            .acquire_slot_tagged(&params, &prompt_a, false, PluginBinding::default())
+            .expect("first slot should acquire 20/30 KV pages");
+        assert_eq!(sched.metrics.requests_backpressured.load(Ordering::Relaxed), 0);
+
+        let sched_bg = Arc::clone(&sched);
+        let params_bg = params.clone();
+        let t0 = Instant::now();
+        let handle = std::thread::spawn(move || {
+            sched_bg.acquire_slot_tagged(&params_bg, &prompt_b, false, PluginBinding::default())
+        });
+
+        // Wait briefly so Request 2 enters the KV-full `slot_cv` wait queue, then release Slot 0.
+        std::thread::sleep(Duration::from_millis(60));
+        drop(lease1);
+
+        let lease2 = handle
+            .join()
+            .expect("worker thread must not panic")
+            .expect("second slot must smoothly wake and succeed with zero 429");
+        assert!(t0.elapsed() >= Duration::from_millis(45), "must have waited for Slot 0 release");
+        assert_eq!(sched.metrics.requests_backpressured.load(Ordering::Relaxed), 0);
+        assert_eq!(sched.metrics.waiting_requests.load(Ordering::Relaxed), 0);
+        drop(lease2);
     }
 }
