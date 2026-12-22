@@ -1,0 +1,621 @@
+//! Zero-Crate Pure-Rust Multimodal Image Preprocessor (Exact DeepSeek-V4.1-Flash-1214 Vision Spec)
+//!
+//! - Exact `vision_config` defaults from DeepSeek-V4.1-Flash-1214 `config.json`:
+//! `patch_size=14`, `downsample_ratio=3`, `min_pixels=295_936`, `max_image_tokens=1024`, `max_wh_ratio=None`
+//! - Pure-Rust Base64 decoder (`data:image/...;base64,...` and raw base64), SSRF-hardened remote fetcher
+//! - 100% Pure-Rust image decoders (PNG + JPEG baseline/progressive/EXIF + GIF LZW + BMP + PPM/PGM; ZERO python3 subprocess!)
+//! - Exact PIL `ImageOps.pad(..., color=(127, 127, 127))` aspect-preserving resize (box-area downscale + bilinear)
+//! - Exact `((rgb / 255.0) - 0.5) / 0.5` RNE BF16 patch packing `[n_vit_h, n_vit_w, 3, 14, 14]`
+//! - Span layout handled on GPU by `nr_vision_encode_span_bf16`:
+//! `[IMAGE_START] + ([ALIGNER_ROW] * n_llm_w + [IMAGE_NEW_LINE]) * n_llm_h + [IMAGE_END]`
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::process::Command;
+use std::time::Duration;
+
+pub const MAX_IMAGE_RAW_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_IMAGE_DIM: usize = 16_384;
+pub const MAX_IMAGE_PIXELS: usize = 100_000_000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct VisionConfig {
+    pub patch_size: usize,
+    pub downsample_ratio: usize,
+    pub min_pixels: usize,
+    pub max_image_tokens: usize,
+    pub max_wh_ratio: Option<f64>,
+}
+
+impl Default for VisionConfig {
+    fn default() -> Self {
+        Self {
+            patch_size: 14,
+            downsample_ratio: 3,
+            min_pixels: 295_936,
+            max_image_tokens: 1024,
+            max_wh_ratio: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedImage {
+    pub patches_bf16: Vec<u16>, // [n_vit_h * n_vit_w * 3 * p * p]
+    pub n_vit_h: usize,
+    pub n_vit_w: usize,
+    pub n_llm_h: usize,
+    pub n_llm_w: usize,
+}
+
+impl PreparedImage {
+    #[inline]
+    pub fn total_llm_tokens(&self) -> usize {
+        num_image_tokens(self.n_llm_h, self.n_llm_w)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ImageSource {
+    DataUrl(String),
+    Base64(String),
+    HttpUrl(String),
+}
+
+#[inline]
+pub fn num_image_tokens(n_llm_h: usize, n_llm_w: usize) -> usize {
+    n_llm_h * (n_llm_w + 1) + 2
+}
+
+#[inline]
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7F80_0000) == 0x7F80_0000 && (bits & 0x007F_FFFF) != 0 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7FFF + lsb;
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// Pure-Rust RFC 4648 Base64 decoder (standard + URL-safe alphabets, ignores ASCII whitespace, optional `=` padding).
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    let mut pad_seen = false;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad_seen = true;
+            continue;
+        }
+        if pad_seen {
+            return Err("invalid base64: non-padding character after '='".into());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(format!("invalid base64 character: 0x{b:02x}")),
+        };
+        vals.push(v);
+    }
+    let rem = vals.len() & 3;
+    if rem == 1 {
+        return Err("invalid base64 length (mod 4 == 1)".into());
+    }
+    let out_len = (vals.len() / 4) * 3 + match rem {
+        2 => 1,
+        3 => 2,
+        _ => 0,
+    };
+    if out_len > MAX_IMAGE_RAW_BYTES {
+        return Err(format!("image payload too large ({out_len} bytes > {MAX_IMAGE_RAW_BYTES})"));
+    }
+    let mut out = Vec::with_capacity(out_len);
+    let mut i = 0usize;
+    while i + 4 <= vals.len() {
+        let a = vals[i] as u32;
+        let b = vals[i + 1] as u32;
+        let c = vals[i + 2] as u32;
+        let d = vals[i + 3] as u32;
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+        out.push((n & 0xFF) as u8);
+        i += 4;
+    }
+    if rem == 2 {
+        let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
+        out.push(((n >> 16) & 0xFF) as u8);
+    } else if rem == 3 {
+        let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12) | ((vals[i + 2] as u32) << 6);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+    }
+    Ok(out)
+}
+
+#[inline]
+fn llm_grid(best_height: usize, best_width: usize, patch_size: usize, downsample_ratio: usize) -> (usize, usize) {
+    let vh = best_height / patch_size;
+    let vw = best_width / patch_size;
+    (
+        (vh + downsample_ratio - 1) / downsample_ratio,
+        (vw + downsample_ratio - 1) / downsample_ratio,
+    )
+}
+
+fn solve_resize_ratio(
+    height: usize,
+    width: usize,
+    patch_size: usize,
+    downsample_ratio: usize,
+    max_n_token: usize,
+) -> (usize, usize) {
+    let r = (height as f64) / (width.max(1) as f64);
+    let max_w_float = (((max_n_token as f64) - 2.0) / r + 0.25).sqrt() - 0.5;
+    let max_h_float = max_w_float * r;
+    let cell = patch_size * downsample_ratio;
+    if max_w_float < 1.0 {
+        return (((max_n_token.saturating_sub(2)) / 2).max(1) * cell, cell);
+    }
+    if max_h_float < 1.0 {
+        return (cell, (max_n_token.saturating_sub(3)).max(1) * cell);
+    }
+    let beta = (max_w_float.floor() * (cell as f64) / (width as f64))
+        .min(max_h_float.floor() * (cell as f64) / (height as f64));
+    let bh = (((height as f64) * beta / (patch_size as f64)).floor() as usize).max(1) * patch_size;
+    let bw = (((width as f64) * beta / (patch_size as f64)).floor() as usize).max(1) * patch_size;
+    (bh, bw)
+}
+
+pub fn plan_image_grid(orig_w: usize, orig_h: usize, vc: &VisionConfig) -> (usize, usize, usize, usize) {
+    let p = vc.patch_size;
+    let ds = vc.downsample_ratio;
+    let max_tok = vc.max_image_tokens;
+    let mut w = orig_w.max(1);
+    let mut h = orig_h.max(1);
+    if let Some(max_r) = vc.max_wh_ratio {
+        if (w as f64) > (h as f64) * max_r {
+            w = ((h as f64) * max_r) as usize;
+        }
+    }
+    let px = w.saturating_mul(h);
+    if px > 0 && px < vc.min_pixels {
+        let ratio = ((vc.min_pixels as f64) / (px as f64)).sqrt();
+        w = ((w as f64) * ratio) as usize;
+        h = ((h as f64) * ratio) as usize;
+    }
+    let mut best_w = ((w + p - 1) / p) * p;
+    let mut best_h = ((h + p - 1) / p) * p;
+    let (mut n_llm_h, mut n_llm_w) = llm_grid(best_h, best_w, p, ds);
+    if num_image_tokens(n_llm_h, n_llm_w) > max_tok {
+        let (nh, nw) = solve_resize_ratio(h, w, p, ds, max_tok);
+        best_h = nh;
+        best_w = nw;
+        let g = llm_grid(best_h, best_w, p, ds);
+        n_llm_h = g.0;
+        n_llm_w = g.1;
+    }
+    (n_llm_h, n_llm_w, best_h, best_w)
+}
+
+/// Returns `Ok()` iff `ip` is a globally routable public IP address.
+/// Blocks loopback, RFC1918 private, link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`),
+/// CGNAT (`100.64.0.0/10`), ULA (`fc00::/7`), unspecified, multicast, broadcast, and IPv4-mapped IPv6!
+pub fn validate_public_ip(ip: IpAddr) -> Result<(), String> {
+    match ip {
+        IpAddr::V4(v4) => validate_public_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return validate_public_ipv4(mapped);
+            }
+            validate_public_ipv6(v6)
+        }
+    }
+}
+
+fn validate_public_ipv4(ip: Ipv4Addr) -> Result<(), String> {
+    let o = ip.octets();
+    let blocked = ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xC0) == 64) // 100.64.0.0/10 CGNAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmark
+        || o[0] >= 240;
+    if blocked {
+        Err(format!("SSRF blocked non-public IPv4 address: {ip}"))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_public_ipv6(ip: Ipv6Addr) -> Result<(), String> {
+    let seg = ip.segments();
+    let is_ula = (seg[0] & 0xFE00) == 0xFC00; // fc00::/7
+    let is_link_local = (seg[0] & 0xFFC0) == 0xFE80; // fe80::/10
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local {
+        Err(format!("SSRF blocked non-public IPv6 address: {ip}"))
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err("image URL contains invalid control/whitespace characters".into());
+    }
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("unsupported image URL scheme (expected data:, http://, or https://)".into());
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err("invalid image URL authority (credentials forbidden)".into());
+    }
+    let default_port = if is_https { 443 } else { 80 };
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']').ok_or("malformed IPv6 host in URL")?;
+        let h = &authority[1..end];
+        let p = if let Some(ps) = authority[end + 1..].strip_prefix(':') {
+            ps.parse::<u16>().map_err(|_| "invalid port in URL")?
+        } else {
+            default_port
+        };
+        (h.to_string(), p)
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        let p = ps.parse::<u16>().map_err(|_| "invalid port in URL")?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    if host.is_empty() {
+        return Err("empty host in image URL".into());
+    }
+    Ok((is_https, host, port, path.to_string()))
+}
+
+fn fetch_http_direct_pinned(addr: SocketAddr, host: &str, path: &str) -> Result<Vec<u8>, String> {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .map_err(|e| format!("failed connecting to remote image host: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: WenFeng/1.0\r\nAccept: image/*\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes())
+        .map_err(|e| format!("failed sending HTTP image request: {e}"))?;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 16384];
+    loop {
+        let n = s.read(&mut chunk).map_err(|e| format!("failed reading HTTP image response: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if raw.len().saturating_add(n) > MAX_IMAGE_RAW_BYTES + 16384 {
+            return Err("downloaded image exceeds 25 MiB limit".into());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed HTTP response downloading image URL")?;
+    let hdr = std::str::from_utf8(&raw[..sep]).unwrap_or("");
+    let status_line = hdr.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") {
+        return Err(format!("remote image HTTP error: {status_line}"));
+    }
+    let body = &raw[sep + 4..];
+    if body.is_empty() {
+        return Err("empty response downloading image URL".into());
+    }
+    if body.len() > MAX_IMAGE_RAW_BYTES {
+        return Err("downloaded image exceeds 25 MiB limit".into());
+    }
+    Ok(body.to_vec())
+}
+
+pub fn fetch_image_bytes(src: &ImageSource) -> Result<Vec<u8>, String> {
+    match src {
+        ImageSource::Base64(b64) => decode_base64(b64),
+        ImageSource::DataUrl(url) => {
+            let (hdr, payload) = url
+                .split_once(',')
+                .ok_or_else(|| "invalid data: URL (missing comma)".to_string())?;
+            if !hdr.to_ascii_lowercase().contains(";base64") {
+                return Err(format!("unsupported data URL encoding: {hdr}"));
+            }
+            decode_base64(payload)
+        }
+        ImageSource::HttpUrl(url) => {
+            let allow_remote = std::env::var("WENFENG_ALLOW_REMOTE_IMAGES")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !allow_remote {
+                return Err(
+                    "remote http(s) image URLs are disabled by default for SSRF safety; pass data:image/...;base64,... or set WENFENG_ALLOW_REMOTE_IMAGES=1"
+                        .into(),
+                );
+            }
+            let (is_https, host, port, path) = parse_http_url(url)?;
+            let addrs: Vec<SocketAddr> = (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| format!("DNS resolution failed for image host '{host}': {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("no DNS records for image host '{host}'"));
+            }
+            // Reject if ANY resolved address is non-public (prevents split-horizon / DNS-rebinding SSRF)
+            for sa in &addrs {
+                validate_public_ip(sa.ip())?;
+            }
+            let pinned = addrs[0];
+            if !is_https {
+                return fetch_http_direct_pinned(pinned, &host, &path);
+            }
+            // For HTTPS, pin exact validated public IP + disable redirects & non-HTTPS protocols!
+            let resolve_arg = format!("{host}:{port}:{}", pinned.ip());
+            let out = Command::new("curl")
+                .args([
+                    "-fsS",
+                    "--proto",
+                    "=https",
+                    "--max-redirs",
+                    "0",
+                    "--resolve",
+                    &resolve_arg,
+                    "--max-time",
+                    "20",
+                    "--max-filesize",
+                    "26214400",
+                    url,
+                ])
+                .output()
+                .map_err(|e| format!("failed invoking TLS fetcher for remote image URL: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("failed downloading image URL (status {})", out.status));
+            }
+            if out.stdout.is_empty() {
+                return Err("empty response downloading image URL".into());
+            }
+            if out.stdout.len() > MAX_IMAGE_RAW_BYTES {
+                return Err("downloaded image exceeds 25 MiB limit".into());
+            }
+            Ok(out.stdout)
+        }
+    }
+}
+
+/// Decodes raw image bytes into tightly packed RGB8 `(width, height, rgb_bytes)`.
+/// 100% Pure-Rust zero-dependency native decoding (PNG, JPEG baseline/progressive + EXIF, GIF LZW, BMP, PPM/PGM).
+pub fn decode_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    crate::img_decode::decode_image_rgb8(bytes)
+}
+
+fn resize_rgb8(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    let mut dst = vec![0u8; dw * dh * 3];
+    let scale_x = (sw as f32) / (dw as f32);
+    let scale_y = (sh as f32) / (dh as f32);
+    let box_x = scale_x > 1.5;
+    let box_y = scale_y > 1.5;
+    for y in 0..dh {
+        for x in 0..dw {
+            if box_x || box_y {
+                let x0 = ((x as f32) * scale_x).floor() as usize;
+                let x1 = ((((x + 1) as f32) * scale_x).ceil() as usize).min(sw).max(x0 + 1);
+                let y0 = ((y as f32) * scale_y).floor() as usize;
+                let y1 = ((((y + 1) as f32) * scale_y).ceil() as usize).min(sh).max(y0 + 1);
+                let mut acc = [0u32; 3];
+                let mut cnt = 0u32;
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let off = (sy * sw + sx) * 3;
+                        acc[0] += src[off] as u32;
+                        acc[1] += src[off + 1] as u32;
+                        acc[2] += src[off + 2] as u32;
+                        cnt += 1;
+                    }
+                }
+                let d = (y * dw + x) * 3;
+                dst[d] = ((acc[0] + cnt / 2) / cnt) as u8;
+                dst[d + 1] = ((acc[1] + cnt / 2) / cnt) as u8;
+                dst[d + 2] = ((acc[2] + cnt / 2) / cnt) as u8;
+            } else {
+                let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+                let fy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let y0 = fy.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let y1 = (y0 + 1).min(sh - 1);
+                let wx = fx - (x0 as f32);
+                let wy = fy - (y0 as f32);
+                let w00 = (1.0 - wx) * (1.0 - wy);
+                let w10 = wx * (1.0 - wy);
+                let w01 = (1.0 - wx) * wy;
+                let w11 = wx * wy;
+                let p00 = (y0 * sw + x0) * 3;
+                let p10 = (y0 * sw + x1) * 3;
+                let p01 = (y1 * sw + x0) * 3;
+                let p11 = (y1 * sw + x1) * 3;
+                let d = (y * dw + x) * 3;
+                for c in 0..3 {
+                    let v = w00 * (src[p00 + c] as f32)
+                        + w10 * (src[p10 + c] as f32)
+                        + w01 * (src[p01 + c] as f32)
+                        + w11 * (src[p11 + c] as f32);
+                    dst[d + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    dst
+}
+
+/// Exact PIL `ImageOps.pad(img, (bw, bh), color=(127, 127, 127))`.
+fn pad_resize_rgb8(src: &[u8], sw: usize, sh: usize, bw: usize, bh: usize, direct_stretch: bool) -> Vec<u8> {
+    if direct_stretch {
+        return resize_rgb8(src, sw, sh, bw, bh);
+    }
+    let scale = ((bw as f64) / (sw as f64)).min((bh as f64) / (sh as f64));
+    let rw = (((sw as f64) * scale).round() as usize).clamp(1, bw);
+    let rh = (((sh as f64) * scale).round() as usize).clamp(1, bh);
+    let resized = resize_rgb8(src, sw, sh, rw, rh);
+    if rw == bw && rh == bh {
+        return resized;
+    }
+    let mut canvas = vec![127u8; bw * bh * 3];
+    let ox = (bw - rw) / 2;
+    let oy = (bh - rh) / 2;
+    for y in 0..rh {
+        let src_row = &resized[y * rw * 3..(y + 1) * rw * 3];
+        let dst_off = ((oy + y) * bw + ox) * 3;
+        canvas[dst_off..dst_off + rw * 3].copy_from_slice(src_row);
+    }
+    canvas
+}
+
+/// Prepares one image source into exact BF16 ViT patches `[n_vit_h * n_vit_w, 3, p, p]`.
+pub fn prepare_image(src: &ImageSource, vc: &VisionConfig) -> Result<PreparedImage, String> {
+    let raw = fetch_image_bytes(src)?;
+    let (sw, sh, rgb) = decode_rgb8(&raw)?;
+    let p = vc.patch_size;
+    let (n_llm_h, n_llm_w, best_h, best_w) = plan_image_grid(sw, sh, vc);
+    let n_vit_h = best_h / p;
+    let n_vit_w = best_w / p;
+    let stretch = vc
+        .max_wh_ratio
+        .map(|mr| (sw as f64) >= mr * (sh as f64))
+        .unwrap_or(false);
+    let padded = pad_resize_rgb8(&rgb, sw, sh, best_w, best_h, stretch);
+
+    let mut lut = [0u16; 256];
+    for i in 0..256 {
+        let f = ((i as f32) / 255.0 - 0.5) / 0.5;
+        lut[i] = f32_to_bf16_bits(f);
+    }
+    let patch_elems = 3 * p * p;
+    let mut patches_bf16 = vec![0u16; n_vit_h * n_vit_w * patch_elems];
+    for vh in 0..n_vit_h {
+        for vw in 0..n_vit_w {
+            let p_base = (vh * n_vit_w + vw) * patch_elems;
+            for c in 0..3 {
+                let c_base = p_base + c * p * p;
+                for py in 0..p {
+                    let img_y = vh * p + py;
+                    let row_off = (img_y * best_w + vw * p) * 3 + c;
+                    let dst_off = c_base + py * p;
+                    for px in 0..p {
+                        patches_bf16[dst_off + px] = lut[padded[row_off + px * 3] as usize];
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PreparedImage {
+        patches_bf16,
+        n_vit_h,
+        n_vit_w,
+        n_llm_h,
+        n_llm_w,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_base64_decode_standard_and_nopad() {
+        assert_eq!(decode_base64("SGVsbG8sIFdvcmxkIQ==").unwrap(), b"Hello, World!");
+        assert_eq!(decode_base64("SGVsbG8s\nIFdvcmxkIQ").unwrap(), b"Hello, World!");
+        assert_eq!(decode_base64("TWFu").unwrap(), b"Man");
+        assert_eq!(decode_base64("TWE=").unwrap(), b"Ma");
+        assert_eq!(decode_base64("TQ==").unwrap(), b"M");
+        assert!(decode_base64("!!!invalid!!!").is_err());
+    }
+
+    #[test]
+    fn test_plan_image_grid_200x200_and_4k() {
+        let vc = VisionConfig::default();
+        // 200x200 upscales to >= 544x544 -> 546x546 -> 39x39 ViT -> 13x13 LLM -> 13*14 + 2 = 184 tokens
+        let (lh, lw, bh, bw) = plan_image_grid(200, 200, &vc);
+        assert_eq!((bh, bw), (546, 546));
+        assert_eq!((lh, lw), (13, 13));
+        assert_eq!(num_image_tokens(lh, lw), 184);
+
+        // 3840x2160 (4K 16:9) scales down to <= 1024 tokens
+        let (lh4, lw4, bh4, bw4) = plan_image_grid(3840, 2160, &vc);
+        assert!(num_image_tokens(lh4, lw4) <= 1024);
+        assert_eq!(bh4 % 14, 0);
+        assert_eq!(bw4 % 14, 0);
+        assert!(lw4 > lh4);
+    }
+
+    #[test]
+    fn test_bmp_decode_and_prepare() {
+        // Minimal 2x2 24-bit uncompressed BMP (red + blue pixels)
+        let mut bmp = vec![0u8; 54 + 16];
+        bmp[0] = b'B'; bmp[1] = b'M';
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&2i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&2i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        // Row 0 (bottom): (R=255,G=0,B=0) stored as BGR = [0,0,255]
+        bmp[54..60].copy_from_slice(&[0, 0, 255, 0, 0, 255]);
+        // Row 1 (top): same red
+        bmp[62..68].copy_from_slice(&[0, 0, 255, 0, 0, 255]);
+        let (w, h, rgb) = decode_rgb8(&bmp).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(&rgb[0..3], &[255, 0, 0]);
+        // Test normalization LUT directly via pad_resize + bf16
+        assert_eq!(f32_to_bf16_bits(1.0), 0x3F80);
+        assert_eq!(f32_to_bf16_bits(-1.0), 0xBF80);
+    }
+
+    #[test]
+    fn test_ssrf_ip_filter_blocks_private_and_metadata() {
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.5.4",
+            "192.168.100.10",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "::ffff:169.254.169.254",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(validate_public_ip(ip).is_err(), "expected {blocked} to be blocked");
+        }
+        for allowed in ["93.184.216.34", "1.1.1.1", "2606:2800:220:1:248:1893:25c8:1946"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(validate_public_ip(ip).is_ok(), "expected {allowed} to be allowed");
+        }
+    }
+}

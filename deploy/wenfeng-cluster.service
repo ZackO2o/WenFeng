@@ -1,0 +1,24 @@
+[Unit]
+Description=WenFeng 4-Node TP4 Inference Cluster (Lossless + D-Spark 3-MTP + 1M Context)
+After=network-online.target gpu-clock-lock.service
+Wants=network-online.target gpu-clock-lock.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/wenfeng/cluster.env
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+ExecStartPre=/usr/local/bin/wenfeng-cluster-stop.sh
+ExecStart=/usr/local/bin/wenfeng-cluster-start.sh
+ExecStop=/usr/local/bin/wenfeng-cluster-stop.sh
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=180
+TimeoutStopSec=30
+KillMode=process
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=wenfeng-cluster
+
+[Install]
+WantedBy=multi-user.target

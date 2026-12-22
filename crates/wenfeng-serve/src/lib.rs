@@ -1,0 +1,3382 @@
+//! `wenfeng-serve`: Zero-Dependency Production HTTP/1.1 + SSE Inference Server
+//! Supporting OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/responses`),
+//! Anthropic (`/v1/messages`), `/health`, and Prometheus `/metrics` with built-in `ThinkingGuard`,
+//! 0-ULP GPU Prefix KV Caching, Fair Condvar FIFO Queue, and instant TCP-abort KV slot reclamation.
+
+pub mod gpu_worker;
+pub mod grammar;
+pub mod img_decode;
+pub mod json;
+pub mod scheduler;
+pub mod tokenizer;
+pub mod tool_stream;
+pub mod vision;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use wenfeng_guard::{TOKEN_EOS, TOKEN_THINK_END};
+use wenfeng_model::resident::PREFIX_BLOCK_TOKENS;
+use wenfeng_model::resident_engine::{
+    default_state_snapshot_dir, validate_snapshot_name, ResidentClusterEngine, SlotSampleCfg,
+};
+use gpu_worker::{spawn_gpu_coordinator, GpuCommand, GpuJob, GpuTokenEvent};
+use grammar::{JsonGrammarFsm, JsonVocabTable};
+use json::{json_escape, parse_json, JsonVal};
+use scheduler::{AcquireError, BatchScheduler, SamplingParams, ServerConfig, SlotLease, MAX_MODEL_CONTEXT};
+use tokenizer::{BpeTokenizer, ChatMessage, Utf8StreamDecoder, IMG_SENTINEL};
+use tool_stream::StreamToolParser;
+use vision::{prepare_image, ImageSource, PreparedImage, VisionConfig};
+
+const MAX_HTTP_BODY: usize = 64 * 1024 * 1024; // 64 MiB hard guard (covers 1M+ prompts & multi-image payloads safely)
+const KEEP_ALIVE_MAX_REQS: usize = 128;
+const KEEP_ALIVE_IDLE_SECS: u64 = 15;
+
+static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_HTTP_CONNS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static CONN_KEEP_ALIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn next_unique_id(prefix: &str) -> String {
+    let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{seq:06x}", unix_ts())
+}
+
+struct ActiveConnGuard;
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_HTTP_CONNS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn model_name_matches(requested: &str, configured: &str) -> bool {
+    let req = requested.trim();
+    if req.is_empty()
+        || req.eq_ignore_ascii_case(configured)
+        || req.eq_ignore_ascii_case("default")
+        || req.eq_ignore_ascii_case("wenfeng")
+    {
+        return true;
+    }
+    // Allow matching basename after last '/' (e.g. `deepseek-ai/DeepSeek-V4.1-Flash` vs `DeepSeek-V4.1-Flash`)
+    let req_base = req.rsplit('/').next().unwrap_or(req);
+    let cfg_base = configured.rsplit('/').next().unwrap_or(configured);
+    req_base.eq_ignore_ascii_case(cfg_base)
+}
+
+fn validate_model_openai(stream: &mut TcpStream, state: &AppState, val: &JsonVal) -> Result<(), std::io::Result<()>> {
+    if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
+        if !model_name_matches(m, &state.sched.cfg.model_name) {
+            let err = format!(
+                "{{\"error\":{{\"message\":\"The model '{}' does not exist (available: '{}').\",\"type\":\"invalid_request_error\",\"param\":\"model\",\"code\":\"model_not_found\"}}}}",
+                json_escape(m),
+                json_escape(&state.sched.cfg.model_name)
+            );
+            return Err(send_http(stream, "404 Not Found", "application/json", &err));
+        }
+    }
+    Ok(())
+}
+
+fn validate_model_anthropic(stream: &mut TcpStream, state: &AppState, val: &JsonVal) -> Result<(), std::io::Result<()>> {
+    if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
+        if !model_name_matches(m, &state.sched.cfg.model_name) {
+            let err = format!(
+                "{{\"type\":\"error\",\"error\":{{\"type\":\"not_found_error\",\"message\":\"model: '{}' not found (available: '{}')\"}}}}",
+                json_escape(m),
+                json_escape(&state.sched.cfg.model_name)
+            );
+            return Err(send_http(stream, "404 Not Found", "application/json", &err));
+        }
+    }
+    Ok(())
+}
+
+struct AppState {
+    sched: BatchScheduler,
+    tok: BpeTokenizer,
+    gpu_tx: Option<Sender<GpuCommand>>,
+    has_vision: bool,
+}
+
+/// Ensures GPU coordinator immediately cancels and frees `SlotLease` on ANY HTTP error or TCP abort!
+struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn unix_ts() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
+    let ka = CONN_KEEP_ALIVE.with(|c| c.get());
+    let conn_hdr = if ka {
+        format!("Connection: keep-alive\r\nKeep-Alive: timeout={KEEP_ALIVE_IDLE_SECS}, max={KEEP_ALIVE_MAX_REQS}")
+    } else {
+        "Connection: close".to_string()
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{conn_hdr}\r\nAccess-Control-Allow-Origin: *\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()
+}
+
+fn start_sse(stream: &mut TcpStream) -> std::io::Result<()> {
+    CONN_KEEP_ALIVE.with(|c| c.set(false));
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    stream.write_all(hdr.as_bytes())?;
+    stream.flush()
+}
+
+fn write_sse_data(stream: &mut TcpStream, payload: &str) -> std::io::Result<()> {
+    stream.write_all(b"data: ")?;
+    stream.write_all(payload.as_bytes())?;
+    stream.write_all(b"\n\n")?;
+    stream.flush()
+}
+
+fn write_sse_keepalive(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.write_all(b": keepalive\n\n")?;
+    stream.flush()
+}
+
+/// Rolling stop-sequence filter for both SSE streaming (zero leaked stop prefixes) and non-streaming.
+struct StopFilter {
+    stops: Vec<String>,
+    max_len: usize,
+    buf: String,
+    stopped: bool,
+}
+
+impl StopFilter {
+    fn new(stops: &[String]) -> Self {
+        let max_len = stops.iter().map(|s| s.len()).max().unwrap_or(0);
+        Self {
+            stops: stops.to_vec(),
+            max_len,
+            buf: String::new(),
+            stopped: false,
+        }
+    }
+
+    fn earliest_match(&self) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for s in &self.stops {
+            if let Some(pos) = self.buf.find(s.as_str()) {
+                best = Some(match best {
+                    Some(b) => b.min(pos),
+                    None => pos,
+                });
+            }
+        }
+        best
+    }
+
+    /// Pushes a decoded UTF-8 piece and returns `(safe_to_emit, hit_stop)`.
+    fn push(&mut self, piece: &str) -> (String, bool) {
+        if self.stops.is_empty() {
+            return (piece.to_string(), false);
+        }
+        self.buf.push_str(piece);
+        if let Some(pos) = self.earliest_match() {
+            let emit = self.buf[..pos].to_string();
+            self.buf.clear();
+            self.stopped = true;
+            return (emit, true);
+        }
+        let hold = self.max_len.saturating_sub(1);
+        if self.buf.len() <= hold {
+            return (String::new(), false);
+        }
+        let mut split_at = self.buf.len() - hold;
+        while split_at > 0 && !self.buf.is_char_boundary(split_at) {
+            split_at -= 1;
+        }
+        if split_at == 0 {
+            return (String::new(), false);
+        }
+        let emit = self.buf[..split_at].to_string();
+        self.buf.drain(..split_at);
+        (emit, false)
+    }
+
+    fn finish(&mut self) -> String {
+        if self.stopped {
+            self.buf.clear();
+            return String::new();
+        }
+        if let Some(pos) = self.earliest_match() {
+            let emit = self.buf[..pos].to_string();
+            self.buf.clear();
+            self.stopped = true;
+            return emit;
+        }
+        std::mem::take(&mut self.buf)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedToolCall {
+    pub name: String,
+    pub arguments_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedToolOutput {
+    pub(crate) calls: Vec<ParsedToolCall>,
+    pub(crate) residual_content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolChoiceMode {
+    Auto,
+    None,
+    Required,
+    Function(String),
+}
+
+fn parse_tool_choice(val: &JsonVal) -> ToolChoiceMode {
+    let Some(tc) = val.get("tool_choice") else {
+        return ToolChoiceMode::Auto;
+    };
+    if let Some(s) = tc.as_str() {
+        return match s.to_ascii_lowercase().as_str() {
+            "none" => ToolChoiceMode::None,
+            "required" | "any" => ToolChoiceMode::Required,
+            _ => ToolChoiceMode::Auto,
+        };
+    }
+    if let Some(t) = tc.get("type").and_then(|v| v.as_str()) {
+        match t.to_ascii_lowercase().as_str() {
+            "none" => return ToolChoiceMode::None,
+            "required" | "any" => return ToolChoiceMode::Required,
+            "function" | "tool" => {
+                if let Some(name) = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| tc.get("name").and_then(|v| v.as_str()))
+                {
+                    if !name.is_empty() {
+                        return ToolChoiceMode::Function(name.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(name) = tc
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(|v| v.as_str())
+        .or_else(|| tc.get("name").and_then(|v| v.as_str()))
+    {
+        if !name.is_empty() {
+            return ToolChoiceMode::Function(name.to_string());
+        }
+    }
+    ToolChoiceMode::Auto
+}
+
+fn extract_tool_names(tools_arr: &[JsonVal]) -> Vec<String> {
+    let mut names = Vec::new();
+    for item in tools_arr {
+        if let Some(n) = item
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("name").and_then(|v| v.as_str()))
+        {
+            if !n.is_empty() {
+                names.push(n.to_string());
+            }
+        }
+    }
+    names
+}
+
+fn val_contains_image_part(v: Option<&JsonVal>) -> bool {
+    let Some(val) = v else { return false; };
+    if let Some(arr) = val.as_arr() {
+        for part in arr {
+            if let Some(t) = part.get("type").and_then(|x| x.as_str()) {
+                if matches!(t, "image_url" | "input_image" | "image") {
+                    return true;
+                }
+            }
+            if part.get("image_url").is_some() {
+                return true;
+            }
+            if val_contains_image_part(part.get("content")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn request_has_image_input(val: &JsonVal) -> bool {
+    if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
+        for m in arr {
+            if val_contains_image_part(m.get("content")) {
+                return true;
+            }
+        }
+    }
+    val_contains_image_part(val.get("input"))
+}
+
+fn unescape_xml_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn extract_xml_attr(header: &str, attr_name: &str) -> Option<String> {
+    let bytes = header.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = header[pos..].find(attr_name) {
+        let start = pos + rel;
+        let boundary_ok = start == 0
+            || bytes[start - 1].is_ascii_whitespace()
+            || matches!(bytes[start - 1], b'<' | b':' | b'|');
+        let after_name = start + attr_name.len();
+        if boundary_ok && after_name < header.len() {
+            let rest = header[after_name..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let v = after_eq.trim_start();
+                if let Some(q) = v.chars().next() {
+                    if q == '"' || q == '\'' {
+                        let inner = &v[q.len_utf8()..];
+                        let mut out = String::new();
+                        let mut escaped = false;
+                        for ch in inner.chars() {
+                            if escaped {
+                                out.push(ch);
+                                escaped = false;
+                            } else if ch == '\\' {
+                                escaped = true;
+                            } else if ch == q {
+                                return Some(unescape_xml_entities(&out));
+                            } else {
+                                out.push(ch);
+                            }
+                        }
+                    } else {
+                        let end = v
+                            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                            .unwrap_or(v.len());
+                        if end > 0 {
+                            return Some(unescape_xml_entities(&v[..end]));
+                        }
+                    }
+                }
+            }
+        }
+        pos = after_name;
+    }
+    None
+}
+
+const DSML_OPEN_PREFIXES: [&str; 3] = ["<｜DSML｜", "<|DSML|", "<dsml:"];
+const DSML_CLOSE_PREFIXES: [&str; 3] = ["</｜DSML｜", "</|DSML|", "</dsml:"];
+
+fn find_next_dsml_tag(s: &str, from: usize, close: bool) -> Option<(usize, usize)> {
+    let prefixes = if close { &DSML_CLOSE_PREFIXES } else { &DSML_OPEN_PREFIXES };
+    let mut best: Option<(usize, usize)> = None;
+    for p in prefixes {
+        if let Some(rel) = s[from..].find(p) {
+            let idx = from + rel;
+            if best.map(|(b, _)| idx < b).unwrap_or(true) {
+                best = Some((idx, idx + p.len()));
+            }
+        }
+    }
+    best
+}
+
+fn find_matching_dsml_close(s: &str, from: usize, tag_aliases: &[&str]) -> Option<(usize, usize)> {
+    let mut pos = from;
+    while let Some((c_start, after_pfx)) = find_next_dsml_tag(s, pos, true) {
+        let Some(gt_rel) = s[after_pfx..].find('>') else { break; };
+        let tag_end = after_pfx + gt_rel + 1;
+        let tname = s[after_pfx..after_pfx + gt_rel].trim().to_ascii_lowercase();
+        if tag_aliases.iter().any(|a| *a == tname) {
+            return Some((c_start, tag_end));
+        }
+        pos = tag_end;
+    }
+    None
+}
+
+fn dsml_param_value_to_json(raw_val: &str, string_attr: Option<&str>) -> String {
+    match string_attr.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("true") => format!("\"{}\"", json_escape(raw_val)),
+        Some("false") => {
+            let t = raw_val.trim();
+            if !t.is_empty() && parse_json(t).is_ok() {
+                t.to_string()
+            } else {
+                format!("\"{}\"", json_escape(raw_val))
+            }
+        }
+        _ => {
+            let t = raw_val.trim();
+            if !t.is_empty()
+                && (t.starts_with('{')
+                    || t.starts_with('[')
+                    || t == "true"
+                    || t == "false"
+                    || t == "null"
+                    || t.parse::<i64>().is_ok()
+                    || t.parse::<f64>().is_ok())
+                && parse_json(t).is_ok()
+            {
+                t.to_string()
+            } else {
+                format!("\"{}\"", json_escape(raw_val))
+            }
+        }
+    }
+}
+
+fn parse_dsml_invoke_body(body: &str) -> String {
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut pos = 0usize;
+    while let Some((_t_start, after_pfx)) = find_next_dsml_tag(body, pos, false) {
+        let Some(gt_rel) = body[after_pfx..].find('>') else { break; };
+        let header_end = after_pfx + gt_rel;
+        let header_raw = &body[after_pfx..header_end];
+        let trimmed_hdr = header_raw.trim();
+        let tag_word_end = trimmed_hdr
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(trimmed_hdr.len());
+        let tag_word = trimmed_hdr[..tag_word_end].to_ascii_lowercase();
+        let self_closing = trimmed_hdr.ends_with('/');
+        let content_start = header_end + 1;
+        if matches!(tag_word.as_str(), "parameter" | "param" | "arg") {
+            let pname = extract_xml_attr(trimmed_hdr, "name").unwrap_or_default();
+            let string_attr = extract_xml_attr(trimmed_hdr, "string");
+            if self_closing {
+                if !pname.is_empty() {
+                    params.push((pname, "\"\"".to_string()));
+                }
+                pos = content_start;
+                continue;
+            }
+            let (val_end, next_pos) = find_matching_dsml_close(body, content_start, &["parameter", "param", "arg"])
+                .unwrap_or((body.len(), body.len()));
+            let raw_val = &body[content_start..val_end];
+            if !pname.is_empty() {
+                let json_v = dsml_param_value_to_json(raw_val, string_attr.as_deref());
+                params.push((pname, json_v));
+            }
+            pos = next_pos;
+        } else {
+            pos = content_start;
+        }
+    }
+    if !params.is_empty() {
+        let mut obj = String::from("{");
+        for (i, (k, v)) in params.into_iter().enumerate() {
+            if i > 0 {
+                obj.push(',');
+            }
+            obj.push('"');
+            obj.push_str(&json_escape(&k));
+            obj.push_str("\":");
+            obj.push_str(&v);
+        }
+        obj.push('}');
+        return obj;
+    }
+    // Fallback: direct JSON body inside <invoke>...</invoke>
+    let trimmed = body.trim();
+    let candidate = if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
+        after_lang.strip_suffix("```").unwrap_or(after_lang).trim()
+    } else {
+        trimmed
+    };
+    if candidate.starts_with('{') && parse_json(candidate).is_ok() {
+        return candidate.to_string();
+    }
+    "{}".to_string()
+}
+
+fn parse_dsml_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<ParsedToolOutput> {
+    let (first_dsml, _) = find_next_dsml_tag(content, 0, false)?;
+    let mut calls: Vec<ParsedToolCall> = Vec::new();
+    let mut pos = first_dsml;
+    let mut container_inner_spans: Vec<(usize, usize)> = Vec::new();
+
+    while let Some((_tag_start, after_pfx)) = find_next_dsml_tag(content, pos, false) {
+        let Some(gt_rel) = content[after_pfx..].find('>') else { break; };
+        let header_end = after_pfx + gt_rel;
+        let header_raw = &content[after_pfx..header_end];
+        let trimmed_hdr = header_raw.trim();
+        let tag_word_end = trimmed_hdr
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(trimmed_hdr.len());
+        let tag_word = trimmed_hdr[..tag_word_end].to_ascii_lowercase();
+        let self_closing = trimmed_hdr.ends_with('/');
+        let body_start = header_end + 1;
+
+        if matches!(tag_word.as_str(), "invoke" | "call" | "function") {
+            let fname = extract_xml_attr(trimmed_hdr, "name")
+                .or_else(|| extract_xml_attr(trimmed_hdr, "function"))
+                .unwrap_or_default();
+            if self_closing {
+                if !fname.is_empty() {
+                    calls.push(ParsedToolCall {
+                        name: fname,
+                        arguments_json: "{}".to_string(),
+                    });
+                }
+                pos = body_start;
+                continue;
+            }
+            let (body_end, next_pos) =
+                find_matching_dsml_close(content, body_start, &["invoke", "call", "function"])
+                    .unwrap_or_else(|| {
+                        // Tolerate truncated final invoke before EOS or next invoke
+                        let end = find_next_dsml_tag(content, body_start, true)
+                            .map(|(s, _)| s)
+                            .unwrap_or(content.len());
+                        (end, end)
+                    });
+            if !fname.is_empty() {
+                let args_json = parse_dsml_invoke_body(&content[body_start..body_end]);
+                calls.push(ParsedToolCall {
+                    name: fname,
+                    arguments_json: args_json,
+                });
+            }
+            pos = next_pos;
+        } else if matches!(tag_word.as_str(), "function_calls" | "calls" | "tool_calls") {
+            let (c_end, _) =
+                find_matching_dsml_close(content, body_start, &["function_calls", "calls", "tool_calls"])
+                    .unwrap_or((content.len(), content.len()));
+            container_inner_spans.push((body_start, c_end));
+            pos = body_start;
+        } else {
+            pos = body_start;
+        }
+    }
+
+    // Hybrid fallback: model wrapped JSON tool_calls inside `<｜DSML｜ calls> ... </｜DSML｜ calls>`!
+    if calls.is_empty() {
+        for (s, e) in container_inner_spans {
+            if let Some(parsed) = parse_json_tool_calls(&content[s..e], valid_tool_names) {
+                calls.extend(parsed.calls);
+            }
+        }
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    let lead = content[..first_dsml].trim();
+    let residual_content = if lead.is_empty() { None } else { Some(lead.to_string()) };
+    Some(ParsedToolOutput {
+        calls,
+        residual_content,
+    })
+}
+
+fn parse_legacy_deepseek_tool_calls(content: &str) -> Option<ParsedToolOutput> {
+    let call_begins = ["<｜tool▁call▁begin｜>", "<|tool_call_begin|>"];
+    let call_ends = ["<｜tool▁call▁end｜>", "<|tool_call_end|>"];
+    let seps = ["<｜tool▁sep｜>", "<|tool_sep|>"];
+    let outer_begins = ["<｜tool▁calls▁begin｜>", "<|tool_calls_begin|>"];
+
+    let mut first_pos: Option<usize> = None;
+    for m in outer_begins.iter().chain(call_begins.iter()) {
+        if let Some(p) = content.find(m) {
+            first_pos = Some(first_pos.map(|b| b.min(p)).unwrap_or(p));
+        }
+    }
+    let first_marker = first_pos?;
+    let mut calls = Vec::new();
+    let mut pos = first_marker;
+    loop {
+        let mut next_call: Option<(usize, usize)> = None;
+        for b in &call_begins {
+            if let Some(rel) = content[pos..].find(b) {
+                let idx = pos + rel;
+                if next_call.map(|(cur, _)| idx < cur).unwrap_or(true) {
+                    next_call = Some((idx, idx + b.len()));
+                }
+            }
+        }
+        let Some((_, body_start)) = next_call else { break; };
+        let mut end_match: Option<(usize, usize)> = None;
+        for e in &call_ends {
+            if let Some(rel) = content[body_start..].find(e) {
+                let idx = body_start + rel;
+                if end_match.map(|(cur, _)| idx < cur).unwrap_or(true) {
+                    end_match = Some((idx, idx + e.len()));
+                }
+            }
+        }
+        let (body_end, next_pos) = end_match.unwrap_or((content.len(), content.len()));
+        let blk = &content[body_start..body_end];
+        let mut sep_after = None;
+        for sp in &seps {
+            if let Some(sp_i) = blk.find(sp) {
+                sep_after = Some(&blk[sp_i + sp.len()..]);
+                break;
+            }
+        }
+        if let Some(after_sep) = sep_after {
+            let nl = after_sep.find('\n').unwrap_or(after_sep.len());
+            let name = after_sep[..nl].trim();
+            let rest = after_sep[nl..].trim();
+            let args_json = if let (Some(a), Some(b)) = (rest.find('{'), rest.rfind('}')) {
+                if b >= a && parse_json(&rest[a..=b]).is_ok() {
+                    rest[a..=b].to_string()
+                } else {
+                    "{}".to_string()
+                }
+            } else {
+                "{}".to_string()
+            };
+            if !name.is_empty() {
+                calls.push(ParsedToolCall {
+                    name: name.to_string(),
+                    arguments_json: args_json,
+                });
+            }
+        }
+        pos = next_pos;
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    let lead = content[..first_marker].trim();
+    Some(ParsedToolOutput {
+        calls,
+        residual_content: if lead.is_empty() { None } else { Some(lead.to_string()) },
+    })
+}
+
+fn extract_calls_from_json_val(val: &JsonVal, valid_tool_names: &[String], out: &mut Vec<ParsedToolCall>) {
+    let mut push_item = |item: &JsonVal, require_known_name: bool| {
+        let Some(name) = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()))
+        else {
+            return;
+        };
+        if name.is_empty() {
+            return;
+        }
+        if require_known_name
+            && !valid_tool_names.is_empty()
+            && !valid_tool_names.iter().any(|n| n == name)
+        {
+            return;
+        }
+        let args_val = item
+            .get("arguments")
+            .or_else(|| item.get("input"))
+            .or_else(|| item.get("function").and_then(|f| f.get("arguments")));
+        let arguments_json = match args_val {
+            Some(JsonVal::Str(s)) => {
+                let t = s.trim();
+                if parse_json(t).is_ok() {
+                    t.to_string()
+                } else {
+                    format!("{{\"value\":\"{}\"}}", json_escape(s))
+                }
+            }
+            Some(other) => other.to_json_string(),
+            None => "{}".to_string(),
+        };
+        out.push(ParsedToolCall {
+            name: name.to_string(),
+            arguments_json,
+        });
+    };
+
+    if let Some(arr) = val.get("tool_calls").and_then(|v| v.as_arr()) {
+        for item in arr {
+            push_item(item, false);
+        }
+    } else if val.get("name").and_then(|v| v.as_str()).is_some()
+        && (val.get("arguments").is_some()
+            || val.get("input").is_some()
+            || valid_tool_names.is_empty()
+            || val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|n| valid_tool_names.iter().any(|vn| vn == n))
+                .unwrap_or(false))
+    {
+        push_item(val, !valid_tool_names.is_empty());
+    }
+}
+
+/// Balanced JSON object scanner: finds every top-level `{...}` span in `text` (handles prose + multiple objects).
+fn find_top_level_json_objects(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut obj_start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = idx;
+                }
+                depth += 1;
+            }
+            '}' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        spans.push((obj_start, idx + 1));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+fn parse_json_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<ParsedToolOutput> {
+    let mut calls = Vec::new();
+    let mut first_span_start: Option<usize> = None;
+    for (s, e) in find_top_level_json_objects(content) {
+        if let Ok(val) = parse_json(&content[s..e]) {
+            let before = calls.len();
+            extract_calls_from_json_val(&val, valid_tool_names, &mut calls);
+            if calls.len() > before && first_span_start.is_none() {
+                first_span_start = Some(s);
+            }
+        }
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    let lead_raw = &content[..first_span_start.unwrap_or(0)];
+    // Strip trailing markdown fence opener (` ```json ` or ` ``` `) if model wrapped JSON in code fences
+    let lead = lead_raw
+        .trim()
+        .strip_suffix("```json")
+        .or_else(|| lead_raw.trim().strip_suffix("```"))
+        .unwrap_or(lead_raw.trim())
+        .trim();
+    Some(ParsedToolOutput {
+        calls,
+        residual_content: if lead.is_empty() { None } else { Some(lead.to_string()) },
+    })
+}
+
+fn parse_xml_tool_call_tags(content: &str, valid_tool_names: &[String]) -> Option<ParsedToolOutput> {
+    let first = content.find("<tool_call>")?;
+    let mut pos = first;
+    let mut calls = Vec::new();
+    while let Some(rel) = content[pos..].find("<tool_call>") {
+        let s = pos + rel + "<tool_call>".len();
+        let end = content[s..].find("</tool_call>").map(|e| s + e)?;
+        let inner = content[s..end].trim();
+        if let Ok(val) = parse_json(inner) {
+            extract_calls_from_json_val(&val, valid_tool_names, &mut calls);
+        }
+        pos = end + "</tool_call>".len();
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    let lead = content[..first].trim();
+    Some(ParsedToolOutput {
+        calls,
+        residual_content: if lead.is_empty() { None } else { Some(lead.to_string()) },
+    })
+}
+
+/// Unified multi-format tool-call parser: handles `<tool_call>`, DeepSeek native DSML (`<｜DSML｜...>`, `<dsml:...>`,
+/// `<｜DSML｜ calls>`), legacy `<｜tool▁calls▁begin｜>`, and JSON `{"tool_calls":[...]}` / multi-JSON!
+pub(crate) fn parse_model_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<ParsedToolOutput> {
+    if let Some(xml) = parse_xml_tool_call_tags(content, valid_tool_names) {
+        return Some(xml);
+    }
+    if let Some(dsml) = parse_dsml_tool_calls(content, valid_tool_names) {
+        return Some(dsml);
+    }
+    if let Some(leg) = parse_legacy_deepseek_tool_calls(content) {
+        return Some(leg);
+    }
+    parse_json_tool_calls(content, valid_tool_names)
+}
+
+fn format_openai_tool_calls(calls: &[ParsedToolCall], call_prefix: &str, include_index: bool) -> String {
+    let mut out = String::from("[");
+    for (idx, c) in calls.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        if include_index {
+            out.push_str(&format!(
+                "{{\"index\":{idx},\"id\":\"{call_prefix}_{idx}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
+                json_escape(&c.name),
+                json_escape(&c.arguments_json)
+            ));
+        } else {
+            out.push_str(&format!(
+                "{{\"id\":\"{call_prefix}_{idx}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
+                json_escape(&c.name),
+                json_escape(&c.arguments_json)
+            ));
+        }
+    }
+    out.push(']');
+    out
+}
+
+fn inject_system_note(messages: &mut Vec<ChatMessage>, note: &str) {
+    if let Some(sys_msg) = messages.iter_mut().find(|m| m.role == "system" || m.role == "developer") {
+        if !sys_msg.content.is_empty() {
+            sys_msg.content.push_str("\n\n");
+        }
+        sys_msg.content.push_str(note);
+    } else {
+        messages.insert(
+            0,
+            ChatMessage::text("system", note),
+        );
+    }
+}
+
+fn configure_tools_for_request(
+    val: &JsonVal,
+    messages: &mut Vec<ChatMessage>,
+) -> (bool, Vec<String>) {
+    let tc_mode = parse_tool_choice(val);
+    let Some(tools_val) = val.get("tools") else {
+        return (false, Vec::new());
+    };
+    let Some(arr) = tools_val.as_arr() else {
+        return (false, Vec::new());
+    };
+    if arr.is_empty() {
+        return (false, Vec::new());
+    }
+    if tc_mode == ToolChoiceMode::None {
+        inject_system_note(
+            messages,
+            "Tool calling is disabled for this turn (tool_choice=\"none\"). Do NOT call any tools or output any tool_calls JSON or DSML tags; answer the user directly in plain text.",
+        );
+        return (false, Vec::new());
+    }
+    let valid_names = extract_tool_names(arr);
+    let tools_json = tools_val.to_json_string();
+    let directive = match &tc_mode {
+        ToolChoiceMode::Required => {
+            "You MUST call at least one of the tools above by responding ONLY with a valid JSON object of the form {\"tool_calls\":[{\"name\":\"<tool_name>\",\"arguments\":{...}}]} matching the schema."
+                .to_string()
+        }
+        ToolChoiceMode::Function(fname) => {
+            format!(
+                "You MUST call the tool \"{fname}\" now by responding ONLY with a valid JSON object of the form {{\"tool_calls\":[{{\"name\":\"{fname}\",\"arguments\":{{...}}}}]}} matching its schema."
+            )
+        }
+        _ => "When a user request requires calling a tool, respond ONLY with a valid JSON object of the form {\"tool_calls\":[{\"name\":\"<tool_name>\",\"arguments\":{...}}]} matching the schema."
+            .to_string(),
+    };
+    let tool_sys = format!("You have access to the following tools (JSON Schema):\n{tools_json}\n\n{directive}");
+    inject_system_note(messages, &tool_sys);
+    (true, valid_names)
+}
+
+enum HttpReadResult {
+    Ok(String, String, String, bool), // (method, path, body, keep_alive)
+    TooLarge,
+    Closed,
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, bool> {
+    let mut out = Vec::new();
+    loop {
+        let mut sz_line = String::new();
+        if reader.read_line(&mut sz_line).map_err(|_| false)? == 0 {
+            return Err(false);
+        }
+        let hex = sz_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| false)?;
+        if chunk_len == 0 {
+            let mut trail = String::new();
+            let _ = reader.read_line(&mut trail);
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY {
+            return Err(true);
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        reader.read_exact(&mut out[start..]).map_err(|_| false)?;
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+}
+
+fn read_http_request(reader: &mut BufReader<TcpStream>) -> HttpReadResult {
+    let mut req_line = String::new();
+    let Ok(n) = reader.read_line(&mut req_line) else { return HttpReadResult::Closed; };
+    if n == 0 { return HttpReadResult::Closed; }
+    let mut parts = req_line.split_whitespace();
+    let Some(method) = parts.next().map(str::to_string) else { return HttpReadResult::Closed; };
+    let Some(path) = parts.next().and_then(|p| p.split('?').next()).map(str::to_string) else {
+        return HttpReadResult::Closed;
+    };
+    let version = parts.next().unwrap_or("HTTP/1.1");
+    let mut keep_alive = version.eq_ignore_ascii_case("HTTP/1.1");
+
+    let mut content_len = 0usize;
+    let mut is_chunked = false;
+    loop {
+        let mut line = String::new();
+        let Ok(rn) = reader.read_line(&mut line) else { return HttpReadResult::Closed; };
+        if rn == 0 { break; }
+        let trimmed = line.trim();
+        if trimmed.is_empty() { break; }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if k.eq_ignore_ascii_case("connection") {
+                let vl = v.to_ascii_lowercase();
+                if vl.contains("close") {
+                    keep_alive = false;
+                } else if vl.contains("keep-alive") {
+                    keep_alive = true;
+                }
+            }
+        }
+    }
+    if is_chunked {
+        return match read_chunked_body(reader) {
+            Ok(body) => HttpReadResult::Ok(method, path, String::from_utf8_lossy(&body).into_owned(), keep_alive),
+            Err(true) => HttpReadResult::TooLarge,
+            Err(false) => HttpReadResult::Closed,
+        };
+    }
+    if content_len > MAX_HTTP_BODY {
+        return HttpReadResult::TooLarge;
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        return HttpReadResult::Closed;
+    }
+    HttpReadResult::Ok(method, path, String::from_utf8_lossy(&body).into_owned(), keep_alive)
+}
+
+fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> (SamplingParams, Option<String>) {
+    let temp = val.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let top_p = val.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+    let top_k = val.get("top_k").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let seed = val.get("seed").and_then(|v| v.as_i64()).map(|v| v as u64);
+    let max_tokens = val
+        .get("max_tokens")
+        .or_else(|| val.get("max_completion_tokens"))
+        .or_else(|| val.get("max_output_tokens"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(4096)
+        .max(1) as u32;
+    let effort_str = val
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("reasoning").and_then(|r| r.get("effort")).and_then(|v| v.as_str()))
+        .map(|s| s.to_ascii_lowercase());
+    let explicit_thinking = val
+        .get("chat_template_kwargs")
+        .and_then(|k| k.get("thinking").or_else(|| k.get("enable_thinking")))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            val.get("thinking").and_then(|t| {
+                t.as_bool().or_else(|| {
+                    t.get("type")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s == "enabled")
+                })
+            })
+        })
+        .or_else(|| val.get("enable_thinking").and_then(|v| v.as_bool()));
+    let thinking = match explicit_thinking {
+        Some(b) => b,
+        None => {
+            if matches!(effort_str.as_deref(), Some("none" | "off" | "disabled")) {
+                false
+            } else {
+                default_thinking
+            }
+        }
+    };
+    let explicit_budget = val
+        .get("thinking")
+        .and_then(|t| t.get("budget_tokens"))
+        .and_then(|v| v.as_i64())
+        .map(|v| v.max(1) as u32);
+    let effort = effort_str.as_deref().map(|s| match s {
+        "none" | "off" | "disabled" => 0,
+        "minimal" => 10,
+        "low" => 25,
+        "medium" => 50,
+        "high" => 85,
+        "max" => 100,
+        _ => 50,
+    });
+    let mut stop = Vec::new();
+    for key in ["stop", "stop_sequences"] {
+        if let Some(sv) = val.get(key) {
+            if let Some(s) = sv.as_str() {
+                if !s.is_empty() { stop.push(s.to_string()); }
+            } else if let Some(arr) = sv.as_arr() {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if !s.is_empty() { stop.push(s.to_string()); }
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        SamplingParams::normalized(
+            temp, top_p, top_k, seed, max_tokens, thinking, effort, explicit_budget, stop, &state.sched.cfg.guard_cfg,
+        ),
+        effort_str,
+    )
+}
+
+fn apply_explicit_effort_hint(effort_str: Option<&str>, thinking: bool, messages: &mut Vec<ChatMessage>) {
+    if !thinking {
+        return;
+    }
+    match effort_str {
+        Some("minimal") => inject_system_note(
+            messages,
+            "Reasoning effort is minimal: keep internal thoughts extremely brief (1-2 short lines) and give the final answer immediately.",
+        ),
+        Some("low") => inject_system_note(
+            messages,
+            "Reasoning effort is low: keep internal reasoning brief and direct before giving the answer.",
+        ),
+        Some("high") | Some("max") => inject_system_note(
+            messages,
+            "Reasoning effort is high: think thoroughly step-by-step, verify edge cases and calculations carefully inside your thoughts before giving the final answer.",
+        ),
+        _ => {}
+    }
+}
+
+/// Extracts plain text from either a JSON string `"content": "..."` OR an OpenAI/Anthropic
+/// multi-part array `"content": [{"type":"text","text":"..."}]` (used heavily by DS-Bot / DSH / OpenClaw!).
+fn extract_content_text(v: Option<&JsonVal>) -> String {
+    let Some(val) = v else { return String::new(); };
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(t) = val.get("text").and_then(|x| x.as_str()) {
+        return t.to_string();
+    }
+    if let Some(arr) = val.as_arr() {
+        let mut out = String::new();
+        for part in arr {
+            if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+                if !out.is_empty() { out.push('\n'); }
+                out.push_str(t);
+            } else if let Some(s) = part.as_str() {
+                if !out.is_empty() { out.push('\n'); }
+                out.push_str(s);
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
+fn parse_image_url_str(url: &str) -> ImageSource {
+    if url.starts_with("data:") {
+        ImageSource::DataUrl(url.to_string())
+    } else {
+        ImageSource::HttpUrl(url.to_string())
+    }
+}
+
+fn extract_image_source_from_part(part: &JsonVal) -> Option<ImageSource> {
+    let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if ptype == "image_url" || ptype == "input_image" || part.get("image_url").is_some() {
+        if let Some(iu) = part.get("image_url") {
+            if let Some(u) = iu.as_str() {
+                return Some(parse_image_url_str(u));
+            }
+            if let Some(u) = iu.get("url").and_then(|v| v.as_str()) {
+                return Some(parse_image_url_str(u));
+            }
+        }
+        if let Some(u) = part.get("url").and_then(|v| v.as_str()) {
+            return Some(parse_image_url_str(u));
+        }
+    }
+    if ptype == "image" {
+        if let Some(src) = part.get("source") {
+            let stype = src.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if stype == "base64" {
+                if let Some(data) = src.get("data").and_then(|v| v.as_str()) {
+                    return Some(ImageSource::Base64(data.to_string()));
+                }
+            } else if stype == "url" {
+                if let Some(u) = src.get("url").and_then(|v| v.as_str()) {
+                    return Some(parse_image_url_str(u));
+                }
+            }
+        }
+        if let Some(u) = part.get("url").and_then(|v| v.as_str()) {
+            return Some(parse_image_url_str(u));
+        }
+    }
+    None
+}
+
+/// Extracts interleaved text + images from an OpenAI or Responses content value.
+fn extract_multimodal_content(
+    v: Option<&JsonVal>,
+    allow_vision: bool,
+) -> Result<(String, Vec<PreparedImage>), String> {
+    let Some(val) = v else {
+        return Ok((String::new(), Vec::new()));
+    };
+    if let Some(s) = val.as_str() {
+        return Ok((s.to_string(), Vec::new()));
+    }
+    let Some(arr) = val.as_arr() else {
+        return Ok((String::new(), Vec::new()));
+    };
+    let vc = VisionConfig::default();
+    let mut out = String::new();
+    let mut images = Vec::new();
+    for part in arr {
+        if let Some(src) = extract_image_source_from_part(part) {
+            if !allow_vision {
+                return Err("Image/vision inputs are not supported by this deployment (vision_bf16.bin not loaded).".into());
+            }
+            let prep = prepare_image(&src, &vc)?;
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(IMG_SENTINEL);
+            images.push(prep);
+            continue;
+        }
+        if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(t);
+        } else if let Some(s) = part.as_str() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(s);
+        }
+    }
+    Ok((out, images))
+}
+
+fn send_http_retry(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()
+}
+
+fn send_acquire_error_openai(stream: &mut TcpStream, err: AcquireError) -> std::io::Result<()> {
+    match err {
+        AcquireError::ContextLengthExceeded { prompt_tokens, max_context } => {
+            let body = format!(
+                "{{\"error\":{{\"message\":\"This model's maximum context length is {max_context} tokens. However, your messages resulted in {prompt_tokens} tokens. Please reduce the length of the messages.\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"context_length_exceeded\"}}}}"
+            );
+            send_http(stream, "400 Bad Request", "application/json", &body)
+        }
+        AcquireError::Overloaded(msg) => {
+            let body = format!(
+                "{{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\",\"param\":null,\"code\":\"rate_limit_exceeded\"}}}}",
+                json_escape(msg)
+            );
+            send_http_retry(stream, &body)
+        }
+    }
+}
+
+fn send_acquire_error_anthropic(stream: &mut TcpStream, err: AcquireError) -> std::io::Result<()> {
+    match err {
+        AcquireError::ContextLengthExceeded { prompt_tokens, max_context } => {
+            let body = format!(
+                "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: {prompt_tokens} tokens > {max_context} maximum\"}}}}"
+            );
+            send_http(stream, "400 Bad Request", "application/json", &body)
+        }
+        AcquireError::Overloaded(msg) => {
+            let body = format!(
+                "{{\"type\":\"error\",\"error\":{{\"type\":\"overloaded_error\",\"message\":\"{}\"}}}}",
+                json_escape(msg)
+            );
+            send_http_retry(stream, &body)
+        }
+    }
+}
+
+/// Unified token stream driver: runs either live 4-node GPU coordinator (`gpu_tx = Some`)
+/// or deterministic `--dry-verify` mode (`gpu_tx = None`), calling `on_tok(tok)` for each emitted token
+/// and `on_idle` every 5s while waiting (enables SSE `: keepalive` & early disconnect detection during 1M prefill!).
+fn run_generation_with_idle<F, I>(
+    state: &AppState,
+    mut lease: SlotLease,
+    prompt_ids: Vec<i32>,
+    vision_images: Vec<(usize, PreparedImage)>,
+    params: &SamplingParams,
+    loop_test: bool,
+    mut on_tok: F,
+    mut on_idle: I,
+) -> (u32, bool)
+where
+    F: FnMut(i32) -> bool,
+    I: FnMut() -> bool,
+{
+    let mut comp_toks = 0u32;
+    if let Some(ref gpu_tx) = state.gpu_tx {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+        let (out_tx, out_rx) = mpsc::channel();
+        let req_seed = params.seed.unwrap_or_else(|| {
+            let ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x517C_C1B7_2722_0A95);
+            let seq = state.sched.metrics.requests_total.load(Ordering::Relaxed);
+            ns ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        });
+        let job = GpuJob {
+            lease,
+            prompt_ids,
+            vision_images,
+            max_tokens: params.max_tokens,
+            sample_cfg: SlotSampleCfg {
+                temperature: params.temperature,
+                top_p: params.top_p,
+                top_k: params.top_k,
+                seed: req_seed,
+            },
+            cancel,
+            out_tx,
+            json_fsm: if params.json_strict {
+                Some(JsonGrammarFsm::new(true, params.thinking))
+            } else {
+                None
+            },
+            prefill_only_state: false,
+        };
+        if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
+            return (0, true);
+        }
+        loop {
+            match out_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(GpuTokenEvent::Token(tok)) => {
+                    comp_toks += 1;
+                    state.sched.metrics.tokens_generated.fetch_add(1, Ordering::Relaxed);
+                    if !on_tok(tok) {
+                        return (comp_toks, true);
+                    }
+                }
+                Ok(GpuTokenEvent::Done) | Ok(GpuTokenEvent::StateReady(_)) => break,
+                Ok(GpuTokenEvent::Error) => return (comp_toks, true),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !on_idle() {
+                        return (comp_toks, true);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        (comp_toks, false)
+    } else {
+        for step in 0..params.max_tokens {
+            if lease.reserve(prompt_ids.len() + step as usize + 1).is_err() {
+                break;
+            }
+            let mut tok = BatchScheduler::dry_verify_step_token(step, params.thinking, loop_test);
+            lease.filter_committed_token(&mut tok, &state.sched.metrics);
+            if tok == TOKEN_EOS {
+                break;
+            }
+            comp_toks += 1;
+            state.sched.metrics.tokens_generated.fetch_add(1, Ordering::Relaxed);
+            if !on_tok(tok) {
+                return (comp_toks, true);
+            }
+            if loop_test {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        (comp_toks, false)
+    }
+}
+
+fn run_generation<F>(
+    state: &AppState,
+    lease: SlotLease,
+    prompt_ids: Vec<i32>,
+    vision_images: Vec<(usize, PreparedImage)>,
+    params: &SamplingParams,
+    loop_test: bool,
+    on_tok: F,
+) -> (u32, bool)
+where
+    F: FnMut(i32) -> bool,
+{
+    run_generation_with_idle(state, lease, prompt_ids, vision_images, params, loop_test, on_tok, || true)
+}
+
+fn handle_health(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
+    let (avail_mib, swap_mib) = BatchScheduler::host_mem_mib();
+    let (active, used_p, free_p, cached_blks, p_hits, bridge_hits, p_saved, radix_leaves) = {
+        let p = state.sched.kv_pool.lock().unwrap();
+        (
+            p.active_slots(), p.used_pages(), p.free_pages(),
+            p.cached_prefix_blocks(), p.prefix_hits_total, p.swa_bridge_hits,
+            p.prefix_tokens_saved, p.radix_leaf_count(),
+        )
+    };
+    let live_gpu = state.gpu_tx.is_some();
+    let body = format!(
+        "{{\"status\":\"ok\",\"engine\":\"WenFeng\",\"live_gpu\":{},\"vision\":{},\"mode\":\"{}\",\"max_concurrency\":{},\"active_slots\":{},\"kv_pages_used\":{},\"kv_pages_free\":{},\"prefix_cached_blocks\":{},\"prefix_hits\":{},\"swa_bridge_hits\":{},\"prefix_tokens_saved\":{},\"radix_leaves\":{},\"mem_available_mib\":{},\"swap_used_mib\":{},\"vocab_size\":{}}}",
+        live_gpu, state.has_vision, state.sched.cfg.mode.label(), state.sched.cfg.max_concurrency,
+        active, used_p, free_p, cached_blks, p_hits, bridge_hits, p_saved, radix_leaves,
+        avail_mib, swap_mib, state.tok.vocab_size()
+    );
+    send_http(stream, "200 OK", "application/json", &body)
+}
+
+fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
+    let (avail_mib, swap_mib) = BatchScheduler::host_mem_mib();
+    let (active, used_p, free_p, cached_blks, p_hits, bridge_hits, p_saved, p_evict, radix_leaves) = {
+        let p = state.sched.kv_pool.lock().unwrap();
+        (
+            p.active_slots(), p.used_pages(), p.free_pages(),
+            p.cached_prefix_blocks(), p.prefix_hits_total, p.swa_bridge_hits,
+            p.prefix_tokens_saved, p.prefix_evictions, p.radix_leaf_count(),
+        )
+    };
+    let m = &state.sched.metrics;
+    let body = format!(
+        concat!(
+            "wenfeng_active_slots {}\n",
+            "wenfeng_max_concurrency {}\n",
+            "wenfeng_kv_pages_used {}\n",
+            "wenfeng_kv_pages_free {}\n",
+            "wenfeng_prefix_cached_blocks {}\n",
+            "wenfeng_prefix_hits_total {}\n",
+            "wenfeng_swa_bridge_hits_total {}\n",
+            "wenfeng_prefix_tokens_saved {}\n",
+            "wenfeng_prefix_evictions_total {}\n",
+            "wenfeng_radix_leaves {}\n",
+            "wenfeng_requests_total {}\n",
+            "wenfeng_requests_completed {}\n",
+            "wenfeng_requests_aborted {}\n",
+            "wenfeng_requests_backpressured {}\n",
+            "wenfeng_tokens_generated {}\n",
+            "wenfeng_guard_budget_triggers {}\n",
+            "wenfeng_guard_loop_triggers {}\n",
+            "wenfeng_mem_available_mib {}\n",
+            "wenfeng_swap_used_mib {}\n"
+        ),
+        active, state.sched.cfg.max_concurrency, used_p, free_p,
+        cached_blks, p_hits, bridge_hits, p_saved, p_evict, radix_leaves,
+        m.requests_total.load(Ordering::Relaxed),
+        m.requests_completed.load(Ordering::Relaxed),
+        m.requests_aborted.load(Ordering::Relaxed),
+        m.requests_backpressured.load(Ordering::Relaxed),
+        m.tokens_generated.load(Ordering::Relaxed),
+        m.guard_budget_triggers.load(Ordering::Relaxed),
+        m.guard_loop_triggers.load(Ordering::Relaxed),
+        avail_mib, swap_mib
+    );
+    send_http(stream, "200 OK", "text/plain; version=0.0.4", &body)
+}
+
+fn handle_models(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
+    let modalities = if state.has_vision { "[\"text\",\"image\"]" } else { "[\"text\"]" };
+    let vis_flag = if state.has_vision { "true" } else { "false" };
+    let body = format!(
+        "{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"modalities\":{modalities},\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true}}}}]}}",
+        json_escape(&state.sched.cfg.model_name)
+    );
+    send_http(stream, "200 OK", "application/json", &body)
+}
+
+fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"invalid json\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_json\"}}");
+    };
+    if let Err(res) = validate_model_openai(stream, state, &val) {
+        return res;
+    }
+    if !state.has_vision && request_has_image_input(&val) {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"error\":{\"message\":\"Image/vision inputs are not supported by this deployment (vision_bf16.bin not loaded; modalities: [\\\"text\\\"]).\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"unsupported_modality\"}}",
+        );
+    }
+    let mut messages = Vec::new();
+    let mut loop_test = false;
+    if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
+        for m in arr {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+            let (mut content, images) = match extract_multimodal_content(m.get("content"), state.has_vision) {
+                Ok(x) => x,
+                Err(e) => {
+                    let err_body = format!(
+                        "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"invalid_image\"}}}}",
+                        json_escape(&e)
+                    );
+                    return send_http(stream, "400 Bad Request", "application/json", &err_body);
+                }
+            };
+            // Preserve multi-turn `assistant.tool_calls` (even when `content: null`) and `tool` metadata!
+            if role == "assistant" {
+                if let Some(tc_val) = m.get("tool_calls") {
+                    if let Some(tc_arr) = tc_val.as_arr() {
+                        if !tc_arr.is_empty() {
+                            if !content.is_empty() {
+                                content.push('\n');
+                            }
+                            content.push_str("{\"tool_calls\":");
+                            content.push_str(&tc_val.to_json_string());
+                            content.push('}');
+                        }
+                    }
+                }
+            } else if role == "tool" {
+                let tname = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let tcid = m.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
+                if !tname.is_empty() || !tcid.is_empty() {
+                    content = format!("[tool:{tname} id:{tcid}]\n{content}");
+                }
+            }
+            if content.contains("__LOOP_TEST__") { loop_test = true; }
+            messages.push(ChatMessage { role, content, images });
+        }
+    } else if let Some(prompt_s) = val.get("prompt").and_then(|v| v.as_str()) {
+        messages.push(ChatMessage::text("user", prompt_s));
+    }
+    // Native OpenAI `tools` + `tool_choice` (`none` / `auto` / `required` / specific function)
+    let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
+    let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_usage = val
+        .get("stream_options")
+        .and_then(|so| so.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let (mut params, effort_str) = extract_sampling(&val, state, true);
+    // Parse OpenAI `response_format` (`json_object` / `json_schema`) and enable zero-crate GPU JSON bitmask!
+    if let Some(rf) = val.get("response_format") {
+        if let Some(rft) = rf.get("type").and_then(|v| v.as_str()) {
+            if rft == "json_object" || rft == "json_schema" {
+                params.json_strict = true;
+                if let Some(schema_val) = rf.get("json_schema") {
+                    let note = format!(
+                        "Respond ONLY with a single valid JSON object matching this schema (no markdown fences, no prose): {}",
+                        schema_val.to_json_string()
+                    );
+                    inject_system_note(&mut messages, &note);
+                } else {
+                    inject_system_note(
+                        &mut messages,
+                        "Respond ONLY with a single valid JSON object (no markdown fences, no extra prose).",
+                    );
+                }
+            }
+        }
+    }
+    apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
+    let (mut prompt_ids, vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
+    // Optional `state_id` continuation — prepends resident/forked/reloaded state tokens for 0 re-prefill!
+    if let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) {
+        if let Some(st_toks) = state.sched.get_state_tokens(sid) {
+            if !prompt_ids.starts_with(&st_toks) {
+                let mut combined = Vec::with_capacity(st_toks.len() + prompt_ids.len());
+                combined.extend_from_slice(&st_toks);
+                combined.extend_from_slice(&prompt_ids);
+                prompt_ids = combined;
+            }
+        } else {
+            let err_body = format!(
+                "{{\"error\":{{\"message\":\"Unknown state_id '{}'\",\"type\":\"invalid_request_error\",\"param\":\"state_id\",\"code\":\"state_not_found\"}}}}",
+                json_escape(sid)
+            );
+            return send_http(stream, "404 Not Found", "application/json", &err_body);
+        }
+    }
+    let prompt_len = prompt_ids.len();
+
+    let allow_prefix_cache = vision_images.is_empty();
+    let lease = match state.sched.acquire_slot_ex(&params, &prompt_ids, allow_prefix_cache) {
+        Ok(l) => l,
+        Err(e) => return send_acquire_error_openai(stream, e),
+    };
+    let cached_toks = lease.prefix_match.matched_tokens;
+    let req_id = next_unique_id("chatcmpl-wenfeng");
+    let call_prefix = next_unique_id("call_wenfeng");
+    let model = json_escape(&state.sched.cfg.model_name);
+
+    if is_stream {
+        if start_sse(stream).is_err() {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let mut in_think = params.thinking;
+        let mut think_dec = Utf8StreamDecoder::default();
+        let mut ans_dec = Utf8StreamDecoder::default();
+        let mut stop_flt = StopFilter::new(&params.stop);
+        let mut hit_stop = false;
+        let io_failed = std::cell::Cell::new(false);
+        let mut tool_parser = StreamToolParser::new(has_tools, valid_tool_names.clone());
+        let mut tool_calls_emitted = false;
+        let stream_cell = std::cell::RefCell::new(stream);
+
+        let emit_openai_calls = |st: &mut TcpStream, calls: &[ParsedToolCall], next_idx: &mut usize| -> bool {
+            if calls.is_empty() {
+                return true;
+            }
+            let mut arr = String::from("[");
+            for (k, c) in calls.iter().enumerate() {
+                if k > 0 { arr.push(','); }
+                let idx = *next_idx;
+                *next_idx += 1;
+                arr.push_str(&format!(
+                    "{{\"index\":{idx},\"id\":\"{call_prefix}_{idx}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
+                    json_escape(&c.name),
+                    json_escape(&c.arguments_json)
+                ));
+            }
+            arr.push(']');
+            let chunk = format!(
+                "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":{arr}}},\"finish_reason\":null}}]}}",
+                unix_ts()
+            );
+            write_sse_data(st, &chunk).is_ok()
+        };
+
+        let (comp_toks, aborted) = run_generation_with_idle(
+            state,
+            lease,
+            prompt_ids,
+            vision_images,
+            &params,
+            loop_test,
+            |tok| {
+                if tok == TOKEN_THINK_END {
+                    let mut tail = think_dec.finish();
+                    if has_tools {
+                        let (t_emit, calls) = tool_parser.push_reasoning(&tail);
+                        let mut combined = t_emit;
+                        combined.push_str(&tool_parser.flush_reasoning_boundary());
+                        tail = combined;
+                        if !calls.is_empty() {
+                            tool_calls_emitted = true;
+                            if !emit_openai_calls(&mut stream_cell.borrow_mut(), &calls, &mut tool_parser.next_call_idx) {
+                                io_failed.set(true);
+                                return false;
+                            }
+                        }
+                    }
+                    if !tail.is_empty() {
+                        let chunk = format!(
+                            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                            unix_ts(), json_escape(&tail)
+                        );
+                        if write_sse_data(&mut stream_cell.borrow_mut(), &chunk).is_err() {
+                            io_failed.set(true);
+                            return false;
+                        }
+                    }
+                    in_think = false;
+                    return true;
+                }
+                let raw_b = state.tok.decode_token_bytes(tok);
+                let piece_s = if in_think { think_dec.push_bytes(&raw_b) } else { ans_dec.push_bytes(&raw_b) };
+                if piece_s.is_empty() { return true; }
+                if in_think {
+                    let think_emit = if has_tools {
+                        let (t_emit, calls) = tool_parser.push_reasoning(&piece_s);
+                        if !calls.is_empty() {
+                            tool_calls_emitted = true;
+                            if !emit_openai_calls(&mut stream_cell.borrow_mut(), &calls, &mut tool_parser.next_call_idx) {
+                                io_failed.set(true);
+                                return false;
+                            }
+                        }
+                        t_emit
+                    } else {
+                        piece_s
+                    };
+                    if !think_emit.is_empty() {
+                        let chunk = format!(
+                            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                            unix_ts(), json_escape(&think_emit)
+                        );
+                        if write_sse_data(&mut stream_cell.borrow_mut(), &chunk).is_err() {
+                            io_failed.set(true);
+                            return false;
+                        }
+                    }
+                    true
+                } else {
+                    let (emit, stopped) = stop_flt.push(&piece_s);
+                    if stopped { hit_stop = true; }
+                    if has_tools {
+                        let (prose_now, calls_now) = tool_parser.push_content(&emit);
+                        if !prose_now.is_empty() {
+                            let chunk = format!(
+                                "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                                unix_ts(), json_escape(&prose_now)
+                            );
+                            if write_sse_data(&mut stream_cell.borrow_mut(), &chunk).is_err() {
+                                io_failed.set(true);
+                                return false;
+                            }
+                        }
+                        if !calls_now.is_empty() {
+                            tool_calls_emitted = true;
+                            if !emit_openai_calls(&mut stream_cell.borrow_mut(), &calls_now, &mut tool_parser.next_call_idx) {
+                                io_failed.set(true);
+                                return false;
+                            }
+                        }
+                        return !stopped;
+                    }
+                    if !emit.is_empty() {
+                        let chunk = format!(
+                            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                            unix_ts(), json_escape(&emit)
+                        );
+                        if write_sse_data(&mut stream_cell.borrow_mut(), &chunk).is_err() {
+                            io_failed.set(true);
+                            return false;
+                        }
+                    }
+                    !stopped
+                }
+            },
+            || {
+                if write_sse_keepalive(&mut stream_cell.borrow_mut()).is_err() {
+                    io_failed.set(true);
+                    return false;
+                }
+                true
+            },
+        );
+        let stream = stream_cell.into_inner();
+        if io_failed.get() || (aborted && !hit_stop) {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if in_think {
+            let mut tail = think_dec.finish();
+            if has_tools {
+                let (t1, c1) = tool_parser.push_reasoning(&tail);
+                let (t2, c2) = tool_parser.finish();
+                tail = format!("{t1}{t2}");
+                let mut all_c = c1;
+                all_c.extend(c2);
+                if !all_c.is_empty() {
+                    tool_calls_emitted = true;
+                    let _ = emit_openai_calls(stream, &all_c, &mut tool_parser.next_call_idx);
+                }
+            }
+            if !tail.is_empty() {
+                let chunk = format!(
+                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                    unix_ts(), json_escape(&tail)
+                );
+                let _ = write_sse_data(stream, &chunk);
+            }
+        } else {
+            let dec_tail = ans_dec.finish();
+            if !dec_tail.is_empty() && !hit_stop {
+                let (e1, st1) = stop_flt.push(&dec_tail);
+                if st1 { hit_stop = true; }
+                if has_tools {
+                    let (p1, c1) = tool_parser.push_content(&e1);
+                    if !p1.is_empty() {
+                        let chunk = format!(
+                            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                            unix_ts(), json_escape(&p1)
+                        );
+                        let _ = write_sse_data(stream, &chunk);
+                    }
+                    if !c1.is_empty() {
+                        tool_calls_emitted = true;
+                        let _ = emit_openai_calls(stream, &c1, &mut tool_parser.next_call_idx);
+                    }
+                } else if !e1.is_empty() {
+                    let chunk = format!(
+                        "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                        unix_ts(), json_escape(&e1)
+                    );
+                    let _ = write_sse_data(stream, &chunk);
+                }
+            }
+            let flt_tail = stop_flt.finish();
+            if has_tools {
+                let (p1, c1) = tool_parser.push_content(&flt_tail);
+                let (p2, c2) = tool_parser.finish();
+                let rem_prose = format!("{p1}{p2}");
+                if !rem_prose.is_empty() {
+                    let chunk = format!(
+                        "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                        unix_ts(), json_escape(&rem_prose)
+                    );
+                    let _ = write_sse_data(stream, &chunk);
+                }
+                let mut rem_calls = c1;
+                rem_calls.extend(c2);
+                if !rem_calls.is_empty() {
+                    tool_calls_emitted = true;
+                    let _ = emit_openai_calls(stream, &rem_calls, &mut tool_parser.next_call_idx);
+                }
+            } else if !flt_tail.is_empty() {
+                let chunk = format!(
+                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                    unix_ts(), json_escape(&flt_tail)
+                );
+                let _ = write_sse_data(stream, &chunk);
+            }
+        }
+        let fin_reason = if tool_calls_emitted {
+            "tool_calls"
+        } else if !hit_stop && comp_toks >= params.max_tokens {
+            "length"
+        } else {
+            "stop"
+        };
+        let fin = format!(
+            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{fin_reason}\"}}]}}",
+            unix_ts()
+        );
+        let _ = write_sse_data(stream, &fin);
+        if include_usage {
+            let usage_chunk = format!(
+                "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}",
+                unix_ts(), prompt_len, comp_toks, prompt_len + comp_toks as usize, cached_toks
+            );
+            let _ = write_sse_data(stream, &usage_chunk);
+        }
+        let _ = write_sse_data(stream, "[DONE]");
+        state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    } else {
+        let mut in_think = params.thinking;
+        let mut think_dec = Utf8StreamDecoder::default();
+        let mut ans_dec = Utf8StreamDecoder::default();
+        let mut stop_flt = StopFilter::new(&params.stop);
+        let mut hit_stop = false;
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let (comp_toks, aborted) = run_generation(state, lease, prompt_ids, vision_images, &params, loop_test, |tok| {
+            if tok == TOKEN_THINK_END {
+                reasoning.push_str(&think_dec.finish());
+                in_think = false;
+                return true;
+            }
+            let raw_b = state.tok.decode_token_bytes(tok);
+            if in_think {
+                reasoning.push_str(&think_dec.push_bytes(&raw_b));
+                true
+            } else {
+                let piece = ans_dec.push_bytes(&raw_b);
+                if piece.is_empty() { return true; }
+                let (emit, stopped) = stop_flt.push(&piece);
+                content.push_str(&emit);
+                if stopped {
+                    hit_stop = true;
+                    return false;
+                }
+                true
+            }
+        });
+        if aborted && !hit_stop {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"inference aborted\"}");
+        }
+        reasoning.push_str(&think_dec.finish());
+        let rem_ans = ans_dec.finish();
+        if !rem_ans.is_empty() && !hit_stop {
+            let (e1, st1) = stop_flt.push(&rem_ans);
+            content.push_str(&e1);
+            if st1 { hit_stop = true; }
+        }
+        content.push_str(&stop_flt.finish());
+        state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+        if has_tools {
+            if let Some(parsed) = parse_model_tool_calls(&content, &valid_tool_names) {
+                let tc_json = format_openai_tool_calls(&parsed.calls, &call_prefix, false);
+                let content_field = match parsed.residual_content {
+                    Some(ref s) => format!("\"{}\"", json_escape(s)),
+                    None => "null".to_string(),
+                };
+                let resp = format!(
+                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_field},\"reasoning_content\":\"{}\",\"tool_calls\":{tc_json}}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}",
+                    unix_ts(), json_escape(&reasoning),
+                    prompt_len, comp_toks, prompt_len + comp_toks as usize, cached_toks
+                );
+                return send_http(stream, "200 OK", "application/json", &resp);
+            }
+        }
+        let fin_reason = if !hit_stop && comp_toks >= params.max_tokens { "length" } else { "stop" };
+        let resp = format!(
+            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"reasoning_content\":\"{}\"}},\"finish_reason\":\"{fin_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}",
+            unix_ts(), json_escape(&content), json_escape(&reasoning),
+            prompt_len, comp_toks, prompt_len + comp_toks as usize, cached_toks
+        );
+        send_http(stream, "200 OK", "application/json", &resp)
+    }
+}
+
+fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    if let Err(res) = validate_model_openai(stream, state, &val) {
+        return res;
+    }
+    let prompt_s = extract_content_text(val.get("prompt"));
+    let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (params, _) = extract_sampling(&val, state, false);
+    let prompt_ids = state.tok.encode(&prompt_s, true);
+    let prompt_len = prompt_ids.len();
+
+    let lease = match state.sched.acquire_slot(&params, &prompt_ids) {
+        Ok(l) => l,
+        Err(e) => return send_acquire_error_openai(stream, e),
+    };
+    let cached_toks = lease.prefix_match.matched_tokens;
+    let req_id = next_unique_id("cmpl-wenfeng");
+    let model = json_escape(&state.sched.cfg.model_name);
+
+    if is_stream {
+        if start_sse(stream).is_err() {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let mut dec = Utf8StreamDecoder::default();
+        let mut stop_flt = StopFilter::new(&params.stop);
+        let mut hit_stop = false;
+        let io_failed = std::cell::Cell::new(false);
+        let stream_cell = std::cell::RefCell::new(stream);
+        let (comp_toks, aborted) = run_generation_with_idle(
+            state,
+            lease,
+            prompt_ids,
+            Vec::new(),
+            &params,
+            false,
+            |tok| {
+                if tok == TOKEN_THINK_END { return true; }
+                let raw_b = state.tok.decode_token_bytes(tok);
+                let piece = dec.push_bytes(&raw_b);
+                if piece.is_empty() { return true; }
+                let (emit, stopped) = stop_flt.push(&piece);
+                if stopped { hit_stop = true; }
+                if !emit.is_empty() {
+                    let chunk = format!(
+                        "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":null}}]}}",
+                        unix_ts(), json_escape(&emit)
+                    );
+                    if write_sse_data(&mut stream_cell.borrow_mut(), &chunk).is_err() {
+                        io_failed.set(true);
+                        return false;
+                    }
+                }
+                !stopped
+            },
+            || {
+                if write_sse_keepalive(&mut stream_cell.borrow_mut()).is_err() {
+                    io_failed.set(true);
+                    return false;
+                }
+                true
+            },
+        );
+        let stream = stream_cell.into_inner();
+        if io_failed.get() || (aborted && !hit_stop) {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let dec_tail = dec.finish();
+        if !dec_tail.is_empty() && !hit_stop {
+            let (e1, st1) = stop_flt.push(&dec_tail);
+            if st1 { hit_stop = true; }
+            if !e1.is_empty() {
+                let chunk = format!(
+                    "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":null}}]}}",
+                    unix_ts(), json_escape(&e1)
+                );
+                let _ = write_sse_data(stream, &chunk);
+            }
+        }
+        let flt_tail = stop_flt.finish();
+        if !flt_tail.is_empty() {
+            let chunk = format!(
+                "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":null}}]}}",
+                unix_ts(), json_escape(&flt_tail)
+            );
+            let _ = write_sse_data(stream, &chunk);
+        }
+        let fin_reason = if !hit_stop && comp_toks >= params.max_tokens { "length" } else { "stop" };
+        let fin = format!(
+            "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"text\":\"\",\"index\":0,\"finish_reason\":\"{fin_reason}\"}}]}}",
+            unix_ts()
+        );
+        let _ = write_sse_data(stream, &fin);
+        let _ = write_sse_data(stream, "[DONE]");
+        state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    } else {
+        let mut dec = Utf8StreamDecoder::default();
+        let mut stop_flt = StopFilter::new(&params.stop);
+        let mut hit_stop = false;
+        let mut text = String::new();
+        let (comp_toks, aborted) = run_generation(state, lease, prompt_ids, Vec::new(), &params, false, |tok| {
+            if tok == TOKEN_THINK_END { return true; }
+            let raw_b = state.tok.decode_token_bytes(tok);
+            let piece = dec.push_bytes(&raw_b);
+            if piece.is_empty() { return true; }
+            let (emit, stopped) = stop_flt.push(&piece);
+            text.push_str(&emit);
+            if stopped {
+                hit_stop = true;
+                return false;
+            }
+            true
+        });
+        if aborted && !hit_stop {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"inference aborted\"}");
+        }
+        let rem = dec.finish();
+        if !rem.is_empty() && !hit_stop {
+            let (e1, st1) = stop_flt.push(&rem);
+            text.push_str(&e1);
+            if st1 { hit_stop = true; }
+        }
+        text.push_str(&stop_flt.finish());
+        let fin_reason = if !hit_stop && comp_toks >= params.max_tokens { "length" } else { "stop" };
+        state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+        let resp = format!(
+            "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":\"{fin_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}",
+            unix_ts(), json_escape(&text), prompt_len, comp_toks, prompt_len + comp_toks as usize, cached_toks
+        );
+        send_http(stream, "200 OK", "application/json", &resp)
+    }
+}
+
+fn write_anthropic_sse(stream: &mut TcpStream, event: &str, data: &str) -> std::io::Result<()> {
+    let payload = format!("event: {event}\ndata: {data}\n\n");
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()
+}
+
+fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"invalid json\"}}");
+    };
+    if let Err(res) = validate_model_anthropic(stream, state, &val) {
+        return res;
+    }
+    if !state.has_vision && request_has_image_input(&val) {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Image/vision inputs are not supported by this deployment (vision_bf16.bin not loaded; modalities: [\\\"text\\\"]).\"}}",
+        );
+    }
+    let mut messages = Vec::new();
+    if let Some(sys_s) = val.get("system") {
+        let stxt = extract_content_text(Some(sys_s));
+        if !stxt.is_empty() {
+            messages.push(ChatMessage::text("system", stxt));
+        }
+    }
+    let vc = VisionConfig::default();
+    if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
+        for m in arr {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+            let mut content = String::new();
+            let mut images: Vec<PreparedImage> = Vec::new();
+            if let Some(carr) = m.get("content").and_then(|v| v.as_arr()) {
+                for blk in carr {
+                    let btype = blk.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+                    if let Some(src) = extract_image_source_from_part(blk) {
+                        match prepare_image(&src, &vc) {
+                            Ok(prep) => {
+                                if !content.is_empty() {
+                                    content.push_str("\n\n");
+                                }
+                                content.push_str(IMG_SENTINEL);
+                                images.push(prep);
+                                continue;
+                            }
+                            Err(e) => {
+                                let err_body = format!(
+                                    "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"{}\"}}}}",
+                                    json_escape(&e)
+                                );
+                                return send_http(stream, "400 Bad Request", "application/json", &err_body);
+                            }
+                        }
+                    }
+                    let piece = match btype {
+                        "tool_use" => {
+                            let id = blk.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let name = blk.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let inp = blk.get("input").map(|v| v.to_json_string()).unwrap_or_else(|| "{}".into());
+                            format!("{{\"tool_calls\":[{{\"id\":\"{}\",\"name\":\"{}\",\"arguments\":{inp}}}]}}", json_escape(id), json_escape(name))
+                        }
+                        "tool_result" => {
+                            let tid = blk.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("");
+                            let body_txt = extract_content_text(blk.get("content"));
+                            format!("[tool_result id:{tid}]\n{body_txt}")
+                        }
+                        "text" => blk.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        _ => blk
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| extract_content_text(Some(blk))),
+                    };
+                    if !piece.is_empty() {
+                        if !content.is_empty() {
+                            content.push_str("\n\n");
+                        }
+                        content.push_str(&piece);
+                    }
+                }
+            } else {
+                content = extract_content_text(m.get("content"));
+            }
+            messages.push(ChatMessage { role, content, images });
+        }
+    }
+    let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
+    let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (params, effort_str) = extract_sampling(&val, state, false);
+    apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
+    let (prompt_ids, vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
+    let prompt_len = prompt_ids.len();
+    let allow_prefix_cache = vision_images.is_empty();
+    let lease = match state.sched.acquire_slot_ex(&params, &prompt_ids, allow_prefix_cache) {
+        Ok(l) => l,
+        Err(e) => return send_acquire_error_anthropic(stream, e),
+    };
+    let msg_id = next_unique_id("msg_wenfeng");
+    let toolu_prefix = next_unique_id("toolu_wenfeng");
+    let sig_prefix = next_unique_id("wenfeng_sig");
+    let model = json_escape(&state.sched.cfg.model_name);
+
+    if is_stream {
+        if start_sse(stream).is_err() {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let msg_start = format!(
+            "{{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"{model}\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":0}}}}}}"
+        );
+        if write_anthropic_sse(stream, "message_start", &msg_start).is_err() {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let mut block_idx = 0usize;
+        let mut block_open = false;
+        let mut in_think = params.thinking;
+        let mut think_dec = Utf8StreamDecoder::default();
+        let mut ans_dec = Utf8StreamDecoder::default();
+        let mut stop_flt = StopFilter::new(&params.stop);
+        let mut hit_stop = false;
+        let mut tool_parser = StreamToolParser::new(has_tools, valid_tool_names.clone());
+        let mut emitted_tool_use = false;
+        let io_failed = std::cell::Cell::new(false);
+        let stream_cell = std::cell::RefCell::new(stream);
+
+        let open_block = |st: &mut TcpStream, bidx: usize, is_t: bool| -> std::io::Result<()> {
+            let blk = if is_t {
+                format!("{{\"type\":\"content_block_start\",\"index\":{bidx},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}")
+            } else {
+                format!("{{\"type\":\"content_block_start\",\"index\":{bidx},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}")
+            };
+            write_anthropic_sse(st, "content_block_start", &blk)
+        };
+
+        let emit_anth_calls = |st: &mut TcpStream,
+                               calls: &[ParsedToolCall],
+                               bidx: &mut usize,
+                               bopen: &mut bool,
+                               next_cid: &mut usize|
+         -> bool {
+            if calls.is_empty() {
+                return true;
+            }
+            if *bopen {
+                if write_anthropic_sse(st, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{}}}", *bidx)).is_err() {
+                    return false;
+                }
+                *bidx += 1;
+                *bopen = false;
+            }
+            for c in calls {
+                let cid = *next_cid;
+                *next_cid += 1;
+                let tid = format!("{toolu_prefix}_{cid}");
+                let start_ev = format!(
+                    "{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"{}\",\"input\":{{}}}}}}",
+                    *bidx, json_escape(&tid), json_escape(&c.name)
+                );
+                let delta_ev = format!(
+                    "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}}}",
+                    *bidx, json_escape(&c.arguments_json)
+                );
+                let stop_ev = format!("{{\"type\":\"content_block_stop\",\"index\":{}}}", *bidx);
+                if write_anthropic_sse(st, "content_block_start", &start_ev).is_err()
+                    || write_anthropic_sse(st, "content_block_delta", &delta_ev).is_err()
+                    || write_anthropic_sse(st, "content_block_stop", &stop_ev).is_err()
+                {
+                    return false;
+                }
+                *bidx += 1;
+            }
+            true
+        };
+
+        let (comp_toks, aborted) = run_generation_with_idle(
+            state,
+            lease,
+            prompt_ids,
+            vision_images,
+            &params,
+            false,
+            |tok| {
+                if tok == TOKEN_THINK_END {
+                    let mut tail = think_dec.finish();
+                    if has_tools {
+                        let (t_emit, calls) = tool_parser.push_reasoning(&tail);
+                        let mut combined = t_emit;
+                        combined.push_str(&tool_parser.flush_reasoning_boundary());
+                        tail = combined;
+                        if !calls.is_empty() {
+                            emitted_tool_use = true;
+                            if !emit_anth_calls(&mut stream_cell.borrow_mut(), &calls, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx) {
+                                io_failed.set(true);
+                                return false;
+                            }
+                        }
+                    }
+                    if !tail.is_empty() {
+                        if !block_open {
+                            if open_block(&mut stream_cell.borrow_mut(), block_idx, true).is_err() {
+                                io_failed.set(true);
+                                return false;
+                            }
+                            block_open = true;
+                        }
+                        let ev = format!(
+                            "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{}\"}}}}",
+                            json_escape(&tail)
+                        );
+                        if write_anthropic_sse(&mut stream_cell.borrow_mut(), "content_block_delta", &ev).is_err() {
+                            io_failed.set(true);
+                            return false;
+                        }
+                    }
+                    if block_open {
+                        let sig = format!("{sig_prefix}_{block_idx}");
+                        let sig_ev = format!(
+                            "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"{sig}\"}}}}"
+                        );
+                        if write_anthropic_sse(&mut stream_cell.borrow_mut(), "content_block_delta", &sig_ev).is_err() {
+                            io_failed.set(true);
+                            return false;
+                        }
+                        let stop_ev = format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}");
+                        if write_anthropic_sse(&mut stream_cell.borrow_mut(), "content_block_stop", &stop_ev).is_err() {
+                            io_failed.set(true);
+                            return false;
+                        }
+                        block_idx += 1;
+                        block_open = false;
+                    }
+                    in_think = false;
+                    return true;
+                }
+                let raw_b = state.tok.decode_token_bytes(tok);
+                if in_think {
+                    let piece = think_dec.push_bytes(&raw_b);
+                    if !piece.is_empty() {
+                        let think_now = if has_tools {
+                            let (t_emit, calls) = tool_parser.push_reasoning(&piece);
+                            if !calls.is_empty() {
+                                emitted_tool_use = true;
+                                if !emit_anth_calls(&mut stream_cell.borrow_mut(), &calls, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx) {
+                                    io_failed.set(true);
+                                    return false;
+                                }
+                            }
+                            t_emit
+                        } else {
+                            piece
+                        };
+                        if !think_now.is_empty() {
+                            if !block_open {
+                                if open_block(&mut stream_cell.borrow_mut(), block_idx, true).is_err() {
+                                    io_failed.set(true);
+                                    return false;
+                                }
+                                block_open = true;
+                            }
+                            let ev = format!(
+                                "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{}\"}}}}",
+                                json_escape(&think_now)
+                            );
+                            if write_anthropic_sse(&mut stream_cell.borrow_mut(), "content_block_delta", &ev).is_err() {
+                                io_failed.set(true);
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    let piece = ans_dec.push_bytes(&raw_b);
+                    if piece.is_empty() { return true; }
+                    let (emit, stopped) = stop_flt.push(&piece);
+                    if stopped { hit_stop = true; }
+                    if has_tools {
+                        let (prose_now, calls_now) = tool_parser.push_content(&emit);
+                        if !prose_now.is_empty() {
+                            if !block_open {
+                                if open_block(&mut stream_cell.borrow_mut(), block_idx, false).is_err() {
+                                    io_failed.set(true);
+                                    return false;
+                                }
+                                block_open = true;
+                            }
+                            let ev = format!(
+                                "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
+                                json_escape(&prose_now)
+                            );
+                            if write_anthropic_sse(&mut stream_cell.borrow_mut(), "content_block_delta", &ev).is_err() {
+                                io_failed.set(true);
+                                return false;
+                            }
+                        }
+                        if !calls_now.is_empty() {
+                            emitted_tool_use = true;
+                            if !emit_anth_calls(&mut stream_cell.borrow_mut(), &calls_now, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx) {
+                                io_failed.set(true);
+                                return false;
+                            }
+                        }
+                        return !stopped;
+                    }
+                    if !emit.is_empty() {
+                        if !block_open {
+                            if open_block(&mut stream_cell.borrow_mut(), block_idx, false).is_err() {
+                                io_failed.set(true);
+                                return false;
+                            }
+                            block_open = true;
+                        }
+                        let ev = format!(
+                            "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
+                            json_escape(&emit)
+                        );
+                        if write_anthropic_sse(&mut stream_cell.borrow_mut(), "content_block_delta", &ev).is_err() {
+                            io_failed.set(true);
+                            return false;
+                        }
+                    }
+                    !stopped
+                }
+            },
+            || {
+                if write_sse_keepalive(&mut stream_cell.borrow_mut()).is_err() {
+                    io_failed.set(true);
+                    return false;
+                }
+                true
+            },
+        );
+        let stream = stream_cell.into_inner();
+        if io_failed.get() || (aborted && !hit_stop) {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let ans_tail = ans_dec.finish();
+        if !ans_tail.is_empty() && !hit_stop {
+            let (e1, st1) = stop_flt.push(&ans_tail);
+            if st1 { hit_stop = true; }
+            if has_tools {
+                let (p1, c1) = tool_parser.push_content(&e1);
+                if !p1.is_empty() {
+                    if !block_open {
+                        let _ = open_block(stream, block_idx, false);
+                        block_open = true;
+                    }
+                    let ev = format!(
+                        "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
+                        json_escape(&p1)
+                    );
+                    let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
+                }
+                if !c1.is_empty() {
+                    emitted_tool_use = true;
+                    let _ = emit_anth_calls(stream, &c1, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
+                }
+            } else if !e1.is_empty() {
+                if !block_open {
+                    let _ = open_block(stream, block_idx, false);
+                    block_open = true;
+                }
+                let ev = format!(
+                    "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
+                    json_escape(&e1)
+                );
+                let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
+            }
+        }
+        let flt_tail = stop_flt.finish();
+        if has_tools {
+            let (p1, c1) = tool_parser.push_content(&flt_tail);
+            let (p2, c2) = tool_parser.finish();
+            let rem_prose = format!("{p1}{p2}");
+            if !rem_prose.is_empty() {
+                if !block_open {
+                    let _ = open_block(stream, block_idx, false);
+                    block_open = true;
+                }
+                let ev = format!(
+                    "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
+                    json_escape(&rem_prose)
+                );
+                let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
+            }
+            let mut rem_calls = c1;
+            rem_calls.extend(c2);
+            if !rem_calls.is_empty() {
+                emitted_tool_use = true;
+                let _ = emit_anth_calls(stream, &rem_calls, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
+            }
+        } else if !flt_tail.is_empty() {
+            if !block_open {
+                let _ = open_block(stream, block_idx, false);
+                block_open = true;
+            }
+            let ev = format!(
+                "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
+                json_escape(&flt_tail)
+            );
+            let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
+        }
+        if block_open {
+            let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
+        }
+        let stop_reason = if emitted_tool_use {
+            "tool_use"
+        } else if hit_stop {
+            "stop_sequence"
+        } else if comp_toks >= params.max_tokens {
+            "max_tokens"
+        } else {
+            "end_turn"
+        };
+        let delta_ev = format!(
+            "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":{comp_toks}}}}}"
+        );
+        let _ = write_anthropic_sse(stream, "message_delta", &delta_ev);
+        let _ = write_anthropic_sse(stream, "message_stop", "{\"type\":\"message_stop\"}");
+        state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    } else {
+        let mut think_text = String::new();
+        let mut out_text = String::new();
+        let mut think_dec = Utf8StreamDecoder::default();
+        let mut ans_dec = Utf8StreamDecoder::default();
+        let mut stop_flt = StopFilter::new(&params.stop);
+        let mut hit_stop = false;
+        let mut in_think = params.thinking;
+        let (comp_toks, aborted) = run_generation(state, lease, prompt_ids, vision_images, &params, false, |tok| {
+            if tok == TOKEN_THINK_END {
+                think_text.push_str(&think_dec.finish());
+                in_think = false;
+                return true;
+            }
+            let raw_b = state.tok.decode_token_bytes(tok);
+            if in_think {
+                think_text.push_str(&think_dec.push_bytes(&raw_b));
+                true
+            } else {
+                let piece = ans_dec.push_bytes(&raw_b);
+                if piece.is_empty() { return true; }
+                let (emit, stopped) = stop_flt.push(&piece);
+                out_text.push_str(&emit);
+                if stopped {
+                    hit_stop = true;
+                    return false;
+                }
+                true
+            }
+        });
+        if aborted && !hit_stop {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return send_http(stream, "500 Internal Server Error", "application/json", "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"inference aborted\"}}");
+        }
+        think_text.push_str(&think_dec.finish());
+        let rem = ans_dec.finish();
+        if !rem.is_empty() && !hit_stop {
+            let (e1, st1) = stop_flt.push(&rem);
+            out_text.push_str(&e1);
+            if st1 { hit_stop = true; }
+        }
+        out_text.push_str(&stop_flt.finish());
+
+        let mut blocks = Vec::new();
+        if !think_text.is_empty() {
+            let sig = format!("{sig_prefix}_0");
+            blocks.push(format!(
+                "{{\"type\":\"thinking\",\"thinking\":\"{}\",\"signature\":\"{sig}\"}}",
+                json_escape(&think_text)
+            ));
+        }
+        let parsed_tools = if has_tools {
+            parse_model_tool_calls(&out_text, &valid_tool_names)
+        } else {
+            None
+        };
+        let stop_reason = if let Some(ref parsed) = parsed_tools {
+            if let Some(ref pre_txt) = parsed.residual_content {
+                blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(pre_txt)));
+            }
+            for (idx, c) in parsed.calls.iter().enumerate() {
+                let tid = format!("{toolu_prefix}_{idx}");
+                blocks.push(format!(
+                    "{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"{}\",\"input\":{}}}",
+                    json_escape(&tid), json_escape(&c.name), c.arguments_json
+                ));
+            }
+            "tool_use"
+        } else {
+            blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(&out_text)));
+            if hit_stop { "stop_sequence" } else if comp_toks >= params.max_tokens { "max_tokens" } else { "end_turn" }
+        };
+        state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+        let content_json = blocks.join(",");
+        let resp = format!(
+            "{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model}\",\"content\":[{content_json}],\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks}}}}}"
+        );
+        send_http(stream, "200 OK", "application/json", &resp)
+    }
+}
+
+fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"invalid json\",\"type\":\"invalid_request_error\",\"code\":\"invalid_json\"}}");
+    };
+    if let Err(res) = validate_model_openai(stream, state, &val) {
+        return res;
+    }
+    if !state.has_vision && request_has_image_input(&val) {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"error\":{\"message\":\"Image/vision inputs are not supported by this deployment (vision_bf16.bin not loaded; modalities: [\\\"text\\\"]).\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":\"unsupported_modality\"}}",
+        );
+    }
+    let mut messages = Vec::new();
+    if let Some(inst) = val.get("instructions").and_then(|v| v.as_str()) {
+        if !inst.is_empty() {
+            messages.push(ChatMessage::text("system", inst));
+        }
+    }
+    if let Some(arr) = val.get("input").and_then(|v| v.as_arr()) {
+        let is_msg_array = arr.iter().any(|it| it.get("role").is_some());
+        if is_msg_array {
+            for item in arr {
+                let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+                let (txt, imgs) = match extract_multimodal_content(item.get("content"), state.has_vision) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        let err_body = format!(
+                            "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":\"invalid_image\"}}}}",
+                            json_escape(&e)
+                        );
+                        return send_http(stream, "400 Bad Request", "application/json", &err_body);
+                    }
+                };
+                messages.push(ChatMessage { role, content: txt, images: imgs });
+            }
+        } else {
+            let (txt, imgs) = match extract_multimodal_content(val.get("input"), state.has_vision) {
+                Ok(x) => x,
+                Err(e) => {
+                    let err_body = format!(
+                        "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":\"invalid_image\"}}}}",
+                        json_escape(&e)
+                    );
+                    return send_http(stream, "400 Bad Request", "application/json", &err_body);
+                }
+            };
+            messages.push(ChatMessage { role: "user".into(), content: txt, images: imgs });
+        }
+    } else {
+        let (txt, imgs) = match extract_multimodal_content(val.get("input"), state.has_vision) {
+            Ok(x) => x,
+            Err(e) => {
+                let err_body = format!(
+                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":\"invalid_image\"}}}}",
+                    json_escape(&e)
+                );
+                return send_http(stream, "400 Bad Request", "application/json", &err_body);
+            }
+        };
+        messages.push(ChatMessage { role: "user".into(), content: txt, images: imgs });
+    }
+    let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
+    let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (params, effort_str) = extract_sampling(&val, state, false);
+    apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
+    let (mut prompt_ids, vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
+    if let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) {
+        if let Some(st_toks) = state.sched.get_state_tokens(sid) {
+            if !prompt_ids.starts_with(&st_toks) {
+                let mut combined = Vec::with_capacity(st_toks.len() + prompt_ids.len());
+                combined.extend_from_slice(&st_toks);
+                combined.extend_from_slice(&prompt_ids);
+                prompt_ids = combined;
+            }
+        } else {
+            let err_body = format!(
+                "{{\"error\":{{\"message\":\"Unknown state_id '{}'\",\"type\":\"invalid_request_error\",\"param\":\"state_id\",\"code\":\"state_not_found\"}}}}",
+                json_escape(sid)
+            );
+            return send_http(stream, "404 Not Found", "application/json", &err_body);
+        }
+    }
+    let prompt_len = prompt_ids.len();
+    let allow_prefix_cache = vision_images.is_empty();
+    let lease = match state.sched.acquire_slot_ex(&params, &prompt_ids, allow_prefix_cache) {
+        Ok(l) => l,
+        Err(e) => return send_acquire_error_openai(stream, e),
+    };
+    let cached_toks = lease.prefix_match.matched_tokens;
+    let resp_id = next_unique_id("resp_wenfeng");
+    let item_id = next_unique_id("msg_resp");
+    let call_prefix = next_unique_id("fc_wenfeng");
+    let model = json_escape(&state.sched.cfg.model_name);
+
+    if is_stream {
+        if start_sse(stream).is_err() {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let created_ev = format!(
+            "{{\"type\":\"response.created\",\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"{model}\",\"output\":[]}}}}"
+        );
+        if write_anthropic_sse(stream, "response.created", &created_ev).is_err() {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let mut ans_dec = Utf8StreamDecoder::default();
+        let mut stop_flt = StopFilter::new(&params.stop);
+        let mut hit_stop = false;
+        let mut in_think = params.thinking;
+        let mut full_text = String::new();
+        let mut tool_parser = StreamToolParser::new(has_tools, valid_tool_names.clone());
+        let mut emitted_calls: Vec<ParsedToolCall> = Vec::new();
+        let io_failed = std::cell::Cell::new(false);
+        let stream_cell = std::cell::RefCell::new(stream);
+        let (comp_toks, aborted) = run_generation_with_idle(
+            state,
+            lease,
+            prompt_ids,
+            vision_images,
+            &params,
+            false,
+            |tok| {
+                if tok == TOKEN_THINK_END {
+                    in_think = false;
+                    return true;
+                }
+                if in_think {
+                    return true;
+                }
+                let raw_b = state.tok.decode_token_bytes(tok);
+                let piece = ans_dec.push_bytes(&raw_b);
+                if piece.is_empty() { return true; }
+                let (emit, stopped) = stop_flt.push(&piece);
+                if stopped { hit_stop = true; }
+                let prose = if has_tools {
+                    let (p, calls) = tool_parser.push_content(&emit);
+                    for c in calls {
+                        let cid = tool_parser.next_call_idx;
+                        tool_parser.next_call_idx += 1;
+                        let fc_ev = format!(
+                            "{{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"{}\"}}",
+                            json_escape(&c.name), json_escape(&c.arguments_json)
+                        );
+                        if write_anthropic_sse(&mut stream_cell.borrow_mut(), "response.function_call_arguments.done", &fc_ev).is_err() {
+                            io_failed.set(true);
+                            return false;
+                        }
+                        emitted_calls.push(c);
+                    }
+                    p
+                } else {
+                    emit
+                };
+                if !prose.is_empty() {
+                    full_text.push_str(&prose);
+                    let d_ev = format!(
+                        "{{\"type\":\"response.output_text.delta\",\"item_id\":\"{item_id}\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}",
+                        json_escape(&prose)
+                    );
+                    if write_anthropic_sse(&mut stream_cell.borrow_mut(), "response.output_text.delta", &d_ev).is_err() {
+                        io_failed.set(true);
+                        return false;
+                    }
+                }
+                !stopped
+            },
+            || {
+                if write_sse_keepalive(&mut stream_cell.borrow_mut()).is_err() {
+                    io_failed.set(true);
+                    return false;
+                }
+                true
+            },
+        );
+        let stream = stream_cell.into_inner();
+        if io_failed.get() || (aborted && !hit_stop) {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let mut tail = ans_dec.finish();
+        tail.push_str(&stop_flt.finish());
+        if has_tools {
+            let (p1, c1) = tool_parser.push_content(&tail);
+            let (p2, c2) = tool_parser.finish();
+            let rem = format!("{p1}{p2}");
+            if !rem.is_empty() {
+                full_text.push_str(&rem);
+                let d_ev = format!(
+                    "{{\"type\":\"response.output_text.delta\",\"item_id\":\"{item_id}\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}",
+                    json_escape(&rem)
+                );
+                let _ = write_anthropic_sse(stream, "response.output_text.delta", &d_ev);
+            }
+            for c in c1.into_iter().chain(c2.into_iter()) {
+                let cid = tool_parser.next_call_idx;
+                tool_parser.next_call_idx += 1;
+                let fc_ev = format!(
+                    "{{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"{}\"}}",
+                    json_escape(&c.name), json_escape(&c.arguments_json)
+                );
+                let _ = write_anthropic_sse(stream, "response.function_call_arguments.done", &fc_ev);
+                emitted_calls.push(c);
+            }
+        } else if !tail.is_empty() {
+            full_text.push_str(&tail);
+            let d_ev = format!(
+                "{{\"type\":\"response.output_text.delta\",\"item_id\":\"{item_id}\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}",
+                json_escape(&tail)
+            );
+            let _ = write_anthropic_sse(stream, "response.output_text.delta", &d_ev);
+        }
+        let done_txt = format!(
+            "{{\"type\":\"response.output_text.done\",\"item_id\":\"{item_id}\",\"output_index\":0,\"content_index\":0,\"text\":\"{}\"}}",
+            json_escape(&full_text)
+        );
+        let _ = write_anthropic_sse(stream, "response.output_text.done", &done_txt);
+        let mut out_items = Vec::new();
+        if !full_text.is_empty() || emitted_calls.is_empty() {
+            out_items.push(format!(
+                "{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}",
+                json_escape(&full_text)
+            ));
+        }
+        for (idx, c) in emitted_calls.iter().enumerate() {
+            out_items.push(format!(
+                "{{\"id\":\"{call_prefix}_{idx}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{idx}\",\"name\":\"{}\",\"arguments\":\"{}\",\"status\":\"completed\"}}",
+                json_escape(&c.name), json_escape(&c.arguments_json)
+            ));
+        }
+        let comp_ev = format!(
+            "{{\"type\":\"response.completed\",\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}}}",
+            out_items.join(","), json_escape(&full_text), prompt_len + comp_toks as usize
+        );
+        let _ = write_anthropic_sse(stream, "response.completed", &comp_ev);
+        state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
+
+    let mut out_text = String::new();
+    let mut ans_dec = Utf8StreamDecoder::default();
+    let mut stop_flt = StopFilter::new(&params.stop);
+    let mut hit_stop = false;
+    let mut in_think = params.thinking;
+    let (comp_toks, aborted) = run_generation(state, lease, prompt_ids, vision_images, &params, false, |tok| {
+        if tok == TOKEN_THINK_END { in_think = false; return true; }
+        if !in_think {
+            let raw_b = state.tok.decode_token_bytes(tok);
+            let piece = ans_dec.push_bytes(&raw_b);
+            if !piece.is_empty() {
+                let (e, st) = stop_flt.push(&piece);
+                out_text.push_str(&e);
+                if st { hit_stop = true; return false; }
+            }
+        }
+        true
+    });
+    if aborted && !hit_stop {
+        state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":{\"message\":\"inference aborted\",\"type\":\"server_error\"}}");
+    }
+    out_text.push_str(&ans_dec.finish());
+    out_text.push_str(&stop_flt.finish());
+    state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+    let mut out_items = Vec::new();
+    let final_txt;
+    if has_tools {
+        if let Some(parsed) = parse_model_tool_calls(&out_text, &valid_tool_names) {
+            final_txt = parsed.residual_content.clone().unwrap_or_default();
+            if !final_txt.is_empty() {
+                out_items.push(format!(
+                    "{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}",
+                    json_escape(&final_txt)
+                ));
+            }
+            for (idx, c) in parsed.calls.iter().enumerate() {
+                out_items.push(format!(
+                    "{{\"id\":\"{call_prefix}_{idx}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{idx}\",\"name\":\"{}\",\"arguments\":\"{}\",\"status\":\"completed\"}}",
+                    json_escape(&c.name), json_escape(&c.arguments_json)
+                ));
+            }
+        } else {
+            final_txt = out_text;
+            out_items.push(format!(
+                "{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}",
+                json_escape(&final_txt)
+            ));
+        }
+    } else {
+        final_txt = out_text;
+        out_items.push(format!(
+            "{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}",
+            json_escape(&final_txt)
+        ));
+    }
+    let resp = format!(
+        "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"completed\",\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}",
+        unix_ts(), out_items.join(","), json_escape(&final_txt), prompt_len + comp_toks as usize
+    );
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
+fn handle_anthropic_count_tokens(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"invalid json\"}}",
+        );
+    };
+    if let Err(res) = validate_model_anthropic(stream, state, &val) {
+        return res;
+    }
+    let mut messages = Vec::new();
+    if let Some(sys_val) = val.get("system") {
+        let sys_txt = extract_content_text(Some(sys_val));
+        if !sys_txt.is_empty() {
+            messages.push(ChatMessage::text("system", sys_txt));
+        }
+    }
+    if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
+        for m in arr {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+            let content = extract_content_text(m.get("content"));
+            messages.push(ChatMessage::text(role, content));
+        }
+    }
+    let _ = configure_tools_for_request(&val, &mut messages);
+    let (params, _) = extract_sampling(&val, state, false);
+    let (prompt_ids, _) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
+    let resp = format!("{{\"input_tokens\":{}}}", prompt_ids.len());
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
+/// `POST /v1/state/snapshot` — prefills prompt (aligned to 128-tok prefix blocks),
+/// commits GPU KV + SWA-128 into `prefix_cache` (`share_to_prefix_cache` dual-write!),
+/// pins a resident `state_id`, and optionally persists immediately to 4-node parallel NVMe.
+fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let t0 = Instant::now();
+    let mut messages = Vec::new();
+    if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
+        for m in arr {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+            let content = extract_content_text(m.get("content"));
+            messages.push(ChatMessage::text(role, content));
+        }
+    } else if let Some(p) = val.get("prompt").and_then(|v| v.as_str()) {
+        messages.push(ChatMessage::text("user", p));
+    } else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing messages or prompt\"}");
+    }
+    let (params, _) = extract_sampling(&val, state, false);
+    let (mut prompt_ids, _) = state.tok.apply_chat_template_multimodal(&messages, false);
+    let n_blocks = prompt_ids.len() / PREFIX_BLOCK_TOKENS;
+    if n_blocks == 0 {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"error\":\"state snapshot requires at least 128 prompt tokens (1 prefix block)\"}",
+        );
+    }
+    let aligned_len = n_blocks * PREFIX_BLOCK_TOKENS;
+    let aligned_tokens = prompt_ids[..aligned_len].to_vec();
+    // Trim cleanly to `aligned_len + 1` so `prefix_target == aligned_len` with zero wasted tail tokens!
+    if prompt_ids.len() > aligned_len {
+        prompt_ids.truncate(aligned_len + 1);
+    } else {
+        prompt_ids.push(tokenizer::TOK_BOS);
+    }
+    let lease = match state.sched.acquire_slot_ex(&params, &prompt_ids, true) {
+        Ok(l) => l,
+        Err(e) => return send_acquire_error_openai(stream, e),
+    };
+    let Some(ref gpu_tx) = state.gpu_tx else {
+        return send_http(stream, "503 Service Unavailable", "application/json", "{\"error\":\"live GPU cluster required\"}");
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+    let (out_tx, out_rx) = mpsc::channel();
+    let job = GpuJob {
+        lease,
+        prompt_ids,
+        vision_images: Vec::new(),
+        max_tokens: 0,
+        sample_cfg: SlotSampleCfg::default(),
+        cancel,
+        out_tx,
+        json_fsm: None,
+        prefill_only_state: true,
+    };
+    if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
+        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
+    }
+    let prefix_hashes = match out_rx.recv_timeout(Duration::from_secs(300)) {
+        Ok(GpuTokenEvent::StateReady(h)) => h,
+        _ => {
+            return send_http(
+                stream,
+                "500 Internal Server Error",
+                "application/json",
+                "{\"error\":\"state snapshot prefill failed\"}",
+            );
+        }
+    };
+    let (state_id, n_toks, swa_snap_id) = match state.sched.register_state_from_prefix(prefix_hashes, aligned_tokens) {
+        Ok(x) => x,
+        Err(e) => {
+            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            return send_http(stream, "500 Internal Server Error", "application/json", &msg);
+        }
+    };
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let mut persisted_bytes = 0u64;
+    let mut persist_ms = 0.0f64;
+    if let Some(pname) = val.get("persist_name").and_then(|v| v.as_str()) {
+        let ts = Instant::now();
+        match persist_resident_state_to_nvme(state, &state_id, pname) {
+            Ok(b) => {
+                persisted_bytes = b;
+                persist_ms = ts.elapsed().as_secs_f64() * 1e3;
+            }
+            Err(e) => {
+                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                return send_http(stream, "500 Internal Server Error", "application/json", &msg);
+            }
+        }
+    }
+    let resp = format!(
+        "{{\"state_id\":\"{}\",\"tokens\":{},\"blocks\":{},\"swa_snap_id\":{},\"shared_to_prefix_cache\":true,\"prefill_ms\":{:.2},\"persisted_bytes\":{},\"persist_ms\":{:.2}}}",
+        json_escape(&state_id),
+        n_toks,
+        n_toks / PREFIX_BLOCK_TOKENS,
+        swa_snap_id.unwrap_or(-1),
+        prefill_ms,
+        persisted_bytes,
+        persist_ms
+    );
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
+fn persist_resident_state_to_nvme(state: &AppState, state_id: &str, snap_name: &str) -> Result<u64, String> {
+    validate_snapshot_name(snap_name)?;
+    let (tokens, page_tables, snap_id) = state.sched.get_state_export_info(state_id)?;
+    let Some(ref gpu_tx) = state.gpu_tx else {
+        return Err("live GPU cluster required".into());
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    gpu_tx
+        .send(GpuCommand::StateSave {
+            snap_name: snap_name.to_string(),
+            slot: -1,
+            snap_id,
+            page_tables,
+            reply_tx,
+        })
+        .map_err(|_| "gpu coordinator channel closed".to_string())?;
+    let total_bytes = reply_rx
+        .recv_timeout(Duration::from_secs(120))
+        .map_err(|_| "4-node state save timeout".to_string())??;
+    // Write Rank 0 manifest.json + tokens.bin atomically
+    let dir = format!("{}/{snap_name}", default_state_snapshot_dir());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
+    let mut tok_bytes = Vec::with_capacity(tokens.len() * 4);
+    for &t in &tokens {
+        tok_bytes.extend_from_slice(&t.to_le_bytes());
+    }
+    let tok_tmp = format!("{dir}/tokens.bin.tmp");
+    let tok_final = format!("{dir}/tokens.bin");
+    std::fs::write(&tok_tmp, &tok_bytes).map_err(|e| format!("write {tok_tmp}: {e}"))?;
+    std::fs::rename(&tok_tmp, &tok_final).map_err(|e| format!("rename {tok_final}: {e}"))?;
+    let manifest = format!(
+        "{{\"name\":\"{}\",\"model\":\"{}\",\"tokens\":{},\"blocks\":{},\"cluster_bytes\":{},\"created_ts\":{}}}",
+        json_escape(snap_name),
+        json_escape(&state.sched.cfg.model_name),
+        tokens.len(),
+        tokens.len() / PREFIX_BLOCK_TOKENS,
+        total_bytes,
+        unix_ts()
+    );
+    let man_tmp = format!("{dir}/manifest.json.tmp");
+    let man_final = format!("{dir}/manifest.json");
+    std::fs::write(&man_tmp, manifest.as_bytes()).map_err(|e| format!("write {man_tmp}: {e}"))?;
+    std::fs::rename(&man_tmp, &man_final).map_err(|e| format!("rename {man_final}: {e}"))?;
+    Ok(total_bytes)
+}
+
+fn handle_state_save(stream: &mut TcpStream, state: &AppState, state_id: &str, body: &str) -> std::io::Result<()> {
+    let val = parse_json(body).unwrap_or(JsonVal::Null);
+    let snap_name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(state_id);
+    let t0 = Instant::now();
+    match persist_resident_state_to_nvme(state, state_id, snap_name) {
+        Ok(total_bytes) => {
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let resp = format!(
+                "{{\"state_id\":\"{}\",\"name\":\"{}\",\"cluster_bytes\":{},\"save_ms\":{:.2}}}",
+                json_escape(state_id),
+                json_escape(snap_name),
+                total_bytes,
+                ms
+            );
+            send_http(stream, "200 OK", "application/json", &resp)
+        }
+        Err(e) => {
+            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            send_http(stream, "400 Bad Request", "application/json", &msg)
+        }
+    }
+}
+
+fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let Some(snap_name) = val.get("name").and_then(|v| v.as_str()) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing snapshot name\"}");
+    };
+    if let Err(e) = validate_snapshot_name(snap_name) {
+        let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+        return send_http(stream, "400 Bad Request", "application/json", &msg);
+    }
+    let t0 = Instant::now();
+    let dir = format!("{}/{snap_name}", default_state_snapshot_dir());
+    let tok_raw = match std::fs::read(format!("{dir}/tokens.bin")) {
+        Ok(b) if !b.is_empty() && (b.len() % (PREFIX_BLOCK_TOKENS * 4) == 0) => b,
+        Ok(_) => return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid tokens.bin length\"}"),
+        Err(e) => {
+            let msg = format!("{{\"error\":\"snapshot not found: {}\"}}", json_escape(&e.to_string()));
+            return send_http(stream, "404 Not Found", "application/json", &msg);
+        }
+    };
+    let tokens: Vec<i32> = tok_raw
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let n_blocks = tokens.len() / PREFIX_BLOCK_TOKENS;
+    let (pts, snap_id) = match state.sched.alloc_import_state_pages(n_blocks) {
+        Ok(x) => x,
+        Err(e) => {
+            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            return send_http(stream, "503 Service Unavailable", "application/json", &msg);
+        }
+    };
+    let Some(ref gpu_tx) = state.gpu_tx else {
+        state.sched.abort_import_state_pages(&pts, snap_id);
+        return send_http(stream, "503 Service Unavailable", "application/json", "{\"error\":\"live GPU cluster required\"}");
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if gpu_tx
+        .send(GpuCommand::StateLoad {
+            snap_name: snap_name.to_string(),
+            slot: -1,
+            snap_id,
+            page_tables: pts.clone(),
+            reply_tx,
+        })
+        .is_err()
+    {
+        state.sched.abort_import_state_pages(&pts, snap_id);
+        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
+    }
+    let total_bytes = match reply_rx.recv_timeout(Duration::from_secs(120)) {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
+            state.sched.abort_import_state_pages(&pts, snap_id);
+            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            return send_http(stream, "500 Internal Server Error", "application/json", &msg);
+        }
+        Err(_) => {
+            state.sched.abort_import_state_pages(&pts, snap_id);
+            return send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"4-node state load timeout\"}");
+        }
+    };
+    let (state_id, n_toks) = match state.sched.commit_imported_state(tokens, &pts, snap_id, true) {
+        Ok(x) => x,
+        Err(e) => {
+            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            return send_http(stream, "500 Internal Server Error", "application/json", &msg);
+        }
+    };
+    let reload_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let resp = format!(
+        "{{\"state_id\":\"{}\",\"name\":\"{}\",\"tokens\":{},\"blocks\":{},\"cluster_bytes\":{},\"shared_to_prefix_cache\":true,\"reload_ms\":{:.2}}}",
+        json_escape(&state_id),
+        json_escape(snap_name),
+        n_toks,
+        n_toks / PREFIX_BLOCK_TOKENS,
+        total_bytes,
+        reload_ms
+    );
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
+fn handle_state_saved(stream: &mut TcpStream) -> std::io::Result<()> {
+    let base = default_state_snapshot_dir();
+    let mut items = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&base) {
+        for ent in rd.flatten() {
+            let p = ent.path().join("manifest.json");
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                items.push(raw.trim().to_string());
+            }
+        }
+    }
+    let resp = format!("{{\"snapshots\":[{}]}}", items.join(","));
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
+fn handle_state_fork(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let Some(src_id) = val.get("state_id").and_then(|v| v.as_str()) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing state_id\"}");
+    };
+    match state.sched.fork_state(src_id) {
+        Ok((new_id, n_toks, fork_ms)) => {
+            let resp = format!(
+                "{{\"state_id\":\"{}\",\"parent_state_id\":\"{}\",\"tokens\":{},\"fork_ms\":{:.3}}}",
+                json_escape(&new_id),
+                json_escape(src_id),
+                n_toks,
+                fork_ms
+            );
+            send_http(stream, "200 OK", "application/json", &resp)
+        }
+        Err(e) => {
+            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            send_http(stream, "404 Not Found", "application/json", &msg)
+        }
+    }
+}
+
+fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConnGuard) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(180)));
+    let Ok(mut write_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    for req_idx in 0..KEEP_ALIVE_MAX_REQS {
+        let idle_secs = if req_idx == 0 { 180 } else { KEEP_ALIVE_IDLE_SECS };
+        let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(idle_secs)));
+        let (method, path, body, keep_alive) = match read_http_request(&mut reader) {
+            HttpReadResult::Ok(m, p, b, ka) => (m, p, b, ka && req_idx + 1 < KEEP_ALIVE_MAX_REQS),
+            HttpReadResult::TooLarge => {
+                CONN_KEEP_ALIVE.with(|c| c.set(false));
+                let _ = send_http(&mut write_stream, "413 Payload Too Large", "application/json", "{\"error\":\"payload exceeds 64 MiB limit\"}");
+                return;
+            }
+            HttpReadResult::Closed => return,
+        };
+        let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(180)));
+        CONN_KEEP_ALIVE.with(|c| c.set(keep_alive));
+        let res = match (method.as_str(), path.as_str()) {
+            ("GET", "/health") => handle_health(&mut write_stream, &state),
+            ("GET", "/metrics") => handle_metrics(&mut write_stream, &state),
+            ("GET", "/v1/models") => handle_models(&mut write_stream, &state),
+            ("GET", "/v1/state/saved") => handle_state_saved(&mut write_stream),
+            ("POST", "/v1/chat/completions") => handle_chat_completions(&mut write_stream, &state, &body),
+            ("POST", "/v1/completions") => handle_completions(&mut write_stream, &state, &body),
+            ("POST", "/v1/messages") => handle_anthropic_messages(&mut write_stream, &state, &body),
+            ("POST", "/v1/messages/count_tokens") => handle_anthropic_count_tokens(&mut write_stream, &state, &body),
+            ("POST", "/v1/responses") => handle_responses_api(&mut write_stream, &state, &body),
+            ("POST", "/v1/state/snapshot") => handle_state_snapshot(&mut write_stream, &state, &body),
+            ("POST", "/v1/state/fork") => handle_state_fork(&mut write_stream, &state, &body),
+            ("POST", "/v1/state/load") => handle_state_load(&mut write_stream, &state, &body),
+            ("POST", p) if p.starts_with("/v1/state/") && p.ends_with("/save") => {
+                let sid = &p["/v1/state/".len()..p.len() - "/save".len()];
+                handle_state_save(&mut write_stream, &state, sid, &body)
+            }
+            ("OPTIONS", _) => send_http(&mut write_stream, "204 No Content", "text/plain", ""),
+            _ => send_http(&mut write_stream, "404 Not Found", "application/json", "{\"error\":\"not found\"}"),
+        };
+        if res.is_err() || !CONN_KEEP_ALIVE.with(|c| c.get()) {
+            break;
+        }
+    }
+}
+
+pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
+    let tok_path = format!("{}/tokenizer.json", cfg.model_dir);
+    let tok = BpeTokenizer::from_file(&tok_path)?;
+    let json_vocab = Arc::new(JsonVocabTable::from_tokenizer(&tok));
+    let bind = cfg.bind_addr.clone();
+    let mode_lbl = cfg.mode.label();
+    let max_c = cfg.max_concurrency;
+    let dry = cfg.dry_verify;
+    let cluster_cfg = cfg.cluster.clone();
+
+    let sched = BatchScheduler::new(cfg);
+    let (gpu_tx, has_vision) = if !dry {
+        if let Some(cc) = cluster_cfg {
+            let engine = ResidentClusterEngine::boot(&cc)?;
+            let hv = engine.has_vision();
+            (
+                Some(spawn_gpu_coordinator(
+                    engine,
+                    Arc::clone(&sched.metrics),
+                    Arc::clone(&json_vocab),
+                )),
+                hv,
+            )
+        } else {
+            return Err("Live serve requires --cluster (or pass --dry-verify for scheduler-only tests)".into());
+        }
+    } else {
+        (None, false)
+    };
+
+    let state = Arc::new(AppState {
+        sched,
+        tok,
+        gpu_tx,
+        has_vision,
+    });
+    let max_http_conns = std::env::var("WENFENG_MAX_HTTP_CONNS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(16, 4096))
+        .unwrap_or(256);
+    let listener = TcpListener::bind(&bind).map_err(|e| format!("bind {bind}: {e}"))?;
+    println!(
+        "[WenFeng Serve] listening on http://{bind} | mode={mode_lbl} | max_concurrency={max_c} | max_http_conns={max_http_conns} | keep_alive=on | vocab={} | live_gpu={} | vision={} | dry_verify={dry}",
+        state.tok.vocab_size(), state.gpu_tx.is_some(), state.has_vision
+    );
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(mut stream) => {
+                let prev = ACTIVE_HTTP_CONNS.fetch_add(1, Ordering::AcqRel);
+                if prev >= max_http_conns {
+                    ACTIVE_HTTP_CONNS.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 56\r\nConnection: close\r\n\r\n{\"error\":\"http connection limit reached, retry shortly\"}",
+                    );
+                    continue;
+                }
+                let st = Arc::clone(&state);
+                let guard = ActiveConnGuard;
+                if let Err(e) = thread::Builder::new()
+                    .name("wenfeng-http".into())
+                    .spawn(move || handle_connection(stream, st, guard))
+                {
+                    eprintln!("[WenFeng Serve] thread spawn err: {e}");
+                }
+            }
+            Err(e) => eprintln!("[WenFeng Serve] accept err: {e}"),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stop_filter_streaming_and_exact_trim() {
+        let stops = vec!["STOP_HERE".to_string(), "END".to_string()];
+        let mut f = StopFilter::new(&stops);
+        let mut out = String::new();
+        for tok in ["Hello ", "wor", "ld ", "STO", "P_HE", "RE extra"] {
+            let (e, hit) = f.push(tok);
+            out.push_str(&e);
+            if hit { break; }
+        }
+        out.push_str(&f.finish());
+        assert_eq!(out, "Hello world ");
+    }
+
+    #[test]
+    fn test_parse_structured_tool_calls() {
+        let raw = r#"{"tool_calls":[{"name":"get_cluster_temp","arguments":{"rank":2}}]}"#;
+        let parsed = parse_model_tool_calls(raw, &[]).expect("should parse JSON");
+        let formatted = format_openai_tool_calls(&parsed.calls, "call_test", true);
+        assert!(formatted.contains("\"index\":0"));
+        assert!(formatted.contains("\"id\":\"call_test_0\""));
+        assert!(formatted.contains("\"name\":\"get_cluster_temp\""));
+        assert!(formatted.contains("\"arguments\":\"{\\\"rank\\\":2}\""));
+        assert_eq!(parsed.residual_content, None);
+    }
+
+    #[test]
+    fn test_parse_dsml_all_variants_and_residual() {
+        // Variant 1: `<｜DSML｜ calls>` with leading prose + parallel invokes + typed params
+        let raw1 = concat!(
+            "好的，我先执行命令。\n",
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜invoke name=\"run_pwsh\">\n",
+            "<｜DSML｜parameter name=\"command\" string=\"true\">echo hello</｜DSML｜parameter>\n",
+            "<｜DSML｜parameter name=\"timeout\" string=\"false\">30</｜DSML｜parameter>\n",
+            "</｜DSML｜invoke>\n",
+            "<｜DSML｜invoke name=\"read_file\">\n",
+            "<｜DSML｜parameter name=\"path\" string=\"true\">/etc/hostname</｜DSML｜parameter>\n",
+            "</｜DSML｜invoke>\n",
+            "</｜DSML｜ calls>"
+        );
+        let p1 = parse_model_tool_calls(raw1, &[]).expect("should parse fullwidth DSML calls");
+        assert_eq!(p1.calls.len(), 2);
+        assert_eq!(p1.calls[0].name, "run_pwsh");
+        assert_eq!(p1.calls[0].arguments_json, r#"{"command":"echo hello","timeout":30}"#);
+        assert_eq!(p1.calls[1].name, "read_file");
+        assert_eq!(p1.calls[1].arguments_json, r#"{"path":"/etc/hostname"}"#);
+        assert_eq!(p1.residual_content.as_deref(), Some("好的，我先执行命令。"));
+
+        // Variant 2: `<dsml:function_calls>` + self-closing invoke
+        let raw2 = r#"<dsml:function_calls><dsml:invoke name="get_status" /></dsml:function_calls>"#;
+        let p2 = parse_model_tool_calls(raw2, &[]).expect("should parse <dsml:>");
+        assert_eq!(p2.calls.len(), 1);
+        assert_eq!(p2.calls[0].name, "get_status");
+        assert_eq!(p2.calls[0].arguments_json, "{}");
+
+        // Variant 3: Hybrid `<｜DSML｜ calls>{"tool_calls":[...]}</｜DSML｜ calls>`
+        let raw3 = r#"<｜DSML｜ calls>{"tool_calls":[{"name":"query_db","arguments":{"sql":"SELECT 1"}}]}</｜DSML｜ calls>"#;
+        let p3 = parse_model_tool_calls(raw3, &[]).expect("should parse hybrid DSML+JSON");
+        assert_eq!(p3.calls.len(), 1);
+        assert_eq!(p3.calls[0].name, "query_db");
+
+        // Variant 4: Legacy `<｜tool▁calls▁begin｜>`
+        let raw4 = "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>ping\n```json\n{\"host\":\"127.0.0.1\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>";
+        let p4 = parse_model_tool_calls(raw4, &[]).expect("should parse legacy tool_calls_begin");
+        assert_eq!(p4.calls.len(), 1);
+        assert_eq!(p4.calls[0].name, "ping");
+        assert_eq!(p4.calls[0].arguments_json, r#"{"host":"127.0.0.1"}"#);
+    }
+
+    #[test]
+    fn test_tool_choice_and_image_detection() {
+        let v_none = parse_json(r#"{"tool_choice":"none","tools":[{"type":"function","function":{"name":"f1"}}]}"#).unwrap();
+        assert_eq!(parse_tool_choice(&v_none), ToolChoiceMode::None);
+        let mut msgs = vec![ChatMessage::text("user", "hi")];
+        let (has_t, _) = configure_tools_for_request(&v_none, &mut msgs);
+        assert!(!has_t);
+        assert!(msgs[0].content.contains("tool_choice=\"none\""));
+
+        let v_fn = parse_json(r#"{"tool_choice":{"type":"function","function":{"name":"run_pwsh"}}}"#).unwrap();
+        assert_eq!(parse_tool_choice(&v_fn), ToolChoiceMode::Function("run_pwsh".into()));
+
+        let v_img = parse_json(r#"{"messages":[{"role":"user","content":[{"type":"text","text":"desc"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]}]}"#).unwrap();
+        assert!(request_has_image_input(&v_img));
+        let v_txt = parse_json(r#"{"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}"#).unwrap();
+        assert!(!request_has_image_input(&v_txt));
+    }
+}

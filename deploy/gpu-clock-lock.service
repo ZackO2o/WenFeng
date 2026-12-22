@@ -1,0 +1,13 @@
+[Unit]
+Description=Cap GB10 GPU clock safely (2200 MHz ClockGuard OOM-proof lock)
+After=nvidia-persistenced.service
+Wants=nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nvidia-smi -pm 1
+ExecStart=/usr/bin/nvidia-smi -lgc 2200,2200
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+/target/
+**/target/
+Cargo.lock
+**/*.rs.bk
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+.env
+*.pem
+*.key
+*token*.txt
+*.safetensors
+*.bin
+*.gguf
+/kv_l3_pool/

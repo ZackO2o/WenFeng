@@ -1,0 +1,307 @@
+//! Incremental Lookahead Streaming Tool-Call Parser (`StreamToolParser`).
+//!
+//! Eliminates full-response buffering when `tools` are bound:
+//! - Normal prose streams with **0-token delay** (preserving native TTFT).
+//! - Holds back only the minimal byte tail that could be the start of a tool trigger
+//! (`<tool_call>`, `<｜DSML｜`, `<|DSML|`, `<dsml:`, `<｜tool▁calls▁begin｜>`, ```` ```json ````, `{"tool_calls":`).
+//! - Switches into local tool-buffer mode ONLY when a real tool tag begins, and emits
+//! structured tool calls incrementally as each call completes.
+
+use crate::{parse_model_tool_calls, ParsedToolCall};
+
+const TRIGGERS_BASE: &[&str] = &[
+    "<tool_call>",
+    "<｜DSML｜",
+    "<|DSML|",
+    "<dsml:",
+    "<｜tool▁calls▁begin｜>",
+];
+
+const TRIGGERS_WITH_JSON: &[&str] = &[
+    "<tool_call>",
+    "<｜DSML｜",
+    "<|DSML|",
+    "<dsml:",
+    "<｜tool▁calls▁begin｜>",
+    "```json",
+    "{\"tool_calls\"",
+    "{ \"tool_calls\"",
+];
+
+const DSML_INVOKE_CLOSES: &[&str] = &[
+    "</｜DSML｜invoke>",
+    "</｜DSML｜ invoke>",
+    "</|DSML|invoke>",
+    "</|DSML| invoke>",
+    "</dsml:invoke>",
+    "</dsml: invoke>",
+];
+
+fn triggers(watch_json: bool) -> &'static [&'static str] {
+    if watch_json {
+        TRIGGERS_WITH_JSON
+    } else {
+        TRIGGERS_BASE
+    }
+}
+
+fn find_earliest_trigger(s: &str, watch_json: bool) -> Option<usize> {
+    triggers(watch_json)
+        .iter()
+        .filter_map(|t| s.find(t))
+        .min()
+}
+
+/// Returns the length (in bytes) of the longest non-empty suffix of `s` that is a strict prefix
+/// of any tool trigger string, guaranteed to land on a valid UTF-8 char boundary.
+fn longest_trigger_suffix(s: &str, watch_json: bool) -> usize {
+    let mut best = 0usize;
+    let sb = s.as_bytes();
+    for trig in triggers(watch_json) {
+        let tb = trig.as_bytes();
+        let max_k = sb.len().min(tb.len().saturating_sub(1));
+        for k in (best + 1..=max_k).rev() {
+            let start = sb.len() - k;
+            if s.is_char_boundary(start) && &sb[start..] == &tb[..k] {
+                best = k;
+                break;
+            }
+        }
+    }
+    best
+}
+
+pub struct StreamToolParser {
+    watch_json: bool,
+    valid_names: Vec<String>,
+    buffering_tools: bool,
+    pending: String,
+    tool_buf: String,
+    pub next_call_idx: usize,
+}
+
+impl StreamToolParser {
+    pub fn new(watch_json: bool, valid_names: Vec<String>) -> Self {
+        Self {
+            watch_json,
+            valid_names,
+            buffering_tools: false,
+            pending: String::new(),
+            tool_buf: String::new(),
+            next_call_idx: 0,
+        }
+    }
+
+    fn drain_complete_xml_calls(&mut self, emit_text: &mut String, emit_calls: &mut Vec<ParsedToolCall>) {
+        loop {
+            // 1. Complete `<tool_call>...</tool_call>` block
+            if let Some(close_rel) = self.tool_buf.find("</tool_call>") {
+                if self.tool_buf[..close_rel].contains("<tool_call>") {
+                    let seg_end = close_rel + "</tool_call>".len();
+                    let seg = self.tool_buf[..seg_end].to_string();
+                    if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
+                        if !parsed.calls.is_empty() {
+                            if let Some(res) = parsed.residual_content {
+                                emit_text.push_str(&res);
+                            }
+                            emit_calls.extend(parsed.calls);
+                            self.tool_buf.drain(..seg_end);
+                            continue;
+                        }
+                    }
+                }
+            }
+            // 2. Complete DSML `<...invoke ...>...</...invoke>` block
+            let dsml_close = DSML_INVOKE_CLOSES
+                .iter()
+                .filter_map(|t| self.tool_buf.find(t).map(|p| (p, t.len())))
+                .min_by_key(|&(p, _)| p);
+            if let Some((close_rel, clen)) = dsml_close {
+                if self.tool_buf[..close_rel].contains("invoke") {
+                    let seg_end = close_rel + clen;
+                    let seg = self.tool_buf[..seg_end].to_string();
+                    if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
+                        if !parsed.calls.is_empty() {
+                            if let Some(res) = parsed.residual_content {
+                                emit_text.push_str(&res);
+                            }
+                            emit_calls.extend(parsed.calls);
+                            self.tool_buf.drain(..seg_end);
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    /// Push a chunk of assistant answer text; returns `(safe_prose_to_stream_now, newly_completed_calls)`.
+    pub fn push_content(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
+        let mut emit_text = String::new();
+        let mut emit_calls = Vec::new();
+        if delta.is_empty() {
+            return (emit_text, emit_calls);
+        }
+        if !self.buffering_tools {
+            self.pending.push_str(delta);
+            if let Some(pos) = find_earliest_trigger(&self.pending, self.watch_json) {
+                emit_text.push_str(&self.pending[..pos]);
+                self.tool_buf.push_str(&self.pending[pos..]);
+                self.pending.clear();
+                self.buffering_tools = true;
+                self.drain_complete_xml_calls(&mut emit_text, &mut emit_calls);
+            } else {
+                let keep = longest_trigger_suffix(&self.pending, self.watch_json);
+                let flush_len = self.pending.len().saturating_sub(keep);
+                if flush_len > 0 && self.pending.is_char_boundary(flush_len) {
+                    emit_text.push_str(&self.pending[..flush_len]);
+                    self.pending.drain(..flush_len);
+                }
+            }
+        } else {
+            self.tool_buf.push_str(delta);
+            self.drain_complete_xml_calls(&mut emit_text, &mut emit_calls);
+        }
+        (emit_text, emit_calls)
+    }
+
+    /// Push a chunk of reasoning text; intercepts stray DSML / `<tool_call>` markup emitted inside `<think>`
+    /// while streaming normal reasoning tokens immediately with zero delay.
+    pub fn push_reasoning(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
+        let mut emit_think = String::new();
+        let mut emit_calls = Vec::new();
+        if delta.is_empty() {
+            return (emit_think, emit_calls);
+        }
+        if !self.buffering_tools {
+            self.pending.push_str(delta);
+            if let Some(pos) = find_earliest_trigger(&self.pending, false) {
+                emit_think.push_str(&self.pending[..pos]);
+                self.tool_buf.push_str(&self.pending[pos..]);
+                self.pending.clear();
+                self.buffering_tools = true;
+                self.drain_complete_xml_calls(&mut emit_think, &mut emit_calls);
+            } else {
+                let keep = longest_trigger_suffix(&self.pending, false);
+                let flush_len = self.pending.len().saturating_sub(keep);
+                if flush_len > 0 && self.pending.is_char_boundary(flush_len) {
+                    emit_think.push_str(&self.pending[..flush_len]);
+                    self.pending.drain(..flush_len);
+                }
+            }
+        } else {
+            let mut dummy = String::new();
+            self.tool_buf.push_str(delta);
+            self.drain_complete_xml_calls(&mut dummy, &mut emit_calls);
+        }
+        (emit_think, emit_calls)
+    }
+
+    /// Flush any buffered reasoning suffix at the `</think>` boundary.
+    pub fn flush_reasoning_boundary(&mut self) -> String {
+        if !self.buffering_tools && !self.pending.is_empty() {
+            std::mem::take(&mut self.pending)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Flush everything remaining at EOS: parses trailing JSON/XML tool calls or falls back to prose
+    /// so non-tool fenced code blocks are never swallowed.
+    pub fn finish(&mut self) -> (String, Vec<ParsedToolCall>) {
+        let mut emit_text = String::new();
+        let mut emit_calls = Vec::new();
+        if !self.pending.is_empty() {
+            emit_text.push_str(&self.pending);
+            self.pending.clear();
+        }
+        if !self.tool_buf.is_empty() {
+            let rem = std::mem::take(&mut self.tool_buf);
+            if let Some(parsed) = parse_model_tool_calls(&rem, &self.valid_names) {
+                if let Some(res) = parsed.residual_content {
+                    emit_text.push_str(&res);
+                }
+                emit_calls.extend(parsed.calls);
+            } else {
+                // Not a real tool call (e.g., normal ```json code fence in prose) — emit untouched!
+                // Strip only stray empty closing wrapper tags like `</｜DSML｜function_calls>` if calls already fired.
+                let trimmed = rem.trim();
+                let is_closing_wrapper = self.next_call_idx > 0
+                    && (trimmed == "</｜DSML｜function_calls>"
+                        || trimmed == "</|DSML|function_calls>"
+                        || trimmed == "</dsml:function_calls>"
+                        || trimmed == "<｜tool▁calls▁end｜>");
+                if !is_closing_wrapper {
+                    emit_text.push_str(&rem);
+                }
+            }
+        }
+        (emit_text, emit_calls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stream_tool_parser_zero_delay_prose() {
+        let mut p = StreamToolParser::new(true, vec!["get_weather".into()]);
+        let (t1, c1) = p.push_content("Hello, ");
+        assert_eq!(t1, "Hello, ");
+        assert!(c1.is_empty());
+        let (t2, c2) = p.push_content("the sky is blue today.");
+        assert_eq!(t2, "the sky is blue today.");
+        assert!(c2.is_empty());
+        let (tf, cf) = p.finish();
+        assert!(tf.is_empty());
+        assert!(cf.is_empty());
+    }
+
+    #[test]
+    fn test_stream_tool_parser_split_dsml_and_prose() {
+        let mut p = StreamToolParser::new(true, vec!["get_weather".into()]);
+        let mut prose = String::new();
+        let mut calls = Vec::new();
+        for tok in [
+            "Let me check. ",
+            "<｜DS",
+            "ML｜function_calls><｜DSML｜invoke name=\"get_weather\">",
+            "<｜DSML｜parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜parameter>",
+            "</｜DSML｜invoke>",
+            "</｜DSML｜function_calls>",
+        ] {
+            let (t, c) = p.push_content(tok);
+            prose.push_str(&t);
+            if !c.is_empty() {
+                p.next_call_idx += c.len();
+                calls.extend(c);
+            }
+        }
+        let (tf, cf) = p.finish();
+        prose.push_str(&tf);
+        calls.extend(cf);
+        assert_eq!(prose, "Let me check. ");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert!(calls[0].arguments_json.contains("Tokyo"));
+    }
+
+    #[test]
+    fn test_stream_tool_parser_non_tool_json_fence_preserved() {
+        let mut p = StreamToolParser::new(true, vec!["get_weather".into()]);
+        let mut prose = String::new();
+        let mut calls = Vec::new();
+        for tok in ["Here is config:\n", "```json\n", "{\"port\": 8080}\n", "```"] {
+            let (t, c) = p.push_content(tok);
+            prose.push_str(&t);
+            calls.extend(c);
+        }
+        let (tf, cf) = p.finish();
+        prose.push_str(&tf);
+        calls.extend(cf);
+        assert!(calls.is_empty());
+        assert_eq!(prose, "Here is config:\n```json\n{\"port\": 8080}\n```");
+    }
+}

@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wenfeng-pack",
+    "crates/wenfeng-guard",
+    "crates/wenfeng-fabric",
+    "crates/wenfeng-engram",
+    "crates/wenfeng-kernels",
+    "crates/wenfeng-model",
+    "crates/wenfeng-serve",
+    "crates/wenfeng-cli",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+authors = ["ZackO2o"]
+license = "LicenseRef-MITNC-1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

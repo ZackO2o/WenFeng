@@ -1,0 +1,273 @@
+//! Minimal, zero-dependency, allocation-lean JSON parser & serializer for WenFeng.
+
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(HashMap<String, JsonVal>),
+}
+
+impl JsonVal {
+    pub fn as_str(&self) -> Option<&str> {
+        match self { JsonVal::Str(s) => Some(s), _ => None }
+    }
+    pub fn as_f64(&self) -> Option<f64> {
+        match self { JsonVal::Num(n) => Some(*n), _ => None }
+    }
+    pub fn as_i64(&self) -> Option<i64> {
+        match self { JsonVal::Num(n) => Some(*n as i64), _ => None }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self { JsonVal::Bool(b) => Some(*b), _ => None }
+    }
+    pub fn as_arr(&self) -> Option<&[JsonVal]> {
+        match self { JsonVal::Arr(a) => Some(a), _ => None }
+    }
+    pub fn as_obj(&self) -> Option<&HashMap<String, JsonVal>> {
+        match self { JsonVal::Obj(o) => Some(o), _ => None }
+    }
+    pub fn get(&self, key: &str) -> Option<&JsonVal> {
+        self.as_obj()?.get(key)
+    }
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+    fn write_json(&self, out: &mut String) {
+        match self {
+            JsonVal::Null => out.push_str("null"),
+            JsonVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            JsonVal::Num(n) => {
+                if n.fract() == 0.0 && n.abs() < 9e15 {
+                    out.push_str(&format!("{}", *n as i64));
+                } else {
+                    out.push_str(&format!("{n}"));
+                }
+            }
+            JsonVal::Str(s) => {
+                out.push('"');
+                out.push_str(&json_escape(s));
+                out.push('"');
+            }
+            JsonVal::Arr(arr) => {
+                out.push('[');
+                for (i, v) in arr.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    v.write_json(out);
+                }
+                out.push(']');
+            }
+            JsonVal::Obj(map) => {
+                out.push('{');
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for (i, k) in keys.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    out.push('"');
+                    out.push_str(&json_escape(k));
+                    out.push_str("\":");
+                    map[*k].write_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+pub fn parse_json(src: &str) -> Result<JsonVal, String> {
+    let mut p = Parser { b: src.as_bytes(), i: 0 };
+    let v = p.parse_val()?;
+    p.skip_ws();
+    Ok(v)
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+            self.i += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    fn parse_val(&mut self) -> Result<JsonVal, String> {
+        self.skip_ws();
+        match self.peek().ok_or("unexpected EOF")? {
+            b'{' => self.parse_obj(),
+            b'[' => self.parse_arr(),
+            b'"' => Ok(JsonVal::Str(self.parse_str()?)),
+            b't' => { self.expect_bytes(b"true")?; Ok(JsonVal::Bool(true)) }
+            b'f' => { self.expect_bytes(b"false")?; Ok(JsonVal::Bool(false)) }
+            b'n' => { self.expect_bytes(b"null")?; Ok(JsonVal::Null) }
+            b'-' | b'0'..=b'9' => self.parse_num(),
+            c => Err(format!("unexpected byte '{}' at {}", c as char, self.i)),
+        }
+    }
+
+    fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.b.len() - self.i >= lit.len() && &self.b[self.i..self.i + lit.len()] == lit {
+            self.i += lit.len();
+            Ok(())
+        } else {
+            Err(format!("expected {:?} at {}", std::str::from_utf8(lit).unwrap_or(""), self.i))
+        }
+    }
+
+    fn parse_str(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') { return Err("expected '\"'".into()); }
+        self.i += 1;
+        let mut out = String::new();
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            self.i += 1;
+            if c == b'"' { return Ok(out); }
+            if c == b'\\' {
+                if self.i >= self.b.len() { return Err("unterminated escape".into()); }
+                let e = self.b[self.i];
+                self.i += 1;
+                match e {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        if self.i + 4 > self.b.len() { return Err("short \\u".into()); }
+                        let hex = std::str::from_utf8(&self.b[self.i..self.i + 4]).map_err(|_| "bad \\u")?;
+                        let cp = u16::from_str_radix(hex, 16).map_err(|_| "bad hex")?;
+                        self.i += 4;
+                        if (0xD800..=0xDBFF).contains(&cp) {
+                            if self.i + 6 <= self.b.len() && &self.b[self.i..self.i + 2] == b"\\u" {
+                                let hex2 = std::str::from_utf8(&self.b[self.i + 2..self.i + 6]).map_err(|_| "bad low surr")?;
+                                let cp2 = u16::from_str_radix(hex2, 16).map_err(|_| "bad hex2")?;
+                                if (0xDC00..=0xDFFF).contains(&cp2) {
+                                    self.i += 6;
+                                    let full = 0x10000 + (((cp as u32 - 0xD800) << 10) | (cp2 as u32 - 0xDC00));
+                                    if let Some(ch) = char::from_u32(full) { out.push(ch); }
+                                }
+                            }
+                        } else if let Some(ch) = char::from_u32(cp as u32) {
+                            out.push(ch);
+                        }
+                    }
+                    _ => out.push(e as char),
+                }
+            } else if c < 0x80 {
+                out.push(c as char);
+            } else {
+                // Multi-byte UTF-8 sequence starting at self.i - 1
+                let start = self.i - 1;
+                let width = if (c & 0xE0) == 0xC0 {
+                    2
+                } else if (c & 0xF0) == 0xE0 {
+                    3
+                } else if (c & 0xF8) == 0xF0 {
+                    4
+                } else {
+                    return Err("invalid utf8 lead byte".into());
+                };
+                if start + width > self.b.len() { return Err("truncated utf8".into()); }
+                let s = std::str::from_utf8(&self.b[start..start + width]).map_err(|_| "invalid utf8")?;
+                out.push_str(s);
+                self.i = start + width;
+            }
+        }
+        Err("unterminated string".into())
+    }
+
+    fn parse_num(&mut self) -> Result<JsonVal, String> {
+        let start = self.i;
+        if self.peek() == Some(b'-') { self.i += 1; }
+        while self.i < self.b.len() && matches!(self.b[self.i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+            self.i += 1;
+        }
+        let s = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "bad num")?;
+        let v: f64 = s.parse().map_err(|_| format!("invalid num '{s}'"))?;
+        Ok(JsonVal::Num(v))
+    }
+
+    fn parse_arr(&mut self) -> Result<JsonVal, String> {
+        self.i += 1; // '['
+        let mut arr = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') { self.i += 1; return Ok(JsonVal::Arr(arr)); }
+        loop {
+            arr.push(self.parse_val()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => { self.i += 1; }
+                Some(b']') => { self.i += 1; return Ok(JsonVal::Arr(arr)); }
+                _ => return Err(format!("expected ',' or ']' at {}", self.i)),
+            }
+        }
+    }
+
+    fn parse_obj(&mut self) -> Result<JsonVal, String> {
+        self.i += 1; // '{'
+        let mut map = HashMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') { self.i += 1; return Ok(JsonVal::Obj(map)); }
+        loop {
+            self.skip_ws();
+            let k = self.parse_str()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') { return Err(format!("expected ':' at {}", self.i)); }
+            self.i += 1;
+            let v = self.parse_val()?;
+            map.insert(k, v);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => { self.i += 1; }
+                Some(b'}') => { self.i += 1; return Ok(JsonVal::Obj(map)); }
+                _ => return Err(format!("expected ',' or '}}' at {}", self.i)),
+            }
+        }
+    }
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_json_roundtrip() {
+        let v = parse_json(r#"{"model":"DeepSeek-V4.1-Flash","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"Hello\n世界"}]}"#).unwrap();
+        assert_eq!(v.get("model").unwrap().as_str(), Some("DeepSeek-V4.1-Flash"));
+        assert_eq!(v.get("max_tokens").unwrap().as_i64(), Some(128));
+        assert_eq!(v.get("stream").unwrap().as_bool(), Some(true));
+        let msgs = v.get("messages").unwrap().as_arr().unwrap();
+        assert_eq!(msgs[0].get("content").unwrap().as_str(), Some("Hello\n世界"));
+    }
+}

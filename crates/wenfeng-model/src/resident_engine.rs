@@ -1,0 +1,4460 @@
+//! `ResidentClusterEngine`: Production 40-Layer GPU-Resident 4-Node TP4 Inference Engine.
+//! - Loads all 40 real layers (TP4-sliced attention, online L2..L38 MXFP4v2, BF16-cached mHC,
+//! L1/L14 Engram, L2/L8/L14/L20 CSA2 Compressor, 8-layer Sparse Indexer, 384 NVFP4 Experts/layer,
+//! Global Embed + Final Norm + BF16 Head + `__dp4a` 0-ULP Cert-INT8 Head) onto 4x GB10 GPUs.
+//! - Zero runtime NVMe weight reads; lockstep 4-node execution over `9.29 us` Lockless CX-7 Ring4!
+
+use std::ptr;
+use std::time::Instant;
+
+use wenfeng_engram::{
+    f32_slice_to_bf16_into, EngramExactHash, EngramUringReader, ENGRAM_ROWS_PER_LAYER,
+};
+use wenfeng_fabric::Ring4Session;
+
+use crate::hf_loader::WeightSource;
+use crate::kv_store::{PrefixHash128, TieredKvStore};
+use crate::resident::{PrecisionMode, NUM_KV_SOURCES};
+use crate::{HIDDEN_SIZE, NUM_LAYERS, VOCAB_LOCAL};
+
+pub const CMD_OP_SET_PT: u32 = 1;
+pub const CMD_OP_STEP: u32 = 2;
+pub const CMD_OP_SWA_SAVE: u32 = 3;
+pub const CMD_OP_SWA_LOAD: u32 = 4;
+pub const CMD_OP_DSPARK_DRAFT: u32 = 5;
+pub const CMD_OP_SPEC_COMMIT: u32 = 6;
+pub const CMD_OP_SET_INLINE_SNAP: u32 = 7;
+pub const CMD_OP_PREFETCH_L1: u32 = 8;
+pub const CMD_OP_SHUTDOWN: u32 = 9;
+pub const CMD_OP_DSPARK_DRAFT_MULTI: u32 = 10;
+pub const CMD_OP_SPEC_COMMIT_MULTI: u32 = 11;
+pub const CMD_OP_SET_KV_RO_END: u32 = 12;
+pub const CMD_OP_VISION_INJECT: u32 = 13;
+pub const CMD_OP_STATE_SAVE: u32 = 14;
+pub const CMD_OP_STATE_LOAD: u32 = 15;
+pub const CMD_OP_VOCAB_MASK: u32 = 16;
+pub const CMD_OP_DSPARK_DRAFT_SAMPLED: u32 = 17;
+pub const CMD_OP_DSPARK_DRAFT_MULTI_SAMPLED: u32 = 18;
+pub const CMD_OP_SP4_RESUME: u32 = 19;
+pub const CMD_OP_SET_TREE_META: u32 = 20;
+pub const CMD_OP_TREE_COMMIT: u32 = 21;
+pub const CMD_OP_DSPARK_DRAFT_TREE: u32 = 22;
+pub const CMD_OP_DSPARK_DRAFT_TREE_SAMPLED: u32 = 23;
+
+/// 100% Original Lossless 3-Branch Static-Mask Tree-DSpark Proposal (`M <= 12`).
+/// When `branch_b` and `branch_c` are empty, this is a standard linear / CHAIN2 proposal.
+#[derive(Debug, Clone, Default)]
+pub struct TreeDraft {
+    pub branch_a: Vec<i32>,
+    pub branch_b: Vec<i32>,
+    pub branch_c: Vec<i32>,
+}
+
+pub const KV_PAGE_PACK_BYTES: usize = 64 * (288 + 128 + 4); // 26,880 B/page (comp_fp4 + idxk_fp8 + idxk_sc)
+pub const SWA_SNAP_FP8_BYTES: usize = 40 * 128 * 512;       // 2,621,440 B
+pub const SWA_SNAP_SC_BYTES: usize = 40 * 128 * 16;         // 81,920 B
+pub const CARRY_BYTES: usize = 3 * 512 * 4;                 // 6,144 B (per ckv / csc)
+pub const DSPARK_WIN_BYTES: usize = 3 * 128 * 512 * 2;      // 393,216 B
+
+pub fn default_state_snapshot_dir() -> String {
+    if let Ok(d) = std::env::var("WENFENG_STATE_DIR") {
+        if !d.trim().is_empty() {
+            return d;
+        }
+    }
+    "/tmp/wenfeng-snapshots".to_string()
+}
+
+pub fn validate_snapshot_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 64 {
+        return Err("snapshot name must be 1..64 characters".into());
+    }
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err("snapshot name may only contain ASCII letters, digits, '_' and '-'".into());
+    }
+    Ok(())
+}
+
+#[inline]
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+pub const MAX_STEP_BATCH: usize = 32768;
+pub const DSPARK_BLOCK_SIZE: usize = 5;
+pub const LM_HEAD_SKIP: i32 = 0;
+pub const LM_HEAD_ALL: i32 = 1;
+pub const LM_HEAD_LAST_ONLY: i32 = 2;
+pub const LM_HEAD_SLOT_ENDS: i32 = 3;
+
+/// Per-output-row exact distributed sampling parameters (used when `temperature > 0.0`).
+/// When `temperature <= 0.0`, the engine takes the zero-overhead 0-ULP `Cert-INT8` argmax path (`BINV=1`).
+#[derive(Debug, Clone, Copy)]
+pub struct SlotSampleCfg {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub seed: u64,
+}
+
+impl Default for SlotSampleCfg {
+    fn default() -> Self {
+        Self { temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0 }
+    }
+}
+
+#[inline]
+fn splitmix64_f32_u24(mut x: u64) -> f32 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 40) as f32) * (1.0f32 / 16_777_216.0f32)
+}
+
+/// Exact numerically stable Softmax + Top-K + Nucleus Top-P sampler over the merged global Top-256 logits.
+pub fn sample_top256_exact(cands: &mut [(i32, f32)], cfg: SlotSampleCfg) -> i32 {
+    if cands.is_empty() {
+        return 0;
+    }
+    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if cfg.temperature <= 0.0 || !cfg.temperature.is_finite() {
+        return cands[0].0;
+    }
+    let temp = cfg.temperature.clamp(1e-4, 4.0) as f64;
+    let k_lim = if cfg.top_k > 0 { (cfg.top_k as usize).min(cands.len()) } else { cands.len() };
+    let top_p = if cfg.top_p.is_finite() { (cfg.top_p as f64).clamp(0.01, 1.0) } else { 1.0 };
+
+    let max_lg = cands[0].1 as f64;
+    let mut probs = Vec::with_capacity(k_lim);
+    let mut sum_p = 0.0f64;
+    for &(tid, lg) in &cands[..k_lim] {
+        if tid < 0 || !lg.is_finite() { continue; }
+        let p = ((lg as f64 - max_lg) / temp).exp();
+        probs.push((tid, p));
+        sum_p += p;
+    }
+    if probs.is_empty() || sum_p <= 0.0 {
+        return cands[0].0;
+    }
+    let mut keep = 0usize;
+    let mut cum = 0.0f64;
+    for &(_, p) in &probs {
+        cum += p / sum_p;
+        keep += 1;
+        if cum >= top_p {
+            break;
+        }
+    }
+    let kept = &probs[..keep.max(1)];
+    // Stateless Counter-Based Gumbel-Max keyed on (cfg.seed, token_id).
+    // 100% mathematically exact P(X=i)=p_i, completely draft-invariant -> SpecMem works on T>0 with same_seed_exact=True!
+    let mut best_tid = kept[0].0;
+    let mut best_score = f64::NEG_INFINITY;
+    for &(tid, p) in kept {
+        if p <= 0.0 { continue; }
+        let h = cfg.seed ^ (tid as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let u = splitmix64_f32_u24(h).clamp(1e-7f32, 1.0f32 - 1e-7f32);
+        let gumbel = -(-u.ln()).ln() as f64;
+        let score = p.ln() + gumbel;
+        if score > best_score || (score == best_score && tid < best_tid) {
+            best_score = score;
+            best_tid = tid;
+        }
+    }
+    best_tid
+}
+
+/// 100% Mathematically Exact Draft-Invariant Speculative Sampling over Top-256 target logits.
+/// Uses Stateless Gumbel-Max keyed on `(cfg.seed, token_id)`: exact categorical distribution `p(x)` (0% bias),
+/// 100% independent of which `draft_tok` was proposed so `SpecMem` stays enabled on `T > 0` with `same_seed_exact=True`!
+pub fn sample_top256_spec_verify(cands: &mut [(i32, f32)], cfg: SlotSampleCfg, _draft_tok: i32) -> i32 {
+    sample_top256_exact(cands, cfg)
+}
+
+#[derive(Debug, Clone)]
+pub struct ClusterNodeConfig {
+    pub rank: i32,
+    pub head_ip: String,
+    pub port: i32,
+    pub gid_index: i32,
+    pub next: (String, String),
+    pub prev: (String, String),
+    pub model_dir: String,
+    pub mode: PrecisionMode,
+    pub max_slots: usize,
+    pub max_kv_pages: usize,
+}
+
+struct PendingNextL1 {
+    key: u64,
+    prev3: [i32; 3],
+    tokens: Vec<i32>,
+}
+
+struct PrefetchedL1 {
+    key: u64,
+    alloc_stride: usize,
+    cnts: [u32; 4],
+    buf: Vec<u8>,
+}
+
+fn engram_chunk_key(slot: i32, start_pos: i32, tokens: &[i32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3u64);
+    };
+    mix(&mut h, slot as u64);
+    mix(&mut h, start_pos as u64);
+    mix(&mut h, tokens.len() as u64);
+    let step = (tokens.len() / 16).max(1);
+    let mut i = 0usize;
+    while i < tokens.len() {
+        mix(&mut h, tokens[i] as u64);
+        i += step;
+    }
+    if let Some(&last) = tokens.last() {
+        mix(&mut h, last as u64);
+    }
+    h
+}
+
+pub struct ResidentClusterEngine {
+    pub rank: i32,
+    pub mode: PrecisionMode,
+    engram_hash: EngramExactHash,
+    engram_reader: EngramUringReader,
+    ring: Ring4Session,
+    #[cfg(target_os = "linux")]
+    gpu: *mut std::ffi::c_void,
+    #[cfg(target_os = "linux")]
+    vision_ctx: *mut std::ffi::c_void,
+    pub gpu_bytes_allocated: u64,
+    pub boot_sec: f64,
+    dspark_enabled: bool,
+    sp4_enabled: bool,
+    pad_slot: i32,
+    // Pending multimodal vision H4 overrides for the NEXT forward step only (consumed & cleared at embed)
+    pending_vis_rows: Vec<i32>,
+    pending_vis_bf16: Vec<u16>,
+    // Reusable host staging buffers (zero per-step heap churn or 67 MiB page-fault stalls!)
+    eng_row_ids: Vec<u64>,
+    eng_row_ids_l14: Vec<u64>,
+    eng_bf16_buf: Vec<u16>,
+    eng_bf16_buf_l14: Vec<u16>,
+    eng_sp4_buf_l1: Vec<u8>,
+    eng_sp4_buf_l14: Vec<u8>,
+    eng_sp4_buf_next_l1: Vec<u8>,
+    pending_next_l1: Option<PendingNextL1>,
+    prefetched_l1: Option<PrefetchedL1>,
+    tiered_kv: TieredKvStore,
+    tree_active: bool,
+}
+
+// Safety: ResidentClusterEngine is owned exclusively by the dedicated GPU coordinator thread.
+unsafe impl Send for ResidentClusterEngine {}
+
+impl ResidentClusterEngine {
+    pub fn boot(cfg: &ClusterNodeConfig) -> Result<Self, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cfg;
+            return Err("ResidentClusterEngine requires Linux + CUDA 13.5".into());
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let t0 = Instant::now();
+            let r = cfg.rank as usize;
+            let cert_path = format!("{}/ds41_cert_int8_head_rank{}.bin", cfg.model_dir, cfg.rank);
+            let engram_meta_path = format!("{}/engram_hash_meta_1214.bin", cfg.model_dir);
+
+            eprintln!(
+                "[WenFeng rank={}] Booting 40-layer Resident Engine (mode={}, slots={}, kv_pages={})...",
+                cfg.rank, cfg.mode.label(), cfg.max_slots, cfg.max_kv_pages
+            );
+            let mut pack = WeightSource::open_for_cluster(&cfg.model_dir, cfg.rank, &cfg.head_ip, cfg.port)?;
+            let engram_hash = match EngramExactHash::load(&engram_meta_path) {
+                Ok(h) => h,
+                Err(_) => {
+                    eprintln!("[WenFeng rank={}] {engram_meta_path} absent — using built-in 1214 Engram hash table", cfg.rank);
+                    EngramExactHash::default_1214()
+                }
+            };
+            let engram_l1_bin = format!("{}/engram_L1_rank{r}.bin", cfg.model_dir);
+            let engram_l14_bin = format!("{}/engram_L14_rank{r}.bin", cfg.model_dir);
+            let engram_reader = if std::path::Path::new(&engram_l1_bin).exists()
+                && std::path::Path::new(&engram_l14_bin).exists()
+            {
+                EngramUringReader::open(&cfg.model_dir, r)?
+            } else if let Some((l1_spec, l14_spec)) = pack.engram_hf_specs()? {
+                eprintln!(
+                    "[WenFeng rank=0] Direct HF Safetensors Engram ON (O_DIRECT io_uring straight from raw *.safetensors, 0 conversion!)"
+                );
+                EngramUringReader::open_hf_head(&l1_spec, &l14_spec)?
+            } else if pack.is_hf_worker() {
+                eprintln!(
+                    "[WenFeng rank={}] Zero-Disk HF Worker Engram Proxy ON (0 B local disk, 0 B Engram cache RAM!)",
+                    cfg.rank
+                );
+                EngramUringReader::open_hf_worker(r)?
+            } else {
+                EngramUringReader::open(&cfg.model_dir, r)?
+            };
+
+            let turbo_flag = if cfg.mode == PrecisionMode::Turbo { 1 } else { 0 };
+            let gpu = unsafe {
+                wenfeng_kernels::nr_engine_create(
+                    cfg.rank,
+                    turbo_flag,
+                    (cfg.max_slots + 1) as i32,
+                    cfg.max_kv_pages as i32,
+                )
+            };
+            if gpu.is_null() {
+                return Err("nr_engine_create failed (out of GPU memory?)".into());
+            }
+
+            // 1. Load Global Tensors (embed + norm + head + Cert-INT8 auto-computed if absent)
+            let embed_b = pack.read_replicated_bf16("embed.weight")?;
+            let norm_b = pack.read_replicated_bf16("norm.weight")?;
+            let (head_b, cert) = pack.read_head_and_cert(&cert_path)?;
+            let (cw, cs, cb) = match &cert {
+                Some(c) => (c.w_int8.as_ptr(), c.row_scale.as_ptr(), c.row_bound.as_ptr()),
+                None => (ptr::null(), ptr::null(), ptr::null()),
+            };
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_load_globals(
+                    gpu, embed_b.as_ptr(), norm_b.as_ptr(), head_b.as_ptr(), cw, cs, cb,
+                )
+            };
+            if rc != 0 {
+                unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
+                return Err(format!("nr_engine_load_globals failed rc={rc}"));
+            }
+            drop(embed_b);
+            drop(norm_b);
+            drop(head_b);
+            drop(cert);
+
+            // Reusable host buffers for bulk 384-expert layer uploads (keeps host RAM spike < 1.7 GiB!)
+            let mut w1_all = Vec::with_capacity(384 * 576 * 2560);
+            let mut s1_all = Vec::with_capacity(384 * 576 * 160);
+            let mut w3_all = Vec::with_capacity(384 * 576 * 2560);
+            let mut s3_all = Vec::with_capacity(384 * 576 * 160);
+            let mut w2_all = Vec::with_capacity(384 * 5120 * 288);
+            let mut s2_all = Vec::with_capacity(384 * 5120 * 18);
+
+            // 2. Load All 40 Real Layers (L0..L39) — supports BOTH `.ds41` AND direct HF Safetensors zero-disk streaming!
+            for lid in 0..NUM_LAYERS {
+                let p = format!("layers.{lid}");
+                let attn_norm = pack.read_replicated_bf16(&format!("{p}.attn_norm.weight"))?;
+                let ffn_norm = pack.read_replicated_bf16(&format!("{p}.ffn_norm.weight"))?;
+                let q_norm = pack.read_replicated_bf16(&format!("{p}.attn.q_norm.weight"))?;
+                let kv_norm = pack.read_replicated_bf16(&format!("{p}.attn.kv_norm.weight"))?;
+                let hc_a_fn = pack.read_replicated_f32(&format!("{p}.hc_attn_fn"))?;
+                let hc_a_sc = pack.read_replicated_f32(&format!("{p}.hc_attn_scale"))?;
+                let hc_a_bs = pack.read_replicated_f32(&format!("{p}.hc_attn_base"))?;
+                let hc_f_fn = pack.read_replicated_f32(&format!("{p}.hc_ffn_fn"))?;
+                let hc_f_sc = pack.read_replicated_f32(&format!("{p}.hc_ffn_scale"))?;
+                let hc_f_bs = pack.read_replicated_f32(&format!("{p}.hc_ffn_base"))?;
+                let attn_sink = pack.read_replicated_f32(&format!("{p}.attn.attn_sink"))?;
+
+                let wqa = pack.read_replicated_raw(&format!("{p}.attn.wq_a.weight"))?;
+                let wqa_s = pack.read_replicated_scale(&format!("{p}.attn.wq_a.scale"))?;
+                let wkv = pack.read_replicated_raw(&format!("{p}.attn.wkv.weight"))?;
+                let wkv_s = pack.read_replicated_scale(&format!("{p}.attn.wkv.scale"))?;
+
+                let wqb_loc = pack.read_rank_contig_slice(&format!("{p}.attn.wq_b.weight"), 8192 * 1280)?;
+                let wqb_s_all = pack.read_replicated_scale(&format!("{p}.attn.wq_b.scale"))?;
+                let wqb_loc_s = &wqb_s_all[r * 256 * 40..(r + 1) * 256 * 40];
+
+                let woa_loc = pack.read_rank_contig_slice(&format!("{p}.attn.wo_a.weight"), 2048 * 4096)?;
+                let woa_s_all = pack.read_replicated_scale(&format!("{p}.attn.wo_a.scale"))?;
+                let woa_loc_s = &woa_s_all[r * 64 * 128..(r + 1) * 64 * 128];
+
+                let wob_full = pack.read_replicated_raw(&format!("{p}.attn.wo_b.weight"))?;
+                let mut wob_loc = Vec::with_capacity(5120 * 2048);
+                for row in 0..5120 {
+                    let off = row * 8192 + r * 2048;
+                    wob_loc.extend_from_slice(&wob_full[off..off + 2048]);
+                }
+                let wob_s_all = pack.read_replicated_scale(&format!("{p}.attn.wo_b.scale"))?;
+                let mut wob_loc_s = Vec::with_capacity(160 * 64);
+                for sr in 0..160 {
+                    let off = sr * 256 + r * 64;
+                    wob_loc_s.extend_from_slice(&wob_s_all[off..off + 64]);
+                }
+
+                let gate_w = pack.read_replicated_bf16(&format!("{p}.ffn.gate.weight"))?;
+                let gate_b = pack.read_replicated_f32(&format!("{p}.ffn.gate.bias"))?;
+                let sh_w1 = pack.read_replicated_raw(&format!("{p}.ffn.shared_experts.w1.weight"))?;
+                let sh_s1 = pack.read_replicated_scale(&format!("{p}.ffn.shared_experts.w1.scale"))?;
+                let sh_w3 = pack.read_replicated_raw(&format!("{p}.ffn.shared_experts.w3.weight"))?;
+                let sh_s3 = pack.read_replicated_scale(&format!("{p}.ffn.shared_experts.w3.scale"))?;
+                let sh_w2 = pack.read_replicated_raw(&format!("{p}.ffn.shared_experts.w2.weight"))?;
+                let sh_s2 = pack.read_replicated_scale(&format!("{p}.ffn.shared_experts.w2.scale"))?;
+
+                // Optional Engram (L1, L14)
+                let eng_opt = if lid == 1 || lid == 14 {
+                    let ew = pack.read_replicated_raw(&format!("{p}.engram.wkv.weight"))?;
+                    let es = pack.read_replicated_scale(&format!("{p}.engram.wkv.scale"))?;
+                    let eq = pack.read_replicated_bf16(&format!("{p}.engram.q_weight"))?;
+                    let ek = pack.read_replicated_bf16(&format!("{p}.engram.k_weight"))?;
+                    Some((ew, es, eq, ek))
+                } else {
+                    None
+                };
+
+                // Optional CSA2 Compressor (L2, L8, L14, L20)
+                let comp_opt = if matches!(lid, 2 | 8 | 14 | 20) {
+                    let cwkv = pack.read_replicated_bf16(&format!("{p}.attn.compressor.wkv.weight"))?;
+                    let cnorm = pack.read_replicated_bf16(&format!("{p}.attn.compressor.norm.weight"))?;
+                    let iwk = pack.read_replicated_bf16(&format!("{p}.attn.indexer.wk.weight"))?;
+                    let ikn = pack.read_replicated_bf16(&format!("{p}.attn.indexer.k_norm.weight"))?;
+                    let cwgate = if lid < 20 {
+                        Some(pack.read_replicated_bf16(&format!("{p}.attn.compressor.wgate.weight"))?)
+                    } else {
+                        None
+                    };
+                    Some((cwkv, cwgate, cnorm, iwk, ikn))
+                } else {
+                    None
+                };
+
+                // Optional CSA2 Indexer Q (8 sparse layers)
+                let idx_opt = if matches!(lid, 2 | 8 | 14 | 20 | 24 | 28 | 32 | 36) {
+                    let iwqb = pack.read_replicated_raw(&format!("{p}.attn.indexer.wq_b.weight"))?;
+                    let iwqbs = pack.read_replicated_scale(&format!("{p}.attn.indexer.wq_b.scale"))?;
+                    let iwp = pack.read_replicated_bf16(&format!("{p}.attn.indexer.weights_proj.weight"))?;
+                    Some((iwqb, iwqbs, iwp))
+                } else {
+                    None
+                };
+
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_load_layer_dense(
+                        gpu, lid as i32,
+                        attn_norm.as_ptr(), ffn_norm.as_ptr(), q_norm.as_ptr(), kv_norm.as_ptr(),
+                        hc_a_fn.as_ptr(), hc_a_sc.as_ptr(), hc_a_bs.as_ptr(),
+                        hc_f_fn.as_ptr(), hc_f_sc.as_ptr(), hc_f_bs.as_ptr(),
+                        attn_sink.as_ptr(),
+                        wqa.as_ptr(), wqa_s.as_ptr(), wkv.as_ptr(), wkv_s.as_ptr(),
+                        wqb_loc.as_ptr(), wqb_loc_s.as_ptr(),
+                        woa_loc.as_ptr(), woa_loc_s.as_ptr(),
+                        wob_loc.as_ptr(), wob_loc_s.as_ptr(),
+                        gate_w.as_ptr(), gate_b.as_ptr(),
+                        sh_w1.as_ptr(), sh_s1.as_ptr(),
+                        sh_w3.as_ptr(), sh_s3.as_ptr(),
+                        sh_w2.as_ptr(), sh_s2.as_ptr(),
+                        eng_opt.as_ref().map_or(ptr::null(), |x| x.0.as_ptr()),
+                        eng_opt.as_ref().map_or(ptr::null(), |x| x.1.as_ptr()),
+                        eng_opt.as_ref().map_or(ptr::null(), |x| x.2.as_ptr()),
+                        eng_opt.as_ref().map_or(ptr::null(), |x| x.3.as_ptr()),
+                        comp_opt.as_ref().map_or(ptr::null(), |x| x.0.as_ptr()),
+                        comp_opt.as_ref().and_then(|x| x.1.as_ref()).map_or(ptr::null(), |v| v.as_ptr()),
+                        comp_opt.as_ref().map_or(ptr::null(), |x| x.2.as_ptr()),
+                        comp_opt.as_ref().map_or(ptr::null(), |x| x.3.as_ptr()),
+                        comp_opt.as_ref().map_or(ptr::null(), |x| x.4.as_ptr()),
+                        idx_opt.as_ref().map_or(ptr::null(), |x| x.0.as_ptr()),
+                        idx_opt.as_ref().map_or(ptr::null(), |x| x.1.as_ptr()),
+                        idx_opt.as_ref().map_or(ptr::null(), |x| x.2.as_ptr()),
+                    )
+                };
+                if rc != 0 {
+                    unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
+                    return Err(format!("load dense L{lid} failed rc={rc}"));
+                }
+
+                // Upload all 384 NVFP4 Routed Experts for layer `lid`
+                w1_all.clear(); s1_all.clear();
+                w3_all.clear(); s3_all.clear();
+                w2_all.clear(); s2_all.clear();
+                for eid in 0..384 {
+                    let wb1 = pack.read_replicated_raw(&format!("{p}.ffn.experts.{eid}.w1.weight"))?;
+                    let sb1 = pack.read_replicated_scale(&format!("{p}.ffn.experts.{eid}.w1.scale"))?;
+                    let wb3 = pack.read_replicated_raw(&format!("{p}.ffn.experts.{eid}.w3.weight"))?;
+                    let sb3 = pack.read_replicated_scale(&format!("{p}.ffn.experts.{eid}.w3.scale"))?;
+                    let wb2 = pack.read_replicated_raw(&format!("{p}.ffn.experts.{eid}.w2.weight"))?;
+                    let sb2 = pack.read_replicated_scale(&format!("{p}.ffn.experts.{eid}.w2.scale"))?;
+                    w1_all.extend_from_slice(&wb1); s1_all.extend_from_slice(&sb1);
+                    w3_all.extend_from_slice(&wb3); s3_all.extend_from_slice(&sb3);
+                    w2_all.extend_from_slice(&wb2); s2_all.extend_from_slice(&sb2);
+                }
+                pack.evict_page_cache();
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_load_layer_experts(
+                        gpu, lid as i32,
+                        w1_all.as_ptr(), s1_all.as_ptr(),
+                        w3_all.as_ptr(), s3_all.as_ptr(),
+                        w2_all.as_ptr(), s2_all.as_ptr(),
+                    )
+                };
+                if rc != 0 {
+                    unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
+                    return Err(format!("load 384 experts L{lid} failed rc={rc}"));
+                }
+                if (lid + 1) % 10 == 0 {
+                    let gb = unsafe { wenfeng_kernels::nr_engine_gpu_bytes(gpu) } as f64 / 1_073_741_824.0;
+                    eprintln!("[WenFeng rank={}] Loaded L0..L{} ({:.2} GiB GPU | {:.1}s)", cfg.rank, lid, gb, t0.elapsed().as_secs_f64());
+                }
+            }
+
+            // 3. Load Built-in 3-Layer D-Spark MTP Speculative Decoder (`mtp.0/1/2` + Markov Head)
+            let dspark_want = std::env::var("WENFENG_DSPARK").map(|v| v != "0").unwrap_or(true);
+            let mut dspark_enabled = false;
+            if dspark_want && pack.has_optional("mtp.0.main_proj.weight")? {
+                let mp_w = pack.read_replicated_raw("mtp.0.main_proj.weight")?;
+                let mp_s = pack.read_replicated_scale("mtp.0.main_proj.scale")?;
+                let m_norm = pack.read_replicated_bf16("mtp.0.main_norm.weight")?;
+                let f_norm = pack.read_replicated_bf16("mtp.2.norm.weight")?;
+                let mk_emb = if pack.has_optional("mtp.2.markov_head.embed.weight")? {
+                    Some(pack.read_replicated_bf16("mtp.2.markov_head.embed.weight")?)
+                } else {
+                    None
+                };
+                let mk_hd = if pack.has_optional("mtp.2.markov_head.head.weight")? {
+                    Some(pack.read_rank_contig_slice("mtp.2.markov_head.head.weight", VOCAB_LOCAL * 256 * 2)?)
+                } else {
+                    None
+                };
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_load_dspark_globals(
+                        gpu,
+                        mp_w.as_ptr(), mp_s.as_ptr(),
+                        m_norm.as_ptr(), f_norm.as_ptr(),
+                        mk_emb.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                        mk_hd.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                    )
+                };
+                if rc != 0 {
+                    unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
+                    return Err(format!("load D-Spark globals failed rc={rc}"));
+                }
+                // Load native DeepSeek-V4.1 `mtp.2.confidence_head` (`[5377] f32`, 21.5 KB)
+                // from `.bin` if present OR directly from Hugging Face `*.safetensors`!
+                let conf_path = format!("{}/dspark_confidence_head.bin", cfg.model_dir);
+                if let Some(wf) = pack.read_dspark_confidence_head(&conf_path)? {
+                    let crc = unsafe { wenfeng_kernels::nr_engine_load_dspark_confidence(gpu, wf.as_ptr(), 5377) };
+                    if crc == 0 && cfg.rank == 0 {
+                        eprintln!("[WenFeng rank=0] Loaded native D-Spark mtp.2.confidence_head (5376+1, EVICT/AMTP MTPVarlen ON)");
+                    }
+                }
+                for mid in 0..3usize {
+                    let p = format!("mtp.{mid}");
+                    let attn_norm = pack.read_replicated_bf16(&format!("{p}.attn_norm.weight"))?;
+                    let ffn_norm = pack.read_replicated_bf16(&format!("{p}.ffn_norm.weight"))?;
+                    let q_norm = pack.read_replicated_bf16(&format!("{p}.attn.q_norm.weight"))?;
+                    let kv_norm = pack.read_replicated_bf16(&format!("{p}.attn.kv_norm.weight"))?;
+                    let hc_a_fn = pack.read_replicated_f32(&format!("{p}.hc_attn_fn"))?;
+                    let hc_a_sc = pack.read_replicated_f32(&format!("{p}.hc_attn_scale"))?;
+                    let hc_a_bs = pack.read_replicated_f32(&format!("{p}.hc_attn_base"))?;
+                    let hc_f_fn = pack.read_replicated_f32(&format!("{p}.hc_ffn_fn"))?;
+                    let hc_f_sc = pack.read_replicated_f32(&format!("{p}.hc_ffn_scale"))?;
+                    let hc_f_bs = pack.read_replicated_f32(&format!("{p}.hc_ffn_base"))?;
+                    let attn_sink = pack.read_replicated_f32(&format!("{p}.attn.attn_sink"))?;
+                    let wqa = pack.read_replicated_raw(&format!("{p}.attn.wq_a.weight"))?;
+                    let wqa_s = pack.read_replicated_scale(&format!("{p}.attn.wq_a.scale"))?;
+                    let wkv = pack.read_replicated_raw(&format!("{p}.attn.wkv.weight"))?;
+                    let wkv_s = pack.read_replicated_scale(&format!("{p}.attn.wkv.scale"))?;
+                    let wqb_loc = pack.read_rank_contig_slice(&format!("{p}.attn.wq_b.weight"), 8192 * 1280)?;
+                    let wqb_s_all = pack.read_replicated_scale(&format!("{p}.attn.wq_b.scale"))?;
+                    let wqb_loc_s = &wqb_s_all[r * 256 * 40..(r + 1) * 256 * 40];
+                    let woa_loc = pack.read_rank_contig_slice(&format!("{p}.attn.wo_a.weight"), 2048 * 4096)?;
+                    let woa_s_all = pack.read_replicated_scale(&format!("{p}.attn.wo_a.scale"))?;
+                    let woa_loc_s = &woa_s_all[r * 64 * 128..(r + 1) * 64 * 128];
+                    let wob_full = pack.read_replicated_raw(&format!("{p}.attn.wo_b.weight"))?;
+                    let mut wob_loc = Vec::with_capacity(5120 * 2048);
+                    for row in 0..5120 {
+                        let off = row * 8192 + r * 2048;
+                        wob_loc.extend_from_slice(&wob_full[off..off + 2048]);
+                    }
+                    let wob_s_all = pack.read_replicated_scale(&format!("{p}.attn.wo_b.scale"))?;
+                    let mut wob_loc_s = Vec::with_capacity(160 * 64);
+                    for sr in 0..160 {
+                        let off = sr * 256 + r * 64;
+                        wob_loc_s.extend_from_slice(&wob_s_all[off..off + 64]);
+                    }
+                    let gate_w = pack.read_replicated_bf16(&format!("{p}.ffn.gate.weight"))?;
+                    let gate_b = pack.read_replicated_f32(&format!("{p}.ffn.gate.bias"))?;
+                    let sh_w1 = pack.read_replicated_raw(&format!("{p}.ffn.shared_experts.w1.weight"))?;
+                    let sh_s1 = pack.read_replicated_scale(&format!("{p}.ffn.shared_experts.w1.scale"))?;
+                    let sh_w3 = pack.read_replicated_raw(&format!("{p}.ffn.shared_experts.w3.weight"))?;
+                    let sh_s3 = pack.read_replicated_scale(&format!("{p}.ffn.shared_experts.w3.scale"))?;
+                    let sh_w2 = pack.read_replicated_raw(&format!("{p}.ffn.shared_experts.w2.weight"))?;
+                    let sh_s2 = pack.read_replicated_scale(&format!("{p}.ffn.shared_experts.w2.scale"))?;
+                    w1_all.clear(); s1_all.clear();
+                    w3_all.clear(); s3_all.clear();
+                    w2_all.clear(); s2_all.clear();
+                    for eid in 0..128 {
+                        let wb1 = pack.read_replicated_raw(&format!("{p}.ffn.experts.{eid}.w1.weight"))?;
+                        let sb1 = pack.read_replicated_scale(&format!("{p}.ffn.experts.{eid}.w1.scale"))?;
+                        let wb3 = pack.read_replicated_raw(&format!("{p}.ffn.experts.{eid}.w3.weight"))?;
+                        let sb3 = pack.read_replicated_scale(&format!("{p}.ffn.experts.{eid}.w3.scale"))?;
+                        let wb2 = pack.read_replicated_raw(&format!("{p}.ffn.experts.{eid}.w2.weight"))?;
+                        let sb2 = pack.read_replicated_scale(&format!("{p}.ffn.experts.{eid}.w2.scale"))?;
+                        w1_all.extend_from_slice(&wb1); s1_all.extend_from_slice(&sb1);
+                        w3_all.extend_from_slice(&wb3); s3_all.extend_from_slice(&sb3);
+                        w2_all.extend_from_slice(&wb2); s2_all.extend_from_slice(&sb2);
+                    }
+                    pack.evict_page_cache();
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_load_dspark_layer(
+                            gpu, mid as i32,
+                            attn_norm.as_ptr(), ffn_norm.as_ptr(), q_norm.as_ptr(), kv_norm.as_ptr(),
+                            hc_a_fn.as_ptr(), hc_a_sc.as_ptr(), hc_a_bs.as_ptr(),
+                            hc_f_fn.as_ptr(), hc_f_sc.as_ptr(), hc_f_bs.as_ptr(),
+                            attn_sink.as_ptr(),
+                            wqa.as_ptr(), wqa_s.as_ptr(), wkv.as_ptr(), wkv_s.as_ptr(),
+                            wqb_loc.as_ptr(), wqb_loc_s.as_ptr(),
+                            woa_loc.as_ptr(), woa_loc_s.as_ptr(),
+                            wob_loc.as_ptr(), wob_loc_s.as_ptr(),
+                            gate_w.as_ptr(), gate_b.as_ptr(),
+                            sh_w1.as_ptr(), sh_s1.as_ptr(),
+                            sh_w3.as_ptr(), sh_s3.as_ptr(),
+                            sh_w2.as_ptr(), sh_s2.as_ptr(),
+                            w1_all.as_ptr(), s1_all.as_ptr(),
+                            w3_all.as_ptr(), s3_all.as_ptr(),
+                            w2_all.as_ptr(), s2_all.as_ptr(),
+                        )
+                    };
+                    if rc != 0 {
+                        unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
+                        return Err(format!("load D-Spark mtp.{mid} failed rc={rc}"));
+                    }
+                }
+                dspark_enabled = true;
+                eprintln!("[WenFeng rank={}] Loaded 3-Layer D-Spark MTP + Markov Head (100% lossless speculative decode ON)", cfg.rank);
+            }
+
+            let mut ring = Ring4Session::open(
+                cfg.rank,
+                &cfg.head_ip,
+                cfg.port,
+                cfg.gid_index,
+                (&cfg.next.0, &cfg.next.1),
+                (&cfg.prev.0, &cfg.prev.1),
+            ).map_err(|rc| {
+                unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
+                format!("Ring4Session::open failed rc={rc}")
+            })?;
+            ring.barrier().map_err(|rc| format!("post-load barrier failed rc={rc}"))?;
+            // Pin the full 512 MiB RDMA slab (256 MiB DATA + 256 MiB RX) for zero-copy GPU<->CX-7 DMA!
+            unsafe {
+                let _ = wenfeng_kernels::nr_engine_register_rdma_slab(gpu, ring.data_ptr(), ring.data_bytes() * 2);
+            }
+
+            // Replicated-Dense SP=4: gather 4x (wq_b, wo_a, wo_b, sh_w1/w3/w2) across Ring4 (~0.4s!)
+            let sp4_want = std::env::var("WENFENG_SP4").map(|v| v != "0").unwrap_or(true);
+            let mut sp4_enabled = false;
+            if sp4_want {
+                let t_sp4 = Instant::now();
+                let mut wqb_l = vec![0u8; 8192 * 1280];
+                let mut wqb_sl = vec![0u8; 256 * 40];
+                let mut woa_l = vec![0u8; 2048 * 4096];
+                let mut woa_sl = vec![0u8; 64 * 128];
+                let mut wob_l = vec![0u8; 5120 * 2048];
+                let mut wob_sl = vec![0u8; 160 * 64];
+                let mut sh1_l = vec![0u8; 576 * 5120];
+                let mut sh1_sl = vec![0u8; 18 * 160];
+                let mut sh3_l = vec![0u8; 576 * 5120];
+                let mut sh3_sl = vec![0u8; 18 * 160];
+                let mut sh2_l = vec![0u8; 5120 * 576];
+                let mut sh2_sl = vec![0u8; 160 * 18];
+
+                let mut wqb_4 = vec![0u8; 4 * 8192 * 1280];
+                let mut wqb_s4 = vec![0u8; 4 * 256 * 40];
+                let mut woa_4 = vec![0u8; 4 * 2048 * 4096];
+                let mut woa_s4 = vec![0u8; 4 * 64 * 128];
+                let mut wob_4 = vec![0u8; 4 * 5120 * 2048];
+                let mut wob_s4 = vec![0u8; 4 * 160 * 64];
+                let mut sh1_4 = vec![0u8; 4 * 576 * 5120];
+                let mut sh1_s4 = vec![0u8; 4 * 18 * 160];
+                let mut sh3_4 = vec![0u8; 4 * 576 * 5120];
+                let mut sh3_s4 = vec![0u8; 4 * 18 * 160];
+                let mut sh2_4 = vec![0u8; 4 * 5120 * 576];
+                let mut sh2_s4 = vec![0u8; 4 * 160 * 18];
+
+                for lid in 0..NUM_LAYERS {
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_export_layer_attn_dense(
+                            gpu, lid as i32,
+                            wqb_l.as_mut_ptr(), wqb_sl.as_mut_ptr(),
+                            woa_l.as_mut_ptr(), woa_sl.as_mut_ptr(),
+                            wob_l.as_mut_ptr(), wob_sl.as_mut_ptr(),
+                            sh1_l.as_mut_ptr(), sh1_sl.as_mut_ptr(),
+                            sh3_l.as_mut_ptr(), sh3_sl.as_mut_ptr(),
+                            sh2_l.as_mut_ptr(), sh2_sl.as_mut_ptr(),
+                        )
+                    };
+                    if rc != 0 { return Err(format!("sp4_export L{lid} rc={rc}")); }
+                    ring.allgather_bytes(&wqb_l, &mut wqb_4).map_err(|e| format!("AG wqb L{lid}: {e}"))?;
+                    ring.allgather_bytes(&wqb_sl, &mut wqb_s4).map_err(|e| format!("AG wqb_s L{lid}: {e}"))?;
+                    ring.allgather_bytes(&woa_l, &mut woa_4).map_err(|e| format!("AG woa L{lid}: {e}"))?;
+                    ring.allgather_bytes(&woa_sl, &mut woa_s4).map_err(|e| format!("AG woa_s L{lid}: {e}"))?;
+                    ring.allgather_bytes(&wob_l, &mut wob_4).map_err(|e| format!("AG wob L{lid}: {e}"))?;
+                    ring.allgather_bytes(&wob_sl, &mut wob_s4).map_err(|e| format!("AG wob_s L{lid}: {e}"))?;
+                    ring.allgather_bytes(&sh1_l, &mut sh1_4).map_err(|e| format!("AG sh1 L{lid}: {e}"))?;
+                    ring.allgather_bytes(&sh1_sl, &mut sh1_s4).map_err(|e| format!("AG sh1_s L{lid}: {e}"))?;
+                    ring.allgather_bytes(&sh3_l, &mut sh3_4).map_err(|e| format!("AG sh3 L{lid}: {e}"))?;
+                    ring.allgather_bytes(&sh3_sl, &mut sh3_s4).map_err(|e| format!("AG sh3_s L{lid}: {e}"))?;
+                    ring.allgather_bytes(&sh2_l, &mut sh2_4).map_err(|e| format!("AG sh2 L{lid}: {e}"))?;
+                    ring.allgather_bytes(&sh2_sl, &mut sh2_s4).map_err(|e| format!("AG sh2_s L{lid}: {e}"))?;
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_load_layer_attn_full(
+                            gpu, lid as i32,
+                            wqb_4.as_ptr(), wqb_s4.as_ptr(),
+                            woa_4.as_ptr(), woa_s4.as_ptr(),
+                            wob_4.as_ptr(), wob_s4.as_ptr(),
+                            sh1_4.as_ptr(), sh1_s4.as_ptr(),
+                            sh3_4.as_ptr(), sh3_s4.as_ptr(),
+                            sh2_4.as_ptr(), sh2_s4.as_ptr(),
+                        )
+                    };
+                    if rc != 0 { return Err(format!("sp4_load L{lid} rc={rc}")); }
+                }
+                ring.barrier().map_err(|rc| format!("post-sp4 barrier failed rc={rc}"))?;
+                sp4_enabled = true;
+                eprintln!(
+                    "[WenFeng rank={}] Replicated-Dense SP=4 + MQA-64 ready ({:.2} GiB total GPU | +{:.2}s)",
+                    cfg.rank,
+                    unsafe { wenfeng_kernels::nr_engine_gpu_bytes(gpu) } as f64 / 1_073_741_824.0,
+                    t_sp4.elapsed().as_secs_f64()
+                );
+            }
+
+            // Optional Native 32L BF16 Vision Engine (loaded on Rank 0 ONLY -> ~926 MiB GPU on head, 0 B on workers!)
+            // Supports BOTH pre-packed `vision_bf16.bin` AND zero-disk direct loading from HF `*.safetensors`!
+            let mut vision_ctx: *mut std::ffi::c_void = ptr::null_mut();
+            if cfg.rank == 0 && std::env::var("WENFENG_VISION").as_deref() != Ok("0") {
+                let vis_path = format!("{}/vision_bf16.bin", cfg.model_dir);
+                if std::path::Path::new(&vis_path).exists() {
+                    if let Ok(cpath) = std::ffi::CString::new(vis_path.as_str()) {
+                        let t_vis = Instant::now();
+                        vision_ctx = unsafe { wenfeng_kernels::nr_vision_load(cpath.as_ptr()) };
+                        if !vision_ctx.is_null() {
+                            eprintln!(
+                                "[WenFeng rank=0] Loaded 32L BF16 Vision Engine ({vis_path}) in {:.2}s (0 B on workers)",
+                                t_vis.elapsed().as_secs_f64()
+                            );
+                        } else {
+                            eprintln!("[WenFeng rank=0] WARN: nr_vision_load failed for {vis_path}; vision disabled");
+                        }
+                    }
+                } else if pack.is_hf_head() {
+                    let t_vis = Instant::now();
+                    match pack.pack_vision_in_memory() {
+                        Ok(Some(vis_buf)) => {
+                            vision_ctx = unsafe {
+                                wenfeng_kernels::nr_vision_load_from_mem(vis_buf.as_ptr(), vis_buf.len())
+                            };
+                            if !vision_ctx.is_null() {
+                                eprintln!(
+                                    "[WenFeng rank=0] Loaded 32L BF16 Vision Engine directly from HF Safetensors in {:.2}s (0 B disk, 0 B on workers)",
+                                    t_vis.elapsed().as_secs_f64()
+                                );
+                            } else {
+                                eprintln!("[WenFeng rank=0] WARN: nr_vision_load_from_mem failed; vision disabled");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("[WenFeng rank=0] WARN: direct HF vision load skipped: {e}"),
+                    }
+                }
+            }
+
+            let gpu_bytes_allocated = unsafe { wenfeng_kernels::nr_engine_gpu_bytes(gpu) };
+            let boot_sec = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "[WenFeng rank={}] READY! 40/40 layers resident ({:.2} GiB GPU) + 4-Node CX-7 Ring4 synced in {:.1}s",
+                cfg.rank, gpu_bytes_allocated as f64 / 1_073_741_824.0, boot_sec
+            );
+
+            Ok(Self {
+                rank: cfg.rank,
+                mode: cfg.mode,
+                engram_hash,
+                engram_reader,
+                ring,
+                gpu,
+                vision_ctx,
+                gpu_bytes_allocated,
+                boot_sec,
+                dspark_enabled,
+                sp4_enabled,
+                pad_slot: cfg.max_slots as i32,
+                pending_vis_rows: Vec::new(),
+                pending_vis_bf16: Vec::new(),
+                eng_row_ids: vec![0u64; MAX_STEP_BATCH * ENGRAM_ROWS_PER_LAYER],
+                eng_row_ids_l14: vec![0u64; MAX_STEP_BATCH * ENGRAM_ROWS_PER_LAYER],
+                eng_bf16_buf: vec![0u16; MAX_STEP_BATCH * 6144],
+                eng_bf16_buf_l14: Vec::new(),
+                eng_sp4_buf_l1: Vec::new(),
+                eng_sp4_buf_l14: Vec::new(),
+                eng_sp4_buf_next_l1: Vec::new(),
+                pending_next_l1: None,
+                prefetched_l1: None,
+                tiered_kv: {
+                    let l2_mib = std::env::var("WENFENG_KV_L2_MIB")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(512);
+                    let l3_mib = std::env::var("WENFENG_KV_L3_MIB")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(4096);
+                    let l3_dir = std::path::PathBuf::from(format!("{}/tiered-l3", default_state_snapshot_dir()));
+                    TieredKvStore::new(cfg.rank as usize, 4, l2_mib, Some(&l3_dir), l3_mib)
+                },
+                tree_active: false,
+            })
+        }
+    }
+
+    /// Synchronizes a slot's 4-source GPU KV page tables across all 4 ranks (called by Rank 0).
+    pub fn sync_slot_page_tables_head(&mut self, slot: i32, tables: &[Vec<i32>; NUM_KV_SOURCES]) -> Result<(), String> {
+        const MAX_PAGES_PER_SLOT: usize = 16_384;
+        for (src_idx, tbl) in tables.iter().enumerate() {
+            if tbl.len() > MAX_PAGES_PER_SLOT {
+                return Err(format!("slot {slot} src {src_idx} page table {} exceeds max {MAX_PAGES_PER_SLOT}", tbl.len()));
+            }
+        }
+        for (src_idx, tbl) in tables.iter().enumerate() {
+            let n = tbl.len();
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&CMD_OP_SET_PT.to_le_bytes());
+            hdr[4..8].copy_from_slice(&slot.to_le_bytes());
+            hdr[8..12].copy_from_slice(&(src_idx as i32).to_le_bytes());
+            hdr[12..16].copy_from_slice(&(n as i32).to_le_bytes());
+            self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd PT hdr rc={e}"))?;
+            if n > 0 {
+                let mut payload = vec![0u8; n * 4];
+                for (i, &pg) in tbl.iter().enumerate() {
+                    payload[i * 4..(i + 1) * 4].copy_from_slice(&pg.to_le_bytes());
+                }
+                self.ring.bcast_cmd(&mut payload).map_err(|e| format!("bcast_cmd PT body rc={e}"))?;
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let rc = wenfeng_kernels::nr_engine_set_page_table(
+                        self.gpu, slot, src_idx as i32, tbl.as_ptr(), n as i32,
+                    );
+                    if rc != 0 { return Err(format!("set_page_table rc={rc}")); }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves slot's 40-layer SWA-128 ring into snapshot `snap_id` on all 4 ranks (~10 us D2D!).
+    pub fn save_swa_snap_head(&mut self, slot: i32, snap_id: i32) -> Result<(), String> {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_SWA_SAVE.to_le_bytes());
+        hdr[4..8].copy_from_slice(&slot.to_le_bytes());
+        hdr[8..12].copy_from_slice(&snap_id.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd SWA_SAVE rc={e}"))?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_swa_snap_save(self.gpu, slot, snap_id);
+            if rc != 0 { return Err(format!("swa_snap_save rc={rc}")); }
+        }
+        Ok(())
+    }
+
+    /// Restores 40-layer SWA-128 snapshot `snap_id` into `slot` on all 4 ranks (~10 us D2D!).
+    pub fn load_swa_snap_head(&mut self, slot: i32, snap_id: i32) -> Result<(), String> {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_SWA_LOAD.to_le_bytes());
+        hdr[4..8].copy_from_slice(&slot.to_le_bytes());
+        hdr[8..12].copy_from_slice(&snap_id.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd SWA_LOAD rc={e}"))?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_swa_snap_load(self.gpu, slot, snap_id);
+            if rc != 0 { return Err(format!("swa_snap_load rc={rc}")); }
+        }
+        Ok(())
+    }
+
+    pub fn dspark_enabled(&self) -> bool {
+        self.dspark_enabled
+    }
+
+    pub fn has_vision(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            !self.vision_ctx.is_null()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Runs the 32L BF16 ViT + 3x3 Aligner + span assembly on Rank 0 GPU.
+    /// Returns `[total_llm_tokens * 5120]` BF16 embedding bits ready for `set_vision_inject_head`.
+    pub fn encode_image_span_bf16(
+        &self,
+        patches_bf16: &[u16],
+        n_vit_h: usize,
+        n_vit_w: usize,
+        total_llm_tokens: usize,
+    ) -> Result<Vec<u16>, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (patches_bf16, n_vit_h, n_vit_w, total_llm_tokens);
+            return Err("vision encoder requires Linux + CUDA".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.vision_ctx.is_null() {
+                return Err("vision engine not loaded (missing vision_bf16.bin)".into());
+            }
+            let expected_patches = n_vit_h * n_vit_w * 3 * 14 * 14;
+            if patches_bf16.len() != expected_patches {
+                return Err(format!(
+                    "vision patch buffer mismatch: got {} expected {}",
+                    patches_bf16.len(), expected_patches
+                ));
+            }
+            let mut out = vec![0u16; total_llm_tokens * HIDDEN_SIZE];
+            let rc = unsafe {
+                wenfeng_kernels::nr_vision_encode_span_bf16(
+                    self.vision_ctx,
+                    patches_bf16.as_ptr(),
+                    n_vit_h as i32,
+                    n_vit_w as i32,
+                    out.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("nr_vision_encode_span_bf16 failed rc={rc}"));
+            }
+            Ok(out)
+        }
+    }
+
+    /// Broadcasts vision embedding overrides `(chunk_row_idx, bf16[5120])` to all 4 ranks
+    /// so the NEXT `forward_batch_head*` step overwrites `d_h4` right after `embed_batch`.
+    pub fn set_vision_inject_head(&mut self, rows: &[i32], embeds_bf16: &[u16]) -> Result<(), String> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let n_vis = rows.len();
+        if embeds_bf16.len() != n_vis * HIDDEN_SIZE {
+            return Err(format!(
+                "set_vision_inject_head len mismatch: rows={n_vis} embeds={}",
+                embeds_bf16.len()
+            ));
+        }
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_VISION_INJECT.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(n_vis as i32).to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd VISION_INJECT hdr rc={e}"))?;
+
+        let rows_bytes = n_vis * 4;
+        let emb_bytes = n_vis * HIDDEN_SIZE * 2;
+        let mut payload = vec![0u8; rows_bytes + emb_bytes];
+        for (i, &r) in rows.iter().enumerate() {
+            payload[i * 4..(i + 1) * 4].copy_from_slice(&r.to_le_bytes());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                embeds_bf16.as_ptr() as *const u8,
+                payload.as_mut_ptr().add(rows_bytes),
+                emb_bytes,
+            );
+        }
+        self.ring.bcast_cmd(&mut payload).map_err(|e| format!("bcast_cmd VISION_INJECT body rc={e}"))?;
+        self.pending_vis_rows.clear();
+        self.pending_vis_rows.extend_from_slice(rows);
+        self.pending_vis_bf16.clear();
+        self.pending_vis_bf16.extend_from_slice(embeds_bf16);
+        Ok(())
+    }
+
+    /// Configures 0-ULP inline SWA-128 snapshot capture at `snap_pos` (pass `snap_id = -1` to disable).
+    pub fn set_inline_swa_snap_head(&mut self, slot: i32, snap_id: i32, snap_pos: i32) -> Result<(), String> {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_SET_INLINE_SNAP.to_le_bytes());
+        hdr[4..8].copy_from_slice(&slot.to_le_bytes());
+        hdr[8..12].copy_from_slice(&snap_id.to_le_bytes());
+        hdr[12..16].copy_from_slice(&snap_pos.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd SET_INLINE_SNAP rc={e}"))?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_set_inline_swa_snap(self.gpu, slot, snap_id, snap_pos);
+            if rc != 0 { return Err(format!("set_inline_swa_snap rc={rc}")); }
+        }
+        Ok(())
+    }
+
+    /// SWA-Bridge: protects shared CSA2 KV pages `[0..ro_end)` as read-only across all 4 ranks.
+    pub fn set_kv_readonly_end_head(&mut self, slot: i32, ro_end: i32, zero_swa: bool) -> Result<(), String> {
+        let mut hdr = [0u8; 16];
+        let z = if zero_swa { 1i32 } else { 0i32 };
+        hdr[0..4].copy_from_slice(&CMD_OP_SET_KV_RO_END.to_le_bytes());
+        hdr[4..8].copy_from_slice(&slot.to_le_bytes());
+        hdr[8..12].copy_from_slice(&ro_end.to_le_bytes());
+        hdr[12..16].copy_from_slice(&z.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd SET_KV_RO_END rc={e}"))?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_set_kv_readonly_end(self.gpu, slot, ro_end, z);
+            if rc != 0 { return Err(format!("set_kv_readonly_end rc={rc}")); }
+        }
+        Ok(())
+    }
+
+    /// Executes one lockstep 40-layer forward batch across all 4 nodes (called by Rank 0).
+    /// `lm_head_mode`: `LM_HEAD_SKIP` (0), `LM_HEAD_ALL` (1, batched decode), or `LM_HEAD_LAST_ONLY` (2, prefill).
+    pub fn forward_batch_head(
+        &mut self,
+        slots: &[i32],
+        tokens: &[i32],
+        positions: &[i32],
+        engram_toks4: &[[i32; 4]],
+        lm_head_mode: i32,
+    ) -> Result<Vec<i32>, String> {
+        self.forward_batch_head_inner(slots, tokens, positions, engram_toks4, lm_head_mode, false, 0, None, None, None)
+    }
+
+    pub fn forward_batch_head_sampled(
+        &mut self,
+        slots: &[i32],
+        tokens: &[i32],
+        positions: &[i32],
+        engram_toks4: &[[i32; 4]],
+        lm_head_mode: i32,
+        sample_cfgs: &[SlotSampleCfg],
+    ) -> Result<Vec<i32>, String> {
+        let use_s = sample_cfgs.iter().any(|c| c.temperature > 0.0);
+        self.forward_batch_head_inner(
+            slots, tokens, positions, engram_toks4, lm_head_mode, false, 0,
+            if use_s { Some(sample_cfgs) } else { None },
+            None,
+            None,
+        )
+    }
+
+    /// Forces distributed TP4 Top-64 masked extraction (works for both greedy `T=0` and sampled `T>0`!).
+    pub fn forward_batch_head_masked(
+        &mut self,
+        slots: &[i32],
+        tokens: &[i32],
+        positions: &[i32],
+        engram_toks4: &[[i32; 4]],
+        lm_head_mode: i32,
+        sample_cfgs: &[SlotSampleCfg],
+    ) -> Result<Vec<i32>, String> {
+        self.forward_batch_head_inner(
+            slots, tokens, positions, engram_toks4, lm_head_mode, false, 0,
+            Some(sample_cfgs), None, None,
+        )
+    }
+
+    /// Broadcasts a `[ceil(V/32)]` `u32` GPU grammar bitmask across all 4 TP4 ranks (`None` clears it).
+    pub fn set_vocab_mask_head(&mut self, mask_words: Option<&[u32]>) -> Result<(), String> {
+        let n_words = mask_words.map(|m| m.len()).unwrap_or(0);
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_VOCAB_MASK.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(n_words as i32).to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd VOCAB_MASK hdr rc={e}"))?;
+        if let Some(words) = mask_words {
+            if !words.is_empty() {
+                let mut payload = vec![0u8; words.len() * 4];
+                for (i, &w) in words.iter().enumerate() {
+                    payload[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+                }
+                self.ring.bcast_cmd(&mut payload).map_err(|e| format!("bcast_cmd VOCAB_MASK body rc={e}"))?;
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let rc = wenfeng_kernels::nr_engine_set_vocab_mask(self.gpu, words.as_ptr(), words.len() as i32);
+                    if rc != 0 { return Err(format!("head set_vocab_mask rc={rc}")); }
+                }
+                return Ok(());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_clear_vocab_mask(self.gpu);
+            if rc != 0 { return Err(format!("head clear_vocab_mask rc={rc}")); }
+        }
+        Ok(())
+    }
+
+    /// 4-Node Parallel Persistent NVMe KV Snapshot Save (all 4 nodes write `rank<R>.kvbin` concurrently!).
+    pub fn save_state_nvme_head(
+        &mut self,
+        snap_name: &str,
+        slot: i32,
+        snap_id: i32,
+        page_tables: &[Vec<i32>; NUM_KV_SOURCES],
+    ) -> Result<u64, String> {
+        validate_snapshot_name(snap_name)?;
+        let name_bytes = snap_name.as_bytes();
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_STATE_SAVE.to_le_bytes());
+        hdr[4..8].copy_from_slice(&slot.to_le_bytes());
+        hdr[8..12].copy_from_slice(&snap_id.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(name_bytes.len() as i32).to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd STATE_SAVE hdr rc={e}"))?;
+        let total_pages: usize = page_tables.iter().map(|v| v.len()).sum();
+        let mut body = Vec::with_capacity(name_bytes.len() + 16 + total_pages * 4);
+        body.extend_from_slice(name_bytes);
+        for pt in page_tables {
+            body.extend_from_slice(&(pt.len() as u32).to_le_bytes());
+        }
+        for pt in page_tables {
+            for &pg in pt {
+                body.extend_from_slice(&pg.to_le_bytes());
+            }
+        }
+        let mut blen_hdr = [0u8; 8];
+        blen_hdr[0..8].copy_from_slice(&(body.len() as u64).to_le_bytes());
+        self.ring.bcast_cmd(&mut blen_hdr).map_err(|e| format!("bcast_cmd STATE_SAVE len rc={e}"))?;
+        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd STATE_SAVE body rc={e}"))?;
+        let local_res = self.execute_state_save_local(snap_name, slot, snap_id, page_tables);
+        self.allgather_state_io_status(local_res, "STATE_SAVE")
+    }
+
+    /// 4-Node Parallel Persistent NVMe KV Snapshot Cold Reload (all 4 nodes load `rank<R>.kvbin` concurrently!).
+    pub fn load_state_nvme_head(
+        &mut self,
+        snap_name: &str,
+        slot: i32,
+        snap_id: i32,
+        page_tables: &[Vec<i32>; NUM_KV_SOURCES],
+    ) -> Result<u64, String> {
+        validate_snapshot_name(snap_name)?;
+        let name_bytes = snap_name.as_bytes();
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_STATE_LOAD.to_le_bytes());
+        hdr[4..8].copy_from_slice(&slot.to_le_bytes());
+        hdr[8..12].copy_from_slice(&snap_id.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(name_bytes.len() as i32).to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd STATE_LOAD hdr rc={e}"))?;
+        let total_pages: usize = page_tables.iter().map(|v| v.len()).sum();
+        let mut body = Vec::with_capacity(name_bytes.len() + 16 + total_pages * 4);
+        body.extend_from_slice(name_bytes);
+        for pt in page_tables {
+            body.extend_from_slice(&(pt.len() as u32).to_le_bytes());
+        }
+        for pt in page_tables {
+            for &pg in pt {
+                body.extend_from_slice(&pg.to_le_bytes());
+            }
+        }
+        let mut blen_hdr = [0u8; 8];
+        blen_hdr[0..8].copy_from_slice(&(body.len() as u64).to_le_bytes());
+        self.ring.bcast_cmd(&mut blen_hdr).map_err(|e| format!("bcast_cmd STATE_LOAD len rc={e}"))?;
+        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd STATE_LOAD body rc={e}"))?;
+        let local_res = self.execute_state_load_local(snap_name, slot, snap_id, page_tables);
+        self.allgather_state_io_status(local_res, "STATE_LOAD")
+    }
+
+    fn allgather_state_io_status(&mut self, local_res: Result<u64, String>, tag: &str) -> Result<u64, String> {
+        let mut send_b = [0u8; 16];
+        let (ok_flag, nbytes) = match &local_res {
+            Ok(b) => (1u64, *b),
+            Err(_) => (0u64, 0u64),
+        };
+        send_b[0..8].copy_from_slice(&ok_flag.to_le_bytes());
+        send_b[8..16].copy_from_slice(&nbytes.to_le_bytes());
+        let mut recv_b = [0u8; 64];
+        self.ring
+            .allgather_bytes(&send_b, &mut recv_b)
+            .map_err(|e| format!("allgather {tag} status rc={e}"))?;
+        let mut total_bytes = 0u64;
+        for r in 0..4usize {
+            let ok = u64::from_le_bytes(recv_b[r * 16..r * 16 + 8].try_into().unwrap());
+            let nb = u64::from_le_bytes(recv_b[r * 16 + 8..r * 16 + 16].try_into().unwrap());
+            if ok != 1 {
+                if let Err(e) = local_res {
+                    return Err(format!("{tag} failed on rank {}: {e}", self.rank));
+                }
+                return Err(format!("{tag} failed on worker rank {r}"));
+            }
+            total_bytes = total_bytes.saturating_add(nb);
+        }
+        Ok(total_bytes)
+    }
+
+    fn execute_state_save_local(
+        &mut self,
+        snap_name: &str,
+        slot: i32,
+        snap_id: i32,
+        page_tables: &[Vec<i32>; NUM_KV_SOURCES],
+    ) -> Result<u64, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (snap_name, slot, snap_id, page_tables);
+            return Err("requires Linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write;
+            let dir = format!("{}/{snap_name}", default_state_snapshot_dir());
+            std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
+            let final_path = format!("{dir}/rank{}.kvbin", self.rank);
+            let tmp_path = format!("{final_path}.tmp");
+            let mut f = std::io::BufWriter::with_capacity(
+                4 * 1024 * 1024,
+                std::fs::File::create(&tmp_path).map_err(|e| format!("create {tmp_path}: {e}"))?,
+            );
+
+            let mut swa_fp8 = vec![0u8; SWA_SNAP_FP8_BYTES];
+            let mut swa_sc = vec![0u8; SWA_SNAP_SC_BYTES];
+            let mut carry_ckv = vec![0.0f32; 3 * 512];
+            let mut carry_csc = vec![0.0f32; 3 * 512];
+            let mut dspark_win = vec![0u8; DSPARK_WIN_BYTES];
+            let mut has_dspark = 0i32;
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_export_slot_swa_state(
+                    self.gpu,
+                    slot,
+                    snap_id,
+                    swa_fp8.as_mut_ptr(),
+                    swa_sc.as_mut_ptr(),
+                    carry_ckv.as_mut_ptr(),
+                    carry_csc.as_mut_ptr(),
+                    dspark_win.as_mut_ptr(),
+                    &mut has_dspark,
+                )
+            };
+            if rc != 0 {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("export_slot_swa_state rc={rc}"));
+            }
+
+            let mut hdr = [0u8; 32];
+            hdr[0..8].copy_from_slice(b"NZKV0001");
+            hdr[8..12].copy_from_slice(&self.rank.to_le_bytes());
+            hdr[12..16].copy_from_slice(&has_dspark.to_le_bytes());
+            for s in 0..NUM_KV_SOURCES {
+                hdr[16 + s * 4..20 + s * 4].copy_from_slice(&(page_tables[s].len() as u32).to_le_bytes());
+            }
+            let mut csum = 0xcbf2_9ce4_8422_2325u64;
+            let mut written = 0u64;
+            let mut write_chk = |buf: &[u8]| -> Result<(), String> {
+                csum = fnv1a_update(csum, buf);
+                f.write_all(buf).map_err(|e| format!("write {tmp_path}: {e}"))?;
+                written += buf.len() as u64;
+                Ok(())
+            };
+            write_chk(&hdr)?;
+            write_chk(&swa_fp8)?;
+            write_chk(&swa_sc)?;
+            let ckv_bytes: &[u8] = unsafe { std::slice::from_raw_parts(carry_ckv.as_ptr() as *const u8, CARRY_BYTES) };
+            let csc_bytes: &[u8] = unsafe { std::slice::from_raw_parts(carry_csc.as_ptr() as *const u8, CARRY_BYTES) };
+            write_chk(ckv_bytes)?;
+            write_chk(csc_bytes)?;
+            if has_dspark != 0 {
+                write_chk(&dspark_win)?;
+            }
+
+            const CHUNK_PAGES: usize = 256;
+            let mut stage = vec![0u8; CHUNK_PAGES * KV_PAGE_PACK_BYTES];
+            for pt in page_tables {
+                let mut off = 0usize;
+                while off < pt.len() {
+                    let take = (pt.len() - off).min(CHUNK_PAGES);
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_export_kv_page_batch(
+                            self.gpu,
+                            pt[off..off + take].as_ptr(),
+                            take as i32,
+                            stage.as_mut_ptr(),
+                        )
+                    };
+                    if rc != 0 {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(format!("export_kv_page_batch rc={rc}"));
+                    }
+                    write_chk(&stage[..take * KV_PAGE_PACK_BYTES])?;
+                    off += take;
+                }
+            }
+            f.write_all(&csum.to_le_bytes()).map_err(|e| format!("write csum {tmp_path}: {e}"))?;
+            written += 8;
+            f.flush().map_err(|e| format!("flush {tmp_path}: {e}"))?;
+            drop(f);
+            std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("rename {final_path}: {e}"))?;
+            // Populate L2 1 MiB Paged Slab -> L3 O_DIRECT NVMe 3-tier cache if blob fits within L2 budget
+            let l2_cap_bytes = self.tiered_kv.telemetry().l2_capacity_pages * crate::kv_store::KV_SLAB_PAGE_BYTES;
+            if (written as usize) <= l2_cap_bytes {
+                if let Ok(blob) = std::fs::read(&final_path) {
+                    let key_toks: Vec<i32> = snap_name.bytes().map(|b| b as i32).collect();
+                    let key = PrefixHash128::from_tokens(&key_toks);
+                    let tot_pages: usize = page_tables.iter().map(|v| v.len()).sum();
+                    let _ = self.tiered_kv.put(key, tot_pages, &blob);
+                }
+            }
+            Ok(written)
+        }
+    }
+
+    fn execute_state_load_local(
+        &mut self,
+        snap_name: &str,
+        slot: i32,
+        snap_id: i32,
+        page_tables: &[Vec<i32>; NUM_KV_SOURCES],
+    ) -> Result<u64, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (snap_name, slot, snap_id, page_tables);
+            return Err("requires Linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Read;
+            let key_toks: Vec<i32> = snap_name.bytes().map(|b| b as i32).collect();
+            let kv_key = PrefixHash128::from_tokens(&key_toks);
+            let path = format!("{}/{snap_name}/rank{}.kvbin", default_state_snapshot_dir(), self.rank);
+            let cached_blob = self.tiered_kv.get(kv_key).map(|(_, _, b)| b);
+            let mut reader_box: Box<dyn Read> = if let Some(blob) = cached_blob {
+                Box::new(std::io::Cursor::new(blob))
+            } else {
+                Box::new(std::io::BufReader::with_capacity(
+                    4 * 1024 * 1024,
+                    std::fs::File::open(&path).map_err(|e| format!("open {path}: {e}"))?,
+                ))
+            };
+            let mut csum = 0xcbf2_9ce4_8422_2325u64;
+            let mut read_bytes = 0u64;
+            let mut read_chk = |buf: &mut [u8]| -> Result<(), String> {
+                reader_box.read_exact(buf).map_err(|e| format!("read {path}: {e}"))?;
+                csum = fnv1a_update(csum, buf);
+                read_bytes += buf.len() as u64;
+                Ok(())
+            };
+            let mut hdr = [0u8; 32];
+            read_chk(&mut hdr)?;
+            if &hdr[0..8] != b"NZKV0001" {
+                return Err(format!("bad magic in {path}"));
+            }
+            let file_rank = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+            if file_rank != self.rank {
+                return Err(format!("rank mismatch in {path}: file={file_rank} expected={}", self.rank));
+            }
+            let has_dspark = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
+            for s in 0..NUM_KV_SOURCES {
+                let cnt = u32::from_le_bytes(hdr[16 + s * 4..20 + s * 4].try_into().unwrap()) as usize;
+                if cnt != page_tables[s].len() {
+                    return Err(format!("page count mismatch src={s} in {path}: file={cnt} dst={}", page_tables[s].len()));
+                }
+            }
+            let mut swa_fp8 = vec![0u8; SWA_SNAP_FP8_BYTES];
+            let mut swa_sc = vec![0u8; SWA_SNAP_SC_BYTES];
+            let mut carry_ckv = vec![0.0f32; 3 * 512];
+            let mut carry_csc = vec![0.0f32; 3 * 512];
+            let mut dspark_win = vec![0u8; if has_dspark != 0 { DSPARK_WIN_BYTES } else { 0 }];
+            read_chk(&mut swa_fp8)?;
+            read_chk(&mut swa_sc)?;
+            let ckv_bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(carry_ckv.as_mut_ptr() as *mut u8, CARRY_BYTES) };
+            let csc_bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(carry_csc.as_mut_ptr() as *mut u8, CARRY_BYTES) };
+            read_chk(ckv_bytes)?;
+            read_chk(csc_bytes)?;
+            if has_dspark != 0 {
+                read_chk(&mut dspark_win)?;
+            }
+
+            const CHUNK_PAGES: usize = 256;
+            let mut stage = vec![0u8; CHUNK_PAGES * KV_PAGE_PACK_BYTES];
+            for pt in page_tables {
+                let mut off = 0usize;
+                while off < pt.len() {
+                    let take = (pt.len() - off).min(CHUNK_PAGES);
+                    read_chk(&mut stage[..take * KV_PAGE_PACK_BYTES])?;
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_import_kv_page_batch(
+                            self.gpu,
+                            pt[off..off + take].as_ptr(),
+                            take as i32,
+                            stage.as_ptr(),
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(format!("import_kv_page_batch rc={rc}"));
+                    }
+                    off += take;
+                }
+            }
+            let mut file_csum_b = [0u8; 8];
+            reader_box.read_exact(&mut file_csum_b).map_err(|e| format!("read csum {path}: {e}"))?;
+            read_bytes += 8;
+            let file_csum = u64::from_le_bytes(file_csum_b);
+            if file_csum != csum {
+                return Err(format!("checksum mismatch in {path}: expected={file_csum:#x} got={csum:#x}"));
+            }
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_import_slot_swa_state(
+                    self.gpu,
+                    slot,
+                    snap_id,
+                    swa_fp8.as_ptr(),
+                    swa_sc.as_ptr(),
+                    carry_ckv.as_ptr(),
+                    carry_csc.as_ptr(),
+                    if has_dspark != 0 { dspark_win.as_ptr() } else { std::ptr::null() },
+                    has_dspark,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("import_slot_swa_state rc={rc}"));
+            }
+            Ok(read_bytes)
+        }
+    }
+
+    /// Prefill forward with 0-ULP Exact CED (Causal End Drop on L20..L39) targeting `ced_target_pos`.
+    pub fn forward_batch_head_ced(
+        &mut self,
+        slots: &[i32],
+        tokens: &[i32],
+        positions: &[i32],
+        engram_toks4: &[[i32; 4]],
+        lm_head_mode: i32,
+        ced_target_pos: i32,
+    ) -> Result<Vec<i32>, String> {
+        self.forward_batch_head_inner(slots, tokens, positions, engram_toks4, lm_head_mode, false, ced_target_pos, None, None, None)
+    }
+
+    pub fn forward_batch_head_ced_sampled(
+        &mut self,
+        slots: &[i32],
+        tokens: &[i32],
+        positions: &[i32],
+        engram_toks4: &[[i32; 4]],
+        lm_head_mode: i32,
+        ced_target_pos: i32,
+        sample_cfg: SlotSampleCfg,
+    ) -> Result<Vec<i32>, String> {
+        let cfgs = [sample_cfg];
+        self.forward_batch_head_inner(
+            slots, tokens, positions, engram_toks4, lm_head_mode, false, ced_target_pos,
+            if sample_cfg.temperature > 0.0 { Some(&cfgs) } else { None },
+            None,
+            None,
+        )
+    }
+
+    /// On-Demand 8-Segment Layer-Boundary Interleaved SP4 Prefill (`[2, 5, 8, 11, 14, 17, 20]`).
+    /// Invokes `on_boundary` at each layer boundary so active decode & short probes never stall > ~150-220 ms,
+    /// while preserving full 16K/32K weight amortization and 0.0% overhead when idle!
+    pub fn forward_batch_head_ced_sampled_interleaved(
+        &mut self,
+        slots: &[i32],
+        tokens: &[i32],
+        positions: &[i32],
+        engram_toks4: &[[i32; 4]],
+        lm_head_mode: i32,
+        ced_target_pos: i32,
+        sample_cfg: SlotSampleCfg,
+        on_boundary: &mut dyn FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<Vec<i32>, String> {
+        let cfgs = [sample_cfg];
+        self.forward_batch_head_inner(
+            slots, tokens, positions, engram_toks4, lm_head_mode, false, ced_target_pos,
+            if sample_cfg.temperature > 0.0 { Some(&cfgs) } else { None },
+            None,
+            Some(on_boundary),
+        )
+    }
+
+    /// Runs a 100% lossless speculative verify batch (snapshots SWA + CSA2 carry before L0, defers tap seed).
+    pub fn pad_slot_id(&self) -> i32 {
+        self.pad_slot
+    }
+
+    pub fn forward_spec_verify_head(
+        &mut self,
+        slots: &[i32],
+        tokens: &[i32],
+        positions: &[i32],
+        engram_toks4: &[[i32; 4]],
+    ) -> Result<Vec<i32>, String> {
+        self.forward_batch_head_inner(slots, tokens, positions, engram_toks4, LM_HEAD_ALL, true, 0, None, None, None)
+    }
+
+    /// 100% Lossless Leviathan Speculative Verify for `temperature > 0.0` (and mixed greedy+sampled batches!).
+    pub fn forward_spec_verify_head_sampled(
+        &mut self,
+        slots: &[i32],
+        tokens: &[i32],
+        positions: &[i32],
+        engram_toks4: &[[i32; 4]],
+        sample_cfgs: &[SlotSampleCfg],
+        draft_toks: &[i32],
+    ) -> Result<Vec<i32>, String> {
+        self.forward_batch_head_inner(
+            slots, tokens, positions, engram_toks4, LM_HEAD_ALL, true, 0,
+            Some(sample_cfgs), Some(draft_toks), None,
+        )
+    }
+
+    fn forward_batch_head_inner(
+        &mut self,
+        slots: &[i32],
+        tokens: &[i32],
+        positions: &[i32],
+        engram_toks4: &[[i32; 4]],
+        lm_head_mode: i32,
+        spec_verify: bool,
+        ced_target_pos: i32,
+        sample_cfgs: Option<&[SlotSampleCfg]>,
+        spec_drafts: Option<&[i32]>,
+        on_boundary: Option<&mut dyn FnMut(&mut Self) -> Result<(), String>>,
+    ) -> Result<Vec<i32>, String> {
+        let m = tokens.len();
+        if m == 0 || m > MAX_STEP_BATCH {
+            return Err(format!("invalid batch size {m}"));
+        }
+        let use_top64 = sample_cfgs.is_some() && lm_head_mode != LM_HEAD_SKIP;
+        let interleave_sp4 = on_boundary.is_some();
+        let mut hdr = [0u8; 16];
+        let mode_flags = (lm_head_mode & 0xFFFF)
+            | (if spec_verify { 1i32 << 16 } else { 0 })
+            | (if use_top64 { 1i32 << 17 } else { 0 })
+            | (if interleave_sp4 { 1i32 << 18 } else { 0 });
+        hdr[0..4].copy_from_slice(&CMD_OP_STEP.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(m as i32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&mode_flags.to_le_bytes());
+        hdr[12..16].copy_from_slice(&ced_target_pos.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd STEP hdr rc={e}"))?;
+
+        let mut body = vec![0u8; m * 28]; // 3*4 (slot,tok,pos) + 4*4 (engram_toks4) = 28 B/tok
+        for i in 0..m {
+            let off = i * 28;
+            body[off..off + 4].copy_from_slice(&slots[i].to_le_bytes());
+            body[off + 4..off + 8].copy_from_slice(&tokens[i].to_le_bytes());
+            body[off + 8..off + 12].copy_from_slice(&positions[i].to_le_bytes());
+            for k in 0..4 {
+                body[off + 12 + k * 4..off + 16 + k * 4].copy_from_slice(&engram_toks4[i][k].to_le_bytes());
+            }
+        }
+        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd STEP body rc={e}"))?;
+        self.execute_step_local(slots, tokens, positions, engram_toks4, lm_head_mode, spec_verify, ced_target_pos, use_top64, sample_cfgs, spec_drafts, interleave_sp4, on_boundary)
+    }
+
+    /// Queues next prefill chunk's L1 Engram NVMe fetch on all 4 ranks so it overlaps completely with current chunk's L2..L19!
+    pub fn queue_next_l1_engram_head(
+        &mut self,
+        slot: i32,
+        start_pos: i32,
+        prev3: [i32; 3],
+        tokens: &[i32],
+    ) -> Result<(), String> {
+        let m = tokens.len();
+        if !self.sp4_enabled || m < 512 || (m & 3) != 0 || m > MAX_STEP_BATCH {
+            return Ok(());
+        }
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_PREFETCH_L1.to_le_bytes());
+        hdr[4..8].copy_from_slice(&slot.to_le_bytes());
+        hdr[8..12].copy_from_slice(&start_pos.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(m as i32).to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd PREFETCH_L1 hdr rc={e}"))?;
+        let mut body = vec![0u8; (3 + m) * 4];
+        for k in 0..3 {
+            body[k * 4..(k + 1) * 4].copy_from_slice(&prev3[k].to_le_bytes());
+        }
+        for (i, &t) in tokens.iter().enumerate() {
+            let off = (3 + i) * 4;
+            body[off..off + 4].copy_from_slice(&t.to_le_bytes());
+        }
+        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd PREFETCH_L1 body rc={e}"))?;
+        let key = engram_chunk_key(slot, start_pos, tokens);
+        self.pending_next_l1 = Some(PendingNextL1 { key, prev3, tokens: tokens.to_vec() });
+        Ok(())
+    }
+
+    /// Runs 3-layer D-Spark + Markov Head drafting (`blk` = 5 or 7 tokens) with optional Coupled Gumbel-Max (`KL=0`).
+    pub fn dspark_draft_head_k_sampled(
+        &mut self,
+        slot: i32,
+        anchor_tok: i32,
+        anchor_pos: i32,
+        blk: usize,
+        inv_temp: f32,
+        base_seed: u64,
+    ) -> Result<Vec<i32>, String> {
+        let blk_eff = if blk == 7 { 7i32 } else { DSPARK_BLOCK_SIZE as i32 };
+        let packed_slot = ((slot as u32) & 0xFFFF) | (((blk_eff as u32) & 0xFFFF) << 16);
+        let mut hdr = [0u8; 16];
+        if inv_temp > 0.0 {
+            hdr[0..4].copy_from_slice(&CMD_OP_DSPARK_DRAFT_SAMPLED.to_le_bytes());
+            hdr[4..8].copy_from_slice(&packed_slot.to_le_bytes());
+            hdr[8..12].copy_from_slice(&anchor_tok.to_le_bytes());
+            hdr[12..16].copy_from_slice(&anchor_pos.to_le_bytes());
+            self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd DSPARK_DRAFT_SAMPLED hdr rc={e}"))?;
+            let mut extra = [0u8; 12];
+            extra[0..4].copy_from_slice(&inv_temp.to_le_bytes());
+            extra[4..12].copy_from_slice(&base_seed.to_le_bytes());
+            self.ring.bcast_cmd(&mut extra).map_err(|e| format!("bcast_cmd DSPARK_DRAFT_SAMPLED extra rc={e}"))?;
+            self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, blk_eff as usize, inv_temp, base_seed)
+        } else {
+            hdr[0..4].copy_from_slice(&CMD_OP_DSPARK_DRAFT.to_le_bytes());
+            hdr[4..8].copy_from_slice(&packed_slot.to_le_bytes());
+            hdr[8..12].copy_from_slice(&anchor_tok.to_le_bytes());
+            hdr[12..16].copy_from_slice(&anchor_pos.to_le_bytes());
+            self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd DSPARK_DRAFT rc={e}"))?;
+            self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, blk_eff as usize, 0.0, 0)
+        }
+    }
+
+    pub fn dspark_draft_head_k(&mut self, slot: i32, anchor_tok: i32, anchor_pos: i32, blk: usize) -> Result<Vec<i32>, String> {
+        self.dspark_draft_head_k_sampled(slot, anchor_tok, anchor_pos, blk, 0.0, 0)
+    }
+
+    pub fn dspark_draft_head(&mut self, slot: i32, anchor_tok: i32, anchor_pos: i32) -> Result<[i32; DSPARK_BLOCK_SIZE], String> {
+        let v = self.dspark_draft_head_k(slot, anchor_tok, anchor_pos, DSPARK_BLOCK_SIZE)?;
+        let mut out = [0i32; DSPARK_BLOCK_SIZE];
+        out.copy_from_slice(&v[..DSPARK_BLOCK_SIZE]);
+        Ok(out)
+    }
+
+    /// Commits `n_keep` (1..=verify_len) accepted verify tokens, rolls back rejected SWA/CSA2 KV,
+    /// and seeds ONLY the accepted taps into the 3-layer D-Spark window cache across all 4 ranks!
+    pub fn spec_commit_head(&mut self, slot: i32, base_pos: i32, n_keep: i32, verify_len: i32) -> Result<(), String> {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_SPEC_COMMIT.to_le_bytes());
+        hdr[4..8].copy_from_slice(&slot.to_le_bytes());
+        hdr[8..12].copy_from_slice(&base_pos.to_le_bytes());
+        let packed = ((n_keep as u32) & 0xFFFF) | (((verify_len as u32) & 0xFFFF) << 16);
+        hdr[12..16].copy_from_slice(&packed.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd SPEC_COMMIT rc={e}"))?;
+        self.execute_spec_commit_local(slot, base_pos, n_keep, verify_len)
+    }
+
+    /// 3-Branch Static-Mask Tree-DSpark Drafting (`A:5 + B@pos0:3 + C@pos1:3 <= 11`, or `CHAIN2:10`)!
+    pub fn dspark_draft_tree_head_sampled(
+        &mut self,
+        slot: i32,
+        anchor_tok: i32,
+        anchor_pos: i32,
+        blk: usize,
+        inv_temp: f32,
+        base_seed: u64,
+    ) -> Result<TreeDraft, String> {
+        let blk_eff = if blk == 7 { 7i32 } else { DSPARK_BLOCK_SIZE as i32 };
+        let packed_slot = ((slot as u32) & 0xFFFF) | (((blk_eff as u32) & 0xFFFF) << 16);
+        let mut hdr = [0u8; 16];
+        if inv_temp > 0.0 {
+            hdr[0..4].copy_from_slice(&CMD_OP_DSPARK_DRAFT_TREE_SAMPLED.to_le_bytes());
+            hdr[4..8].copy_from_slice(&packed_slot.to_le_bytes());
+            hdr[8..12].copy_from_slice(&anchor_tok.to_le_bytes());
+            hdr[12..16].copy_from_slice(&anchor_pos.to_le_bytes());
+            self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd DSPARK_DRAFT_TREE_SAMPLED hdr rc={e}"))?;
+            let mut extra = [0u8; 12];
+            extra[0..4].copy_from_slice(&inv_temp.to_le_bytes());
+            extra[4..12].copy_from_slice(&base_seed.to_le_bytes());
+            self.ring.bcast_cmd(&mut extra).map_err(|e| format!("bcast_cmd DSPARK_DRAFT_TREE_SAMPLED extra rc={e}"))?;
+            self.execute_dspark_draft_tree_local_sampled(slot, anchor_tok, anchor_pos, blk_eff as usize, inv_temp, base_seed)
+        } else {
+            hdr[0..4].copy_from_slice(&CMD_OP_DSPARK_DRAFT_TREE.to_le_bytes());
+            hdr[4..8].copy_from_slice(&packed_slot.to_le_bytes());
+            hdr[8..12].copy_from_slice(&anchor_tok.to_le_bytes());
+            hdr[12..16].copy_from_slice(&anchor_pos.to_le_bytes());
+            self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd DSPARK_DRAFT_TREE rc={e}"))?;
+            self.execute_dspark_draft_tree_local_sampled(slot, anchor_tok, anchor_pos, blk_eff as usize, 0.0, 0)
+        }
+    }
+
+    pub fn set_tree_meta_head(
+        &mut self,
+        a_end: i32,
+        batch_p0: i32,
+        map_192: &[i8; 192],
+        parent_12: &[i8; 12],
+        br_12: &[i8; 12],
+    ) -> Result<(), String> {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_SET_TREE_META.to_le_bytes());
+        hdr[4..8].copy_from_slice(&a_end.to_le_bytes());
+        hdr[8..12].copy_from_slice(&batch_p0.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd SET_TREE_META hdr rc={e}"))?;
+        if a_end > 0 {
+            let mut body = [0u8; 216];
+            for i in 0..192 { body[i] = map_192[i] as u8; }
+            for i in 0..12  { body[192 + i] = parent_12[i] as u8; }
+            for i in 0..12  { body[204 + i] = br_12[i] as u8; }
+            self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd SET_TREE_META body rc={e}"))?;
+        }
+        self.tree_active = a_end > 0;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_set_tree_meta(
+                self.gpu, a_end, batch_p0, map_192.as_ptr(), parent_12.as_ptr(), br_12.as_ptr(),
+            );
+            if rc != 0 { return Err(format!("set_tree_meta rc={rc}")); }
+        }
+        Ok(())
+    }
+
+    pub fn tree_commit_head(
+        &mut self,
+        slot: i32,
+        base_pos: i32,
+        win_rows: &[i32],
+        a_end: i32,
+        won_alt_branch: bool,
+    ) -> Result<(), String> {
+        let n_keep = win_rows.len().clamp(1, 12) as i32;
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_TREE_COMMIT.to_le_bytes());
+        hdr[4..8].copy_from_slice(&slot.to_le_bytes());
+        hdr[8..12].copy_from_slice(&base_pos.to_le_bytes());
+        let packed = (n_keep as u32 & 0xFF)
+            | (((a_end as u32) & 0xFF) << 8)
+            | ((if won_alt_branch { 1u32 } else { 0u32 }) << 16);
+        hdr[12..16].copy_from_slice(&packed.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd TREE_COMMIT hdr rc={e}"))?;
+        let mut body = vec![0u8; (n_keep as usize) * 4];
+        for (i, &r) in win_rows.iter().take(n_keep as usize).enumerate() {
+            body[i * 4..(i + 1) * 4].copy_from_slice(&r.to_le_bytes());
+        }
+        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd TREE_COMMIT body rc={e}"))?;
+        self.tree_active = false;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_tree_commit(
+                self.gpu, slot, base_pos, n_keep, a_end, win_rows.as_ptr(), if won_alt_branch { 1 } else { 0 },
+            );
+            if rc != 0 { return Err(format!("tree_commit rc={rc}")); }
+        }
+        Ok(())
+    }
+
+    /// Multi-Slot Batched 3-Layer D-Spark + Coupled Gumbel-Max (`KL=0`) drafting for `B = 1..32` concurrent slots!
+    pub fn dspark_draft_multi_head_k_sampled_steps(
+        &mut self,
+        slots: &[i32],
+        anchor_toks: &[i32],
+        anchor_pos: &[i32],
+        blk: usize,
+        max_steps: usize,
+        inv_temps: Option<&[f32]>,
+        base_seeds: Option<&[u64]>,
+    ) -> Result<Vec<Vec<i32>>, String> {
+        let b = slots.len();
+        if b == 0 {
+            return Ok(Vec::new());
+        }
+        let blk_eff = match blk { 9 => 9usize, 7 => 7usize, _ => DSPARK_BLOCK_SIZE };
+        let steps_eff = if max_steps == 0 || max_steps > blk_eff { blk_eff } else { max_steps };
+        if b == 1 {
+            let it = inv_temps.and_then(|v| v.first().copied()).unwrap_or(0.0);
+            let sd = base_seeds.and_then(|v| v.first().copied()).unwrap_or(0);
+            return Ok(vec![self.dspark_draft_head_k_sampled(slots[0], anchor_toks[0], anchor_pos[0], blk_eff, it, sd)?]);
+        }
+        let sampled = inv_temps.is_some() && base_seeds.is_some();
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&(if sampled { CMD_OP_DSPARK_DRAFT_MULTI_SAMPLED } else { CMD_OP_DSPARK_DRAFT_MULTI }).to_le_bytes());
+        hdr[4..8].copy_from_slice(&(b as i32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&(blk_eff as i32).to_le_bytes());
+        hdr[12..16].copy_from_slice(&(steps_eff as i32).to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd DSPARK_DRAFT_MULTI hdr rc={e}"))?;
+        let stride = if sampled { 24 } else { 12 };
+        let mut body = vec![0u8; b * stride];
+        for i in 0..b {
+            let off = i * stride;
+            body[off..off + 4].copy_from_slice(&slots[i].to_le_bytes());
+            body[off + 4..off + 8].copy_from_slice(&anchor_toks[i].to_le_bytes());
+            body[off + 8..off + 12].copy_from_slice(&anchor_pos[i].to_le_bytes());
+            if sampled {
+                body[off + 12..off + 16].copy_from_slice(&inv_temps.unwrap()[i].to_le_bytes());
+                body[off + 16..off + 24].copy_from_slice(&base_seeds.unwrap()[i].to_le_bytes());
+            }
+        }
+        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd DSPARK_DRAFT_MULTI body rc={e}"))?;
+        self.execute_dspark_draft_multi_local_k_sampled(slots, anchor_toks, anchor_pos, blk_eff, steps_eff, inv_temps, base_seeds)
+    }
+
+    pub fn dspark_draft_multi_head_k_sampled(
+        &mut self,
+        slots: &[i32],
+        anchor_toks: &[i32],
+        anchor_pos: &[i32],
+        blk: usize,
+        inv_temps: Option<&[f32]>,
+        base_seeds: Option<&[u64]>,
+    ) -> Result<Vec<Vec<i32>>, String> {
+        self.dspark_draft_multi_head_k_sampled_steps(slots, anchor_toks, anchor_pos, blk, blk, inv_temps, base_seeds)
+    }
+
+    pub fn dspark_draft_multi_head_k_steps(
+        &mut self,
+        slots: &[i32],
+        anchor_toks: &[i32],
+        anchor_pos: &[i32],
+        blk: usize,
+        max_steps: usize,
+    ) -> Result<Vec<Vec<i32>>, String> {
+        self.dspark_draft_multi_head_k_sampled_steps(slots, anchor_toks, anchor_pos, blk, max_steps, None, None)
+    }
+
+    pub fn dspark_draft_multi_head_k(
+        &mut self,
+        slots: &[i32],
+        anchor_toks: &[i32],
+        anchor_pos: &[i32],
+        blk: usize,
+    ) -> Result<Vec<Vec<i32>>, String> {
+        self.dspark_draft_multi_head_k_sampled_steps(slots, anchor_toks, anchor_pos, blk, blk, None, None)
+    }
+
+    pub fn dspark_draft_multi_head(
+        &mut self,
+        slots: &[i32],
+        anchor_toks: &[i32],
+        anchor_pos: &[i32],
+    ) -> Result<Vec<[i32; DSPARK_BLOCK_SIZE]>, String> {
+        let v = self.dspark_draft_multi_head_k(slots, anchor_toks, anchor_pos, DSPARK_BLOCK_SIZE)?;
+        Ok(v.into_iter().map(|r| {
+            let mut a = [0i32; DSPARK_BLOCK_SIZE];
+            a.copy_from_slice(&r[..DSPARK_BLOCK_SIZE]);
+            a
+        }).collect())
+    }
+
+    /// Multi-Slot Speculative Commit: rolls back rejected SWA/CSA2 KV and seeds accepted taps for all `B` slots!
+    pub fn spec_commit_multi_head(
+        &mut self,
+        slots: &[i32],
+        base_pos: &[i32],
+        n_keep: &[i32],
+        verify_len: &[i32],
+    ) -> Result<(), String> {
+        let b = slots.len();
+        if b == 0 {
+            return Ok(());
+        }
+        if b == 1 {
+            return self.spec_commit_head(slots[0], base_pos[0], n_keep[0], verify_len[0]);
+        }
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_SPEC_COMMIT_MULTI.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(b as i32).to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd SPEC_COMMIT_MULTI hdr rc={e}"))?;
+        let mut body = vec![0u8; b * 16];
+        for i in 0..b {
+            let off = i * 16;
+            body[off..off + 4].copy_from_slice(&slots[i].to_le_bytes());
+            body[off + 4..off + 8].copy_from_slice(&base_pos[i].to_le_bytes());
+            body[off + 8..off + 12].copy_from_slice(&n_keep[i].to_le_bytes());
+            body[off + 12..off + 16].copy_from_slice(&verify_len[i].to_le_bytes());
+        }
+        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd SPEC_COMMIT_MULTI body rc={e}"))?;
+        self.execute_spec_commit_multi_local(slots, base_pos, n_keep, verify_len)
+    }
+
+    /// Runs the zero-CPU-waste worker loop on Ranks 1, 2, 3 until Rank 0 sends `CMD_OP_SHUTDOWN`.
+    pub fn run_worker_loop(&mut self) -> Result<(), String> {
+        let pinned = wenfeng_fabric::pin_fast_cpu(-1);
+        if pinned >= 0 {
+            eprintln!("[WenFeng worker rank={}] Pinned hot loop to Cortex-X925 core {pinned}.", self.rank);
+        }
+        self.run_worker_until(false)
+    }
+
+    fn run_worker_until(&mut self, stop_on_resume: bool) -> Result<(), String> {
+        loop {
+            let mut hdr = [0u8; 16];
+            self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("worker recv cmd rc={e}"))?;
+            let op = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+            match op {
+                CMD_OP_SP4_RESUME => {
+                    if stop_on_resume {
+                        return Ok(());
+                    }
+                }
+                CMD_OP_SET_PT => {
+                    let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let src_idx = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let n = i32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                    if n > 0 {
+                        let mut payload = vec![0u8; n * 4];
+                        self.ring.bcast_cmd(&mut payload).map_err(|e| format!("worker recv PT rc={e}"))?;
+                        let pages: Vec<i32> = payload.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+                        #[cfg(target_os = "linux")]
+                        unsafe {
+                            let rc = wenfeng_kernels::nr_engine_set_page_table(
+                                self.gpu, slot, src_idx, pages.as_ptr(), n as i32,
+                            );
+                            if rc != 0 { return Err(format!("worker set_page_table rc={rc}")); }
+                        }
+                    }
+                }
+                CMD_OP_STEP => {
+                    let m = i32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                    let mode_flags = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let lm_head_mode = mode_flags & 0xFFFF;
+                    let spec_verify = (mode_flags & (1i32 << 16)) != 0;
+                    let use_top64 = (mode_flags & (1i32 << 17)) != 0;
+                    let interleave_sp4 = (mode_flags & (1i32 << 18)) != 0;
+                    let ced_target_pos = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                    let mut body = vec![0u8; m * 28];
+                    self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv STEP rc={e}"))?;
+                    let mut slots = Vec::with_capacity(m);
+                    let mut tokens = Vec::with_capacity(m);
+                    let mut positions = Vec::with_capacity(m);
+                    let mut etoks = Vec::with_capacity(m);
+                    for i in 0..m {
+                        let off = i * 28;
+                        slots.push(i32::from_le_bytes(body[off..off + 4].try_into().unwrap()));
+                        tokens.push(i32::from_le_bytes(body[off + 4..off + 8].try_into().unwrap()));
+                        positions.push(i32::from_le_bytes(body[off + 8..off + 12].try_into().unwrap()));
+                        let mut t4 = [0i32; 4];
+                        for k in 0..4 {
+                            t4[k] = i32::from_le_bytes(body[off + 12 + k * 4..off + 16 + k * 4].try_into().unwrap());
+                        }
+                        etoks.push(t4);
+                    }
+                    let _ = self.execute_step_local(&slots, &tokens, &positions, &etoks, lm_head_mode, spec_verify, ced_target_pos, use_top64, None, None, interleave_sp4, None)?;
+                }
+                CMD_OP_DSPARK_DRAFT | CMD_OP_DSPARK_DRAFT_SAMPLED => {
+                    let packed = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let slot = (packed & 0xFFFF) as i32;
+                    let blk_raw = ((packed >> 16) & 0xFFFF) as usize;
+                    let blk = if blk_raw == 7 { 7 } else { DSPARK_BLOCK_SIZE };
+                    let anchor_tok = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let anchor_pos = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                    let (inv_temp, base_seed) = if op == CMD_OP_DSPARK_DRAFT_SAMPLED {
+                        let mut extra = [0u8; 12];
+                        self.ring.bcast_cmd(&mut extra).map_err(|e| format!("worker recv DSPARK_DRAFT_SAMPLED extra rc={e}"))?;
+                        (
+                            f32::from_le_bytes(extra[0..4].try_into().unwrap()),
+                            u64::from_le_bytes(extra[4..12].try_into().unwrap()),
+                        )
+                    } else {
+                        (0.0f32, 0u64)
+                    };
+                    let _ = self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed)?;
+                }
+                CMD_OP_SPEC_COMMIT => {
+                    let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let base_pos = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let packed = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                    let n_keep = (packed & 0xFFFF) as i32;
+                    let verify_len = ((packed >> 16) & 0xFFFF) as i32;
+                    self.execute_spec_commit_local(slot, base_pos, n_keep, verify_len)?;
+                }
+                CMD_OP_DSPARK_DRAFT_TREE | CMD_OP_DSPARK_DRAFT_TREE_SAMPLED => {
+                    let packed = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let slot = (packed & 0xFFFF) as i32;
+                    let blk_raw = ((packed >> 16) & 0xFFFF) as usize;
+                    let blk = if blk_raw == 7 { 7 } else { DSPARK_BLOCK_SIZE };
+                    let anchor_tok = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let anchor_pos = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                    let (inv_temp, base_seed) = if op == CMD_OP_DSPARK_DRAFT_TREE_SAMPLED {
+                        let mut extra = [0u8; 12];
+                        self.ring.bcast_cmd(&mut extra).map_err(|e| format!("worker recv DSPARK_DRAFT_TREE_SAMPLED extra rc={e}"))?;
+                        (
+                            f32::from_le_bytes(extra[0..4].try_into().unwrap()),
+                            u64::from_le_bytes(extra[4..12].try_into().unwrap()),
+                        )
+                    } else {
+                        (0.0f32, 0u64)
+                    };
+                    let _ = self.execute_dspark_draft_tree_local_sampled(slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed)?;
+                }
+                CMD_OP_SET_TREE_META => {
+                    let a_end = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let batch_p0 = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let mut map_192 = [0i8; 192];
+                    let mut parent_12 = [-1i8; 12];
+                    let mut br_12 = [0i8; 12];
+                    if a_end > 0 {
+                        let mut body = [0u8; 216];
+                        self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv SET_TREE_META body rc={e}"))?;
+                        for i in 0..192 { map_192[i] = body[i] as i8; }
+                        for i in 0..12  { parent_12[i] = body[192 + i] as i8; }
+                        for i in 0..12  { br_12[i] = body[204 + i] as i8; }
+                    }
+                    self.tree_active = a_end > 0;
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let rc = wenfeng_kernels::nr_engine_set_tree_meta(
+                            self.gpu, a_end, batch_p0, map_192.as_ptr(), parent_12.as_ptr(), br_12.as_ptr(),
+                        );
+                        if rc != 0 { return Err(format!("worker set_tree_meta rc={rc}")); }
+                    }
+                }
+                CMD_OP_TREE_COMMIT => {
+                    let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let base_pos = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let packed = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                    let n_keep = (packed & 0xFF) as i32;
+                    let a_end = ((packed >> 8) & 0xFF) as i32;
+                    let won_alt = ((packed >> 16) & 1) as i32;
+                    let mut body = vec![0u8; (n_keep as usize) * 4];
+                    self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv TREE_COMMIT body rc={e}"))?;
+                    let win_rows: Vec<i32> = body.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+                    self.tree_active = false;
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let rc = wenfeng_kernels::nr_engine_tree_commit(
+                            self.gpu, slot, base_pos, n_keep, a_end, win_rows.as_ptr(), won_alt,
+                        );
+                        if rc != 0 { return Err(format!("worker tree_commit rc={rc}")); }
+                    }
+                }
+                CMD_OP_DSPARK_DRAFT_MULTI | CMD_OP_DSPARK_DRAFT_MULTI_SAMPLED => {
+                    let sampled = op == CMD_OP_DSPARK_DRAFT_MULTI_SAMPLED;
+                    let b = i32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                    let blk_raw = i32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+                    let steps_raw = i32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                    let blk = match blk_raw { 9 => 9usize, 7 => 7usize, _ => DSPARK_BLOCK_SIZE };
+                    let max_steps = if steps_raw == 0 || steps_raw > blk { blk } else { steps_raw };
+                    let stride = if sampled { 24 } else { 12 };
+                    let mut body = vec![0u8; b * stride];
+                    self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv DSPARK_DRAFT_MULTI rc={e}"))?;
+                    let mut slots = Vec::with_capacity(b);
+                    let mut anchor_toks = Vec::with_capacity(b);
+                    let mut anchor_pos = Vec::with_capacity(b);
+                    let mut inv_temps = if sampled { Vec::with_capacity(b) } else { Vec::new() };
+                    let mut base_seeds = if sampled { Vec::with_capacity(b) } else { Vec::new() };
+                    for i in 0..b {
+                        let off = i * stride;
+                        slots.push(i32::from_le_bytes(body[off..off + 4].try_into().unwrap()));
+                        anchor_toks.push(i32::from_le_bytes(body[off + 4..off + 8].try_into().unwrap()));
+                        anchor_pos.push(i32::from_le_bytes(body[off + 8..off + 12].try_into().unwrap()));
+                        if sampled {
+                            inv_temps.push(f32::from_le_bytes(body[off + 12..off + 16].try_into().unwrap()));
+                            base_seeds.push(u64::from_le_bytes(body[off + 16..off + 24].try_into().unwrap()));
+                        }
+                    }
+                    let _ = self.execute_dspark_draft_multi_local_k_sampled(
+                        &slots, &anchor_toks, &anchor_pos, blk, max_steps,
+                        if sampled { Some(&inv_temps) } else { None },
+                        if sampled { Some(&base_seeds) } else { None },
+                    )?;
+                }
+                CMD_OP_SPEC_COMMIT_MULTI => {
+                    let b = i32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                    let mut body = vec![0u8; b * 16];
+                    self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv SPEC_COMMIT_MULTI rc={e}"))?;
+                    let mut slots = Vec::with_capacity(b);
+                    let mut base_pos = Vec::with_capacity(b);
+                    let mut n_keep = Vec::with_capacity(b);
+                    let mut verify_len = Vec::with_capacity(b);
+                    for i in 0..b {
+                        let off = i * 16;
+                        slots.push(i32::from_le_bytes(body[off..off + 4].try_into().unwrap()));
+                        base_pos.push(i32::from_le_bytes(body[off + 4..off + 8].try_into().unwrap()));
+                        n_keep.push(i32::from_le_bytes(body[off + 8..off + 12].try_into().unwrap()));
+                        verify_len.push(i32::from_le_bytes(body[off + 12..off + 16].try_into().unwrap()));
+                    }
+                    self.execute_spec_commit_multi_local(&slots, &base_pos, &n_keep, &verify_len)?;
+                }
+                CMD_OP_SWA_SAVE => {
+                    let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let snap_id = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let rc = wenfeng_kernels::nr_engine_swa_snap_save(self.gpu, slot, snap_id);
+                        if rc != 0 { return Err(format!("worker swa_snap_save rc={rc}")); }
+                    }
+                }
+                CMD_OP_SWA_LOAD => {
+                    let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let snap_id = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let rc = wenfeng_kernels::nr_engine_swa_snap_load(self.gpu, slot, snap_id);
+                        if rc != 0 { return Err(format!("worker swa_snap_load rc={rc}")); }
+                    }
+                }
+                CMD_OP_SET_INLINE_SNAP => {
+                    let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let snap_id = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let snap_pos = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let rc = wenfeng_kernels::nr_engine_set_inline_swa_snap(self.gpu, slot, snap_id, snap_pos);
+                        if rc != 0 { return Err(format!("worker set_inline_swa_snap rc={rc}")); }
+                    }
+                }
+                CMD_OP_SET_KV_RO_END => {
+                    let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let ro_end = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let z = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let rc = wenfeng_kernels::nr_engine_set_kv_readonly_end(self.gpu, slot, ro_end, z);
+                        if rc != 0 { return Err(format!("worker set_kv_readonly_end rc={rc}")); }
+                    }
+                }
+                CMD_OP_VISION_INJECT => {
+                    let n_vis = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
+                    if n_vis > 0 {
+                        let rows_bytes = n_vis * 4;
+                        let emb_bytes = n_vis * HIDDEN_SIZE * 2;
+                        let mut payload = vec![0u8; rows_bytes + emb_bytes];
+                        self.ring.bcast_cmd(&mut payload).map_err(|e| format!("worker recv VISION_INJECT rc={e}"))?;
+                        self.pending_vis_rows.clear();
+                        self.pending_vis_rows.reserve(n_vis);
+                        for i in 0..n_vis {
+                            self.pending_vis_rows.push(i32::from_le_bytes(payload[i * 4..(i + 1) * 4].try_into().unwrap()));
+                        }
+                        self.pending_vis_bf16.resize(n_vis * HIDDEN_SIZE, 0u16);
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                payload.as_ptr().add(rows_bytes),
+                                self.pending_vis_bf16.as_mut_ptr() as *mut u8,
+                                emb_bytes,
+                            );
+                        }
+                    }
+                }
+                CMD_OP_VOCAB_MASK => {
+                    let n_words = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
+                    if n_words > 0 {
+                        let mut payload = vec![0u8; n_words * 4];
+                        self.ring.bcast_cmd(&mut payload).map_err(|e| format!("worker recv VOCAB_MASK rc={e}"))?;
+                        let words: Vec<u32> = payload.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                        #[cfg(target_os = "linux")]
+                        unsafe {
+                            let rc = wenfeng_kernels::nr_engine_set_vocab_mask(self.gpu, words.as_ptr(), words.len() as i32);
+                            if rc != 0 { return Err(format!("worker set_vocab_mask rc={rc}")); }
+                        }
+                    } else {
+                        #[cfg(target_os = "linux")]
+                        unsafe {
+                            let rc = wenfeng_kernels::nr_engine_clear_vocab_mask(self.gpu);
+                            if rc != 0 { return Err(format!("worker clear_vocab_mask rc={rc}")); }
+                        }
+                    }
+                }
+                CMD_OP_STATE_SAVE | CMD_OP_STATE_LOAD => {
+                    let is_save = op == CMD_OP_STATE_SAVE;
+                    let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let snap_id = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let name_len = i32::from_le_bytes(hdr[12..16].try_into().unwrap()).max(0) as usize;
+                    let mut blen_hdr = [0u8; 8];
+                    self.ring.bcast_cmd(&mut blen_hdr).map_err(|e| format!("worker recv STATE len rc={e}"))?;
+                    let body_len = u64::from_le_bytes(blen_hdr) as usize;
+                    let mut body = vec![0u8; body_len];
+                    self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv STATE body rc={e}"))?;
+                    let snap_name = String::from_utf8_lossy(&body[..name_len.min(body.len())]).to_string();
+                    let mut cur = name_len;
+                    let mut counts = [0usize; NUM_KV_SOURCES];
+                    for s in 0..NUM_KV_SOURCES {
+                        counts[s] = u32::from_le_bytes(body[cur..cur + 4].try_into().unwrap()) as usize;
+                        cur += 4;
+                    }
+                    let mut pts: [Vec<i32>; NUM_KV_SOURCES] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+                    for s in 0..NUM_KV_SOURCES {
+                        pts[s].reserve(counts[s]);
+                        for _ in 0..counts[s] {
+                            pts[s].push(i32::from_le_bytes(body[cur..cur + 4].try_into().unwrap()));
+                            cur += 4;
+                        }
+                    }
+                    let local_res = if is_save {
+                        self.execute_state_save_local(&snap_name, slot, snap_id, &pts)
+                    } else {
+                        self.execute_state_load_local(&snap_name, slot, snap_id, &pts)
+                    };
+                    let _ = self.allgather_state_io_status(local_res, if is_save { "STATE_SAVE" } else { "STATE_LOAD" });
+                }
+                CMD_OP_PREFETCH_L1 => {
+                    let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let start_pos = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let m = i32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                    let mut body = vec![0u8; (3 + m) * 4];
+                    self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv PREFETCH_L1 rc={e}"))?;
+                    let mut prev3 = [2i32; 3];
+                    for k in 0..3 {
+                        prev3[k] = i32::from_le_bytes(body[k * 4..(k + 1) * 4].try_into().unwrap());
+                    }
+                    let mut tokens = Vec::with_capacity(m);
+                    for i in 0..m {
+                        let off = (3 + i) * 4;
+                        tokens.push(i32::from_le_bytes(body[off..off + 4].try_into().unwrap()));
+                    }
+                    let key = engram_chunk_key(slot, start_pos, &tokens);
+                    self.pending_next_l1 = Some(PendingNextL1 { key, prev3, tokens });
+                }
+                CMD_OP_SHUTDOWN => {
+                    eprintln!("[WenFeng worker rank={}] Clean shutdown received.", self.rank);
+                    return Ok(());
+                }
+                other => return Err(format!("unknown cluster cmd op={other}")),
+            }
+        }
+    }
+
+    pub fn shutdown_head(&mut self) {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_SHUTDOWN.to_le_bytes());
+        let _ = self.ring.bcast_cmd(&mut hdr);
+    }
+
+    fn execute_dspark_draft_local_k_sampled(
+        &mut self,
+        slot: i32,
+        anchor_tok: i32,
+        anchor_pos: i32,
+        blk: usize,
+        inv_temp: f32,
+        base_seed: u64,
+    ) -> Result<Vec<i32>, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed);
+            return Err("requires Linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let blk = if blk == 7 { 7 } else { DSPARK_BLOCK_SIZE };
+            let rdma_ptr = self.ring.data_ptr();
+            let n_floats = blk * HIDDEN_SIZE;
+            let rc = unsafe { wenfeng_kernels::nr_engine_dspark_embed_k(self.gpu, anchor_tok, anchor_pos, blk as i32) };
+            if rc != 0 { return Err(format!("dspark_embed_k rc={rc}")); }
+
+            // Zero-spin 1-Graph 3-layer D-Spark + base_logits ON by default (`WENFENG_SEG_GRAPH!=0`)!
+            let full_on = std::env::var("WENFENG_SEG_GRAPH").as_deref() != Ok("0");
+            let full_rc = if full_on {
+                unsafe { wenfeng_kernels::nr_engine_dspark_launch_full_k(self.gpu, slot, anchor_pos, blk as i32) }
+            } else {
+                -99
+            };
+            if full_rc == 0 {
+                self.ring.mailbox_serve_ag4(6).map_err(|e| format!("MB dspark full: {e}"))?;
+                let sc = unsafe { wenfeng_kernels::nr_engine_stream_sync(self.gpu) };
+                if sc != 0 { return Err(format!("dspark_full sync rc={sc}")); }
+            } else {
+                for mid in 0..3i32 {
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_dspark_layer_attn_k(self.gpu, mid, slot, anchor_pos, blk as i32, rdma_ptr)
+                    };
+                    if rc != 0 { return Err(format!("dspark_attn_k m={mid} rc={rc}")); }
+                    self.ring.allgather4_bf16(n_floats, 0).map_err(|e| format!("AG4 dspark attn m={mid}: {e}"))?;
+
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_dspark_layer_ffn_k(self.gpu, mid, blk as i32, rdma_ptr as *const std::ffi::c_void, rdma_ptr)
+                    };
+                    if rc != 0 { return Err(format!("dspark_ffn_k m={mid} rc={rc}")); }
+                    self.ring.allgather4_bf16(n_floats, 1).map_err(|e| format!("AG4 dspark ffn m={mid}: {e}"))?;
+                }
+
+                let rc = unsafe { wenfeng_kernels::nr_engine_dspark_base_logits_k(self.gpu, blk as i32) };
+                if rc != 0 { return Err(format!("dspark_base_logits_k rc={rc}")); }
+            }
+
+            // Per-Step Marginal `mtp.2.confidence_head` Pruning on C=1 (`j >= 3` floor, tau=0.22/0.20)!
+            // Combines C=1 peak (code_c1 98-114 tok/s, T=1 95 tok/s) with multi-slot records!
+            let surv_tau_c1: f32 = std::env::var("WENFENG_SURV_TAU_C1")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(if inv_temp > 0.0 { 0.20 } else { 0.22 });
+            // 2-Round Auto-Chained D-Spark (`CHAIN2`: 5+5 = 10 neural draft tokens on C=1!)
+            // When Round 1 (blk=5) completes all 5 tokens with high tail confidence (`last_conf >= chain2_tau`),
+            // immediately chains Round 2 attending to `win_kv + Round 1's 5 KV vectors` (+2.9 ms -> up to 10 tokens/step)!
+            let chain2_on = std::env::var("WENFENG_CHAIN2").as_deref() == Ok("1");
+            let chain2_tau: f32 = std::env::var("WENFENG_CHAIN2_TAU")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(if inv_temp > 0.0 { 0.46 } else { 0.38 });
+            let mut drafts = Vec::with_capacity(if blk == DSPARK_BLOCK_SIZE && chain2_on { 10 } else { blk });
+            let mut prev_tok = anchor_tok;
+            let mut last_conf = 0.0f32;
+            let mut send_b = [0u8; 12];
+            let mut recv_4x = [0u8; 48];
+            for j in 0..blk {
+                let mut loc_id = 0i32;
+                let mut loc_lg = 0.0f32;
+                let mut conf_p = 1.0f32;
+                let step_seed = if inv_temp > 0.0 {
+                    base_seed.wrapping_add((j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                } else {
+                    0u64
+                };
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_dspark_markov_step_conf_sampled(
+                        self.gpu, blk as i32, j as i32, prev_tok, inv_temp, step_seed,
+                        &mut loc_id, &mut loc_lg,
+                        if surv_tau_c1 > 0.0 || chain2_on { &mut conf_p } else { ptr::null_mut() },
+                    )
+                };
+                if rc != 0 { return Err(format!("dspark_markov_step_conf_sampled j={j} rc={rc}")); }
+                let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_id;
+                send_b[0..4].copy_from_slice(&global_id.to_le_bytes());
+                send_b[4..8].copy_from_slice(&loc_lg.to_le_bytes());
+                send_b[8..12].copy_from_slice(&conf_p.to_le_bytes());
+                self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG dspark j={j}: {e}"))?;
+                let mut best_id = 0i32;
+                let mut best_lg = f32::NEG_INFINITY;
+                for r in 0..4 {
+                    let off = r * 12;
+                    let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+                    let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+                    if lg > best_lg || (lg == best_lg && tid < best_id) {
+                        best_lg = lg;
+                        best_id = tid;
+                    }
+                }
+                let r0_conf = f32::from_le_bytes(recv_4x[8..12].try_into().unwrap()).clamp(0.0, 1.0);
+                last_conf = r0_conf;
+                if j >= 3 && surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1 {
+                    break;
+                }
+                drafts.push(best_id);
+                prev_tok = best_id;
+            }
+            if chain2_on && full_rc == 0 && blk == DSPARK_BLOCK_SIZE && drafts.len() == DSPARK_BLOCK_SIZE
+                && last_conf >= chain2_tau && prev_tok != 1 && prev_tok != 2
+            {
+                let rc2 = unsafe {
+                    wenfeng_kernels::nr_engine_dspark_embed_k(
+                        self.gpu, prev_tok, anchor_pos + (DSPARK_BLOCK_SIZE as i32), DSPARK_BLOCK_SIZE as i32,
+                    )
+                };
+                if rc2 == 0 {
+                    let f2_rc = unsafe {
+                        wenfeng_kernels::nr_engine_dspark_launch_full_chain_k(
+                            self.gpu, slot, anchor_pos, DSPARK_BLOCK_SIZE as i32, DSPARK_BLOCK_SIZE as i32,
+                        )
+                    };
+                    if f2_rc == 0 {
+                        self.ring.mailbox_serve_ag4(6).map_err(|e| format!("MB dspark chain2: {e}"))?;
+                        let sc2 = unsafe { wenfeng_kernels::nr_engine_stream_sync(self.gpu) };
+                        if sc2 != 0 { return Err(format!("dspark_chain2 sync rc={sc2}")); }
+                        for j in 0..DSPARK_BLOCK_SIZE {
+                            let mut loc_id = 0i32;
+                            let mut loc_lg = 0.0f32;
+                            let mut conf_p = 1.0f32;
+                            let step_seed = if inv_temp > 0.0 {
+                                base_seed.wrapping_add(((DSPARK_BLOCK_SIZE + j) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                            } else {
+                                0u64
+                            };
+                            let rc = unsafe {
+                                wenfeng_kernels::nr_engine_dspark_markov_step_conf_sampled(
+                                    self.gpu, DSPARK_BLOCK_SIZE as i32, j as i32, prev_tok, inv_temp, step_seed,
+                                    &mut loc_id, &mut loc_lg, &mut conf_p,
+                                )
+                            };
+                            if rc != 0 { break; }
+                            let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_id;
+                            send_b[0..4].copy_from_slice(&global_id.to_le_bytes());
+                            send_b[4..8].copy_from_slice(&loc_lg.to_le_bytes());
+                            send_b[8..12].copy_from_slice(&conf_p.to_le_bytes());
+                            self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG dspark c2 j={j}: {e}"))?;
+                            let mut best_id = 0i32;
+                            let mut best_lg = f32::NEG_INFINITY;
+                            for r in 0..4 {
+                                let off = r * 12;
+                                let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+                                let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+                                if lg > best_lg || (lg == best_lg && tid < best_id) {
+                                    best_lg = lg;
+                                    best_id = tid;
+                                }
+                            }
+                            let r0_conf = f32::from_le_bytes(recv_4x[8..12].try_into().unwrap()).clamp(0.0, 1.0);
+                            if j >= 1 && r0_conf < 0.30 {
+                                break;
+                            }
+                            drafts.push(best_id);
+                            prev_tok = best_id;
+                            if best_id == 1 || best_id == 2 { break; }
+                        }
+                    }
+                }
+            }
+            Ok(drafts)
+        }
+    }
+
+    fn execute_dspark_draft_tree_local_sampled(
+        &mut self,
+        slot: i32,
+        anchor_tok: i32,
+        anchor_pos: i32,
+        blk: usize,
+        inv_temp: f32,
+        base_seed: u64,
+    ) -> Result<TreeDraft, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed);
+            return Err("requires Linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let tree_on = std::env::var("WENFENG_TREE_DSPARK").as_deref() != Ok("0");
+            if !tree_on || blk != DSPARK_BLOCK_SIZE {
+                let branch_a = self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed)?;
+                return Ok(TreeDraft { branch_a, branch_b: Vec::new(), branch_c: Vec::new() });
+            }
+            let rc = unsafe { wenfeng_kernels::nr_engine_dspark_embed_k(self.gpu, anchor_tok, anchor_pos, blk as i32) };
+            if rc != 0 { return Err(format!("dspark_embed_k tree rc={rc}")); }
+            let full_rc = unsafe { wenfeng_kernels::nr_engine_dspark_launch_full_k(self.gpu, slot, anchor_pos, blk as i32) };
+            if full_rc == 0 {
+                self.ring.mailbox_serve_ag4(6).map_err(|e| format!("MB dspark tree: {e}"))?;
+                let sc = unsafe { wenfeng_kernels::nr_engine_stream_sync(self.gpu) };
+                if sc != 0 { return Err(format!("dspark_tree sync rc={sc}")); }
+            } else {
+                let branch_a = self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed)?;
+                return Ok(TreeDraft { branch_a, branch_b: Vec::new(), branch_c: Vec::new() });
+            }
+
+            let surv_tau_c1: f32 = std::env::var("WENFENG_SURV_TAU_C1")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(if inv_temp > 0.0 { 0.20 } else { 0.22 });
+            let chain2_on = std::env::var("WENFENG_CHAIN2").as_deref() == Ok("1");
+            let chain2_tau: f32 = std::env::var("WENFENG_CHAIN2_TAU")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(if inv_temp > 0.0 { 0.46 } else { 0.38 });
+            // Laser-Precision Binary-Root Tree: trigger Branch B (<=2 tokens, keeps M<=7 & MoE DRAM minimal!)
+            // ONLY on genuine pos-0 coin-flip ties (delta0 < 0.65 -> p2/p1 >= 52%) without ever blocking CHAIN2!
+            let tree_delta_tau: f32 = std::env::var("WENFENG_TREE_DELTA_TAU")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(if inv_temp > 0.0 { 0.70 } else { 0.65 });
+            let tree_c_on = std::env::var("WENFENG_TREE_C").as_deref() == Ok("1");
+
+            let mut branch_a = Vec::with_capacity(10);
+            let mut prev_tok = anchor_tok;
+            let mut last_conf = 0.0f32;
+            let mut top2_id0 = -1i32;
+            let mut delta0 = 100.0f32;
+            let mut top2_id1 = -1i32;
+            let mut delta1 = 100.0f32;
+            let mut send20 = [0u8; 20];
+            let mut recv80 = [0u8; 80];
+            let mut send12 = [0u8; 12];
+            let mut recv48 = [0u8; 48];
+
+            for j in 0..blk {
+                let step_seed = if inv_temp > 0.0 {
+                    base_seed.wrapping_add((j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                } else {
+                    0u64
+                };
+                if j <= 1 {
+                    let (mut id1, mut lg1, mut id2, mut lg2, mut conf_p) = (0i32, 0.0f32, 0i32, f32::NEG_INFINITY, 1.0f32);
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_dspark_markov_step_top2_conf_sampled(
+                            self.gpu, blk as i32, j as i32, prev_tok, inv_temp, step_seed,
+                            &mut id1, &mut lg1, &mut id2, &mut lg2, &mut conf_p,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("dspark_markov_top2 j={j} rc={rc}")); }
+                    let g1 = self.rank * (VOCAB_LOCAL as i32) + id1;
+                    let g2 = self.rank * (VOCAB_LOCAL as i32) + id2;
+                    send20[0..4].copy_from_slice(&g1.to_le_bytes());
+                    send20[4..8].copy_from_slice(&lg1.to_le_bytes());
+                    send20[8..12].copy_from_slice(&g2.to_le_bytes());
+                    send20[12..16].copy_from_slice(&lg2.to_le_bytes());
+                    send20[16..20].copy_from_slice(&conf_p.to_le_bytes());
+                    self.ring.allgather_bytes(&send20, &mut recv80).map_err(|e| format!("AG dspark_t2 j={j}: {e}"))?;
+                    let mut b1_id = 0i32;
+                    let mut b1_lg = f32::NEG_INFINITY;
+                    let mut b2_id = -1i32;
+                    let mut b2_lg = f32::NEG_INFINITY;
+                    for r in 0..4 {
+                        let base = r * 20;
+                        for k in 0..2 {
+                            let off = base + k * 8;
+                            let tid = i32::from_le_bytes(recv80[off..off + 4].try_into().unwrap());
+                            let lg = f32::from_le_bytes(recv80[off + 4..off + 8].try_into().unwrap());
+                            if lg > b1_lg || (lg == b1_lg && tid < b1_id) {
+                                b2_id = b1_id; b2_lg = b1_lg;
+                                b1_id = tid;   b1_lg = lg;
+                            } else if tid != b1_id && (lg > b2_lg || (lg == b2_lg && tid < b2_id)) {
+                                b2_id = tid;   b2_lg = lg;
+                            }
+                        }
+                    }
+                    last_conf = f32::from_le_bytes(recv80[16..20].try_into().unwrap()).clamp(0.0, 1.0);
+                    if j == 0 {
+                        top2_id0 = b2_id;
+                        delta0 = b1_lg - b2_lg;
+                    } else {
+                        top2_id1 = b2_id;
+                        delta1 = b1_lg - b2_lg;
+                    }
+                    branch_a.push(b1_id);
+                    prev_tok = b1_id;
+                } else {
+                    let (mut loc_id, mut loc_lg, mut conf_p) = (0i32, 0.0f32, 1.0f32);
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_dspark_markov_step_conf_sampled(
+                            self.gpu, blk as i32, j as i32, prev_tok, inv_temp, step_seed,
+                            &mut loc_id, &mut loc_lg, &mut conf_p,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("dspark_markov_tree_a j={j} rc={rc}")); }
+                    let gid = self.rank * (VOCAB_LOCAL as i32) + loc_id;
+                    send12[0..4].copy_from_slice(&gid.to_le_bytes());
+                    send12[4..8].copy_from_slice(&loc_lg.to_le_bytes());
+                    send12[8..12].copy_from_slice(&conf_p.to_le_bytes());
+                    self.ring.allgather_bytes(&send12, &mut recv48).map_err(|e| format!("AG dspark_ta j={j}: {e}"))?;
+                    let mut best_id = 0i32;
+                    let mut best_lg = f32::NEG_INFINITY;
+                    for r in 0..4 {
+                        let off = r * 12;
+                        let tid = i32::from_le_bytes(recv48[off..off + 4].try_into().unwrap());
+                        let lg = f32::from_le_bytes(recv48[off + 4..off + 8].try_into().unwrap());
+                        if lg > best_lg || (lg == best_lg && tid < best_id) {
+                            best_lg = lg;
+                            best_id = tid;
+                        }
+                    }
+                    let r0_conf = f32::from_le_bytes(recv48[8..12].try_into().unwrap()).clamp(0.0, 1.0);
+                    last_conf = r0_conf;
+                    if j >= 3 && surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1 {
+                        break;
+                    }
+                    branch_a.push(best_id);
+                    prev_tok = best_id;
+                }
+            }
+
+            // High-confidence linear step (code/math): run CHAIN2 Round 2 (5+5=10 linear tokens)!
+            if chain2_on && branch_a.len() == DSPARK_BLOCK_SIZE && last_conf >= chain2_tau
+                && prev_tok != 1 && prev_tok != 2
+            {
+                let rc2 = unsafe {
+                    wenfeng_kernels::nr_engine_dspark_embed_k(
+                        self.gpu, prev_tok, anchor_pos + (DSPARK_BLOCK_SIZE as i32), DSPARK_BLOCK_SIZE as i32,
+                    )
+                };
+                if rc2 == 0 {
+                    let f2_rc = unsafe {
+                        wenfeng_kernels::nr_engine_dspark_launch_full_chain_k(
+                            self.gpu, slot, anchor_pos, DSPARK_BLOCK_SIZE as i32, DSPARK_BLOCK_SIZE as i32,
+                        )
+                    };
+                    if f2_rc == 0 {
+                        self.ring.mailbox_serve_ag4(6).map_err(|e| format!("MB dspark tree_c2: {e}"))?;
+                        let sc2 = unsafe { wenfeng_kernels::nr_engine_stream_sync(self.gpu) };
+                        if sc2 != 0 { return Err(format!("dspark_tree_c2 sync rc={sc2}")); }
+                        for j in 0..DSPARK_BLOCK_SIZE {
+                            let (mut loc_id, mut loc_lg, mut conf_p) = (0i32, 0.0f32, 1.0f32);
+                            let step_seed = if inv_temp > 0.0 {
+                                base_seed.wrapping_add(((DSPARK_BLOCK_SIZE + j) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                            } else {
+                                0u64
+                            };
+                            let rc = unsafe {
+                                wenfeng_kernels::nr_engine_dspark_markov_step_conf_sampled(
+                                    self.gpu, DSPARK_BLOCK_SIZE as i32, j as i32, prev_tok, inv_temp, step_seed,
+                                    &mut loc_id, &mut loc_lg, &mut conf_p,
+                                )
+                            };
+                            if rc != 0 { break; }
+                            let gid = self.rank * (VOCAB_LOCAL as i32) + loc_id;
+                            send12[0..4].copy_from_slice(&gid.to_le_bytes());
+                            send12[4..8].copy_from_slice(&loc_lg.to_le_bytes());
+                            send12[8..12].copy_from_slice(&conf_p.to_le_bytes());
+                            self.ring.allgather_bytes(&send12, &mut recv48).map_err(|e| format!("AG dspark_tc2 j={j}: {e}"))?;
+                            let mut best_id = 0i32;
+                            let mut best_lg = f32::NEG_INFINITY;
+                            for r in 0..4 {
+                                let off = r * 12;
+                                let tid = i32::from_le_bytes(recv48[off..off + 4].try_into().unwrap());
+                                let lg = f32::from_le_bytes(recv48[off + 4..off + 8].try_into().unwrap());
+                                if lg > best_lg || (lg == best_lg && tid < best_id) {
+                                    best_lg = lg;
+                                    best_id = tid;
+                                }
+                            }
+                            let r0_conf = f32::from_le_bytes(recv48[8..12].try_into().unwrap()).clamp(0.0, 1.0);
+                            if j >= 1 && r0_conf < 0.30 {
+                                break;
+                            }
+                            branch_a.push(best_id);
+                            prev_tok = best_id;
+                            if best_id == 1 || best_id == 2 { break; }
+                        }
+                    }
+                }
+                return Ok(TreeDraft { branch_a, branch_b: Vec::new(), branch_c: Vec::new() });
+            }
+
+            // Uncertain prose step: reuse ALREADY-COMPUTED `d_dspark_base_logits[1..4]` (0 extra 3L forward!)
+            // to grow Branch B (@pos0 Top-2, up to 3 tokens) and Branch C (@pos1 Top-2, up to 3 tokens) inside M <= 12!
+            let mut branch_b = Vec::with_capacity(3);
+            let mut branch_c = Vec::with_capacity(3);
+            let gpu_ptr = self.gpu;
+            let my_rank = self.rank;
+            let run_markov_step = |step_j: usize, ptok: i32, this_ring: &mut Ring4Session| -> Result<i32, String> {
+                let (mut loc_id, mut loc_lg) = (0i32, 0.0f32);
+                let step_seed = if inv_temp > 0.0 {
+                    base_seed.wrapping_add((step_j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                } else {
+                    0u64
+                };
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_dspark_markov_step_conf_sampled(
+                        gpu_ptr, blk as i32, step_j as i32, ptok, inv_temp, step_seed,
+                        &mut loc_id, &mut loc_lg, ptr::null_mut(),
+                    )
+                };
+                if rc != 0 { return Err(format!("dspark_markov_alt j={step_j} rc={rc}")); }
+                let gid = my_rank * (VOCAB_LOCAL as i32) + loc_id;
+                let mut s8 = [0u8; 8];
+                let mut r32 = [0u8; 32];
+                s8[0..4].copy_from_slice(&gid.to_le_bytes());
+                s8[4..8].copy_from_slice(&loc_lg.to_le_bytes());
+                this_ring.allgather_bytes(&s8, &mut r32).map_err(|e| format!("AG dspark_alt j={step_j}: {e}"))?;
+                let mut best_id = 0i32;
+                let mut best_lg = f32::NEG_INFINITY;
+                for r in 0..4 {
+                    let off = r * 8;
+                    let tid = i32::from_le_bytes(r32[off..off + 4].try_into().unwrap());
+                    let lg = f32::from_le_bytes(r32[off + 4..off + 8].try_into().unwrap());
+                    if lg > best_lg || (lg == best_lg && tid < best_id) {
+                        best_lg = lg;
+                        best_id = tid;
+                    }
+                }
+                Ok(best_id)
+            };
+
+            if top2_id0 >= 0 && top2_id0 != 1 && top2_id0 != 2 && delta0 < tree_delta_tau
+                && (1 + branch_a.len() + 1) <= 8
+            {
+                branch_b.push(top2_id0);
+                if (1 + branch_a.len() + branch_b.len()) < 8 {
+                    let nt = run_markov_step(1, top2_id0, &mut self.ring)?;
+                    branch_b.push(nt);
+                }
+            }
+            if tree_c_on && branch_a.len() >= 2 && top2_id1 >= 0 && top2_id1 != 1 && top2_id1 != 2 && delta1 < tree_delta_tau
+                && (1 + branch_a.len() + branch_b.len() + 1) <= 12
+            {
+                branch_c.push(top2_id1);
+                let mut pt = top2_id1;
+                for j in 2..4usize {
+                    if (1 + branch_a.len() + branch_b.len() + branch_c.len()) >= 12 { break; }
+                    let nt = run_markov_step(j, pt, &mut self.ring)?;
+                    branch_c.push(nt);
+                    pt = nt;
+                    if nt == 1 || nt == 2 { break; }
+                }
+            }
+            Ok(TreeDraft { branch_a, branch_b, branch_c })
+        }
+    }
+
+    #[allow(dead_code)]
+    fn execute_dspark_draft_local(
+        &mut self,
+        slot: i32,
+        anchor_tok: i32,
+        anchor_pos: i32,
+    ) -> Result<[i32; DSPARK_BLOCK_SIZE], String> {
+        let v = self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, DSPARK_BLOCK_SIZE, 0.0, 0)?;
+        let mut out = [0i32; DSPARK_BLOCK_SIZE];
+        let n = v.len().min(DSPARK_BLOCK_SIZE);
+        out[..n].copy_from_slice(&v[..n]);
+        Ok(out)
+    }
+
+    fn execute_spec_commit_local(&mut self, slot: i32, base_pos: i32, n_keep: i32, verify_len: i32) -> Result<(), String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (slot, base_pos, n_keep, verify_len);
+            return Err("requires Linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let new_len = base_pos + n_keep;
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_spec_rollback(self.gpu, slot, base_pos, new_len, verify_len)
+            };
+            if rc != 0 { return Err(format!("spec_rollback rc={rc}")); }
+            if self.dspark_enabled && n_keep > 0 {
+                let mut s_arr = [slot; 16];
+                let mut p_arr = [0i32; 16];
+                for i in 0..(verify_len as usize).min(16) {
+                    s_arr[i] = slot;
+                    p_arr[i] = base_pos + i as i32;
+                }
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_dspark_seed_taps(
+                        self.gpu, s_arr.as_ptr(), p_arr.as_ptr(), verify_len, n_keep,
+                    )
+                };
+                if rc != 0 { return Err(format!("dspark_seed_taps spec rc={rc}")); }
+            }
+            Ok(())
+        }
+    }
+
+    fn execute_dspark_draft_multi_local_k_sampled(
+        &mut self,
+        slots: &[i32],
+        anchor_toks: &[i32],
+        anchor_pos: &[i32],
+        blk: usize,
+        max_steps: usize,
+        inv_temps: Option<&[f32]>,
+        base_seeds: Option<&[u64]>,
+    ) -> Result<Vec<Vec<i32>>, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (slots, anchor_toks, anchor_pos, blk, max_steps, inv_temps, base_seeds);
+            return Err("requires Linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let b = slots.len();
+            let blk_eff = match blk { 9 => 9usize, 7 => 7usize, _ => DSPARK_BLOCK_SIZE };
+            let steps_eff = if max_steps == 0 || max_steps > blk_eff { blk_eff } else { max_steps };
+            if b == 1 {
+                let it = inv_temps.and_then(|v| v.first().copied()).unwrap_or(0.0);
+                let sd = base_seeds.and_then(|v| v.first().copied()).unwrap_or(0);
+                return Ok(vec![self.execute_dspark_draft_local_k_sampled(slots[0], anchor_toks[0], anchor_pos[0], blk_eff, it, sd)?]);
+            }
+            let rdma_ptr = self.ring.data_ptr();
+            let m = b * blk_eff;
+            let n_floats = m * HIDDEN_SIZE;
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_dspark_embed_multi_k(
+                    self.gpu, slots.as_ptr(), anchor_toks.as_ptr(), anchor_pos.as_ptr(), b as i32, blk_eff as i32,
+                )
+            };
+            if rc != 0 { return Err(format!("dspark_embed_multi_k rc={rc}")); }
+
+            // 1-Graph Multi-Slot D-Spark (B = 2..32) + In-Graph CX-7 RDMA Mailbox AG4 + Fused W2+Shared!
+            let use_multi_graph = std::env::var("WENFENG_DSPARK_MULTI_GRAPH").as_deref() != Ok("0");
+            let mg_rc = if use_multi_graph {
+                unsafe { wenfeng_kernels::nr_engine_dspark_launch_full_multi_k(self.gpu, b as i32, blk_eff as i32) }
+            } else {
+                -99
+            };
+            if mg_rc == 0 {
+                self.ring.mailbox_serve_ag4(6).map_err(|e| format!("MB AG4 dspark_multi B={b}: {e}"))?;
+            } else {
+                for mid in 0..3i32 {
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_dspark_layer_attn_multi_k(self.gpu, mid, b as i32, blk_eff as i32, rdma_ptr)
+                    };
+                    if rc != 0 { return Err(format!("dspark_attn_multi_k m={mid} rc={rc}")); }
+                    self.ring.allgather4_bf16(n_floats, 0).map_err(|e| format!("AG4 dspark_m attn m={mid}: {e}"))?;
+
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_dspark_layer_ffn_multi_k(
+                            self.gpu, mid, b as i32, blk_eff as i32, rdma_ptr as *const std::ffi::c_void, rdma_ptr,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("dspark_ffn_multi_k m={mid} rc={rc}")); }
+                    self.ring.allgather4_bf16(n_floats, 1).map_err(|e| format!("AG4 dspark_m ffn m={mid}: {e}"))?;
+
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_layer_ffn_post_batch(
+                            self.gpu, rdma_ptr as *const std::ffi::c_void, m as i32, 2,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("dspark_ffn_post_multi m={mid} rc={rc}")); }
+                }
+
+                let rc = unsafe { wenfeng_kernels::nr_engine_dspark_base_logits_multi_k(self.gpu, b as i32, blk_eff as i32) };
+                if rc != 0 { return Err(format!("dspark_base_logits_multi_k rc={rc}")); }
+            }
+
+            // Wide-Batch ForeSpark Cumulative Survival Pruning (`j >= 1` floor)!
+            // Lets high-acceptance Code/JSON/Swarm slots sail through 5..7 neural tokens while pruning hard prose early!
+            let is_sampled = inv_temps.map(|its| its.iter().any(|&v| v > 0.0)).unwrap_or(false);
+            let surv_min_j: usize = std::env::var("WENFENG_SURV_MIN_J")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(if is_sampled { 1 } else { 2 });
+            let surv_tau: f32 = if b >= 24 {
+                std::env::var("WENFENG_SURV_TAU_C16")
+                    .or_else(|_| std::env::var("WENFENG_SURV_TAU"))
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(if is_sampled { 0.22 } else { 0.10 })
+            } else if b >= 6 {
+                std::env::var("WENFENG_SURV_TAU")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(if is_sampled { 0.20 } else { 0.08 })
+            } else {
+                std::env::var("WENFENG_SURV_TAU_C2")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(if is_sampled { 0.20 } else { 0.08 })
+            };
+            let mut drafts: Vec<Vec<i32>> = vec![Vec::with_capacity(steps_eff); b];
+            let mut slot_pruned = vec![false; b];
+            let mut cum_surv = vec![1.0f32; b];
+            let mut prev_toks: Vec<i32> = anchor_toks.to_vec();
+            let mut loc_ids = vec![0i32; b];
+            let mut loc_lgs = vec![0.0f32; b];
+            let mut conf_probs = vec![1.0f32; b];
+            let mut step_seeds = if base_seeds.is_some() { vec![0u64; b] } else { Vec::new() };
+            // Extra 4 bytes carry rank-0's lockstep `all_pruned` flag for deadlock-free early exit!
+            let chunk_bytes = b * 8 + 4;
+            let mut send_b = vec![0u8; chunk_bytes];
+            let mut recv_4x = vec![0u8; chunk_bytes * 4];
+            for j in 0..steps_eff {
+                let (it_ptr, sd_ptr) = if let (Some(its), Some(bseeds)) = (inv_temps, base_seeds) {
+                    let delta = (j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    for bi in 0..b {
+                        step_seeds[bi] = bseeds[bi].wrapping_add(delta);
+                    }
+                    (its.as_ptr(), step_seeds.as_ptr())
+                } else {
+                    (ptr::null(), ptr::null())
+                };
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_dspark_markov_step_multi_conf_sampled_k(
+                        self.gpu, b as i32, blk_eff as i32, j as i32, prev_toks.as_ptr(),
+                        it_ptr, sd_ptr,
+                        loc_ids.as_mut_ptr(), loc_lgs.as_mut_ptr(),
+                        if surv_tau > 0.0 { conf_probs.as_mut_ptr() } else { ptr::null_mut() },
+                    )
+                };
+                if rc != 0 { return Err(format!("dspark_markov_step_multi_conf_sampled_k j={j} rc={rc}")); }
+                let mut all_pruned_next = true;
+                for bi in 0..b {
+                    let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_ids[bi];
+                    send_b[bi * 8..bi * 8 + 4].copy_from_slice(&global_id.to_le_bytes());
+                    send_b[bi * 8 + 4..bi * 8 + 8].copy_from_slice(&loc_lgs[bi].to_le_bytes());
+                    if !slot_pruned[bi] {
+                        let next_surv = cum_surv[bi] * conf_probs[bi].clamp(0.0, 1.0);
+                        if !(j >= surv_min_j && surv_tau > 0.0 && next_surv < surv_tau) {
+                            all_pruned_next = false;
+                        }
+                    }
+                }
+                let ap_flag: u32 = if all_pruned_next { 1 } else { 0 };
+                send_b[b * 8..b * 8 + 4].copy_from_slice(&ap_flag.to_le_bytes());
+                self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG dspark_m j={j}: {e}"))?;
+                for bi in 0..b {
+                    let mut best_id = 0i32;
+                    let mut best_lg = f32::NEG_INFINITY;
+                    for r in 0..4 {
+                        let off = r * chunk_bytes + bi * 8;
+                        let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+                        let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+                        if lg > best_lg || (lg == best_lg && tid < best_id) {
+                            best_lg = lg;
+                            best_id = tid;
+                        }
+                    }
+                    if !slot_pruned[bi] {
+                        cum_surv[bi] *= conf_probs[bi].clamp(0.0, 1.0);
+                        if j >= surv_min_j && surv_tau > 0.0 && cum_surv[bi] < surv_tau {
+                            slot_pruned[bi] = true;
+                        } else {
+                            drafts[bi].push(best_id);
+                        }
+                    }
+                    prev_toks[bi] = best_id;
+                }
+                let r0_all_pruned = u32::from_le_bytes(recv_4x[b * 8..b * 8 + 4].try_into().unwrap());
+                if r0_all_pruned != 0 {
+                    break;
+                }
+            }
+            Ok(drafts)
+        }
+    }
+
+    fn execute_spec_commit_multi_local(
+        &mut self,
+        slots: &[i32],
+        base_pos: &[i32],
+        n_keep: &[i32],
+        verify_len: &[i32],
+    ) -> Result<(), String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (slots, base_pos, n_keep, verify_len);
+            return Err("requires Linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let b = slots.len();
+            if b == 1 {
+                return self.execute_spec_commit_local(slots[0], base_pos[0], n_keep[0], verify_len[0]);
+            }
+            let new_lens: Vec<i32> = (0..b).map(|i| base_pos[i] + n_keep[i]).collect();
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_spec_rollback_multi(
+                    self.gpu, slots.as_ptr(), base_pos.as_ptr(), new_lens.as_ptr(), verify_len.as_ptr(), b as i32,
+                )
+            };
+            if rc != 0 { return Err(format!("spec_rollback_multi rc={rc}")); }
+            if self.dspark_enabled {
+                let total_keep: usize = n_keep.iter().map(|&k| k.max(0) as usize).sum();
+                if total_keep > 0 {
+                    let mut s_arr = Vec::with_capacity(total_keep);
+                    let mut p_arr = Vec::with_capacity(total_keep);
+                    let mut r_arr = Vec::with_capacity(total_keep);
+                    let mut row_cursor = 0i32;
+                    for i in 0..b {
+                        let nk = n_keep[i].max(0).min(verify_len[i]);
+                        for k in 0..nk {
+                            s_arr.push(slots[i]);
+                            p_arr.push(base_pos[i] + k);
+                            r_arr.push(row_cursor + k);
+                        }
+                        row_cursor += verify_len[i];
+                    }
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_dspark_seed_taps_multi(
+                            self.gpu, s_arr.as_ptr(), p_arr.as_ptr(), r_arr.as_ptr(), s_arr.len() as i32,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("dspark_seed_taps_multi rc={rc}")); }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn execute_step_local(
+        &mut self,
+        slots: &[i32],
+        tokens: &[i32],
+        positions: &[i32],
+        engram_toks4: &[[i32; 4]],
+        lm_head_mode: i32,
+        spec_verify: bool,
+        ced_target_pos: i32,
+        use_top64: bool,
+        sample_cfgs: Option<&[SlotSampleCfg]>,
+        spec_drafts: Option<&[i32]>,
+        interleave_sp4: bool,
+        on_boundary: Option<&mut dyn FnMut(&mut Self) -> Result<(), String>>,
+    ) -> Result<Vec<i32>, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (slots, tokens, positions, engram_toks4, lm_head_mode, spec_verify, ced_target_pos, use_top64, sample_cfgs, spec_drafts, interleave_sp4, on_boundary);
+            return Err("requires Linux".into());
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let m = tokens.len();
+            // Fast Path: Replicated-Dense SP=4 + MQA-64 Prefill for single-slot M >= 512 (M % 4 == 0)!
+            let is_same_slot = m >= 512
+                && (m & 3) == 0
+                && !spec_verify
+                && lm_head_mode != LM_HEAD_ALL
+                && lm_head_mode != LM_HEAD_SLOT_ENDS
+                && slots.iter().all(|&s| s == slots[0])
+                && positions.windows(2).all(|w| w[1] == w[0] + 1);
+            if self.sp4_enabled && is_same_slot {
+                return self.execute_step_sp4_local(
+                    slots, tokens, positions, engram_toks4, lm_head_mode, ced_target_pos, use_top64, sample_cfgs,
+                    interleave_sp4, on_boundary,
+                );
+            }
+            if spec_verify {
+                let mut b_slots = Vec::new();
+                let mut b_base = Vec::new();
+                let mut b_cnt = Vec::new();
+                let mut i = 0usize;
+                while i < m {
+                    let s0 = slots[i];
+                    if s0 == self.pad_slot {
+                        i += 1;
+                        continue;
+                    }
+                    let p0 = positions[i];
+                    let mut cnt = 1usize;
+                    while i + cnt < m && slots[i + cnt] == s0 && positions[i + cnt] == p0 + cnt as i32 {
+                        cnt += 1;
+                    }
+                    b_slots.push(s0);
+                    b_base.push(p0);
+                    b_cnt.push(cnt as i32);
+                    if self.tree_active {
+                        break;
+                    }
+                    i += cnt;
+                }
+                if !b_slots.is_empty() {
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_spec_snap_save_multi(
+                            self.gpu, b_slots.as_ptr(), b_base.as_ptr(), b_cnt.as_ptr(), b_slots.len() as i32,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("spec_snap_save_multi rc={rc}")); }
+                }
+            }
+
+            let n_floats = m * HIDDEN_SIZE;
+            let ag4_on = std::env::var("WENFENG_AG4").map(|v| v != "0").unwrap_or(true);
+            let ag4_max_m: usize = std::env::var("WENFENG_AG4_MAX_M")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(384);
+            let use_bf16 = if ag4_on && m >= 2 && m <= ag4_max_m { 2 } else if m >= 2 { 1 } else { 0 };
+            let rdma_ptr = self.ring.data_ptr();
+            let n_eng = m * 6144;
+            let async_eng = m >= 2;
+            if async_eng {
+                for (mi, toks4) in engram_toks4.iter().enumerate() {
+                    let r1 = self.engram_hash.row_ids(0, *toks4);
+                    self.eng_row_ids[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER].copy_from_slice(&r1);
+                    let r14 = self.engram_hash.row_ids(1, *toks4);
+                    self.eng_row_ids_l14[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER].copy_from_slice(&r14);
+                }
+                if self.eng_bf16_buf.len() < n_eng {
+                    self.eng_bf16_buf.resize(n_eng, 0u16);
+                }
+                if self.eng_bf16_buf_l14.len() < n_eng {
+                    self.eng_bf16_buf_l14.resize(n_eng, 0u16);
+                }
+            }
+
+            let vis_rows = std::mem::take(&mut self.pending_vis_rows);
+            let vis_bf16 = std::mem::take(&mut self.pending_vis_bf16);
+            let step_loop_res: Result<(), String> = if async_eng {
+                let mut b_l1 = std::mem::take(&mut self.eng_bf16_buf);
+                let mut b_l14 = std::mem::take(&mut self.eng_bf16_buf_l14);
+                let rids_l1 = &self.eng_row_ids[..m * ENGRAM_ROWS_PER_LAYER];
+                let rids_l14 = &self.eng_row_ids_l14[..m * ENGRAM_ROWS_PER_LAYER];
+                let (tx_l1, rx_l1) = std::sync::mpsc::sync_channel::<Result<Vec<u16>, String>>(1);
+                let (tx_l14, rx_l14) = std::sync::mpsc::sync_channel::<Result<Vec<u16>, String>>(1);
+                let engram_reader = &mut self.engram_reader;
+                let ring = &mut self.ring;
+                let gpu = self.gpu;
+                let vis_rows_ref = &vis_rows;
+                let vis_bf16_ref = &vis_bf16;
+                let mut ret_l1: Option<Vec<u16>> = None;
+                let mut ret_l14: Option<Vec<u16>> = None;
+                let res = std::thread::scope(|scope| {
+                    // Overlap L1 Engram NVMe fetch with embed + L0, and L14 NVMe fetch with L2..L13 (hides 100% of eng_io!)
+                    scope.spawn(move || {
+                        let _ = wenfeng_fabric::pin_fast_cpu(19);
+                        let r1 = engram_reader.fetch_batch_bf16(1, rids_l1, m, &mut b_l1[..n_eng]).map(|_| b_l1);
+                        let _ = tx_l1.send(r1);
+                        let r14 = engram_reader.fetch_batch_bf16(14, rids_l14, m, &mut b_l14[..n_eng]).map(|_| b_l14);
+                        let _ = tx_l14.send(r14);
+                    });
+
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_embed_batch(
+                            gpu, tokens.as_ptr(), slots.as_ptr(), positions.as_ptr(), m as i32,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("embed_batch rc={rc}")); }
+                    if !vis_rows_ref.is_empty() {
+                        let vrc = unsafe {
+                            wenfeng_kernels::nr_engine_inject_vision_h4(
+                                gpu,
+                                vis_rows_ref.as_ptr(),
+                                vis_bf16_ref.as_ptr(),
+                                vis_rows_ref.len() as i32,
+                                m as i32,
+                            )
+                        };
+                        if vrc != 0 { return Err(format!("inject_vision_h4 tp4 rc={vrc}")); }
+                    }
+
+                    let max_pos = positions.iter().copied().max().unwrap_or(0);
+                    let is_same_slot_dec = m > 1
+                        && slots.iter().all(|&s| s == slots[0])
+                        && (self.tree_active || positions.windows(2).all(|w| w[1] == w[0] + 1));
+                    let need_idx = (max_pos + 1 >= 512) as i32;
+                    // Unlock FULL 1M-Context SEG_GRAPH (np4_idx_paged_mxfp4_top512 is 100% fixed-pointer Graph-safe!)
+                    let seg_graph_on = use_bf16 == 2
+                        && m >= 2
+                        && m <= 384
+                        && (max_pos <= 65_536 || m > 16)
+                        && max_pos <= 1_048_576
+                        && std::env::var("WENFENG_SEG_GRAPH").as_deref() != Ok("0");
+
+                    let run_seg = |seg_id: i32, l_start: usize, l_end: usize, ring: &mut wenfeng_fabric::Ring4Session| -> Result<(), String> {
+                        if seg_graph_on {
+                            let lrc = unsafe {
+                                wenfeng_kernels::nr_engine_launch_segment_ag4(
+                                    gpu, seg_id, m as i32, is_same_slot_dec as i32, spec_verify as i32, need_idx,
+                                )
+                            };
+                            if lrc == 0 {
+                                let n_ops = ((l_end - l_start) * 2) as i32;
+                                ring.mailbox_serve_ag4(n_ops).map_err(|e| format!("MB seg={seg_id}: {e}"))?;
+                                let sc = unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu) };
+                                if sc != 0 { return Err(format!("seg={seg_id} sync rc={sc}")); }
+                                return Ok(());
+                            }
+                        }
+                        for lid in l_start..l_end {
+                            // Fuse prev-layer FFN post-update directly into this layer's attn pre_rmsnorm!
+                            // use_bf16==2 (AG4): attn_mode=3 (4-way); use_bf16==1 (RS+AG AR): attn_mode=4 (1-way)!
+                            let fuse_prev_ffn = (use_bf16 == 2 || use_bf16 == 1) && lid > l_start && !(lid >= 37 && lid <= 39);
+                            let attn_mode = if fuse_prev_ffn { if use_bf16 == 2 { 3 } else { 4 } } else { use_bf16 };
+                            let rc = unsafe {
+                                wenfeng_kernels::nr_engine_layer_attn_batch(
+                                    gpu, lid as i32, slots.as_ptr(), positions.as_ptr(), m as i32,
+                                    rdma_ptr, attn_mode,
+                                )
+                            };
+                            if rc != 0 { return Err(format!("attn_batch L{lid} rc={rc}")); }
+                            if use_bf16 == 2 {
+                                ring.allgather4_bf16(n_floats, 0).map_err(|e| format!("AG4 attn bf16 L{lid}: {e}"))?;
+                            } else {
+                                ring.allreduce_inplace_bf16(n_floats).map_err(|e| format!("AR attn bf16 L{lid}: {e}"))?;
+                            }
+                            let rc = unsafe {
+                                wenfeng_kernels::nr_engine_layer_ffn_batch(
+                                    gpu, lid as i32, rdma_ptr as *const std::ffi::c_void, m as i32, rdma_ptr, use_bf16,
+                                )
+                            };
+                            if rc != 0 { return Err(format!("ffn_batch L{lid} rc={rc}")); }
+                            if use_bf16 == 2 {
+                                ring.allgather4_bf16(n_floats, 1).map_err(|e| format!("AG4 ffn bf16 L{lid}: {e}"))?;
+                            } else {
+                                ring.allreduce_inplace_bf16(n_floats).map_err(|e| format!("AR ffn bf16 L{lid}: {e}"))?;
+                            }
+
+                            let next_fuses_ffn = (use_bf16 == 2 || use_bf16 == 1) && (lid + 1 < l_end) && !(lid + 1 >= 37 && lid + 1 <= 39);
+                            if !next_fuses_ffn {
+                                let rc = unsafe {
+                                    wenfeng_kernels::nr_engine_layer_ffn_post_batch(
+                                        gpu, rdma_ptr as *const std::ffi::c_void, m as i32, use_bf16,
+                                    )
+                                };
+                                if rc != 0 { return Err(format!("ffn_post L{lid} rc={rc}")); }
+                            }
+                        }
+                        Ok(())
+                    };
+
+                    // Segment A: L0 (2 RDMA ops)
+                    run_seg(0, 0, 1, ring)?;
+
+                    // L1 Engram (sync GPU first so L0 ffn_post finishes reading rdma_ptr before CPU overwrites it!)
+                    {
+                        let buf = rx_l1.recv().map_err(|_| "async engram L1 dropped".to_string())??;
+                        unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); }
+                        unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), rdma_ptr as *mut u16, n_eng); }
+                        ret_l1 = Some(buf);
+                        ring.allreduce_inplace_bf16(n_eng).map_err(|e| format!("AR engram bf16 L1: {e}"))?;
+                        let rc = unsafe { wenfeng_kernels::nr_engine_engram_batch(gpu, 1, rdma_ptr as *const u16, m as i32) };
+                        if rc != 0 { return Err(format!("engram_batch L1 rc={rc}")); }
+                    }
+
+                    // Segment B: L1..L13 (26 RDMA ops in 1 single CUDA Graph!)
+                    run_seg(1, 1, 14, ring)?;
+
+                    // L14 Engram (sync GPU first so L13 ffn_post finishes reading rdma_ptr before CPU overwrites it!)
+                    {
+                        let buf = rx_l14.recv().map_err(|_| "async engram L14 dropped".to_string())??;
+                        unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); }
+                        unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), rdma_ptr as *mut u16, n_eng); }
+                        ret_l14 = Some(buf);
+                        ring.allreduce_inplace_bf16(n_eng).map_err(|e| format!("AR engram bf16 L14: {e}"))?;
+                        let rc = unsafe { wenfeng_kernels::nr_engine_engram_batch(gpu, 14, rdma_ptr as *const u16, m as i32) };
+                        if rc != 0 { return Err(format!("engram_batch L14 rc={rc}")); }
+                    }
+
+                    // Segment C: L14..L39 (52 RDMA ops in 1 single CUDA Graph!)
+                    run_seg(2, 14, NUM_LAYERS, ring)?;
+                    Ok(())
+                });
+                if let Some(b) = ret_l1 { self.eng_bf16_buf = b; }
+                if let Some(b) = ret_l14 { self.eng_bf16_buf_l14 = b; }
+                res
+            } else {
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_embed_batch(
+                        self.gpu, tokens.as_ptr(), slots.as_ptr(), positions.as_ptr(), m as i32,
+                    )
+                };
+                if rc != 0 { return Err(format!("embed_batch rc={rc}")); }
+                if !vis_rows.is_empty() {
+                    let vrc = unsafe {
+                        wenfeng_kernels::nr_engine_inject_vision_h4(
+                            self.gpu,
+                            vis_rows.as_ptr(),
+                            vis_bf16.as_ptr(),
+                            vis_rows.len() as i32,
+                            m as i32,
+                        )
+                    };
+                    if vrc != 0 { return Err(format!("inject_vision_h4 tp4_s rc={vrc}")); }
+                }
+
+                for lid in 0..NUM_LAYERS {
+                    if lid == 1 || lid == 14 {
+                        let li = if lid == 1 { 0 } else { 1 };
+                        for (mi, toks4) in engram_toks4.iter().enumerate() {
+                            let rids = self.engram_hash.row_ids(li, *toks4);
+                            let dst = &mut self.eng_row_ids[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER];
+                            dst.copy_from_slice(&rids);
+                        }
+                        // Sync GPU before CPU overwrites mapped rdma_ptr (prevents race with L0/L13 async ffn_post!)
+                        unsafe { wenfeng_kernels::nr_engine_stream_sync(self.gpu); }
+                        let rdma_f32 = unsafe { std::slice::from_raw_parts_mut(rdma_ptr as *mut f32, n_eng) };
+                        self.engram_reader.fetch_batch_f32(
+                            lid as u32,
+                            &self.eng_row_ids[..m * ENGRAM_ROWS_PER_LAYER],
+                            m,
+                            rdma_f32,
+                        )?;
+                        self.ring.allreduce_inplace_f32(n_eng).map_err(|e| format!("AR engram L{lid}: {e}"))?;
+                        let rdma_f32_ro = unsafe { std::slice::from_raw_parts(rdma_ptr as *const f32, n_eng) };
+                        f32_slice_to_bf16_into(rdma_f32_ro, &mut self.eng_bf16_buf[..n_eng]);
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_engram_batch(self.gpu, lid as i32, self.eng_bf16_buf.as_ptr(), m as i32)
+                        };
+                        if rc != 0 { return Err(format!("engram_batch L{lid} rc={rc}")); }
+                    }
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_layer_attn_batch(
+                            self.gpu, lid as i32, slots.as_ptr(), positions.as_ptr(), m as i32,
+                            rdma_ptr, 0,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("attn_batch L{lid} rc={rc}")); }
+                    self.ring.allreduce_inplace_f32(n_floats).map_err(|e| format!("AR attn L{lid}: {e}"))?;
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_layer_ffn_batch(
+                            self.gpu, lid as i32, rdma_ptr as *const std::ffi::c_void, m as i32, rdma_ptr, 0,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("ffn_batch L{lid} rc={rc}")); }
+                    self.ring.allreduce_inplace_f32(n_floats).map_err(|e| format!("AR ffn L{lid}: {e}"))?;
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_layer_ffn_post_batch(
+                            self.gpu, rdma_ptr as *const std::ffi::c_void, m as i32, 0,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("ffn_post L{lid} rc={rc}")); }
+                }
+                Ok(())
+            };
+            step_loop_res?;
+
+            if self.dspark_enabled && !spec_verify {
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_dspark_seed_taps(
+                        self.gpu, slots.as_ptr(), positions.as_ptr(), m as i32, 0,
+                    )
+                };
+                if rc != 0 { return Err(format!("dspark_seed_taps rc={rc}")); }
+            }
+
+            if lm_head_mode == LM_HEAD_SKIP {
+                return Ok(Vec::new());
+            }
+            if use_top64 {
+                let cfgs = sample_cfgs.unwrap_or(&[]);
+                let est_out_m = if lm_head_mode == LM_HEAD_LAST_ONLY {
+                    1usize
+                } else if lm_head_mode == LM_HEAD_SLOT_ENDS {
+                    (0..m).filter(|&i| i + 1 == m || slots[i] != slots[i + 1]).count()
+                } else {
+                    m
+                };
+                // Exact 1-Pass Full-Vocab (129,280) GPU Coupled Gumbel-Max for `top_p >= 1.0 && top_k == 0`!
+                // Eliminates 128x bitonic sort + 64x RDMA AllGather + CPU sort on c8/c16/c32_sampled (`KL = 0.0000000`)!
+                let can_gpu_gumbel = est_out_m >= 17
+                    && cfgs.len() >= est_out_m
+                    && cfgs[..est_out_m].iter().all(|c| c.top_k <= 0 && (!c.top_p.is_finite() || c.top_p >= 0.9999));
+                if can_gpu_gumbel {
+                    let mut inv_temps = Vec::with_capacity(est_out_m);
+                    let mut seeds = Vec::with_capacity(est_out_m);
+                    for c in &cfgs[..est_out_m] {
+                        if c.temperature > 0.0 && c.temperature.is_finite() {
+                            inv_temps.push(1.0f32 / c.temperature.clamp(1e-4, 4.0));
+                        } else {
+                            inv_temps.push(0.0f32);
+                        }
+                        seeds.push(c.seed);
+                    }
+                    let (out_m, loc_ids, loc_scores) = if lm_head_mode == LM_HEAD_SLOT_ENDS {
+                        let row_idx: Vec<i32> = (0..m)
+                            .filter(|&i| i + 1 == m || slots[i] != slots[i + 1])
+                            .map(|i| i as i32)
+                            .collect();
+                        let om = row_idx.len();
+                        let mut ids = vec![0i32; om];
+                        let mut scs = vec![0.0f32; om];
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_lm_head_gumbel_gather_batch(
+                                self.gpu, row_idx.as_ptr(), om as i32,
+                                inv_temps.as_ptr(), seeds.as_ptr(), ids.as_mut_ptr(), scs.as_mut_ptr(),
+                            )
+                        };
+                        if rc != 0 { return Err(format!("lm_head_gumbel_gather rc={rc}")); }
+                        (om, ids, scs)
+                    } else {
+                        let last_only = if lm_head_mode == LM_HEAD_LAST_ONLY { 1 } else { 0 };
+                        let om = if last_only != 0 { 1 } else { m };
+                        let mut ids = vec![0i32; om];
+                        let mut scs = vec![0.0f32; om];
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_lm_head_gumbel_batch(
+                                self.gpu, m as i32, last_only,
+                                inv_temps.as_ptr(), seeds.as_ptr(), ids.as_mut_ptr(), scs.as_mut_ptr(),
+                            )
+                        };
+                        if rc != 0 { return Err(format!("lm_head_gumbel_batch rc={rc}")); }
+                        (om, ids, scs)
+                    };
+                    let chunk_bytes = out_m * 8;
+                    let mut send_b = vec![0u8; chunk_bytes];
+                    for i in 0..out_m {
+                        let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_ids[i];
+                        send_b[i * 8..i * 8 + 4].copy_from_slice(&global_id.to_le_bytes());
+                        send_b[i * 8 + 4..i * 8 + 8].copy_from_slice(&loc_scores[i].to_le_bytes());
+                    }
+                    let mut recv_4x = vec![0u8; chunk_bytes * 4];
+                    self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG head gumbel rc={e}"))?;
+                    let mut best_tokens = Vec::with_capacity(out_m);
+                    for i in 0..out_m {
+                        let mut best_id = 0i32;
+                        let mut best_sc = f32::NEG_INFINITY;
+                        for r in 0..4 {
+                            let off = r * chunk_bytes + i * 8;
+                            let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+                            let sc = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+                            if sc > best_sc || (sc == best_sc && tid < best_id) {
+                                best_sc = sc;
+                                best_id = tid;
+                            }
+                        }
+                        best_tokens.push(best_id);
+                    }
+                    return Ok(best_tokens);
+                }
+                let (out_m, loc_ids, loc_lgs) = if lm_head_mode == LM_HEAD_SLOT_ENDS {
+                    let row_idx: Vec<i32> = (0..m)
+                        .filter(|&i| i + 1 == m || slots[i] != slots[i + 1])
+                        .map(|i| i as i32)
+                        .collect();
+                    let om = row_idx.len();
+                    let mut ids = vec![0i32; om * 64];
+                    let mut lgs = vec![f32::NEG_INFINITY; om * 64];
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_lm_head_top64_gather_batch(
+                            self.gpu, row_idx.as_ptr(), om as i32, ids.as_mut_ptr(), lgs.as_mut_ptr(),
+                        )
+                    };
+                    if rc != 0 { return Err(format!("lm_head_top64_gather rc={rc}")); }
+                    (om, ids, lgs)
+                } else {
+                    let last_only = if lm_head_mode == LM_HEAD_LAST_ONLY { 1 } else { 0 };
+                    let om = if last_only != 0 { 1 } else { m };
+                    let mut ids = vec![0i32; om * 64];
+                    let mut lgs = vec![f32::NEG_INFINITY; om * 64];
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_lm_head_top64_batch(
+                            self.gpu, m as i32, last_only, ids.as_mut_ptr(), lgs.as_mut_ptr(),
+                        )
+                    };
+                    if rc != 0 { return Err(format!("lm_head_top64_batch rc={rc}")); }
+                    (om, ids, lgs)
+                };
+                let chunk_bytes = out_m * 64 * 8;
+                let mut send_b = vec![0u8; chunk_bytes];
+                for i in 0..(out_m * 64) {
+                    let gid = if loc_ids[i] >= 0 { self.rank * (VOCAB_LOCAL as i32) + loc_ids[i] } else { -1 };
+                    send_b[i * 8..i * 8 + 4].copy_from_slice(&gid.to_le_bytes());
+                    send_b[i * 8 + 4..i * 8 + 8].copy_from_slice(&loc_lgs[i].to_le_bytes());
+                }
+                let mut recv_4x = vec![0u8; chunk_bytes * 4];
+                self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG head top64 rc={e}"))?;
+                let mut out_toks = Vec::with_capacity(out_m);
+                let cfgs = sample_cfgs.unwrap_or(&[]);
+                let mut cands = Vec::with_capacity(256);
+                for row in 0..out_m {
+                    cands.clear();
+                    for r in 0..4 {
+                        let base = r * chunk_bytes + row * 64 * 8;
+                        for k in 0..64 {
+                            let off = base + k * 8;
+                            let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+                            let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+                            if tid >= 0 { cands.push((tid, lg)); }
+                        }
+                    }
+                    let cfg = cfgs.get(row).copied().unwrap_or_default();
+                    let draft = spec_drafts.and_then(|ds| ds.get(row).copied()).unwrap_or(-1);
+                    out_toks.push(sample_top256_spec_verify(&mut cands, cfg, draft));
+                }
+                return Ok(out_toks);
+            }
+            let (out_m, loc_ids, loc_lgs) = if lm_head_mode == LM_HEAD_SLOT_ENDS {
+                let row_idx: Vec<i32> = (0..m)
+                    .filter(|&i| i + 1 == m || slots[i] != slots[i + 1])
+                    .map(|i| i as i32)
+                    .collect();
+                let om = row_idx.len();
+                let mut ids = vec![0i32; om];
+                let mut lgs = vec![0.0f32; om];
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_lm_head_gather_batch(
+                        self.gpu, row_idx.as_ptr(), om as i32, ids.as_mut_ptr(), lgs.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 { return Err(format!("lm_head_gather_batch rc={rc}")); }
+                (om, ids, lgs)
+            } else {
+                let last_only = if lm_head_mode == LM_HEAD_LAST_ONLY { 1 } else { 0 };
+                let om = if last_only != 0 { 1 } else { m };
+                let mut ids = vec![0i32; om];
+                let mut lgs = vec![0.0f32; om];
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_lm_head_batch(
+                        self.gpu, m as i32, last_only, ids.as_mut_ptr(), lgs.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 { return Err(format!("lm_head_batch rc={rc}")); }
+                (om, ids, lgs)
+            };
+
+            // AllGather 4 ranks' local top-1 (8 bytes/token) -> global exact argmax across 129,280 vocab!
+            let chunk_bytes = out_m * 8;
+            let mut send_b = vec![0u8; chunk_bytes];
+            for i in 0..out_m {
+                let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_ids[i];
+                send_b[i * 8..i * 8 + 4].copy_from_slice(&global_id.to_le_bytes());
+                send_b[i * 8 + 4..i * 8 + 8].copy_from_slice(&loc_lgs[i].to_le_bytes());
+            }
+            let mut recv_4x = vec![0u8; chunk_bytes * 4];
+            self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG head rc={e}"))?;
+
+            let mut best_tokens = Vec::with_capacity(out_m);
+            for i in 0..out_m {
+                let mut best_id = 0i32;
+                let mut best_lg = f32::NEG_INFINITY;
+                for r in 0..4 {
+                    let off = r * chunk_bytes + i * 8;
+                    let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+                    let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+                    if lg > best_lg || (lg == best_lg && tid < best_id) {
+                        best_lg = lg;
+                        best_id = tid;
+                    }
+                }
+                best_tokens.push(best_id);
+            }
+            Ok(best_tokens)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn execute_step_sp4_local(
+        &mut self,
+        slots: &[i32],
+        tokens: &[i32],
+        positions: &[i32],
+        engram_toks4: &[[i32; 4]],
+        lm_head_mode: i32,
+        ced_target_pos: i32,
+        use_top64: bool,
+        sample_cfgs: Option<&[SlotSampleCfg]>,
+        interleave_sp4: bool,
+        mut on_boundary: Option<&mut dyn FnMut(&mut Self) -> Result<(), String>>,
+    ) -> Result<Vec<i32>, String> {
+        let m = tokens.len();
+        let m_sp = m / 4;
+
+        // Official DeepSeek-V4.1-Flash §3.2.2 Decoder SWA Bounded Replay (`WENFENG_CED_REPLAY_WIN=128`, or 2541 for full lightcone).
+        // L20 commits exact global compressed KV + index keys for ALL P tokens; L20..L39 replay only [P-128, P) (~70ms vs 282ms!).
+        struct CedSwaGuard(*mut std::ffi::c_void);
+        impl Drop for CedSwaGuard {
+            fn drop(&mut self) {
+                unsafe { wenfeng_kernels::nr_engine_set_ced_swa_min_pos(self.0, 0); }
+            }
+        }
+        let ced_replay_win: i32 = std::env::var("WENFENG_CED_REPLAY_WIN")
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .map(|v| v.clamp(128, 2541))
+            .unwrap_or(128);
+        let chunk_end_pos = positions[m - 1] + 1;
+        let ced_win_pos_l20 = if ced_target_pos > 0 { (ced_target_pos - ced_replay_win).max(0) } else { 0 };
+        let ced_stop_l20 = ced_target_pos > 0 && ced_win_pos_l20 >= chunk_end_pos && lm_head_mode == LM_HEAD_SKIP;
+        let ced_keep_l20 = if ced_target_pos > 0 && !ced_stop_l20 && ced_win_pos_l20 > positions[0] {
+            (chunk_end_pos - ced_win_pos_l20) as usize
+        } else {
+            0
+        };
+        let ced_tail_tp4 = ced_keep_l20 > 0 && ced_keep_l20 < m && ced_keep_l20 <= 2688;
+        let _ced_swa_guard = CedSwaGuard(self.gpu);
+        if ced_replay_win < 2541 && ced_win_pos_l20 > 0 {
+            unsafe { wenfeng_kernels::nr_engine_set_ced_swa_min_pos(self.gpu, ced_win_pos_l20); }
+        }
+        let mut did_ced_stop = false;
+        let mut did_ced_tail = false;
+
+        // Consume cross-chunk prefetched L1 Engram if available (0.0 ms wait!), else hash L1 first!
+        let cur_key = engram_chunk_key(slots[0], positions[0], tokens);
+        let hit_prefetched_l1 = match self.prefetched_l1.take() {
+            Some(p) if p.key == cur_key => Some(p),
+            Some(stale) => {
+                self.eng_sp4_buf_next_l1 = stale.buf;
+                None
+            }
+            None => None,
+        };
+        let next_l1_job = self.pending_next_l1.take();
+        let rids_l1_opt = if hit_prefetched_l1.is_none() {
+            let mut rids_l1 = vec![0u64; m * ENGRAM_ROWS_PER_LAYER];
+            for (mi, toks4) in engram_toks4.iter().enumerate() {
+                rids_l1[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER]
+                    .copy_from_slice(&self.engram_hash.row_ids(0, *toks4));
+            }
+            Some(rids_l1)
+        } else {
+            None
+        };
+
+        let w2_nb10_max_m: usize = std::env::var("WENFENG_W2_NB10_MAX_M")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(16384); // Keep dev_band <= 16 MiB so GB10 dynamic L2 persist accelerates ALL 16K..32K chunks!
+        let w2_nb: i32 = if let Ok(v) = std::env::var("WENFENG_W2_NB").and_then(|s| s.parse::<i32>().map_err(|_| std::env::VarError::NotPresent)) {
+            if v == 20 || v == 10 || v == 5 || v == 4 { v } else { 20 }
+        } else if m <= 4096 {
+            4
+        } else if m <= 8192 {
+            5
+        } else if m <= w2_nb10_max_m {
+            10
+        } else {
+            20
+        };
+        let rdma_ptr = self.ring.data_ptr();
+        let eng_head_owned = self.engram_reader.is_head_owned();
+        let eng_cap_rows = if eng_head_owned {
+            (m_sp * ENGRAM_ROWS_PER_LAYER).max(2048)
+        } else {
+            (m_sp * ENGRAM_ROWS_PER_LAYER / 2).max(2048)
+        };
+        let eng_alloc_stride = ((16 + eng_cap_rows * 272) + 255) & !255;
+        let need_eng_bytes = eng_alloc_stride * 4;
+        if self.eng_sp4_buf_l1.len() < need_eng_bytes {
+            self.eng_sp4_buf_l1.resize(need_eng_bytes, 0u8);
+        }
+        if self.eng_sp4_buf_l14.len() < need_eng_bytes {
+            self.eng_sp4_buf_l14.resize(need_eng_bytes, 0u8);
+        }
+        let next_alloc_stride = next_l1_job.as_ref().map(|nj| {
+            let n_sp = nj.tokens.len() / 4;
+            let cap = if eng_head_owned {
+                (n_sp * ENGRAM_ROWS_PER_LAYER).max(2048)
+            } else {
+                (n_sp * ENGRAM_ROWS_PER_LAYER / 2).max(2048)
+            };
+            ((16 + cap * 272) + 255) & !255
+        }).unwrap_or(0);
+        if next_alloc_stride > 0 && self.eng_sp4_buf_next_l1.len() < next_alloc_stride * 4 {
+            self.eng_sp4_buf_next_l1.resize(next_alloc_stride * 4, 0u8);
+        }
+        let mut b1 = std::mem::take(&mut self.eng_sp4_buf_l1);
+        let mut b14 = std::mem::take(&mut self.eng_sp4_buf_l14);
+        let mut b_next = std::mem::take(&mut self.eng_sp4_buf_next_l1);
+        let (tx_l1, rx_l1) = std::sync::mpsc::sync_channel::<Result<(Vec<u8>, [u32; 4], usize), String>>(1);
+        let (tx_l14, rx_l14) = std::sync::mpsc::sync_channel::<Result<(Vec<u8>, [u32; 4]), String>>(1);
+        let (tx_rids14, rx_rids14) = std::sync::mpsc::sync_channel::<Vec<u64>>(1);
+        let (tx_next_l1, rx_next_l1) = std::sync::mpsc::sync_channel::<(Option<PrefetchedL1>, Vec<u8>)>(1);
+
+        let engram_reader = &mut self.engram_reader;
+        let engram_hash = &self.engram_hash;
+        let ring = &mut self.ring;
+        let gpu = self.gpu;
+        let w2_band_cols = HIDDEN_SIZE / (w2_nb as usize);
+        let w2_chunk_bytes = ((m_sp * (w2_band_cols + w2_band_cols / 32)) + 255) & !255;
+        let w2_slot_stride = w2_chunk_bytes * 5;
+        let mut ret_b1: Option<Vec<u8>> = None;
+        let mut ret_b14: Option<Vec<u8>> = None;
+        let mut ret_b_next: Option<Vec<u8>> = None;
+        let mut new_prefetched_l1: Option<PrefetchedL1> = None;
+        let mut pre_l1_opt = hit_prefetched_l1;
+
+        let vis_rows_all = std::mem::take(&mut self.pending_vis_rows);
+        let vis_bf16_all = std::mem::take(&mut self.pending_vis_bf16);
+        let m_off_sp = (self.rank as usize) * m_sp;
+        let mut sp_vis_rows: Vec<i32> = Vec::new();
+        let mut sp_vis_bf16: Vec<u16> = Vec::new();
+        if !vis_rows_all.is_empty() {
+            for (vi, &r_full) in vis_rows_all.iter().enumerate() {
+                if r_full >= 0 {
+                    let ru = r_full as usize;
+                    if ru >= m_off_sp && ru < m_off_sp + m_sp {
+                        sp_vis_rows.push((ru - m_off_sp) as i32);
+                        sp_vis_bf16.extend_from_slice(&vis_bf16_all[vi * HIDDEN_SIZE..(vi + 1) * HIDDEN_SIZE]);
+                    }
+                }
+            }
+        }
+        let sp_vis_rows_ref = &sp_vis_rows;
+        let sp_vis_bf16_ref = &sp_vis_bf16;
+
+        let loop_res: Result<(), String> = if interleave_sp4 {
+            // On-Demand 8-Segment Layer-Boundary Interleaved SP4 Prefill (`[2, 5, 8, 11, 14, 17, 20]`).
+            // Synchronous per-layer L1/L14 Engram (~1.2ms each) keeps `self.engram_reader` free for interleaved decode!
+            let _ = (tx_l1, rx_l1, tx_l14, rx_l14, tx_rids14, rx_rids14, tx_next_l1, rx_next_l1, b_next, next_l1_job, pre_l1_opt);
+            unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(self.gpu, 0, 0, 0, 0, w2_nb); }
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_sp4_embed_batch(
+                    self.gpu, tokens.as_ptr(), slots.as_ptr(), positions.as_ptr(), m as i32,
+                )
+            };
+            if rc != 0 { return Err(format!("sp4_embed_batch(ilv) rc={rc}")); }
+            if !sp_vis_rows_ref.is_empty() {
+                let vrc = unsafe {
+                    wenfeng_kernels::nr_engine_inject_vision_h4(
+                        self.gpu, sp_vis_rows_ref.as_ptr(), sp_vis_bf16_ref.as_ptr(),
+                        sp_vis_rows_ref.len() as i32, m_sp as i32,
+                    )
+                };
+                if vrc != 0 { return Err(format!("inject_vision_h4 sp4(ilv) rc={vrc}")); }
+            }
+            let mut prev_post_mode: i32 = 0;
+            for lid in 0..NUM_LAYERS {
+                if lid == 1 || lid == 14 {
+                    let mut rids = vec![0u64; m * ENGRAM_ROWS_PER_LAYER];
+                    let el_idx = if lid == 1 { 0 } else { 1 };
+                    for (mi, toks4) in engram_toks4.iter().enumerate() {
+                        rids[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER]
+                            .copy_from_slice(&self.engram_hash.row_ids(el_idx, *toks4));
+                    }
+                    let buf_ref = if lid == 1 { &mut b1 } else { &mut b14 };
+                    let cnts = self.engram_reader.fetch_sp4_packed(lid as u32, &rids, m, buf_ref, eng_alloc_stride)?;
+                    let local_max = cnts.iter().copied().max().unwrap_or(0);
+                    let mut recv_4x = [0u8; 16];
+                    self.ring.allgather_bytes(&local_max.to_le_bytes(), &mut recv_4x)
+                        .map_err(|e| format!("AG eng max_cnt(ilv) L{lid}: {e}"))?;
+                    let mut max_cnt = 0u32;
+                    for rr in 0..4 {
+                        let v = u32::from_le_bytes(recv_4x[rr * 4..(rr + 1) * 4].try_into().unwrap());
+                        if v > max_cnt { max_cnt = v; }
+                    }
+                    let tight_stride = ((16 + (max_cnt as usize) * 272) + 255) & !255;
+                    let rdma_addr = rdma_ptr as usize;
+                    let src_addr = buf_ref.as_ptr() as usize;
+                    for d in 0..4usize {
+                        let copy_len = 16 + (cnts[d] as usize) * 272;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                (src_addr + d * eng_alloc_stride) as *const u8,
+                                (rdma_addr + d * tight_stride) as *mut u8,
+                                copy_len,
+                            );
+                        }
+                    }
+                    self.ring.alltoall_zerocopy(0, tight_stride).map_err(|e| format!("A2A engram(ilv) L{lid}: {e}"))?;
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_engram_from_a2a(
+                            self.gpu, lid as i32, m_sp as i32, tight_stride, max_cnt as i32, rdma_ptr,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("sp4 engram_from_a2a(ilv) L{lid} rc={rc}")); }
+                }
+                let mut kv_chunk_bytes: usize = 0;
+                let attn_kv_fuse_mode = if lid == 20 && ced_stop_l20 && prev_post_mode == 2 { 3 } else { prev_post_mode };
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_sp4_layer_attn_kv(
+                        self.gpu, lid as i32, m as i32, attn_kv_fuse_mode, rdma_ptr, &mut kv_chunk_bytes,
+                    )
+                };
+                if rc != 0 { return Err(format!("sp4_attn_kv(ilv) L{lid} rc={rc}")); }
+
+                if lid == 20 && (ced_stop_l20 || ced_tail_tp4) {
+                    self.ring.allgather_inplace_bytes(0, kv_chunk_bytes).map_err(|e| format!("CED AG kv(ilv) L20: {e}"))?;
+                    let commit_swa = if ced_stop_l20 { 1 } else { 0 };
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_l20_kv_commit_only(
+                            self.gpu, m as i32, kv_chunk_bytes, rdma_ptr, commit_swa,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("sp4_l20_kv_commit_only(ilv) rc={rc}")); }
+                    if ced_stop_l20 { did_ced_stop = true; } else { did_ced_tail = true; }
+                    break;
+                }
+                self.ring.async_allgather_inplace(0, kv_chunk_bytes).map_err(|e| format!("async AG kv(ilv) L{lid}: {e}"))?;
+                let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_wqb_rope(self.gpu, lid as i32, m as i32) };
+                if rc != 0 { return Err(format!("sp4_wqb_rope(ilv) L{lid} rc={rc}")); }
+                self.ring.async_wait().map_err(|e| format!("wait AG kv(ilv) L{lid}: {e}"))?;
+                let mut moe_chunk_bytes: usize = 0;
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_sp4_layer_attn_to_moe_in(
+                        self.gpu, lid as i32, slots.as_ptr(), positions.as_ptr(),
+                        m as i32, kv_chunk_bytes, rdma_ptr, &mut moe_chunk_bytes,
+                    )
+                };
+                if rc != 0 { return Err(format!("sp4_attn_to_moe(ilv) L{lid} rc={rc}")); }
+                self.ring.async_allgather_inplace(0, moe_chunk_bytes).map_err(|e| format!("async AG moe(ilv) L{lid}: {e}"))?;
+                let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_shared_expert(self.gpu, lid as i32, m as i32) };
+                if rc != 0 { return Err(format!("sp4_shared(ilv) L{lid} rc={rc}")); }
+                self.ring.async_wait().map_err(|e| format!("wait AG moe(ilv) L{lid}: {e}"))?;
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_sp4_layer_moe_w1w3(
+                        self.gpu, lid as i32, m as i32, moe_chunk_bytes, rdma_ptr,
+                    )
+                };
+                if rc != 0 { return Err(format!("sp4_moe_w1w3(ilv) L{lid} rc={rc}")); }
+                for sb in 0..w2_nb {
+                    let rdma_off = (sb as usize) * w2_slot_stride;
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_layer_w2_mxfp8_band(
+                            self.gpu, lid as i32, m as i32, sb, rdma_off, w2_chunk_bytes, rdma_ptr,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("sp4_w2_mxfp8_band(ilv) L{lid} sb={sb} rc={rc}")); }
+                }
+                let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_shared_expert_w2(self.gpu, lid as i32, m as i32) };
+                if rc != 0 { return Err(format!("sp4_shared_w2(ilv) L{lid} rc={rc}")); }
+                for sb in 0..w2_nb {
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_w2_wait_copy(self.gpu, lid as i32, m as i32, sb) };
+                    if rc != 0 { return Err(format!("sp4_w2_wait_copy(ilv) L{lid} sb={sb} rc={rc}")); }
+                    if sb >= 1 {
+                        self.ring.async_wait().map_err(|e| format!("wait A2A w2(ilv) L{lid} sb={}: {e}", sb - 1))?;
+                    }
+                    let rdma_off = (sb as usize) * w2_slot_stride;
+                    self.ring.async_alltoall_zerocopy(rdma_off, w2_chunk_bytes)
+                        .map_err(|e| format!("async A2A w2(ilv) L{lid} sb={sb}: {e}"))?;
+                }
+                self.ring.async_wait().map_err(|e| format!("wait A2A w2(ilv) L{lid} sb={}: {e}", w2_nb - 1))?;
+
+                // 8-segment boundaries before L2, L5, L8, L11, L14, L17, L20 (plus L24, L28, L32, L36 if full 40L!)
+                let is_ilv_boundary = matches!(lid, 1 | 4 | 7 | 10 | 13 | 16 | 19 | 23 | 27 | 31 | 35);
+                let must_flush_post = is_ilv_boundary || lid == 0 || lid == 13 || lid >= 36;
+                if must_flush_post {
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_layer_w2_mxfp8_reduce4_all(
+                            self.gpu, m as i32, w2_chunk_bytes, w2_slot_stride, rdma_ptr,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("sp4_w2_reduce4_all(ilv) L{lid} rc={rc}")); }
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_ffn_post_only(self.gpu, m as i32) };
+                    if rc != 0 { return Err(format!("sp4_ffn_post(ilv) L{lid} rc={rc}")); }
+                    prev_post_mode = 0;
+                } else {
+                    prev_post_mode = 2;
+                }
+
+                if is_ilv_boundary {
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_suspend_state(self.gpu, m as i32) };
+                    if rc != 0 { return Err(format!("sp4_suspend_state L{lid} rc={rc}")); }
+                    if self.rank == 0 {
+                        if let Some(ref mut cb) = on_boundary {
+                            cb(self)?;
+                        }
+                        let mut rhdr = [0u8; 16];
+                        rhdr[0..4].copy_from_slice(&CMD_OP_SP4_RESUME.to_le_bytes());
+                        self.ring.bcast_cmd(&mut rhdr).map_err(|e| format!("bcast SP4_RESUME L{lid} rc={e}"))?;
+                    } else {
+                        self.run_worker_until(true)?;
+                    }
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_resume_state(self.gpu, m as i32) };
+                    if rc != 0 { return Err(format!("sp4_resume_state L{lid} rc={rc}")); }
+                    unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(self.gpu, 0, 0, 0, 0, w2_nb); }
+                }
+            }
+            ret_b1 = Some(b1);
+            ret_b14 = Some(b14);
+            Ok(())
+        } else {
+        std::thread::scope(|scope| {
+            // Background QD=512 io_uring pipeline: (optional current L1) -> current L14 -> NEXT chunk's L1 during L2..L19!
+            scope.spawn(move || {
+                let _ = wenfeng_fabric::pin_fast_cpu(19);
+                if let Some(rids_l1) = rids_l1_opt {
+                    let res1 = engram_reader
+                        .fetch_sp4_packed(1, &rids_l1, m, &mut b1, eng_alloc_stride)
+                        .map(|cnts| (b1, cnts, eng_alloc_stride));
+                    let _ = tx_l1.send(res1);
+                } else {
+                    let _ = tx_l1.send(Ok((b1, [0; 4], eng_alloc_stride)));
+                }
+                if let Ok(rids_l14) = rx_rids14.recv() {
+                    let res14 = engram_reader
+                        .fetch_sp4_packed(14, &rids_l14, m, &mut b14, eng_alloc_stride)
+                        .map(|cnts| (b14, cnts));
+                    let _ = tx_l14.send(res14);
+                }
+                if let Some(nj) = next_l1_job {
+                    let nm = nj.tokens.len();
+                    let mut nrids = vec![0u64; nm * ENGRAM_ROWS_PER_LAYER];
+                    for mi in 0..nm {
+                        let t0 = nj.tokens[mi];
+                        let t1 = if mi >= 1 { nj.tokens[mi - 1] } else { nj.prev3[0] };
+                        let t2 = if mi >= 2 { nj.tokens[mi - 2] } else { nj.prev3[1 - mi] };
+                        let t3 = if mi >= 3 { nj.tokens[mi - 3] } else { nj.prev3[2 - mi] };
+                        nrids[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER]
+                            .copy_from_slice(&engram_hash.row_ids(0, [t0, t1, t2, t3]));
+                    }
+                    match engram_reader.fetch_sp4_packed(1, &nrids, nm, &mut b_next, next_alloc_stride) {
+                        Ok(cnts) => {
+                            let _ = tx_next_l1.send((
+                                Some(PrefetchedL1 { key: nj.key, alloc_stride: next_alloc_stride, cnts, buf: b_next }),
+                                Vec::new(),
+                            ));
+                        }
+                        Err(_) => {
+                            let _ = tx_next_l1.send((None, b_next));
+                        }
+                    }
+                } else {
+                    let _ = tx_next_l1.send((None, b_next));
+                }
+            });
+
+            unsafe {
+                wenfeng_kernels::nr_engine_sp4_set_mb(gpu, 0, 0, 0, 0, w2_nb);
+            }
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_sp4_embed_batch(
+                    gpu, tokens.as_ptr(), slots.as_ptr(), positions.as_ptr(), m as i32,
+                )
+            };
+            if rc != 0 { return Err(format!("sp4_embed_batch rc={rc}")); }
+            if !sp_vis_rows_ref.is_empty() {
+                let vrc = unsafe {
+                    wenfeng_kernels::nr_engine_inject_vision_h4(
+                        gpu,
+                        sp_vis_rows_ref.as_ptr(),
+                        sp_vis_bf16_ref.as_ptr(),
+                        sp_vis_rows_ref.len() as i32,
+                        m_sp as i32,
+                    )
+                };
+                if vrc != 0 { return Err(format!("inject_vision_h4 sp4 rc={vrc}")); }
+            }
+
+            // Hash L14 row IDs while GPU runs embed_batch and background thread fetches L1!
+            let mut rids_l14 = vec![0u64; m * ENGRAM_ROWS_PER_LAYER];
+            for (mi, toks4) in engram_toks4.iter().enumerate() {
+                rids_l14[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER]
+                    .copy_from_slice(&engram_hash.row_ids(1, *toks4));
+            }
+            let _ = tx_rids14.send(rids_l14);
+
+            {
+                let mut prev_post_mode: i32 = 0; // 0=none, 1=sub_bf16, 2=fused 4-rank W2 MXFP8 reduce!
+                for lid in 0..NUM_LAYERS {
+                    // 1. Compact Raw-FP8 Engram A2A
+                    if lid == 1 || lid == 14 {
+                        let (buf, cnts, src_alloc_stride, from_pre) = if lid == 1 {
+                            if let Some(pre) = pre_l1_opt.take() {
+                                if let Ok(Ok((unused_b1, _, _))) = rx_l1.recv() {
+                                    ret_b1 = Some(unused_b1);
+                                }
+                                (pre.buf, pre.cnts, pre.alloc_stride, true)
+                            } else {
+                                let (b, c, st) = rx_l1.recv().map_err(|_| "engram L1 prefetch dropped".to_string())??;
+                                (b, c, st, false)
+                            }
+                        } else {
+                            let (b, c) = rx_l14.recv().map_err(|_| "engram L14 prefetch dropped".to_string())??;
+                            (b, c, eng_alloc_stride, false)
+                        };
+                        let local_max = cnts.iter().copied().max().unwrap_or(0);
+                        let mut recv_4x = [0u8; 16];
+                        ring.allgather_bytes(&local_max.to_le_bytes(), &mut recv_4x)
+                            .map_err(|e| format!("AG eng max_cnt L{lid}: {e}"))?;
+                        let mut max_cnt = 0u32;
+                        for rr in 0..4 {
+                            let v = u32::from_le_bytes(recv_4x[rr * 4..(rr + 1) * 4].try_into().unwrap());
+                            if v > max_cnt { max_cnt = v; }
+                        }
+                        let tight_stride = ((16 + (max_cnt as usize) * 272) + 255) & !255;
+                        let rdma_addr = rdma_ptr as usize;
+                        let src_addr = buf.as_ptr() as usize;
+                        std::thread::scope(|cp_s| {
+                            for d in 0..4usize {
+                                let copy_len = 16 + (cnts[d] as usize) * 272;
+                                let s_off = d * src_alloc_stride;
+                                let d_off = d * tight_stride;
+                                cp_s.spawn(move || unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        (src_addr + s_off) as *const u8,
+                                        (rdma_addr + d_off) as *mut u8,
+                                        copy_len,
+                                    );
+                                });
+                            }
+                        });
+                        if lid == 1 {
+                            if from_pre { ret_b_next = Some(buf); } else { ret_b1 = Some(buf); }
+                        } else {
+                            ret_b14 = Some(buf);
+                        }
+                        ring.alltoall_zerocopy(0, tight_stride).map_err(|e| format!("A2A engram L{lid}: {e}"))?;
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_sp4_engram_from_a2a(
+                                gpu, lid as i32, m_sp as i32, tight_stride, max_cnt as i32, rdma_ptr,
+                            )
+                        };
+                        if rc != 0 { return Err(format!("sp4 engram_from_a2a L{lid} rc={rc}")); }
+                    }
+
+                    // 2. SP=4 Attention Part 1
+                    let mut kv_chunk_bytes: usize = 0;
+                    let attn_kv_fuse_mode = if lid == 20 && ced_stop_l20 && prev_post_mode == 2 {
+                        3
+                    } else {
+                        prev_post_mode
+                    };
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_layer_attn_kv(
+                            gpu, lid as i32, m as i32, attn_kv_fuse_mode,
+                            rdma_ptr, &mut kv_chunk_bytes,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("sp4_attn_kv L{lid} rc={rc}")); }
+
+                    if lid == 20 && (ced_stop_l20 || ced_tail_tp4) {
+                        ring.allgather_inplace_bytes(0, kv_chunk_bytes).map_err(|e| format!("CED AG kv L20: {e}"))?;
+                        let commit_swa = if ced_stop_l20 { 1 } else { 0 };
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_sp4_l20_kv_commit_only(
+                                gpu, m as i32, kv_chunk_bytes, rdma_ptr, commit_swa,
+                            )
+                        };
+                        if rc != 0 { return Err(format!("sp4_l20_kv_commit_only rc={rc}")); }
+                        if ced_stop_l20 { did_ced_stop = true; } else { did_ced_tail = true; }
+                        break;
+                    }
+                    ring.async_allgather_inplace(0, kv_chunk_bytes).map_err(|e| format!("async AG kv L{lid}: {e}"))?;
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_wqb_rope(gpu, lid as i32, m as i32) };
+                    if rc != 0 { return Err(format!("sp4_wqb_rope L{lid} rc={rc}")); }
+                    ring.async_wait().map_err(|e| format!("wait AG kv L{lid}: {e}"))?;
+                    let mut moe_chunk_bytes: usize = 0;
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_layer_attn_to_moe_in(
+                            gpu, lid as i32, slots.as_ptr(), positions.as_ptr(),
+                            m as i32, kv_chunk_bytes, rdma_ptr, &mut moe_chunk_bytes,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("sp4_attn_to_moe L{lid} rc={rc}")); }
+                    ring.async_allgather_inplace(0, moe_chunk_bytes).map_err(|e| format!("async AG moe L{lid}: {e}"))?;
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_shared_expert(gpu, lid as i32, m as i32) };
+                    if rc != 0 { return Err(format!("sp4_shared L{lid} rc={rc}")); }
+                    ring.async_wait().map_err(|e| format!("wait AG moe L{lid}: {e}"))?;
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_layer_moe_w1w3(
+                            gpu, lid as i32, m as i32, moe_chunk_bytes, rdma_ptr,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("sp4_moe_w1w3 L{lid} rc={rc}")); }
+                    // P17: Zero-Bubble Decoupled W2 Pipeline!
+                    // Loop 1 enqueues ALL w2_nb bands (disjoint RDMA slots!) + sh_w2 upfront in 0.05 ms -> 0 GPU drain bubbles!
+                    // Loop 2 drives CX-7 RDMA A2A band-by-band as each ev_w2_copy[sb] completes while GPU runs at 100%!
+                    for sb in 0..w2_nb {
+                        let rdma_off = (sb as usize) * w2_slot_stride;
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_sp4_layer_w2_mxfp8_band(
+                                gpu, lid as i32, m as i32, sb, rdma_off, w2_chunk_bytes, rdma_ptr,
+                            )
+                        };
+                        if rc != 0 { return Err(format!("sp4_w2_mxfp8_band L{lid} sb={sb} rc={rc}")); }
+                    }
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_shared_expert_w2(gpu, lid as i32, m as i32) };
+                    if rc != 0 { return Err(format!("sp4_shared_w2 L{lid} rc={rc}")); }
+                    for sb in 0..w2_nb {
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_sp4_layer_w2_wait_copy(gpu, lid as i32, m as i32, sb)
+                        };
+                        if rc != 0 { return Err(format!("sp4_w2_wait_copy L{lid} sb={sb} rc={rc}")); }
+                        if sb >= 1 {
+                            ring.async_wait().map_err(|e| format!("wait A2A w2 L{lid} sb={}: {e}", sb - 1))?;
+                        }
+                        let rdma_off = (sb as usize) * w2_slot_stride;
+                        ring.async_alltoall_zerocopy(rdma_off, w2_chunk_bytes)
+                            .map_err(|e| format!("async A2A w2 L{lid} sb={sb}: {e}"))?;
+                    }
+                    ring.async_wait().map_err(|e| format!("wait A2A w2 L{lid} sb={}: {e}", w2_nb - 1))?;
+
+                    let must_flush_post = lid == 0 || lid == 13 || lid >= 36;
+                    if must_flush_post {
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_sp4_layer_w2_mxfp8_reduce4_all(
+                                gpu, m as i32, w2_chunk_bytes, w2_slot_stride, rdma_ptr,
+                            )
+                        };
+                        if rc != 0 { return Err(format!("sp4_w2_reduce4_all L{lid} rc={rc}")); }
+                        let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_ffn_post_only(gpu, m as i32) };
+                        if rc != 0 { return Err(format!("sp4_ffn_post L{lid} rc={rc}")); }
+                        prev_post_mode = 0;
+                    } else {
+                        // Fuse 4-rank W2 MXFP8 reduce directly into next layer's mhc_1pass_post_tc_pre (deletes reduce4_all + 1.68 GB RMW!)
+                        prev_post_mode = 2;
+                    }
+                }
+            }
+            if let Ok((pre_opt, ret_buf)) = rx_next_l1.recv() {
+                new_prefetched_l1 = pre_opt;
+                if !ret_buf.is_empty() && ret_b_next.is_none() {
+                    ret_b_next = Some(ret_buf);
+                }
+            }
+            Ok(())
+        })
+        };
+        if let Some(b) = ret_b1 { self.eng_sp4_buf_l1 = b; }
+        if let Some(b) = ret_b14 { self.eng_sp4_buf_l14 = b; }
+        if let Some(b) = ret_b_next { self.eng_sp4_buf_next_l1 = b; }
+        if new_prefetched_l1.is_some() { self.prefetched_l1 = new_prefetched_l1; }
+        unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(self.gpu, 0, 0, 0, 0, w2_nb); }
+        loop_res?;
+
+        // 0-ULP Exact CED Case A: Zero surviving rows past L20!
+        if did_ced_stop {
+            return Ok(Vec::new());
+        }
+
+        // 0-ULP Exact CED Case B: Fast 2-Stage SP=4 (L20..L34) + TP4 (L35..L39) Shrinking Tail!
+        if did_ced_tail {
+            // Helper closure to gather [off .. cur_total) from Block-SP4 ranks into [0 .. keep) on all 4 ranks!
+            let gather_from_sp4 = |ring: &mut Ring4Session, gpu: *mut std::ffi::c_void, total_m: usize, base_tok: usize, sp_row_base: usize, off_in_total: usize, keep: usize| -> Result<(), String> {
+                let sp_unit = total_m / 4;
+                for src in 0..4usize {
+                    let r_beg = src * sp_unit;
+                    let r_end = (src + 1) * sp_unit;
+                    let g_beg = r_beg.max(off_in_total);
+                    let g_end = r_end.min(total_m);
+                    if g_end > g_beg {
+                        let cnt = g_end - g_beg;
+                        let src_loc_off = sp_row_base + (g_beg - r_beg);
+                        let dst_row_off = g_beg - off_in_total;
+                        let mut slice_bytes: usize = 0;
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_sp4_ced_gather_slice(
+                                gpu, src as i32, src_loc_off as i32, dst_row_off as i32,
+                                cnt as i32, rdma_ptr, 1, &mut slice_bytes,
+                            )
+                        };
+                        if rc != 0 { return Err(format!("ced_gather pack src={src} rc={rc}")); }
+                        ring.bcast_from_rank_inplace(src as i32, 0, slice_bytes)
+                            .map_err(|e| format!("ced_gather bcast src={src}: {e}"))?;
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_sp4_ced_gather_slice(
+                                gpu, src as i32, src_loc_off as i32, dst_row_off as i32,
+                                cnt as i32, rdma_ptr, 0, ptr::null_mut(),
+                            )
+                        };
+                        if rc != 0 { return Err(format!("ced_gather unpack src={src} rc={rc}")); }
+                    }
+                }
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_sp4_ced_finalize_gather(gpu, (base_tok + off_in_total) as i32, keep as i32)
+                };
+                if rc != 0 { return Err(format!("ced_finalize_gather rc={rc}")); }
+                Ok(())
+            };
+
+            let run_sp4_stage = |ring: &mut Ring4Session, gpu: *mut std::ffi::c_void, lid_beg: usize, lid_end: usize, cur_off: usize, cur_m: usize| -> Result<(), String> {
+                const CED_W2_NB: i32 = 2; // 2560 cols (<=13.7 MiB < 24 MiB L2) -> 2x fewer W2 bands & RDMA A2A barriers!
+                unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(gpu, 0, 0, 0, 0, CED_W2_NB); }
+                let sp_c = cur_m / 4;
+                let band_cols = HIDDEN_SIZE / (CED_W2_NB as usize);
+                let chunk_b = ((sp_c * (band_cols + band_cols / 32)) + 255) & !255;
+                let stride_b = chunk_b * 5;
+                let mut prev_post_mode: i32 = 0;
+                for lid in lid_beg..lid_end {
+                    let mut kv_bytes: usize = 0;
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_layer_attn_kv(gpu, lid as i32, cur_m as i32, prev_post_mode, rdma_ptr, &mut kv_bytes)
+                    };
+                    if rc != 0 { return Err(format!("ced_sp4 attn_kv L{lid} rc={rc}")); }
+                    ring.async_allgather_inplace(0, kv_bytes).map_err(|e| format!("ced_sp4 AG kv L{lid}: {e}"))?;
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_wqb_rope(gpu, lid as i32, cur_m as i32) };
+                    if rc != 0 { return Err(format!("ced_sp4 wqb L{lid} rc={rc}")); }
+                    ring.async_wait().map_err(|e| format!("ced_sp4 wait kv L{lid}: {e}"))?;
+
+                    let mut moe_bytes: usize = 0;
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_layer_attn_to_moe_in(
+                            gpu, lid as i32, slots[cur_off..].as_ptr(), positions[cur_off..].as_ptr(),
+                            cur_m as i32, kv_bytes, rdma_ptr, &mut moe_bytes,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("ced_sp4 attn2moe L{lid} rc={rc}")); }
+                    ring.async_allgather_inplace(0, moe_bytes).map_err(|e| format!("ced_sp4 AG moe L{lid}: {e}"))?;
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_shared_expert(gpu, lid as i32, cur_m as i32) };
+                    if rc != 0 { return Err(format!("ced_sp4 shared L{lid} rc={rc}")); }
+                    ring.async_wait().map_err(|e| format!("ced_sp4 wait moe L{lid}: {e}"))?;
+
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_moe_w1w3(gpu, lid as i32, cur_m as i32, moe_bytes, rdma_ptr) };
+                    if rc != 0 { return Err(format!("ced_sp4 w1w3 L{lid} rc={rc}")); }
+                    for sb in 0..CED_W2_NB {
+                        let rdma_off = (sb as usize) * stride_b;
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_sp4_layer_w2_mxfp8_band(
+                                gpu, lid as i32, cur_m as i32, sb, rdma_off, chunk_b, rdma_ptr,
+                            )
+                        };
+                        if rc != 0 { return Err(format!("ced_sp4 w2({sb}) L{lid} rc={rc}")); }
+                    }
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_shared_expert_w2(gpu, lid as i32, cur_m as i32) };
+                    if rc != 0 { return Err(format!("ced_sp4 shared_w2 L{lid} rc={rc}")); }
+                    for sb in 0..CED_W2_NB {
+                        let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_w2_wait_copy(gpu, lid as i32, cur_m as i32, sb) };
+                        if rc != 0 { return Err(format!("ced_sp4 w2w({sb}) L{lid} rc={rc}")); }
+                        if sb >= 1 {
+                            ring.async_wait().map_err(|e| format!("ced_sp4 wait A2A({}) L{lid}: {e}", sb - 1))?;
+                        }
+                        ring.async_alltoall_zerocopy((sb as usize) * stride_b, chunk_b)
+                            .map_err(|e| format!("ced_sp4 A2A({sb}) L{lid}: {e}"))?;
+                    }
+                    ring.async_wait().map_err(|e| format!("ced_sp4 wait A2A({}) L{lid}: {e}", CED_W2_NB - 1))?;
+                    if lid + 1 == lid_end {
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_sp4_layer_w2_mxfp8_reduce4_all(
+                                gpu, cur_m as i32, chunk_b, stride_b, rdma_ptr,
+                            )
+                        };
+                        if rc != 0 { return Err(format!("ced_sp4 r4_all L{lid} rc={rc}")); }
+                        let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_ffn_post_only(gpu, cur_m as i32) };
+                        if rc != 0 { return Err(format!("ced_sp4 ffn_post L{lid} rc={rc}")); }
+                        prev_post_mode = 0;
+                    } else {
+                        prev_post_mode = 2;
+                    }
+                }
+                unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(gpu, 0, 0, 0, 0, w2_nb); }
+                Ok(())
+            };
+
+            // Round up keep_l20 to multiple of 512 (when <= 2688 & <= m) so M_sp is mult of 128 -> zero scale swizzle in L20..L24!
+            let keep_l20_sp = {
+                let k4 = ((ced_keep_l20 + 3) & !3).min(m);
+                let k512 = (ced_keep_l20 + 511) & !511;
+                if k512 <= m && k512 <= 2688 && k512 - k4 <= 128 { k512 } else { k4 }
+            };
+            let off_l20 = m - keep_l20_sp;
+            gather_from_sp4(&mut self.ring, self.gpu, m, 0, 0, off_l20, keep_l20_sp)?;
+
+            let mut cur_off = off_l20;
+            let mut cur_m = keep_l20_sp;
+            let mut tp4_start_lid = 20usize;
+
+            if cur_m >= 512 && (cur_m & 3) == 0 {
+                // Stage 1A: L20..L24 in SP=4
+                let rc = unsafe { wenfeng_kernels::nr_engine_ced_slice_to_sp4(self.gpu, cur_m as i32) };
+                if rc != 0 { return Err(format!("ced_slice_to_sp4 L20 rc={rc}")); }
+                run_sp4_stage(&mut self.ring, self.gpu, 20, 25, cur_off, cur_m)?;
+
+                // Mid-shrink at L25 (W_in(25) = 128 + 127*14 = 1906 -> cuts L25..L29 compute by 25%!)
+                let min_pos_25 = (ced_target_pos - (128 + 127 * 14)).max(0);
+                let want_25 = (((chunk_end_pos - min_pos_25).max(1) as usize + 3) & !3).min(cur_m);
+                let delta_25 = cur_m - want_25;
+                gather_from_sp4(&mut self.ring, self.gpu, cur_m, 0, 0, delta_25, want_25)?;
+                cur_off += delta_25;
+                cur_m = want_25;
+                tp4_start_lid = 25;
+
+                if cur_m >= 512 && (cur_m & 3) == 0 {
+                    // Stage 1B: L25..L29 in SP=4
+                    let rc = unsafe { wenfeng_kernels::nr_engine_ced_slice_to_sp4(self.gpu, cur_m as i32) };
+                    if rc != 0 { return Err(format!("ced_slice_to_sp4 L25 rc={rc}")); }
+                    run_sp4_stage(&mut self.ring, self.gpu, 25, 30, cur_off, cur_m)?;
+
+                    // Gather surviving rows for L30 (W_in(30) = 128 + 127*9 = 1271)
+                    let min_pos_30 = (ced_target_pos - (128 + 127 * 9)).max(0);
+                    let want_30 = (((chunk_end_pos - min_pos_30).max(1) as usize + 3) & !3).min(cur_m);
+                    let delta_30 = cur_m - want_30;
+                    gather_from_sp4(&mut self.ring, self.gpu, cur_m, 0, 0, delta_30, want_30)?;
+                    cur_off += delta_30;
+                    cur_m = want_30;
+                    tp4_start_lid = 30;
+
+                    if cur_m >= 512 && (cur_m & 3) == 0 {
+                        // Stage 2: L30..L34 in SP=4!
+                        let rc = unsafe { wenfeng_kernels::nr_engine_ced_slice_to_sp4(self.gpu, cur_m as i32) };
+                        if rc != 0 { return Err(format!("ced_slice_to_sp4 L30 rc={rc}")); }
+                        run_sp4_stage(&mut self.ring, self.gpu, 30, 35, cur_off, cur_m)?;
+
+                        let min_pos_35 = (ced_target_pos - (128 + 127 * 4)).max(0);
+                        let want_35 = (((chunk_end_pos - min_pos_35).max(1) as usize + 3) & !3).min(cur_m);
+                        let delta_35 = cur_m - want_35;
+                        gather_from_sp4(&mut self.ring, self.gpu, cur_m, 0, 0, delta_35, want_35)?;
+                        cur_off += delta_35;
+                        cur_m = want_35;
+                        tp4_start_lid = 35;
+
+                        // Stage 2B: Keep L35..L36 in SP=4 (only L37..L39 run TP4!)
+                        if cur_m >= 512 && (cur_m & 3) == 0 {
+                            let rc = unsafe { wenfeng_kernels::nr_engine_ced_slice_to_sp4(self.gpu, cur_m as i32) };
+                            if rc != 0 { return Err(format!("ced_slice_to_sp4 L35 rc={rc}")); }
+                            run_sp4_stage(&mut self.ring, self.gpu, 35, 37, cur_off, cur_m)?;
+
+                            let min_pos_37 = (ced_target_pos - (128 + 127 * 2)).max(0);
+                            let want_37 = ((chunk_end_pos - min_pos_37).max(1) as usize).min(cur_m);
+                            let delta_37 = cur_m - want_37;
+                            gather_from_sp4(&mut self.ring, self.gpu, cur_m, 0, 0, delta_37, want_37)?;
+                            cur_off += delta_37;
+                            cur_m = want_37;
+                            tp4_start_lid = 37;
+                        }
+                    }
+                }
+            }
+
+            // Stage 3: Final L37..L39 in shrinking TP=4 with fast 2-hop AG4 (use_bf16=2 for cur_m<=384)!
+            for lid in tp4_start_lid..NUM_LAYERS {
+                if lid > tp4_start_lid {
+                    let w_in = 128 + 127 * (NUM_LAYERS - 1 - lid);
+                    let min_pos_l = (ced_target_pos - w_in as i32).max(0);
+                    let want_m = ((chunk_end_pos - min_pos_l).max(1) as usize).min(cur_m);
+                    if want_m < cur_m {
+                        let delta = cur_m - want_m;
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_ced_shift_rows(self.gpu, cur_m as i32, delta as i32)
+                        };
+                        if rc != 0 { return Err(format!("ced_shift_rows L{lid} rc={rc}")); }
+                        cur_off += delta;
+                        cur_m = want_m;
+                    }
+                }
+                let use_bf16 = if cur_m >= 4 && cur_m <= 384 { 2 } else if cur_m >= 4 { 1 } else { 0 };
+                let n_floats = cur_m * HIDDEN_SIZE;
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_layer_attn_batch(
+                        self.gpu, lid as i32,
+                        slots[cur_off..].as_ptr(), positions[cur_off..].as_ptr(),
+                        cur_m as i32, rdma_ptr, use_bf16,
+                    )
+                };
+                if rc != 0 { return Err(format!("ced attn L{lid} m={cur_m} rc={rc}")); }
+                if use_bf16 == 2 {
+                    self.ring.allgather4_bf16(n_floats, 0).map_err(|e| format!("CED AG4 attn L{lid}: {e}"))?;
+                } else if use_bf16 != 0 {
+                    self.ring.allreduce_inplace_bf16(n_floats).map_err(|e| format!("CED AR attn L{lid}: {e}"))?;
+                } else {
+                    self.ring.allreduce_inplace_f32(n_floats).map_err(|e| format!("CED AR attn L{lid}: {e}"))?;
+                }
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_layer_ffn_batch(
+                        self.gpu, lid as i32, rdma_ptr as *const std::ffi::c_void, cur_m as i32, rdma_ptr, use_bf16,
+                    )
+                };
+                if rc != 0 { return Err(format!("ced ffn L{lid} m={cur_m} rc={rc}")); }
+                if use_bf16 == 2 {
+                    self.ring.allgather4_bf16(n_floats, 1).map_err(|e| format!("CED AG4 ffn L{lid}: {e}"))?;
+                } else if use_bf16 != 0 {
+                    self.ring.allreduce_inplace_bf16(n_floats).map_err(|e| format!("CED AR ffn L{lid}: {e}"))?;
+                } else {
+                    self.ring.allreduce_inplace_f32(n_floats).map_err(|e| format!("CED AR ffn L{lid}: {e}"))?;
+                }
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_layer_ffn_post_batch(
+                        self.gpu, rdma_ptr as *const std::ffi::c_void, cur_m as i32, use_bf16,
+                    )
+                };
+                if rc != 0 { return Err(format!("ced ffn_post L{lid} m={cur_m} rc={rc}")); }
+            }
+            if self.dspark_enabled {
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_dspark_seed_taps(
+                        self.gpu, slots[cur_off..].as_ptr(), positions[cur_off..].as_ptr(), cur_m as i32, 0,
+                    )
+                };
+                if rc != 0 { return Err(format!("ced dspark_seed_taps rc={rc}")); }
+            }
+            if lm_head_mode == LM_HEAD_SKIP {
+                return Ok(Vec::new());
+            }
+            if use_top64 {
+                let mut loc_ids = [0i32; 64];
+                let mut loc_lgs = [f32::NEG_INFINITY; 64];
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_lm_head_top64_batch(
+                        self.gpu, cur_m as i32, 1, loc_ids.as_mut_ptr(), loc_lgs.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 { return Err(format!("ced lm_head_top64 rc={rc}")); }
+                let mut send_b = [0u8; 64 * 8];
+                for k in 0..64 {
+                    let gid = if loc_ids[k] >= 0 { self.rank * (VOCAB_LOCAL as i32) + loc_ids[k] } else { -1 };
+                    send_b[k * 8..k * 8 + 4].copy_from_slice(&gid.to_le_bytes());
+                    send_b[k * 8 + 4..k * 8 + 8].copy_from_slice(&loc_lgs[k].to_le_bytes());
+                }
+                let mut recv_4x = [0u8; 64 * 8 * 4];
+                self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG ced head top64 rc={e}"))?;
+                let mut cands = Vec::with_capacity(256);
+                for rr in 0..4 {
+                    let base = rr * 64 * 8;
+                    for k in 0..64 {
+                        let off = base + k * 8;
+                        let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+                        let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+                        if tid >= 0 { cands.push((tid, lg)); }
+                    }
+                }
+                let cfg = sample_cfgs.and_then(|s| s.first().copied()).unwrap_or_default();
+                return Ok(vec![sample_top256_exact(&mut cands, cfg)]);
+            }
+            let mut loc_ids = [0i32; 1];
+            let mut loc_lgs = [0.0f32; 1];
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_lm_head_batch(
+                    self.gpu, cur_m as i32, 1, loc_ids.as_mut_ptr(), loc_lgs.as_mut_ptr(),
+                )
+            };
+            if rc != 0 { return Err(format!("ced lm_head_batch rc={rc}")); }
+            let mut send_b = [0u8; 8];
+            let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_ids[0];
+            send_b[0..4].copy_from_slice(&global_id.to_le_bytes());
+            send_b[4..8].copy_from_slice(&loc_lgs[0].to_le_bytes());
+            let mut recv_4x = [0u8; 32];
+            self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG ced head rc={e}"))?;
+            let mut best_id = 0i32;
+            let mut best_lg = f32::NEG_INFINITY;
+            for rr in 0..4 {
+                let off = rr * 8;
+                let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+                let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+                if lg > best_lg || (lg == best_lg && tid < best_id) {
+                    best_lg = lg;
+                    best_id = tid;
+                }
+            }
+            return Ok(vec![best_id]);
+        }
+
+        // Sync Rank 3's last token (h4 + pre_mix) & 128 tail D-Spark taps to all 4 ranks (~0.15 ms!)
+        let mut tail_bytes: usize = 0;
+        let rc = unsafe {
+            wenfeng_kernels::nr_engine_sp4_sync_tail(self.gpu, m as i32, rdma_ptr, 1, &mut tail_bytes)
+        };
+        if rc != 0 { return Err(format!("sp4_sync_tail pack rc={rc}")); }
+        self.ring.bcast_from_rank_inplace(3, 0, tail_bytes).map_err(|e| format!("bcast tail: {e}"))?;
+        let rc = unsafe {
+            wenfeng_kernels::nr_engine_sp4_sync_tail(self.gpu, m as i32, rdma_ptr, 0, ptr::null_mut())
+        };
+        if rc != 0 { return Err(format!("sp4_sync_tail unpack rc={rc}")); }
+
+        if self.dspark_enabled {
+            let n_tap = m_sp.min(128);
+            let off_tap = m - n_tap;
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_dspark_seed_taps(
+                    self.gpu, slots[off_tap..].as_ptr(), positions[off_tap..].as_ptr(), n_tap as i32, 0,
+                )
+            };
+            if rc != 0 { return Err(format!("sp4 dspark_seed_taps rc={rc}")); }
+        }
+
+
+        if lm_head_mode == LM_HEAD_SKIP {
+            return Ok(Vec::new());
+        }
+        if use_top64 {
+            let mut loc_ids = [0i32; 64];
+            let mut loc_lgs = [f32::NEG_INFINITY; 64];
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_lm_head_top64_batch(
+                    self.gpu, 1, 1, loc_ids.as_mut_ptr(), loc_lgs.as_mut_ptr(),
+                )
+            };
+            if rc != 0 { return Err(format!("sp4 lm_head_top64 rc={rc}")); }
+            let mut send_b = [0u8; 64 * 8];
+            for k in 0..64 {
+                let gid = if loc_ids[k] >= 0 { self.rank * (VOCAB_LOCAL as i32) + loc_ids[k] } else { -1 };
+                send_b[k * 8..k * 8 + 4].copy_from_slice(&gid.to_le_bytes());
+                send_b[k * 8 + 4..k * 8 + 8].copy_from_slice(&loc_lgs[k].to_le_bytes());
+            }
+            let mut recv_4x = [0u8; 64 * 8 * 4];
+            self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG sp4 head top64 rc={e}"))?;
+            let mut cands = Vec::with_capacity(256);
+            for rr in 0..4 {
+                let base = rr * 64 * 8;
+                for k in 0..64 {
+                    let off = base + k * 8;
+                    let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+                    let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+                    if tid >= 0 { cands.push((tid, lg)); }
+                }
+            }
+            let cfg = sample_cfgs.and_then(|s| s.first().copied()).unwrap_or_default();
+            return Ok(vec![sample_top256_exact(&mut cands, cfg)]);
+        }
+
+        let mut loc_ids = [0i32; 1];
+        let mut loc_lgs = [0.0f32; 1];
+        let rc = unsafe {
+            wenfeng_kernels::nr_engine_lm_head_batch(
+                self.gpu, 1, 1, loc_ids.as_mut_ptr(), loc_lgs.as_mut_ptr(),
+            )
+        };
+        if rc != 0 { return Err(format!("sp4 lm_head_batch rc={rc}")); }
+
+        let mut send_b = [0u8; 8];
+        let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_ids[0];
+        send_b[0..4].copy_from_slice(&global_id.to_le_bytes());
+        send_b[4..8].copy_from_slice(&loc_lgs[0].to_le_bytes());
+        let mut recv_4x = [0u8; 32];
+        self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG sp4 head rc={e}"))?;
+        let mut best_id = 0i32;
+        let mut best_lg = f32::NEG_INFINITY;
+        for rr in 0..4 {
+            let off = rr * 8;
+            let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+            let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+            if lg > best_lg || (lg == best_lg && tid < best_id) {
+                best_lg = lg;
+                best_id = tid;
+            }
+        }
+        Ok(vec![best_id])
+    }
+}
+
+impl Drop for ResidentClusterEngine {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            if !self.vision_ctx.is_null() {
+                wenfeng_kernels::nr_vision_free(self.vision_ctx);
+            }
+            wenfeng_kernels::nr_engine_destroy(self.gpu);
+        }
+    }
+}
+
+#[cfg(test)]
+mod spec_sampling_tests {
+    use super::*;
+
+    #[test]
+    fn test_leviathan_spec_rejection_sampling_exact_distribution() {
+        let base_cands = [(10i32, 2.0f32), (20, 1.5), (30, 0.8), (40, 0.1)];
+        let temp = 0.8f32;
+        let max_lg = 2.0f64;
+        let raw: Vec<f64> = base_cands.iter().map(|&(_, l)| ((l as f64 - max_lg) / temp as f64).exp()).collect();
+        let sum: f64 = raw.iter().sum();
+        let exact_p: Vec<f64> = raw.iter().map(|&x| x / sum).collect();
+
+        // Test with BOTH high-prob draft (10) AND mid-prob draft (30) AND out-of-vocab draft (999)
+        for &draft in &[10i32, 30i32, 999i32] {
+            let mut counts = [0u64; 4];
+            let n_trials = 80_000u64;
+            for i in 0..n_trials {
+                let mut c = base_cands;
+                let cfg = SlotSampleCfg { temperature: temp, top_p: 1.0, top_k: 0, seed: i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (draft as u64) };
+                let tok = sample_top256_spec_verify(&mut c, cfg, draft);
+                let idx = base_cands.iter().position(|&(t, _)| t == tok).expect("valid token");
+                counts[idx] += 1;
+            }
+            for k in 0..4 {
+                let emp = counts[k] as f64 / n_trials as f64;
+                assert!(
+                    (emp - exact_p[k]).abs() < 0.008,
+                    "draft={draft} k={k}: empirical={emp:.4} vs exact={:.4}", exact_p[k]
+                );
+            }
+        }
+    }
+}

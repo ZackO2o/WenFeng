@@ -1,0 +1,19 @@
+[package]
+name = "wenfeng-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wenfeng"
+path = "src/main.rs"
+
+[dependencies]
+wenfeng-pack = { path = "../wenfeng-pack" }
+wenfeng-guard = { path = "../wenfeng-guard" }
+wenfeng-fabric = { path = "../wenfeng-fabric" }
+wenfeng-engram = { path = "../wenfeng-engram" }
+wenfeng-kernels = { path = "../wenfeng-kernels" }
+wenfeng-model = { path = "../wenfeng-model" }
+wenfeng-serve = { path = "../wenfeng-serve" }

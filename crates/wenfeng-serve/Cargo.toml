@@ -1,0 +1,11 @@
+[package]
+name = "wenfeng-serve"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+wenfeng-fabric = { path = "../wenfeng-fabric" }
+wenfeng-guard = { path = "../wenfeng-guard" }
+wenfeng-model = { path = "../wenfeng-model" }
