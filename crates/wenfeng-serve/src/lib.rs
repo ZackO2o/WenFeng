@@ -1074,6 +1074,33 @@ fn read_http_request(reader: &mut BufReader<TcpStream>) -> HttpReadResult {
     HttpReadResult::Ok(method, path, String::from_utf8_lossy(&body).into_owned(), keep_alive)
 }
 
+fn resolve_thinking_flag(
+    explicit_thinking: Option<bool>,
+    effort_str: Option<&str>,
+    default_thinking: bool,
+) -> bool {
+    match explicit_thinking {
+        Some(b) => b,
+        None => match effort_str {
+            Some("none" | "off" | "disabled" | "") => false,
+            Some(_) => true,
+            None => default_thinking,
+        },
+    }
+}
+
+fn map_reasoning_effort(s: &str) -> u32 {
+    match s {
+        "none" | "off" | "disabled" => 0,
+        "minimal" => 10,
+        "low" => 25,
+        "medium" => 50,
+        "high" | "xhigh" => 85,
+        "max" => 100,
+        _ => 50,
+    }
+}
+
 fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> (SamplingParams, Option<String>) {
     let temp = val.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
     let top_p = val.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
@@ -1105,28 +1132,13 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
             })
         })
         .or_else(|| val.get("enable_thinking").and_then(|v| v.as_bool()));
-    let thinking = match explicit_thinking {
-        Some(b) => b,
-        None => match effort_str.as_deref() {
-            Some("none" | "off" | "disabled") => false,
-            Some(_) => true, // Explicit reasoning_effort ("minimal"|"low"|"medium"|"high"|"max") enables thinking
-            None => default_thinking,
-        },
-    };
+    let thinking = resolve_thinking_flag(explicit_thinking, effort_str.as_deref(), default_thinking);
     let explicit_budget = val
         .get("thinking")
         .and_then(|t| t.get("budget_tokens"))
         .and_then(|v| v.as_i64())
         .map(|v| v.max(1) as u32);
-    let effort = effort_str.as_deref().map(|s| match s {
-        "none" | "off" | "disabled" => 0,
-        "minimal" => 10,
-        "low" => 25,
-        "medium" => 50,
-        "high" => 85,
-        "max" => 100,
-        _ => 50,
-    });
+    let effort = effort_str.as_deref().map(map_reasoning_effort);
     let mut stop = Vec::new();
     for key in ["stop", "stop_sequences"] {
         if let Some(sv) = val.get(key) {
@@ -3835,6 +3847,31 @@ mod tests {
         assert_eq!(p4.calls.len(), 1);
         assert_eq!(p4.calls[0].name, "ping");
         assert_eq!(p4.calls[0].arguments_json, r#"{"host":"127.0.0.1"}"#);
+    }
+
+    #[test]
+    fn test_reasoning_effort_opt_in_and_explicit_override() {
+        assert!(!resolve_thinking_flag(None, None, false));
+        assert!(!resolve_thinking_flag(None, Some(""), false));
+        assert!(!resolve_thinking_flag(None, Some("none"), false));
+        assert!(!resolve_thinking_flag(None, Some("off"), false));
+        assert!(!resolve_thinking_flag(None, Some("disabled"), false));
+        assert!(resolve_thinking_flag(None, Some("minimal"), false));
+        assert!(resolve_thinking_flag(None, Some("low"), false));
+        assert!(resolve_thinking_flag(None, Some("medium"), false));
+        assert!(resolve_thinking_flag(None, Some("high"), false));
+        assert!(resolve_thinking_flag(None, Some("xhigh"), false));
+        assert!(resolve_thinking_flag(None, Some("max"), false));
+
+        assert!(!resolve_thinking_flag(Some(false), Some("high"), false));
+        assert!(resolve_thinking_flag(Some(true), Some("none"), false));
+
+        assert_eq!(map_reasoning_effort("none"), 0);
+        assert_eq!(map_reasoning_effort("low"), 25);
+        assert_eq!(map_reasoning_effort("medium"), 50);
+        assert_eq!(map_reasoning_effort("high"), 85);
+        assert_eq!(map_reasoning_effort("xhigh"), 85);
+        assert_eq!(map_reasoning_effort("max"), 100);
     }
 
     #[test]
