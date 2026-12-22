@@ -175,7 +175,7 @@ curl -X POST http://127.0.0.1:8199/v1/plugins/glp/unload  -d '{"name":"warmind"}
 | `crates/wenfeng-serve` | Zero-crate HTTP/1.1 Keep-Alive SSE server (OpenAI + Anthropic + `/v1/responses` + `/v1/nll` exact FP64 NLL + `/v1/plugins` + `/v1/state/*`), official `chat_template.jinja` (`## Tools` / `<｜DSML｜ calls>` token `128825` / `Reasoning Effort: 1–100`), 16-core parallel BPE tokenizer, 0-delay `StreamToolParser`, `GlpShieldVocab` DSML/JSON Auto-Shield, pure-Rust PNG/JPEG/GIF/BMP/PPM decoder + SSRF filter, Per-Alias `SpecMem`, Prefill Bypass |
 | `crates/wenfeng-model` | 40-layer GPU-resident TP4/SP4 engine, direct HF Safetensors + 200GbE zero-disk Worker streaming (`hf_loader.rs`), universal HF PEFT / rsLoRA / MLX LoRA &amp; GLP v1–v4 / WARMIND loader + TP4 sharder (`plugins.rs`), 1M Radix-Superblock `PagedKvPool` with **Late-Layer SWA-Fork**, 3L D-Spark MTP + `ForeSpark` |
 | `crates/wenfeng-kernels` | Modular Blackwell `sm_121a` CUDA engine (`238/238` `0 LOCAL / 0 STACK`): true native 8-bit `MXFP8×MXFP4` MoE + L2-hot 24-bit FP32 W2 (`red.global.add.v2.f32`), 100% full-scan `MXFP8×MXFP8` Top-512 Sparse Indexer (prefill &amp; decode), 129,280-vocab FP64 LogSumExp NLL, 12-bit 0-ULP BF16 Block-32 mHC packing, multi-adapter LoRA + GLP v4 (`wenfeng_lora_glp.cuh`), Small-M NVFP4 GEMV, dynamic GB10 L2 persisting `resw2`, `MXFP4-S2`, 3L D-Spark MTP, 32L BF16 ViT FlashAttn-2 |
-| `crates/wenfeng-fabric` | Lock-free ConnectX-7 RoCEv2 Thread-Domain Ring4 (`9.29 µs` AllReduce, auto-GID `--gid -1`, size-adaptive 2-hop AllGather, in-graph RDMA mailbox `SEG_GRAPH`) |
+| `crates/wenfeng-fabric` | Lock-free ConnectX-7 RoCEv2 Thread-Domain Ring4 (`9.29 µs` AllReduce, 4-HCA switchless &amp; 2-HCA/1-HCA switched dual-rail `--rails` with shared HCA/PD/MR, auto-GID `--gid -1`, configurable `WENFENG_ROCE_TC/SL/MTU/HOP_LIMIT`, size-adaptive 2-hop AllGather, in-graph RDMA mailbox `SEG_GRAPH`) |
 | `crates/wenfeng-engram` | `O_DIRECT` `io_uring` async 189 GiB Block-32 FP8 conditional Engram reader (`L1` / `L14`, direct HF `*.safetensors` or `.bin` shards, `0 B` Worker disk) |
 | `crates/wenfeng-pack` | Zero-copy `.ds41` pack reader/writer, official DeepSeek-V4.1-Flash HF `.safetensors` single-file &amp; directory reader, on-the-fly `Cert-INT8` (`DS41CI8H`) builder |
 | `crates/wenfeng-guard` | `ThinkingGuard` tiered `reasoning_effort` budgeter, `<30%` unique 3-gram spiral detector &amp; zero-false-positive answer-phase loop breaker |
@@ -274,6 +274,7 @@ sudo reboot
 | `WENFENG_L2_PERSIST` | `1` | Dynamic GB10 `0 ↔ 16 MiB` hardware L2 persisting cache window around `resw2` |
 | `WENFENG_MAX_CONCURRENCY` | `32` | Maximum concurrent active KV slots (`1M` context capable) |
 | `WENFENG_MAX_HTTP_CONNS` | `256` | Bounded HTTP/1.1 Keep-Alive connection cap (returns 503 cleanly on overflow) |
+| `WENFENG_ROCE_TC` / `_SL` / `_MTU` / `_HOP_LIMIT` | `0` / `0` / auto / `64` | Switched &amp; routed RoCEv2 QP link tuning (DSCP/ECN traffic class, service level, path MTU clamp, IP hop limit) |
 
 ---
 

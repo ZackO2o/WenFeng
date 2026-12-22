@@ -9,7 +9,8 @@ BIN="${WENFENG_BIN:-/opt/wenfeng/bin/wenfeng}"
 MODEL_DIR="${WENFENG_MODEL_DIR:-/data/models/ds41-pack-tp4}"
 BIND_ADDR="${WENFENG_BIND:-127.0.0.1:8199}"
 CTRL_PORT="${WENFENG_CTRL_PORT:-29799}"
-ROCE_GID="${WENFENG_ROCE_GID:-3}"
+ROCE_GID="${WENFENG_ROCE_GID:--1}"
+RAILS="${WENFENG_RAILS:-}"
 MODE="${WENFENG_MODE:-lossless}"
 MAX_CONC="${WENFENG_MAX_CONCURRENCY:-32}"
 KV_PAGES="${WENFENG_KV_PAGES:-262144}"
@@ -75,7 +76,7 @@ find "$LOG_DIR" -name '*.log' -size +50M -exec truncate -s 0 {} + 2>/dev/null ||
 WORKER_ENV_EXPORTS=""
 while IFS='=' read -r k v; do
   case "$k" in
-    WENFENG_BIN|WENFENG_MODEL_DIR|WENFENG_BIND|WENFENG_CTRL_PORT|WENFENG_ROCE_GID|WENFENG_MODE|WENFENG_MAX_CONCURRENCY|WENFENG_KV_PAGES|WENFENG_LOG_DIR|WENFENG_SSH_KEY)
+    WENFENG_BIN|WENFENG_MODEL_DIR|WENFENG_BIND|WENFENG_CTRL_PORT|WENFENG_ROCE_GID|WENFENG_RAILS|WENFENG_MODE|WENFENG_MAX_CONCURRENCY|WENFENG_KV_PAGES|WENFENG_LOG_DIR|WENFENG_SSH_KEY)
       continue ;;
     WENFENG_*)
       printf -v qv '%q' "$v"
@@ -89,6 +90,11 @@ for idx in 0 1 2; do
   rk=$((idx + 1))
   wn="${W_NEXT[$idx]}"
   wp="${W_PREV[$idx]}"
+  if [ -n "$RAILS" ]; then
+    hca_cli="--rails \"$RAILS\""
+  else
+    hca_cli="--next \"$wn\" --prev \"$wp\""
+  fi
   echo "[wenfeng-start] launching worker rank=${rk}..."
   ssh "${SSH_OPTS[@]}" "$ip" "bash -lc '
     export LD_LIBRARY_PATH=\"/usr/local/cuda-13.5/lib64:\${LD_LIBRARY_PATH:-}\"
@@ -99,12 +105,16 @@ for idx in 0 1 2; do
     find \"$LOG_DIR\" -name \"*.log\" -size +50M -exec truncate -s 0 {} + 2>/dev/null || true
     nohup \"$BIN\" worker --rank $rk --head-ip \"$RANK0_IP\" --port $CTRL_PORT --gid $ROCE_GID \
       --model-dir \"$MODEL_DIR\" --mode \"$MODE\" --max-concurrency $MAX_CONC --kv-pages $KV_PAGES \
-      --next \"$wn\" --prev \"$wp\" >\"$LOG_DIR/rank${rk}.log\" 2>&1 </dev/null &
+      ${hca_cli} >\"$LOG_DIR/rank${rk}.log\" 2>&1 </dev/null &
   '"
 done
 
 sleep 1
 echo "[wenfeng-start] launching head rank=0 on http://${BIND_ADDR}..."
+HEAD_HCA_ARGS=(--next "$NEXT_0" --prev "$PREV_0")
+if [ -n "$RAILS" ]; then
+  HEAD_HCA_ARGS=(--rails "$RAILS")
+fi
 exec "$BIN" serve --cluster \
   --bind "$BIND_ADDR" \
   --head-ip "$RANK0_IP" \
@@ -114,5 +124,4 @@ exec "$BIN" serve --cluster \
   --mode "$MODE" \
   --max-concurrency "$MAX_CONC" \
   --kv-pages "$KV_PAGES" \
-  --next "$NEXT_0" \
-  --prev "$PREV_0"
+  "${HEAD_HCA_ARGS[@]}"
