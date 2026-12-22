@@ -1,8 +1,8 @@
 //! `wenfeng`: Ultra-Lightweight Unified CLI for WenFeng TP4 (4x DGX Spark GB10 sm_121a).
 //!
 //! Subcommands:
-//! wenfeng serve --cluster --model-dir <hf_safetensors_dir> [--bind 0.0.0.0:8199] [--mode lossless|turbo]
-//! wenfeng worker --rank <1..3> --head-ip <ip>
+//! wenfeng serve --cluster --model-dir <hf_safetensors_dir> [--bind 0.0.0.0:8199] [--mode lossless|turbo] [--rails hca0,hca1]
+//! wenfeng worker --rank <1..3> --head-ip <ip> [--rails hca0,hca1]
 //! wenfeng inspect <hf_safetensors_dir>
 //! wenfeng plan-memory <hf_safetensors_dir>
 //! wenfeng probe [gid|-1] | bench-ring4 ... | bench-engram <safetensors_file>
@@ -89,12 +89,19 @@ fn gib(b: u64) -> f64 {
     b as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
-fn parse_hca_pair(s: &str) -> Result<(String, String), String> {
-    let parts: Vec<&str> = s.split(',').collect();
-    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
-        return Err(format!("expected HCA pair 'hca0,hca1', got '{s}'"));
+fn resolve_hca_pairs(
+    rails_s: Option<&str>,
+    next_s: &str,
+    prev_s: &str,
+) -> Result<((String, String), (String, String)), String> {
+    if let Some(r) = rails_s {
+        wenfeng_fabric::parse_rails_spec(r)
+    } else {
+        Ok((
+            wenfeng_fabric::parse_hca_pair(next_s)?,
+            wenfeng_fabric::parse_hca_pair(prev_s)?,
+        ))
     }
-    Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
 fn cmd_inspect(hf_dir: &str) -> ExitCode {
@@ -144,40 +151,109 @@ fn cmd_probe(gid_index: i32) -> ExitCode {
     println!("=== WenFeng ConnectX-7 Lockless Thread-Domain Fabric Probe (gid={gid_index}) ===");
     let reps = wenfeng_fabric::probe_local_hcas(gid_index);
     if reps.is_empty() { eprintln!("No HCAs detected."); return ExitCode::FAILURE; }
-    for r in reps {
+    for r in &reps {
         let lat = if r.loopback_post_us >= 0.0 { format!("{:.2} us", r.loopback_post_us) } else { "n/a".into() };
         println!(
             "  {:14} | active={} | MTU={:4}B | link={:3}Gbps | lockless_TD={} | max_inline={:3}B | loopback={}",
             r.name(), r.active, r.mtu_bytes, r.link_speed_gbps, r.td_supported, r.max_inline_data, lat
         );
     }
+    if let Some(hint) = wenfeng_fabric::suggest_cli_topology(&reps) {
+        println!("  Topology hint: {hint}");
+    }
     ExitCode::SUCCESS
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct BenchRing4Args {
+    rank: i32,
+    head_ip: String,
+    port: i32,
+    gid: i32,
+    next: (String, String),
+    prev: (String, String),
+}
+
+fn parse_bench_ring4_args(args: &[String]) -> Result<BenchRing4Args, String> {
+    let uses_flags = args.iter().skip(1).any(|a| a.starts_with("--"));
+    if !uses_flags {
+        if args.len() < 7 {
+            return Err(
+                "Usage: wenfeng bench-ring4 <rank> <head_ip> <port> <gid|-1> <next0,next1> <prev0,prev1>\n   or: wenfeng bench-ring4 --rank <0..3> --head-ip <ip> [--port 29699] [--gid -1] (--rails <hca0[,hca1]> | --next <n0,n1> --prev <p0,p1>)"
+                    .to_string(),
+            );
+        }
+        let rank = args[1].parse::<i32>().map_err(|_| format!("invalid rank '{}'", args[1]))?;
+        let head_ip = args[2].clone();
+        let port = args[3].parse::<i32>().unwrap_or(29699);
+        let gid = args[4].parse::<i32>().unwrap_or(-1);
+        let next = wenfeng_fabric::parse_hca_pair(&args[5])?;
+        let prev = wenfeng_fabric::parse_hca_pair(&args[6])?;
+        return Ok(BenchRing4Args { rank, head_ip, port, gid, next, prev });
+    }
+
+    let mut rank = 0i32;
+    let mut head_ip = String::new();
+    let mut port = 29699i32;
+    let mut gid = -1i32;
+    let mut rails_s: Option<String> = None;
+    let mut next_s = "rocep1s0f1,roceP2p1s0f1".to_string();
+    let mut prev_s = "rocep1s0f0,roceP2p1s0f0".to_string();
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rank" if i + 1 < args.len() => {
+                rank = args[i + 1].parse().map_err(|_| format!("invalid --rank '{}'", args[i + 1]))?;
+                i += 2;
+            }
+            "--head-ip" if i + 1 < args.len() => { head_ip = args[i + 1].clone(); i += 2; }
+            "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(29699); i += 2; }
+            "--gid" if i + 1 < args.len() => { gid = args[i + 1].parse().unwrap_or(-1); i += 2; }
+            "--rails" if i + 1 < args.len() => { rails_s = Some(args[i + 1].clone()); i += 2; }
+            "--next" if i + 1 < args.len() => { next_s = args[i + 1].clone(); i += 2; }
+            "--prev" if i + 1 < args.len() => { prev_s = args[i + 1].clone(); i += 2; }
+            _ => i += 1,
+        }
+    }
+    if head_ip.is_empty() {
+        return Err("bench-ring4 requires --head-ip <ip>".to_string());
+    }
+    let (next, prev) = resolve_hca_pairs(rails_s.as_deref(), &next_s, &prev_s)?;
+    Ok(BenchRing4Args { rank, head_ip, port, gid, next, prev })
+}
+
 fn cmd_bench_ring4(args: &[String]) -> ExitCode {
-    if args.len() < 7 {
-        eprintln!("Usage: wenfeng bench-ring4 <rank> <head_ip> <port> <gid|-1> <next0,next1> <prev0,prev1>");
-        return ExitCode::FAILURE;
-    }
-    let rank: i32 = args[1].parse().unwrap_or(0);
-    let head_ip = &args[2];
-    let port: i32 = args[3].parse().unwrap_or(29699);
-    let gid: i32 = args[4].parse().unwrap_or(-1);
-    let next_parts: Vec<&str> = args[5].split(',').collect();
-    let prev_parts: Vec<&str> = args[6].split(',').collect();
-    if next_parts.len() != 2 || prev_parts.len() != 2 {
-        eprintln!("next/prev must be comma-separated pairs");
-        return ExitCode::FAILURE;
-    }
-    match wenfeng_fabric::run_ring4_bench(rank, head_ip, port, gid, (next_parts[0], next_parts[1]), (prev_parts[0], prev_parts[1])) {
+    let parsed = match parse_bench_ring4_args(args) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let topo = wenfeng_fabric::detect_fabric_topology(
+        (&parsed.next.0, &parsed.next.1),
+        (&parsed.prev.0, &parsed.prev.1),
+    );
+    match wenfeng_fabric::run_ring4_bench(
+        parsed.rank,
+        &parsed.head_ip,
+        parsed.port,
+        parsed.gid,
+        (&parsed.next.0, &parsed.next.1),
+        (&parsed.prev.0, &parsed.prev.1),
+    ) {
         Ok(r) => {
             println!(
-                "[WenFeng Ring4] rank={} verified={} | AR10K_bidir={:.2}us | AR10K_inline={:.2}us | AG16M_4HCA={:.3}ms ({:.2}GB/s)",
-                r.rank, r.verified, r.ar_10k_bidir_us, r.ar_10k_inline_us, r.ag_16m_bidir_ms, r.ag_16m_bidir_gbps
+                "[WenFeng Ring4] rank={} topo={} verified={} | AR10K_ring={:.2}us AR10K_bidir={:.2}us AR10K_inline={:.2}us | AR80K={:.2}us AR320K={:.2}us BCAST10K={:.2}us | AG16M_2rail={:.3}ms ({:.2}GB/s) AG16M_4qp={:.3}ms ({:.2}GB/s)",
+                r.rank, topo.label(), r.verified,
+                r.ar_10k_us, r.ar_10k_bidir_us, r.ar_10k_inline_us,
+                r.ar_80k_us, r.ar_320k_us, r.bcast_10k_us,
+                r.ag_16m_ms, r.ag_16m_gbps,
+                r.ag_16m_bidir_ms, r.ag_16m_bidir_gbps
             );
             if r.verified == 1 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
-        Err(rc) => { eprintln!("[WenFeng Ring4] rank={rank} FAILED rc={rc}"); ExitCode::FAILURE }
+        Err(rc) => { eprintln!("[WenFeng Ring4] rank={} FAILED rc={rc}", parsed.rank); ExitCode::FAILURE }
     }
 }
 
@@ -202,6 +278,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut gid = -1i32; // -1 = auto-detect RoCEv2 IPv4 GID!
     let mut next_s = "rocep1s0f1,roceP2p1s0f1".to_string();
     let mut prev_s = "rocep1s0f0,roceP2p1s0f0".to_string();
+    let mut rails_s: Option<String> = None;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -228,6 +305,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             "--head-ip" if i + 1 < args.len() => { head_ip = args[i + 1].clone(); i += 2; }
             "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(29799); i += 2; }
             "--gid" if i + 1 < args.len() => { gid = args[i + 1].parse().unwrap_or(-1); i += 2; }
+            "--rails" if i + 1 < args.len() => { rails_s = Some(args[i + 1].clone()); i += 2; }
             "--next" if i + 1 < args.len() => { next_s = args[i + 1].clone(); i += 2; }
             "--prev" if i + 1 < args.len() => { prev_s = args[i + 1].clone(); i += 2; }
             "--dry-verify" => { cfg.dry_verify = true; i += 1; }
@@ -243,9 +321,12 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     }
     if enable_cluster {
         enforce_gb10_clock_cap("rank0");
-        let (Ok(next), Ok(prev)) = (parse_hca_pair(&next_s), parse_hca_pair(&prev_s)) else {
-            eprintln!("[WenFeng Serve] invalid --next/--prev HCA pair");
-            return ExitCode::FAILURE;
+        let (next, prev) = match resolve_hca_pairs(rails_s.as_deref(), &next_s, &prev_s) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[WenFeng Serve] invalid HCA config: {e}");
+                return ExitCode::FAILURE;
+            }
         };
         cfg.cluster = Some(wenfeng_model::resident_engine::ClusterNodeConfig {
             rank: 0,
@@ -273,6 +354,7 @@ fn cmd_worker(args: &[String]) -> ExitCode {
     let mut gid = -1i32; // -1 = auto-detect RoCEv2 IPv4 GID!
     let mut next_s = "rocep1s0f1,roceP2p1s0f1".to_string();
     let mut prev_s = "rocep1s0f0,roceP2p1s0f0".to_string();
+    let mut rails_s: Option<String> = None;
     let mut model_dir = "/data/models/DeepSeek-V4.1-Flash-1214".to_string();
     let mut mode = wenfeng_model::resident::PrecisionMode::Lossless;
     let mut max_slots = 32usize;
@@ -285,6 +367,7 @@ fn cmd_worker(args: &[String]) -> ExitCode {
             "--head-ip" if i + 1 < args.len() => { head_ip = args[i + 1].clone(); i += 2; }
             "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(29799); i += 2; }
             "--gid" if i + 1 < args.len() => { gid = args[i + 1].parse().unwrap_or(-1); i += 2; }
+            "--rails" if i + 1 < args.len() => { rails_s = Some(args[i + 1].clone()); i += 2; }
             "--next" if i + 1 < args.len() => { next_s = args[i + 1].clone(); i += 2; }
             "--prev" if i + 1 < args.len() => { prev_s = args[i + 1].clone(); i += 2; }
             "--model-dir" if i + 1 < args.len() => { model_dir = args[i + 1].clone(); i += 2; }
@@ -309,9 +392,12 @@ fn cmd_worker(args: &[String]) -> ExitCode {
         }
     }
     enforce_gb10_clock_cap(&format!("rank{rank}"));
-    let (Ok(next), Ok(prev)) = (parse_hca_pair(&next_s), parse_hca_pair(&prev_s)) else {
-        eprintln!("[WenFeng Worker] invalid --next/--prev HCA pair");
-        return ExitCode::FAILURE;
+    let (next, prev) = match resolve_hca_pairs(rails_s.as_deref(), &next_s, &prev_s) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[WenFeng Worker] invalid HCA config: {e}");
+            return ExitCode::FAILURE;
+        }
     };
     let cc = wenfeng_model::resident_engine::ClusterNodeConfig {
         rank, head_ip, port, gid_index: gid, next, prev, model_dir, mode, max_slots, max_kv_pages,
@@ -368,6 +454,37 @@ mod tests {
         "bench-ring4",
         "bench-engram",
     ];
+
+    #[test]
+    fn test_bench_ring4_arg_parsing_positional_and_named_rails() {
+        let pos: Vec<String> = [
+            "bench-ring4", "0", "10.0.0.10", "29699", "3",
+            "rocep1s0f0,roceP2p1s0f1", "rocep1s0f0,roceP2p1s0f1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let p1 = super::parse_bench_ring4_args(&pos).expect("positional bench-ring4");
+        assert_eq!(p1.rank, 0);
+        assert_eq!(p1.head_ip, "10.0.0.10");
+        assert_eq!(p1.port, 29699);
+        assert_eq!(p1.gid, 3);
+        assert_eq!(p1.next, ("rocep1s0f0".to_string(), "roceP2p1s0f1".to_string()));
+        assert_eq!(p1.prev, p1.next);
+
+        let named: Vec<String> = [
+            "bench-ring4", "--rank", "2", "--head-ip", "10.0.0.10", "--gid", "3",
+            "--rails", "rocep1s0f0,roceP2p1s0f1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let p2 = super::parse_bench_ring4_args(&named).expect("named --rails bench-ring4");
+        assert_eq!(p2.rank, 2);
+        assert_eq!(p2.port, 29699);
+        assert_eq!(p2.next, p1.next);
+        assert_eq!(p2.prev, p1.prev);
+    }
 
     #[test]
     fn test_gb10_clock_cap_defaults_and_clamps_to_2200_mhz() {
