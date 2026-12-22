@@ -124,7 +124,6 @@ impl SpecMem {
         let persist_path = if enabled && std::env::var("WENFENG_SPEC_MEM_PERSIST").as_deref() != Ok("0") {
             Some(
                 std::env::var("WENFENG_SPEC_MEM_PATH")
-                    .or_else(|_| std::env::var("NAIZI_SPEC_MEM_PATH"))
                     .unwrap_or_else(|_| format!("{}/wenfeng_spec_mem.bin", model_dir.trim_end_matches('/'))),
             )
         } else {

@@ -205,7 +205,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete low-level hardware, plug
 
 ## Contributors
 
-All **26** WenFeng maintainers, collaborators, and community contributors (see [CONTRIBUTORS.md](CONTRIBUTORS.md) for the full roster &amp; 1-click GitHub sidebar check-in):
+All **27** WenFeng maintainers, collaborators, and community contributors (see [CONTRIBUTORS.md](CONTRIBUTORS.md) for the full roster &amp; 1-click GitHub sidebar check-in):
 
 <p align="left">
   <a href="https://github.com/ZackO2o"><img src="https://avatars.githubusercontent.com/u/132591805?s=64" width="44" title="ZackO2o (Owner)" alt="ZackO2o" /></a>
@@ -225,6 +225,7 @@ All **26** WenFeng maintainers, collaborators, and community contributors (see [
   <a href="https://github.com/qimaosan"><img src="https://avatars.githubusercontent.com/u/184077650?s=64" width="44" title="qimaosan" alt="qimaosan" /></a>
   <a href="https://github.com/yongj6948-lgtm"><img src="https://avatars.githubusercontent.com/u/250461497?s=64" width="44" title="yongj6948-lgtm" alt="yongj6948-lgtm" /></a>
   <a href="https://github.com/hdjnh122-max"><img src="https://avatars.githubusercontent.com/u/254143381?s=64" width="44" title="hdjnh122-max" alt="hdjnh122-max" /></a>
+  <a href="https://github.com/chenbinbin3838-cell"><img src="https://avatars.githubusercontent.com/u/267310411?s=64" width="44" title="chenbinbin3838-cell" alt="chenbinbin3838-cell" /></a>
   <a href="https://github.com/JoaotianJostar"><img src="https://avatars.githubusercontent.com/u/282812409?s=64" width="44" title="JoaotianJostar" alt="JoaotianJostar" /></a>
   <a href="https://github.com/newnewmoka001"><img src="https://avatars.githubusercontent.com/u/289095375?s=64" width="44" title="newnewmoka001" alt="newnewmoka001" /></a>
   <a href="https://github.com/ddszhi"><img src="https://avatars.githubusercontent.com/u/30747408?s=64" width="44" title="ddszhi" alt="ddszhi" /></a>

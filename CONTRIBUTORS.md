@@ -1,6 +1,6 @@
 # WenFeng Contributors
 
-Thank you to all **26** maintainers, collaborators, and community contributors powering **WenFeng v1.0.0**!
+Thank you to all **27** maintainers, collaborators, and community contributors powering **WenFeng v1.0.0**!
 
 > **Want your avatar to also appear in GitHub's native right-sidebar `Contributors` panel?**
 > GitHub's native sidebar widget only counts accounts that have authored a commit directly on `main` (it ignores `Co-authored-by:` trailers).
@@ -32,12 +32,13 @@ Thank you to all **26** maintainers, collaborators, and community contributors p
 | 15 | <img src="https://avatars.githubusercontent.com/u/184077650?s=40" width="32" /> | [@qimaosan](https://github.com/qimaosan) | qimaosan | Collaborator | ⏳ |
 | 16 | <img src="https://avatars.githubusercontent.com/u/250461497?s=40" width="32" /> | [@yongj6948-lgtm](https://github.com/yongj6948-lgtm) | yongj6948-lgtm | Collaborator | ⏳ |
 | 17 | <img src="https://avatars.githubusercontent.com/u/254143381?s=40" width="32" /> | [@hdjnh122-max](https://github.com/hdjnh122-max) | hdjnh122-max | Collaborator | ⏳ |
-| 18 | <img src="https://avatars.githubusercontent.com/u/282812409?s=40" width="32" /> | [@JoaotianJostar](https://github.com/JoaotianJostar) | Joaotian Joseph | Collaborator | ⏳ |
-| 19 | <img src="https://avatars.githubusercontent.com/u/289095375?s=40" width="32" /> | [@newnewmoka001](https://github.com/newnewmoka001) | newnewmoka001 | Collaborator | ⏳ |
-| 20 | <img src="https://avatars.githubusercontent.com/u/30747408?s=40" width="32" /> | [@ddszhi](https://github.com/ddszhi) | ddszhi | Invited | ⏳ |
-| 21 | <img src="https://avatars.githubusercontent.com/u/65381585?s=40" width="32" /> | [@youluo1230](https://github.com/youluo1230) | youluo1230 | Invited | ⏳ |
-| 22 | <img src="https://avatars.githubusercontent.com/u/184334380?s=40" width="32" /> | [@wylgl](https://github.com/wylgl) | wylgl | Invited | ⏳ |
-| 23 | <img src="https://avatars.githubusercontent.com/u/258721715?s=40" width="32" /> | [@chenchenw42-cpu](https://github.com/chenchenw42-cpu) | chenchenw42-cpu | Invited | ⏳ |
-| 24 | <img src="https://avatars.githubusercontent.com/u/371732470?s=40" width="32" /> | [@chaosuwang](https://github.com/chaosuwang) | chaosuwang | Invited | ⏳ |
-| 25 | <img src="https://avatars.githubusercontent.com/u/371752278?s=40" width="32" /> | [@DCH126-coder](https://github.com/DCH126-coder) | DCH126-coder | Invited | ⏳ |
-| 26 | <img src="https://avatars.githubusercontent.com/u/371763990?s=40" width="32" /> | [@a181463454-art](https://github.com/a181463454-art) | fan99 | Invited | ⏳ |
+| 18 | <img src="https://avatars.githubusercontent.com/u/267310411?s=40" width="32" /> | [@chenbinbin3838-cell](https://github.com/chenbinbin3838-cell) | chenbinbin3838-cell | Collaborator | ⏳ |
+| 19 | <img src="https://avatars.githubusercontent.com/u/282812409?s=40" width="32" /> | [@JoaotianJostar](https://github.com/JoaotianJostar) | Joaotian Joseph | Collaborator | ⏳ |
+| 20 | <img src="https://avatars.githubusercontent.com/u/289095375?s=40" width="32" /> | [@newnewmoka001](https://github.com/newnewmoka001) | newnewmoka001 | Collaborator | ⏳ |
+| 21 | <img src="https://avatars.githubusercontent.com/u/30747408?s=40" width="32" /> | [@ddszhi](https://github.com/ddszhi) | ddszhi | Invited | ⏳ |
+| 22 | <img src="https://avatars.githubusercontent.com/u/65381585?s=40" width="32" /> | [@youluo1230](https://github.com/youluo1230) | youluo1230 | Invited | ⏳ |
+| 23 | <img src="https://avatars.githubusercontent.com/u/184334380?s=40" width="32" /> | [@wylgl](https://github.com/wylgl) | wylgl | Invited | ⏳ |
+| 24 | <img src="https://avatars.githubusercontent.com/u/258721715?s=40" width="32" /> | [@chenchenw42-cpu](https://github.com/chenchenw42-cpu) | chenchenw42-cpu | Invited | ⏳ |
+| 25 | <img src="https://avatars.githubusercontent.com/u/371732470?s=40" width="32" /> | [@chaosuwang](https://github.com/chaosuwang) | chaosuwang | Invited | ⏳ |
+| 26 | <img src="https://avatars.githubusercontent.com/u/371752278?s=40" width="32" /> | [@DCH126-coder](https://github.com/DCH126-coder) | DCH126-coder | Invited | ⏳ |
+| 27 | <img src="https://avatars.githubusercontent.com/u/371763990?s=40" width="32" /> | [@a181463454-art](https://github.com/a181463454-art) | fan99 | Invited | ⏳ |
