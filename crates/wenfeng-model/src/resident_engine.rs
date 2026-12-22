@@ -14,6 +14,7 @@ use wenfeng_fabric::Ring4Session;
 
 use crate::hf_loader::WeightSource;
 use crate::kv_store::{PrefixHash128, TieredKvStore};
+use crate::plugins::{LoadedGlpBundle, LoadedLoraBundle, LoraTargetTensor};
 use crate::resident::{PrecisionMode, NUM_KV_SOURCES};
 use crate::{HIDDEN_SIZE, NUM_LAYERS, VOCAB_LOCAL};
 
@@ -40,6 +41,11 @@ pub const CMD_OP_SET_TREE_META: u32 = 20;
 pub const CMD_OP_TREE_COMMIT: u32 = 21;
 pub const CMD_OP_DSPARK_DRAFT_TREE: u32 = 22;
 pub const CMD_OP_DSPARK_DRAFT_TREE_SAMPLED: u32 = 23;
+pub const CMD_OP_LORA_CLEAR: u32 = 24;
+pub const CMD_OP_LORA_LOAD_TGT: u32 = 25;
+pub const CMD_OP_GLP_CLEAR: u32 = 26;
+pub const CMD_OP_GLP_LOAD_LAYER: u32 = 27;
+pub const CMD_OP_SET_BATCH_PLUGINS: u32 = 28;
 
 /// 100% Original Lossless 3-Branch Static-Mask Tree-DSpark Proposal (`M <= 12`).
 /// When `branch_b` and `branch_c` are empty, this is a standard linear / CHAIN2 proposal.
@@ -254,6 +260,7 @@ pub struct ResidentClusterEngine {
     prefetched_l1: Option<PrefetchedL1>,
     tiered_kv: TieredKvStore,
     tree_active: bool,
+    active_batch_has_plugins: bool,
 }
 
 // Safety: ResidentClusterEngine is owned exclusively by the dedicated GPU coordinator thread.
@@ -812,6 +819,7 @@ impl ResidentClusterEngine {
                     TieredKvStore::new(cfg.rank as usize, 4, l2_mib, Some(&l3_dir), l3_mib)
                 },
                 tree_active: false,
+                active_batch_has_plugins: false,
             })
         }
     }
@@ -1855,6 +1863,191 @@ impl ResidentClusterEngine {
         self.execute_spec_commit_multi_local(slots, base_pos, n_keep, verify_len)
     }
 
+    /// Hot-unloads a PEFT LoRA adapter (`adapter_id in 1..7`) across all 4 GB10 ranks, freeing 100% GPU bytes!
+    pub fn lora_unload_head(&mut self, adapter_id: i32) -> Result<(), String> {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_LORA_CLEAR.to_le_bytes());
+        hdr[4..8].copy_from_slice(&adapter_id.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd LORA_CLEAR rc={e}"))?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_lora_clear(self.gpu, adapter_id);
+            if rc != 0 { return Err(format!("head lora_clear rc={rc}")); }
+        }
+        Ok(())
+    }
+
+    /// Hot-loads a PEFT LoRA bundle across all 4 GB10 ranks (each rank extracts ONLY its exact TP4 slice!).
+    pub fn lora_load_bundle_head(&mut self, adapter_id: i32, bundle: &LoadedLoraBundle) -> Result<(), String> {
+        self.lora_unload_head(adapter_id)?;
+        for t in &bundle.targets {
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&CMD_OP_LORA_LOAD_TGT.to_le_bytes());
+            hdr[4..8].copy_from_slice(&adapter_id.to_le_bytes());
+            let packed: u32 = ((t.layer_id as u32) & 0xFF)
+                | (((t.tgt_id as u32) & 0xFF) << 8)
+                | (((t.rank as u32) & 0xFFFF) << 16);
+            hdr[8..12].copy_from_slice(&packed.to_le_bytes());
+            hdr[12..16].copy_from_slice(&t.scale.to_bits().to_le_bytes());
+            self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd LORA_LOAD_TGT hdr rc={e}"))?;
+            let a_bytes = t.a_bf16.len() * 2;
+            let b_bytes = t.b_bf16.len() * 2;
+            let mut body = vec![0u8; 8 + a_bytes + b_bytes];
+            body[0..4].copy_from_slice(&(t.k_full as u32).to_le_bytes());
+            body[4..8].copy_from_slice(&(t.n_full as u32).to_le_bytes());
+            unsafe {
+                std::ptr::copy_nonoverlapping(t.a_bf16.as_ptr() as *const u8, body.as_mut_ptr().add(8), a_bytes);
+                std::ptr::copy_nonoverlapping(t.b_bf16.as_ptr() as *const u8, body.as_mut_ptr().add(8 + a_bytes), b_bytes);
+            }
+            self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd LORA_LOAD_TGT body rc={e}"))?;
+            self.apply_lora_target_local(adapter_id, t)?;
+        }
+        Ok(())
+    }
+
+    fn apply_lora_target_local(&mut self, adapter_id: i32, t: &LoraTargetTensor) -> Result<(), String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (adapter_id, t);
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (a_loc, b_loc, k_loc, n_loc) = LoadedLoraBundle::shard_for_rank(t, self.rank as usize);
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_lora_load_target(
+                    self.gpu,
+                    adapter_id,
+                    t.layer_id,
+                    t.tgt_id,
+                    t.rank,
+                    t.scale,
+                    a_loc.as_ptr(),
+                    b_loc.as_ptr(),
+                    k_loc as i32,
+                    n_loc as i32,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("lora_load_target L{} tgt={} rc={rc}", t.layer_id, t.tgt_id));
+            }
+            Ok(())
+        }
+    }
+
+    /// Hot-unloads a GLP v1-v4 profile (`profile_id in 1..7`) across all 4 GB10 ranks.
+    pub fn glp_unload_head(&mut self, profile_id: i32) -> Result<(), String> {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_GLP_CLEAR.to_le_bytes());
+        hdr[4..8].copy_from_slice(&profile_id.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd GLP_CLEAR rc={e}"))?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_glp_clear(self.gpu, profile_id);
+            if rc != 0 { return Err(format!("head glp_clear rc={rc}")); }
+        }
+        Ok(())
+    }
+
+    /// Hot-loads a GLP v1-v4 (`hc_fold_pre_engram`, oblique biorthogonal `W != V`, ReLU v4) bundle across all 4 ranks.
+    pub fn glp_load_bundle_head(&mut self, profile_id: i32, bundle: &LoadedGlpBundle) -> Result<(), String> {
+        self.glp_unload_head(profile_id)?;
+        for gl in &bundle.layers {
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&CMD_OP_GLP_LOAD_LAYER.to_le_bytes());
+            hdr[4..8].copy_from_slice(&profile_id.to_le_bytes());
+            let packed: u32 = ((gl.layer_id as u32) & 0xFF)
+                | (((gl.rank as u32) & 0xFF) << 8)
+                | ((if gl.relu_mode { 1u32 } else { 0u32 }) << 16);
+            hdr[8..12].copy_from_slice(&packed.to_le_bytes());
+            hdr[12..16].copy_from_slice(&gl.layer_scale.to_bits().to_le_bytes());
+            self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd GLP_LOAD_LAYER hdr rc={e}"))?;
+            let r = gl.rank as usize;
+            let w_bytes = r * HIDDEN_SIZE * 2;
+            let f_bytes = r * 4;
+            let mut body = vec![0u8; w_bytes * 2 + f_bytes * 2];
+            unsafe {
+                std::ptr::copy_nonoverlapping(gl.w_bf16.as_ptr() as *const u8, body.as_mut_ptr(), w_bytes);
+                std::ptr::copy_nonoverlapping(gl.v_bf16.as_ptr() as *const u8, body.as_mut_ptr().add(w_bytes), w_bytes);
+                std::ptr::copy_nonoverlapping(gl.bias.as_ptr() as *const u8, body.as_mut_ptr().add(w_bytes * 2), f_bytes);
+                std::ptr::copy_nonoverlapping(gl.tau.as_ptr() as *const u8, body.as_mut_ptr().add(w_bytes * 2 + f_bytes), f_bytes);
+            }
+            self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd GLP_LOAD_LAYER body rc={e}"))?;
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let rc = wenfeng_kernels::nr_engine_glp_load_layer(
+                    self.gpu,
+                    profile_id,
+                    gl.layer_id,
+                    gl.rank,
+                    gl.layer_scale,
+                    if gl.relu_mode { 1 } else { 0 },
+                    gl.w_bf16.as_ptr(),
+                    gl.v_bf16.as_ptr(),
+                    gl.bias.as_ptr(),
+                    gl.tau.as_ptr(),
+                );
+                if rc != 0 {
+                    return Err(format!("head glp_load_layer L{} rc={rc}", gl.layer_id));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets per-row LoRA + GLP plugin bindings for the next forward step across all 4 GB10 ranks.
+    /// Zero-overhead fast path: when neither the previous nor current batch has active plugins, sends 0 RDMA packets!
+    pub fn set_batch_plugins_head(
+        &mut self,
+        lora_ids: &[i32],
+        lora_scales: &[f32],
+        glp_ids: &[i32],
+        glp_alphas: &[f32],
+    ) -> Result<(), String> {
+        let now_active = lora_ids.iter().any(|&x| x > 0) || glp_ids.iter().any(|&x| x > 0);
+        if !now_active && !self.active_batch_has_plugins {
+            return Ok(());
+        }
+        let m = if now_active { lora_ids.len() } else { 0 };
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_SET_BATCH_PLUGINS.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(m as i32).to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd SET_BATCH_PLUGINS hdr rc={e}"))?;
+        if m > 0 {
+            let mut body = vec![0u8; m * 16];
+            for i in 0..m {
+                let o = i * 16;
+                body[o..o + 4].copy_from_slice(&lora_ids[i].to_le_bytes());
+                body[o + 4..o + 8].copy_from_slice(&lora_scales[i].to_bits().to_le_bytes());
+                body[o + 8..o + 12].copy_from_slice(&glp_ids[i].to_le_bytes());
+                body[o + 12..o + 16].copy_from_slice(&glp_alphas[i].to_bits().to_le_bytes());
+            }
+            self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd SET_BATCH_PLUGINS body rc={e}"))?;
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let rc = wenfeng_kernels::nr_engine_set_batch_plugins(
+                    self.gpu,
+                    lora_ids.as_ptr(),
+                    lora_scales.as_ptr(),
+                    glp_ids.as_ptr(),
+                    glp_alphas.as_ptr(),
+                    m as i32,
+                );
+                if rc != 0 { return Err(format!("head set_batch_plugins rc={rc}")); }
+            }
+        } else {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let rc = wenfeng_kernels::nr_engine_set_batch_plugins(
+                    self.gpu, ptr::null(), ptr::null(), ptr::null(), ptr::null(), 0,
+                );
+                if rc != 0 { return Err(format!("head clear_batch_plugins rc={rc}")); }
+            }
+        }
+        self.active_batch_has_plugins = now_active;
+        Ok(())
+    }
+
     /// Runs the zero-CPU-waste worker loop on Ranks 1, 2, 3 until Rank 0 sends `CMD_OP_SHUTDOWN`.
     pub fn run_worker_loop(&mut self) -> Result<(), String> {
         let pinned = wenfeng_fabric::pin_fast_cpu(-1);
@@ -2182,6 +2375,142 @@ impl ResidentClusterEngine {
                     }
                     let key = engram_chunk_key(slot, start_pos, &tokens);
                     self.pending_next_l1 = Some(PendingNextL1 { key, prev3, tokens });
+                }
+                CMD_OP_LORA_CLEAR => {
+                    let adapter_id = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let rc = wenfeng_kernels::nr_engine_lora_clear(self.gpu, adapter_id);
+                        if rc != 0 { return Err(format!("worker lora_clear rc={rc}")); }
+                    }
+                }
+                CMD_OP_LORA_LOAD_TGT => {
+                    let adapter_id = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let packed = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let layer_id = (packed & 0xFF) as i32;
+                    let tgt_id = ((packed >> 8) & 0xFF) as i32;
+                    let rank = ((packed >> 16) & 0xFFFF) as i32;
+                    let scale = f32::from_bits(u32::from_le_bytes(hdr[12..16].try_into().unwrap()));
+                    let r = rank as usize;
+                    let (k_exp, n_exp) = match tgt_id {
+                        0 => (5120usize, 1280usize),
+                        1 => (5120, 512),
+                        2 => (1280, 32768),
+                        3 => (8192, 5120),
+                        4 => (2304, 5120),
+                        _ => (0, 0),
+                    };
+                    let body_len = 8 + r * k_exp * 2 + r * n_exp * 2;
+                    let mut body = vec![0u8; body_len];
+                    self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv LORA_LOAD_TGT rc={e}"))?;
+                    let k_full = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+                    let n_full = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
+                    let a_bytes = r * k_full * 2;
+                    let b_bytes = r * n_full * 2;
+                    let mut a_bf16 = vec![0u16; r * k_full];
+                    let mut b_bf16 = vec![0u16; r * n_full];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(body.as_ptr().add(8), a_bf16.as_mut_ptr() as *mut u8, a_bytes);
+                        std::ptr::copy_nonoverlapping(body.as_ptr().add(8 + a_bytes), b_bf16.as_mut_ptr() as *mut u8, b_bytes);
+                    }
+                    let tgt = LoraTargetTensor {
+                        layer_id,
+                        tgt_id,
+                        rank,
+                        scale,
+                        k_full,
+                        n_full,
+                        a_bf16,
+                        b_bf16,
+                    };
+                    self.apply_lora_target_local(adapter_id, &tgt)?;
+                }
+                CMD_OP_GLP_CLEAR => {
+                    let profile_id = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let rc = wenfeng_kernels::nr_engine_glp_clear(self.gpu, profile_id);
+                        if rc != 0 { return Err(format!("worker glp_clear rc={rc}")); }
+                    }
+                }
+                CMD_OP_GLP_LOAD_LAYER => {
+                    let profile_id = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let packed = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let layer_id = (packed & 0xFF) as i32;
+                    let rank = ((packed >> 8) & 0xFF) as i32;
+                    let relu_mode = ((packed >> 16) & 1) as i32;
+                    let layer_scale = f32::from_bits(u32::from_le_bytes(hdr[12..16].try_into().unwrap()));
+                    let r = rank as usize;
+                    let w_bytes = r * HIDDEN_SIZE * 2;
+                    let f_bytes = r * 4;
+                    let mut body = vec![0u8; w_bytes * 2 + f_bytes * 2];
+                    self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv GLP_LOAD_LAYER rc={e}"))?;
+                    let mut w_bf16 = vec![0u16; r * HIDDEN_SIZE];
+                    let mut v_bf16 = vec![0u16; r * HIDDEN_SIZE];
+                    let mut bias = vec![0.0f32; r];
+                    let mut tau = vec![0.0f32; r];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(body.as_ptr(), w_bf16.as_mut_ptr() as *mut u8, w_bytes);
+                        std::ptr::copy_nonoverlapping(body.as_ptr().add(w_bytes), v_bf16.as_mut_ptr() as *mut u8, w_bytes);
+                        std::ptr::copy_nonoverlapping(body.as_ptr().add(w_bytes * 2), bias.as_mut_ptr() as *mut u8, f_bytes);
+                        std::ptr::copy_nonoverlapping(body.as_ptr().add(w_bytes * 2 + f_bytes), tau.as_mut_ptr() as *mut u8, f_bytes);
+                    }
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let rc = wenfeng_kernels::nr_engine_glp_load_layer(
+                            self.gpu,
+                            profile_id,
+                            layer_id,
+                            rank,
+                            layer_scale,
+                            relu_mode,
+                            w_bf16.as_ptr(),
+                            v_bf16.as_ptr(),
+                            bias.as_ptr(),
+                            tau.as_ptr(),
+                        );
+                        if rc != 0 { return Err(format!("worker glp_load_layer L{layer_id} rc={rc}")); }
+                    }
+                }
+                CMD_OP_SET_BATCH_PLUGINS => {
+                    let m = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
+                    if m > 0 {
+                        let mut body = vec![0u8; m * 16];
+                        self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv SET_BATCH_PLUGINS rc={e}"))?;
+                        let mut lora_ids = Vec::with_capacity(m);
+                        let mut lora_scales = Vec::with_capacity(m);
+                        let mut glp_ids = Vec::with_capacity(m);
+                        let mut glp_alphas = Vec::with_capacity(m);
+                        for i in 0..m {
+                            let o = i * 16;
+                            lora_ids.push(i32::from_le_bytes(body[o..o + 4].try_into().unwrap()));
+                            lora_scales.push(f32::from_bits(u32::from_le_bytes(body[o + 4..o + 8].try_into().unwrap())));
+                            glp_ids.push(i32::from_le_bytes(body[o + 8..o + 12].try_into().unwrap()));
+                            glp_alphas.push(f32::from_bits(u32::from_le_bytes(body[o + 12..o + 16].try_into().unwrap())));
+                        }
+                        self.active_batch_has_plugins = true;
+                        #[cfg(target_os = "linux")]
+                        unsafe {
+                            let rc = wenfeng_kernels::nr_engine_set_batch_plugins(
+                                self.gpu,
+                                lora_ids.as_ptr(),
+                                lora_scales.as_ptr(),
+                                glp_ids.as_ptr(),
+                                glp_alphas.as_ptr(),
+                                m as i32,
+                            );
+                            if rc != 0 { return Err(format!("worker set_batch_plugins rc={rc}")); }
+                        }
+                    } else {
+                        self.active_batch_has_plugins = false;
+                        #[cfg(target_os = "linux")]
+                        unsafe {
+                            let rc = wenfeng_kernels::nr_engine_set_batch_plugins(
+                                self.gpu, ptr::null(), ptr::null(), ptr::null(), ptr::null(), 0,
+                            );
+                            if rc != 0 { return Err(format!("worker clear_batch_plugins rc={rc}")); }
+                        }
+                    }
                 }
                 CMD_OP_SHUTDOWN => {
                     eprintln!("[WenFeng worker rank={}] Clean shutdown received.", self.rank);
@@ -2954,7 +3283,7 @@ impl ResidentClusterEngine {
                 && lm_head_mode != LM_HEAD_SLOT_ENDS
                 && slots.iter().all(|&s| s == slots[0])
                 && positions.windows(2).all(|w| w[1] == w[0] + 1);
-            if self.sp4_enabled && is_same_slot {
+            if self.sp4_enabled && is_same_slot && !self.active_batch_has_plugins {
                 return self.execute_step_sp4_local(
                     slots, tokens, positions, engram_toks4, lm_head_mode, ced_target_pos, use_top64, sample_cfgs,
                     interleave_sp4, on_boundary,
@@ -3071,12 +3400,14 @@ impl ResidentClusterEngine {
                     let need_idx = (max_pos + 1 >= 512) as i32;
                     // Unlock FULL 1M-Context SEG_GRAPH (np4_idx_paged_mxfp4_top512 is 100% fixed-pointer Graph-safe!)
                     let seg_graph_on = use_bf16 == 2
+                        && !self.active_batch_has_plugins
                         && m >= 2
                         && m <= 384
                         && (max_pos <= 65_536 || m > 16)
                         && max_pos <= 1_048_576
                         && std::env::var("WENFENG_SEG_GRAPH").as_deref() != Ok("0");
 
+                    let active_plugins = self.active_batch_has_plugins;
                     let run_seg = |seg_id: i32, l_start: usize, l_end: usize, ring: &mut wenfeng_fabric::Ring4Session| -> Result<(), String> {
                         if seg_graph_on {
                             let lrc = unsafe {
@@ -3094,8 +3425,8 @@ impl ResidentClusterEngine {
                         }
                         for lid in l_start..l_end {
                             // Fuse prev-layer FFN post-update directly into this layer's attn pre_rmsnorm!
-                            // use_bf16==2 (AG4): attn_mode=3 (4-way); use_bf16==1 (RS+AG AR): attn_mode=4 (1-way)!
-                            let fuse_prev_ffn = (use_bf16 == 2 || use_bf16 == 1) && lid > l_start && !(lid >= 37 && lid <= 39);
+                            // Disable fusion when plugins are active so GLP always sees finalized post-FFN `d_h4`.
+                            let fuse_prev_ffn = !active_plugins && (use_bf16 == 2 || use_bf16 == 1) && lid > l_start && !(lid >= 37 && lid <= 39);
                             let attn_mode = if fuse_prev_ffn { if use_bf16 == 2 { 3 } else { 4 } } else { use_bf16 };
                             let rc = unsafe {
                                 wenfeng_kernels::nr_engine_layer_attn_batch(
@@ -3121,7 +3452,7 @@ impl ResidentClusterEngine {
                                 ring.allreduce_inplace_bf16(n_floats).map_err(|e| format!("AR ffn bf16 L{lid}: {e}"))?;
                             }
 
-                            let next_fuses_ffn = (use_bf16 == 2 || use_bf16 == 1) && (lid + 1 < l_end) && !(lid + 1 >= 37 && lid + 1 <= 39);
+                            let next_fuses_ffn = !active_plugins && (use_bf16 == 2 || use_bf16 == 1) && (lid + 1 < l_end) && !(lid + 1 >= 37 && lid + 1 <= 39);
                             if !next_fuses_ffn {
                                 let rc = unsafe {
                                     wenfeng_kernels::nr_engine_layer_ffn_post_batch(

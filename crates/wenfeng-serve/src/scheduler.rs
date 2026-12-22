@@ -2,13 +2,380 @@
 //! `PagedKvPool` 1M-Context Allocator, `ThinkingGuard` Integration & Live Metrics.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wenfeng_guard::{GuardTrigger, RequestThinkingGuard, ThinkingGuardConfig, TOKEN_EOS, TOKEN_THINK_END};
+use wenfeng_model::plugins::{LoadedGlpBundle, LoadedLoraBundle, MAX_GLP_PROFILES, MAX_LORA_ADAPTERS};
 use wenfeng_model::resident::{PagedKvPool, PrecisionMode, PrefixMatch, NUM_KV_SOURCES, PREFIX_BLOCK_TOKENS};
 use wenfeng_model::resident_engine::ClusterNodeConfig;
+
+/// Per-request hot-plug LoRA + GLP binding & 1M Late-Layer SWA-Fork KV routing tag.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PluginBinding {
+    pub lora_id: i32,
+    pub lora_scale: f32,
+    pub glp_id: i32,
+    pub glp_alpha: f32,
+    /// `0` when base stock OR all active plugins have `first_layer > 20` (0-copy 1M CSA2 KV sharing!).
+    /// Non-zero when any active plugin modifies layers `<= 20` (strictly isolated CSA2 KV tree).
+    pub kv_salt: u64,
+    /// Endpoint-specific SWA-128 snapshot tag (`0` = base stock).
+    pub swa_tag: i32,
+}
+
+impl PluginBinding {
+    #[inline]
+    pub fn has_active(&self) -> bool {
+        self.lora_id > 0 || self.glp_id > 0
+    }
+
+    #[inline]
+    pub fn spec_alias_salt(&self) -> u64 {
+        if !self.has_active() {
+            0
+        } else {
+            (((self.lora_id as u64) & 0xFF) << 8) | ((self.glp_id as u64) & 0xFF)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoraMeta {
+    pub id: i32,
+    pub name: String,
+    pub path: String,
+    pub rank: i32,
+    pub alpha: f32,
+    pub default_scale: f32,
+    pub first_layer: i32,
+    pub last_layer: i32,
+    pub late_layer_swa_fork: bool,
+    pub gpu_bytes: usize,
+    pub target_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct GlpMeta {
+    pub id: i32,
+    pub name: String,
+    pub path: String,
+    pub version: u32,
+    pub default_alpha: f32,
+    pub relu_mode: bool,
+    pub first_layer: i32,
+    pub last_layer: i32,
+    pub late_layer_swa_fork: bool,
+    pub gpu_bytes: usize,
+    pub layer_count: usize,
+}
+
+/// Thread-safe registry of hot-loaded PEFT LoRA adapters (slots `1..7`) and GLP v1-v4 profiles (`1..7`),
+/// resolving dynamic model aliases (`-ultra`, `-uncensored`, `-ultra-uncensored`, `+lora:..+glp:..`).
+#[derive(Debug, Default)]
+pub struct PluginRegistry {
+    loras: [Option<LoraMeta>; MAX_LORA_ADAPTERS],
+    glps: [Option<GlpMeta>; MAX_GLP_PROFILES],
+}
+
+impl PluginRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn alloc_lora_slot(&self, name: &str) -> Result<i32, String> {
+        for slot in 1..MAX_LORA_ADAPTERS {
+            if let Some(ref m) = self.loras[slot] {
+                if m.name.eq_ignore_ascii_case(name) {
+                    return Ok(slot as i32);
+                }
+            }
+        }
+        for slot in 1..MAX_LORA_ADAPTERS {
+            if self.loras[slot].is_none() {
+                return Ok(slot as i32);
+            }
+        }
+        Err(format!("maximum {} hot-loaded LoRA adapters reached; unload one first", MAX_LORA_ADAPTERS - 1))
+    }
+
+    pub fn register_lora(&mut self, id: i32, bundle: &LoadedLoraBundle) -> LoraMeta {
+        let meta = LoraMeta {
+            id,
+            name: bundle.name.clone(),
+            path: bundle.path.clone(),
+            rank: bundle.rank,
+            alpha: bundle.alpha,
+            default_scale: 1.0,
+            first_layer: bundle.first_layer,
+            last_layer: bundle.last_layer,
+            late_layer_swa_fork: bundle.supports_late_layer_swa_fork(),
+            gpu_bytes: bundle.total_bytes(),
+            target_count: bundle.targets.len(),
+        };
+        if id > 0 && (id as usize) < MAX_LORA_ADAPTERS {
+            self.loras[id as usize] = Some(meta.clone());
+        }
+        meta
+    }
+
+    pub fn remove_lora(&mut self, name_or_id: &str) -> Option<LoraMeta> {
+        if let Ok(id) = name_or_id.parse::<usize>() {
+            if id > 0 && id < MAX_LORA_ADAPTERS {
+                return self.loras[id].take();
+            }
+        }
+        for slot in 1..MAX_LORA_ADAPTERS {
+            if let Some(ref m) = self.loras[slot] {
+                if m.name.eq_ignore_ascii_case(name_or_id) {
+                    return self.loras[slot].take();
+                }
+            }
+        }
+        None
+    }
+
+    pub fn alloc_glp_slot(&self, name: &str) -> Result<i32, String> {
+        for slot in 1..MAX_GLP_PROFILES {
+            if let Some(ref m) = self.glps[slot] {
+                if m.name.eq_ignore_ascii_case(name) {
+                    return Ok(slot as i32);
+                }
+            }
+        }
+        for slot in 1..MAX_GLP_PROFILES {
+            if self.glps[slot].is_none() {
+                return Ok(slot as i32);
+            }
+        }
+        Err(format!("maximum {} hot-loaded GLP profiles reached; unload one first", MAX_GLP_PROFILES - 1))
+    }
+
+    pub fn register_glp(&mut self, id: i32, bundle: &LoadedGlpBundle, default_alpha: f32) -> GlpMeta {
+        let meta = GlpMeta {
+            id,
+            name: bundle.name.clone(),
+            path: bundle.path.clone(),
+            version: bundle.version,
+            default_alpha,
+            relu_mode: bundle.relu_mode,
+            first_layer: bundle.first_layer,
+            last_layer: bundle.last_layer,
+            late_layer_swa_fork: bundle.first_layer > 20,
+            gpu_bytes: bundle.total_bytes(),
+            layer_count: bundle.layers.len(),
+        };
+        if id > 0 && (id as usize) < MAX_GLP_PROFILES {
+            self.glps[id as usize] = Some(meta.clone());
+        }
+        meta
+    }
+
+    pub fn remove_glp(&mut self, name_or_id: &str) -> Option<GlpMeta> {
+        if let Ok(id) = name_or_id.parse::<usize>() {
+            if id > 0 && id < MAX_GLP_PROFILES {
+                return self.glps[id].take();
+            }
+        }
+        for slot in 1..MAX_GLP_PROFILES {
+            if let Some(ref m) = self.glps[slot] {
+                if m.name.eq_ignore_ascii_case(name_or_id) {
+                    return self.glps[slot].take();
+                }
+            }
+        }
+        None
+    }
+
+    pub fn list_loras(&self) -> Vec<LoraMeta> {
+        self.loras.iter().flatten().cloned().collect()
+    }
+
+    pub fn list_glps(&self) -> Vec<GlpMeta> {
+        self.glps.iter().flatten().cloned().collect()
+    }
+
+    fn find_lora(&self, name: &str) -> Option<&LoraMeta> {
+        for slot in 1..MAX_LORA_ADAPTERS {
+            if let Some(ref m) = self.loras[slot] {
+                if m.name.eq_ignore_ascii_case(name) {
+                    return Some(m);
+                }
+            }
+        }
+        None
+    }
+
+    fn first_lora(&self) -> Option<&LoraMeta> {
+        (1..MAX_LORA_ADAPTERS).find_map(|s| self.loras[s].as_ref())
+    }
+
+    fn find_glp(&self, name: &str) -> Option<&GlpMeta> {
+        for slot in 1..MAX_GLP_PROFILES {
+            if let Some(ref m) = self.glps[slot] {
+                if m.name.eq_ignore_ascii_case(name) {
+                    return Some(m);
+                }
+            }
+        }
+        None
+    }
+
+    fn first_glp(&self) -> Option<&GlpMeta> {
+        (1..MAX_GLP_PROFILES).find_map(|s| self.glps[s].as_ref())
+    }
+
+    fn make_binding(&self, lora: Option<(&LoraMeta, f32)>, glp: Option<(&GlpMeta, f32)>) -> PluginBinding {
+        let (lora_id, lora_scale, lora_late) = match lora {
+            Some((m, sc)) => (m.id, sc, m.late_layer_swa_fork),
+            None => (0, 0.0, true),
+        };
+        let (glp_id, glp_alpha, glp_late) = match glp {
+            Some((m, al)) => (m.id, al, m.late_layer_swa_fork),
+            None => (0, 0.0, true),
+        };
+        if lora_id == 0 && glp_id == 0 {
+            return PluginBinding::default();
+        }
+        let sc_q = ((lora_scale * 100.0).round() as i32).clamp(-999, 999) & 0x3FF;
+        let al_q = ((glp_alpha * 100.0).round() as i32).clamp(-999, 999) & 0x3FF;
+        let swa_tag = (lora_id & 0xF) | ((glp_id & 0xF) << 4) | (sc_q << 8) | (al_q << 18);
+        let late_safe = lora_late && glp_late;
+        let kv_salt = if late_safe {
+            0u64
+        } else {
+            0x517C_C1B7_2722_0A95u64 ^ ((swa_tag as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        };
+        PluginBinding {
+            lora_id,
+            lora_scale,
+            glp_id,
+            glp_alpha,
+            kv_salt,
+            swa_tag,
+        }
+    }
+
+    fn base_matches(prefix: &str, configured: &str) -> bool {
+        let req = prefix.trim();
+        if req.is_empty()
+            || req.eq_ignore_ascii_case(configured)
+            || req.eq_ignore_ascii_case("default")
+            || req.eq_ignore_ascii_case("wenfeng")
+            || req.eq_ignore_ascii_case("stock")
+        {
+            return true;
+        }
+        let req_base = req.rsplit('/').next().unwrap_or(req);
+        let cfg_base = configured.rsplit('/').next().unwrap_or(configured);
+        req_base.eq_ignore_ascii_case(cfg_base)
+    }
+
+    /// Resolves a requested OpenAI/Anthropic `model` string into `(canonical_model, PluginBinding)`.
+    /// Supports:
+    /// - `<base>` / `default` / `wenfeng` -> pure lossless stock (`PluginBinding::default()`)
+    /// - `<base>-ultra` / `<base>-uncensored` / `<base>-ultra-uncensored` (4-in-1 aliases!)
+    /// - `<base>-<lora_name>` / `<base>-<glp_name>`
+    /// - `<base>+lora:<name>[@scale]+glp:<name>[@alpha]` (arbitrary live plugin composition!)
+    pub fn resolve_model(&self, requested: &str, configured: &str) -> Option<(String, PluginBinding)> {
+        let req = requested.trim();
+        if Self::base_matches(req, configured) {
+            return Some((configured.to_string(), PluginBinding::default()));
+        }
+
+        // 1. Explicit `+lora:<name>[@scale]` / `+glp:<name>[@alpha]` composition syntax
+        if let Some((base_part, rest)) = req.split_once('+') {
+            if !Self::base_matches(base_part, configured) {
+                return None;
+            }
+            let mut sel_lora: Option<(&LoraMeta, f32)> = None;
+            let mut sel_glp: Option<(&GlpMeta, f32)> = None;
+            for seg in rest.split('+') {
+                let seg = seg.trim();
+                if let Some(spec) = seg.strip_prefix("lora:") {
+                    let (nm, sc) = if let Some((n, s)) = spec.split_once('@') {
+                        (n.trim(), s.trim().parse::<f32>().ok()?.clamp(-4.0, 4.0))
+                    } else {
+                        (spec.trim(), 1.0f32)
+                    };
+                    let meta = self.find_lora(nm)?;
+                    sel_lora = Some((meta, sc));
+                } else if let Some(spec) = seg.strip_prefix("glp:") {
+                    let (nm, al) = if let Some((n, s)) = spec.split_once('@') {
+                        let m = self.find_glp(n.trim())?;
+                        (m, s.trim().parse::<f32>().ok()?.clamp(-4.0, 4.0))
+                    } else {
+                        let m = self.find_glp(spec.trim())?;
+                        (m, m.default_alpha)
+                    };
+                    sel_glp = Some((nm, al));
+                } else {
+                    return None;
+                }
+            }
+            return Some((req.to_string(), self.make_binding(sel_lora, sel_glp)));
+        }
+
+        // 2. Suffix aliases: `<base>-ultra-uncensored`, `<base>-ultra`, `<base>-uncensored`, `<base>-<plugin_name>`
+        let req_base = req.rsplit('/').next().unwrap_or(req);
+        let cfg_base = configured.rsplit('/').next().unwrap_or(configured);
+        let suffix = if req_base.len() > cfg_base.len()
+            && req_base[..cfg_base.len()].eq_ignore_ascii_case(cfg_base)
+            && req_base.as_bytes()[cfg_base.len()] == b'-'
+        {
+            &req_base[cfg_base.len() + 1..]
+        } else {
+            req_base
+        };
+
+        if suffix.eq_ignore_ascii_case("ultra-uncensored") {
+            let l = self.find_lora("ultra").or_else(|| self.first_lora())?;
+            let g = self.find_glp("uncensored").or_else(|| self.first_glp())?;
+            return Some((format!("{configured}-ultra-uncensored"), self.make_binding(Some((l, l.default_scale)), Some((g, g.default_alpha)))));
+        }
+        if suffix.eq_ignore_ascii_case("ultra") {
+            let l = self.find_lora("ultra").or_else(|| self.first_lora())?;
+            return Some((format!("{configured}-ultra"), self.make_binding(Some((l, l.default_scale)), None)));
+        }
+        if suffix.eq_ignore_ascii_case("uncensored") {
+            let g = self.find_glp("uncensored").or_else(|| self.first_glp())?;
+            return Some((format!("{configured}-uncensored"), self.make_binding(None, Some((g, g.default_alpha)))));
+        }
+        if let Some(l) = self.find_lora(suffix) {
+            return Some((format!("{configured}-{}", l.name), self.make_binding(Some((l, l.default_scale)), None)));
+        }
+        if let Some(g) = self.find_glp(suffix) {
+            return Some((format!("{configured}-{}", g.name), self.make_binding(None, Some((g, g.default_alpha)))));
+        }
+        None
+    }
+
+    pub fn active_model_ids(&self, configured: &str) -> Vec<String> {
+        let mut out = vec![configured.to_string()];
+        let loras = self.list_loras();
+        let glps = self.list_glps();
+        for l in &loras {
+            let alias = format!("{configured}-{}", l.name);
+            if !out.contains(&alias) {
+                out.push(alias);
+            }
+        }
+        for g in &glps {
+            let alias = format!("{configured}-{}", g.name);
+            if !out.contains(&alias) {
+                out.push(alias);
+            }
+        }
+        if !loras.is_empty() && !glps.is_empty() {
+            let combo = format!("{configured}-ultra-uncensored");
+            if !out.contains(&combo) {
+                out.push(combo);
+            }
+        }
+        out
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -53,6 +420,8 @@ pub struct SamplingParams {
     pub stop: Vec<String>,
     /// Enforce strict RFC 8259 JSON grammar via zero-crate GPU bitmask FSM.
     pub json_strict: bool,
+    /// True when the request binds external tools (activates Syntax-Exact DSML/JSON GLP Auto-Shield).
+    pub has_tools: bool,
 }
 
 impl SamplingParams {
@@ -85,6 +454,7 @@ impl SamplingParams {
             explicit_think_budget,
             stop,
             json_strict: false,
+            has_tools: false,
         }
     }
 }
@@ -94,9 +464,12 @@ pub struct ServerMetrics {
     pub requests_completed: AtomicU64,
     pub requests_aborted: AtomicU64,
     pub requests_backpressured: AtomicU64,
+    pub waiting_requests: AtomicU64,
     pub tokens_generated: AtomicU64,
     pub guard_budget_triggers: AtomicU64,
     pub guard_loop_triggers: AtomicU64,
+    pub watchdog_tripped: AtomicBool,
+    pub watchdog_total_trips: AtomicU64,
 }
 
 impl Default for ServerMetrics {
@@ -106,11 +479,105 @@ impl Default for ServerMetrics {
             requests_completed: AtomicU64::new(0),
             requests_aborted: AtomicU64::new(0),
             requests_backpressured: AtomicU64::new(0),
+            waiting_requests: AtomicU64::new(0),
             tokens_generated: AtomicU64::new(0),
             guard_budget_triggers: AtomicU64::new(0),
             guard_loop_triggers: AtomicU64::new(0),
+            watchdog_tripped: AtomicBool::new(false),
+            watchdog_total_trips: AtomicU64::new(0),
         }
     }
+}
+
+struct WaitingGuard<'a>(&'a AtomicU64);
+impl<'a> WaitingGuard<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuTelemetry {
+    pub gpu_name: String,
+    pub gpu_temp_c: Option<f32>,
+    pub gpu_clock_mhz: Option<u32>,
+}
+
+impl Default for GpuTelemetry {
+    fn default() -> Self {
+        Self {
+            gpu_name: "unknown".to_string(),
+            gpu_temp_c: None,
+            gpu_clock_mhz: None,
+        }
+    }
+}
+
+pub fn probe_gpu_telemetry_once() -> GpuTelemetry {
+    let mut out = GpuTelemetry::default();
+    if let Ok(o) = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=name,temperature.gpu,clocks.gr", "--format=csv,noheader,nounits"])
+        .output()
+    {
+        if o.status.success() {
+            let s = String::from_utf8_lossy(&o.stdout);
+            if let Some(first) = s.lines().next() {
+                let parts: Vec<&str> = first.split(',').map(|x| x.trim()).collect();
+                if !parts.is_empty() && !parts[0].is_empty() {
+                    out.gpu_name = parts[0].to_string();
+                }
+                if parts.len() >= 2 {
+                    if let Ok(t) = parts[1].parse::<f32>() {
+                        if t.is_finite() {
+                            out.gpu_temp_c = Some(t);
+                        }
+                    }
+                }
+                if parts.len() >= 3 {
+                    if let Ok(c) = parts[2].parse::<u32>() {
+                        out.gpu_clock_mhz = Some(c);
+                    }
+                }
+            }
+        }
+    }
+    if out.gpu_temp_c.is_none() {
+        // Fallback: read Linux thermal_zone sysfs (non-blocking, zero external deps)
+        if let Ok(rd) = std::fs::read_dir("/sys/class/thermal") {
+            let mut fallback: Option<f32> = None;
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !name.starts_with("thermal_zone") {
+                    continue;
+                }
+                let ztype = std::fs::read_to_string(p.join("type")).unwrap_or_default();
+                let temp_mc = std::fs::read_to_string(p.join("temp"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f32>().ok());
+                if let Some(mc) = temp_mc {
+                    let c = if mc > 1000.0 { mc / 1000.0 } else { mc };
+                    if ztype.trim().eq_ignore_ascii_case("TGPU") {
+                        out.gpu_temp_c = Some(c);
+                        break;
+                    }
+                    if fallback.is_none() && c > 0.0 && c < 130.0 {
+                        fallback = Some(c);
+                    }
+                }
+            }
+            if out.gpu_temp_c.is_none() {
+                out.gpu_temp_c = fallback;
+            }
+        }
+    }
+    out
 }
 
 /// RAII Owned Slot Lease (`'static + Send`): guarantees O(1) KV page & slot release AFTER
@@ -121,6 +588,7 @@ pub struct SlotLease {
     pub slot_id: usize,
     pub prefix_match: PrefixMatch,
     pub guard: RequestThinkingGuard,
+    pub plugin: PluginBinding,
 }
 
 impl SlotLease {
@@ -131,17 +599,19 @@ impl SlotLease {
 
     pub fn commit_computed_prefix(&self, prompt_tokens: &[i32], computed_tokens: usize) -> (Option<i32>, bool) {
         let mut p = self.pool.lock().unwrap();
-        p.commit_computed_prefix(self.slot_id, prompt_tokens, computed_tokens)
+        p.commit_computed_prefix_tagged(self.slot_id, prompt_tokens, computed_tokens, true, self.plugin.kv_salt, self.plugin.swa_tag)
     }
 
     pub fn commit_computed_prefix_ex(&self, prompt_tokens: &[i32], computed_tokens: usize, save_snap: bool) -> (Option<i32>, bool) {
         let mut p = self.pool.lock().unwrap();
-        p.commit_computed_prefix_ex(self.slot_id, prompt_tokens, computed_tokens, save_snap)
+        p.commit_computed_prefix_tagged(self.slot_id, prompt_tokens, computed_tokens, save_snap, self.plugin.kv_salt, self.plugin.swa_tag)
     }
 
     pub fn reattach_prefix_if_better(&mut self, prompt_tokens: &[i32], allow_bridge: bool) -> Result<Option<PrefixMatch>, &'static str> {
         let mut p = self.pool.lock().unwrap();
-        let res = p.reattach_prefix_if_better(self.slot_id, prompt_tokens, self.prefix_match, allow_bridge)?;
+        let res = p.reattach_prefix_if_better_tagged(
+            self.slot_id, prompt_tokens, self.prefix_match, allow_bridge, self.plugin.kv_salt, self.plugin.swa_tag,
+        )?;
         if let Some(new_pm) = res {
             self.prefix_match = new_pm;
         }
@@ -150,7 +620,7 @@ impl SlotLease {
 
     pub fn attach_fork_swa_snap(&self, fork_tokens: usize) -> Option<i32> {
         let mut p = self.pool.lock().unwrap();
-        p.attach_fork_swa_snap(self.slot_id, fork_tokens)
+        p.attach_fork_swa_snap_tagged(self.slot_id, fork_tokens, self.plugin.swa_tag)
     }
 
     pub fn snapshot_page_tables(&self) -> [Vec<i32>; NUM_KV_SOURCES] {
@@ -387,7 +857,7 @@ impl BatchScheduler {
     }
 
     pub fn acquire_slot(&self, params: &SamplingParams, prompt_tokens: &[i32]) -> Result<SlotLease, AcquireError> {
-        self.acquire_slot_ex(params, prompt_tokens, true)
+        self.acquire_slot_tagged(params, prompt_tokens, true, PluginBinding::default())
     }
 
     pub fn acquire_slot_ex(
@@ -395,6 +865,16 @@ impl BatchScheduler {
         params: &SamplingParams,
         prompt_tokens: &[i32],
         allow_prefix_cache: bool,
+    ) -> Result<SlotLease, AcquireError> {
+        self.acquire_slot_tagged(params, prompt_tokens, allow_prefix_cache, PluginBinding::default())
+    }
+
+    pub fn acquire_slot_tagged(
+        &self,
+        params: &SamplingParams,
+        prompt_tokens: &[i32],
+        allow_prefix_cache: bool,
+        plugin: PluginBinding,
     ) -> Result<SlotLease, AcquireError> {
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         if prompt_tokens.len() > MAX_MODEL_CONTEXT {
@@ -414,20 +894,25 @@ impl BatchScheduler {
         let deadline = Instant::now() + Duration::from_secs(q_secs);
         let (slot_id, prefix_match) = {
             let mut p = self.kv_pool.lock().unwrap();
-            let sid = loop {
-                if let Some(s) = p.alloc_slot() {
-                    break s;
+            let sid = if let Some(s) = p.alloc_slot() {
+                s
+            } else {
+                let _wait_guard = WaitingGuard::enter(&self.metrics.waiting_requests);
+                loop {
+                    if let Some(s) = p.alloc_slot() {
+                        break s;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        self.metrics.requests_backpressured.fetch_add(1, Ordering::Relaxed);
+                        return Err(AcquireError::Overloaded("max_concurrency queue wait timeout"));
+                    }
+                    let (guard_p, _) = self.slot_cv.wait_timeout(p, deadline - now).unwrap();
+                    p = guard_p;
                 }
-                let now = Instant::now();
-                if now >= deadline {
-                    self.metrics.requests_backpressured.fetch_add(1, Ordering::Relaxed);
-                    return Err(AcquireError::Overloaded("max_concurrency queue wait timeout"));
-                }
-                let (guard_p, _) = self.slot_cv.wait_timeout(p, deadline - now).unwrap();
-                p = guard_p;
             };
             let res = if allow_prefix_cache {
-                p.attach_prefix_and_reserve(sid, prompt_tokens)
+                p.attach_prefix_and_reserve_tagged(sid, prompt_tokens, plugin.kv_salt, plugin.swa_tag)
             } else {
                 p.reserve_uncached_slot(sid, prompt_tokens.len())
             };
@@ -454,6 +939,7 @@ impl BatchScheduler {
             slot_id,
             prefix_match,
             guard,
+            plugin,
         })
     }
 

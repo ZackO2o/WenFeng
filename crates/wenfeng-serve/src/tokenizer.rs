@@ -526,6 +526,7 @@ impl BpeTokenizer {
                 }
                 "assistant" => {
                     ids.push(TOK_ASSISTANT);
+                    ids.push(TOK_THINK_END);
                     self.encode_content_with_images(&m.content, &m.images, &mut ids, &mut out_images);
                     ids.push(TOK_EOS);
                 }

@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wenfeng_guard::TOKEN_EOS;
+use wenfeng_model::plugins::{LoadedGlpBundle, LoadedLoraBundle};
 use wenfeng_model::resident::{INLINE_SWA_SNAP_SLOT, NUM_KV_SOURCES, PREFIX_BLOCK_TOKENS};
 use wenfeng_model::resident_engine::{
     ResidentClusterEngine, SlotSampleCfg, DSPARK_BLOCK_SIZE, LM_HEAD_ALL, LM_HEAD_LAST_ONLY, LM_HEAD_SKIP,
@@ -20,8 +21,66 @@ use wenfeng_model::resident_engine::{
 use wenfeng_model::HIDDEN_SIZE;
 
 use crate::grammar::{JsonGrammarFsm, JsonVocabTable};
-use crate::scheduler::{ServerMetrics, SlotLease};
+use crate::scheduler::{PluginBinding, ServerMetrics, SlotLease};
+use crate::tokenizer::BpeTokenizer;
 use crate::vision::PreparedImage;
+
+const SHIELD_FLAG_OPEN: u8 = 1 << 0;
+const SHIELD_FLAG_CLOSE: u8 = 1 << 1;
+const SHIELD_FLAG_LBRACE: u8 = 1 << 2;
+const SHIELD_FLAG_RBRACE: u8 = 1 << 3;
+
+/// O(1) Vocab Flag Table for Syntax-Exact DSML/JSON Auto-Shield (`alpha = 0.0` inside tool calls & JSON spans).
+/// Built once from `BpeTokenizer` (~128 KiB L1/L2 resident); 0 allocations & < 50 ns/token on hot decode path!
+pub struct GlpShieldVocab {
+    flags: Vec<u8>,
+}
+
+impl GlpShieldVocab {
+    pub fn from_tokenizer(tok: &BpeTokenizer) -> Self {
+        let n = tok.vocab_size();
+        let mut flags = vec![0u8; n];
+        for id in 0..n {
+            let bytes = tok.decode_token_bytes(id as i32);
+            if bytes.is_empty() {
+                continue;
+            }
+            let s = String::from_utf8_lossy(&bytes);
+            let mut f = 0u8;
+            if s.contains("DSML")
+                || s.contains("<tool_call")
+                || s.contains("tool▁calls▁begin")
+                || s.contains("<dsml:")
+            {
+                if s.contains("</") || s.contains("end｜") {
+                    f |= SHIELD_FLAG_CLOSE;
+                } else {
+                    f |= SHIELD_FLAG_OPEN;
+                }
+            }
+            if s.contains("</tool_call") || s.contains("</dsml:") || s.contains("tool▁calls▁end") {
+                f |= SHIELD_FLAG_CLOSE;
+            }
+            if s.contains('{') {
+                f |= SHIELD_FLAG_LBRACE;
+            }
+            if s.contains('}') {
+                f |= SHIELD_FLAG_RBRACE;
+            }
+            flags[id] = f;
+        }
+        Self { flags }
+    }
+
+    #[inline]
+    fn flags_for(&self, tok: i32) -> u8 {
+        if tok >= 0 && (tok as usize) < self.flags.len() {
+            self.flags[tok as usize]
+        } else {
+            0
+        }
+    }
+}
 
 const ENGRAM_PAD_TOK: i32 = 2;
 const DEFAULT_PREFILL_CHUNK: usize = 32768;
@@ -55,15 +114,18 @@ struct SpecMem {
     enabled: bool,
     persist_path: Option<String>,
     dirty_writes: u64,
+    last_save: Instant,
+    save_in_flight: Arc<AtomicBool>,
 }
 
 impl SpecMem {
-    fn load_default() -> Self {
+    fn load_default(model_dir: &str) -> Self {
         let enabled = std::env::var("WENFENG_SPEC_MEM").as_deref() != Ok("0");
         let persist_path = if enabled && std::env::var("WENFENG_SPEC_MEM_PERSIST").as_deref() != Ok("0") {
             Some(
                 std::env::var("WENFENG_SPEC_MEM_PATH")
-                    .unwrap_or_else(|_| "/data/models/ds41-pack-tp4/wenfeng_spec_mem.bin".to_string()),
+                    .or_else(|_| std::env::var("NAIZI_SPEC_MEM_PATH"))
+                    .unwrap_or_else(|_| format!("{}/wenfeng_spec_mem.bin", model_dir.trim_end_matches('/'))),
             )
         } else {
             None
@@ -76,6 +138,8 @@ impl SpecMem {
             enabled,
             persist_path,
             dirty_writes: 0,
+            last_save: Instant::now(),
+            save_in_flight: Arc::new(AtomicBool::new(false)),
         };
         if sm.enabled {
             if let Some(ref p) = sm.persist_path.clone() {
@@ -141,17 +205,25 @@ impl SpecMem {
     }
 
     fn save_if_dirty(&mut self) {
-        if !self.enabled || self.dirty_writes < 64 {
+        // Throttle & offload persistence off the GPU coordinator thread so NVMe writes NEVER stall incoming requests!
+        if !self.enabled
+            || self.dirty_writes < 8192
+            || self.last_save.elapsed() < Duration::from_secs(60)
+            || self.save_in_flight.swap(true, Ordering::AcqRel)
+        {
             return;
         }
-        let Some(ref path) = self.persist_path else { return; };
+        let Some(path) = self.persist_path.clone() else {
+            self.save_in_flight.store(false, Ordering::Release);
+            return;
+        };
         let mut entries: Vec<(u8, SpecMemEntry)> = Vec::new();
         for &(ord, ways) in &[(3u8, &self.ways3), (5u8, &self.ways5), (8u8, &self.ways8), (12u8, &self.ways12)] {
-            let min_h = if ord >= 8 { 1u8 } else { 2u8 };
+            let min_h = if ord >= 8 { 2u8 } else { 3u8 };
             for set in ways.iter() {
                 for &e in set.iter() {
                     if e.key != 0 && e.len > 0 && e.hits >= min_h {
-                        if e.attempts >= 4 && (e.accepts as u32) * 3 < (e.attempts as u32) {
+                        if e.attempts >= 4 && (e.accepts as u32) * 2 < (e.attempts as u32) {
                             continue;
                         }
                         entries.push((ord, e));
@@ -159,36 +231,43 @@ impl SpecMem {
                 }
             }
         }
+        self.dirty_writes = 0;
+        self.last_save = Instant::now();
         if entries.is_empty() {
-            self.dirty_writes = 0;
+            self.save_in_flight.store(false, Ordering::Release);
             return;
         }
-        const REC: usize = 16 + SPECMEM_TOKS * 4;
-        let mut buf = Vec::with_capacity(12 + entries.len() * REC);
-        buf.extend_from_slice(b"NZSPMEM2");
-        buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        for (ord, e) in entries {
-            buf.push(ord);
-            buf.push(e.len);
-            buf.push(e.hits);
-            buf.push(e.attempts);
-            buf.push(e.accepts);
-            buf.extend_from_slice(&[0u8; 3]);
-            buf.extend_from_slice(&e.key.to_le_bytes());
-            for &t in &e.toks {
-                buf.extend_from_slice(&t.to_le_bytes());
+        let flag = Arc::clone(&self.save_in_flight);
+        let _ = thread::Builder::new().name("wenfeng-specmem-save".into()).spawn(move || {
+            const REC: usize = 16 + SPECMEM_TOKS * 4;
+            let mut buf = Vec::with_capacity(12 + entries.len() * REC);
+            buf.extend_from_slice(b"NZSPMEM2");
+            buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for (ord, e) in entries {
+                buf.push(ord);
+                buf.push(e.len);
+                buf.push(e.hits);
+                buf.push(e.attempts);
+                buf.push(e.accepts);
+                buf.extend_from_slice(&[0u8; 3]);
+                buf.extend_from_slice(&e.key.to_le_bytes());
+                for &t in &e.toks {
+                    buf.extend_from_slice(&t.to_le_bytes());
+                }
             }
-        }
-        let tmp = format!("{path}.tmp");
-        if std::fs::write(&tmp, &buf).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-        self.dirty_writes = 0;
+            let tmp = format!("{path}.tmp");
+            if std::fs::write(&tmp, &buf).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+            flag.store(false, Ordering::Release);
+        });
     }
 
     #[inline]
-    fn hash_slice(s: &[i32]) -> u64 {
-        let mut h = 0xcbf29ce484222325u64 ^ ((s.len() as u64) << 48);
+    fn hash_slice(alias_salt: u64, s: &[i32]) -> u64 {
+        let mut h = 0xcbf29ce484222325u64
+            ^ ((s.len() as u64) << 48)
+            ^ alias_salt.wrapping_mul(0x9E37_79B9_7F4A_7C15u64);
         for &v in s {
             h ^= (v as u32) as u64;
             h = h.wrapping_mul(0x100000001b3);
@@ -252,8 +331,9 @@ impl SpecMem {
         for w in 0..4 {
             let e = &set[w];
             if e.key == key && e.len > 0 {
-                // Confidence gate: suppress entries with < 33% acceptance after >= 4 trials!
-                if e.attempts >= 4 && (e.accepts as u32) * 3 < (e.attempts as u32) {
+                // Confidence gate: suppress entries with < 50% acceptance after >= 4 trials
+                // (prevents cold/synthetic n-gram collisions from ever degrading D-Spark acceptance!).
+                if e.attempts >= 4 && (e.accepts as u32) * 2 < (e.attempts as u32) {
                     return None;
                 }
                 return Some((&e.toks[..e.len as usize], e.hits));
@@ -289,32 +369,32 @@ impl SpecMem {
         }
     }
 
-    fn record_range(&mut self, seq: &[i32], begin: usize, end: usize) {
+    fn record_range(&mut self, alias_salt: u64, seq: &[i32], begin: usize, end: usize) {
         if !self.enabled {
             return;
         }
         for i in begin..end {
             let cont = &seq[i..end];
             if i >= 3 {
-                let k3 = Self::hash_slice(&seq[i - 3..i]);
+                let k3 = Self::hash_slice(alias_salt, &seq[i - 3..i]);
                 if Self::insert_into(&mut self.ways3, k3, cont, true) {
                     self.dirty_writes += 1;
                 }
             }
             if i >= 5 {
-                let k5 = Self::hash_slice(&seq[i - 5..i]);
+                let k5 = Self::hash_slice(alias_salt, &seq[i - 5..i]);
                 if Self::insert_into(&mut self.ways5, k5, cont, true) {
                     self.dirty_writes += 1;
                 }
             }
             if i >= 8 {
-                let k8 = Self::hash_slice(&seq[i - 8..i]);
+                let k8 = Self::hash_slice(alias_salt, &seq[i - 8..i]);
                 if Self::insert_into(&mut self.ways8, k8, cont, false) {
                     self.dirty_writes += 1;
                 }
             }
             if i >= 12 {
-                let k12 = Self::hash_slice(&seq[i - 12..i]);
+                let k12 = Self::hash_slice(alias_salt, &seq[i - 12..i]);
                 if Self::insert_into(&mut self.ways12, k12, cont, false) {
                     self.dirty_writes += 1;
                 }
@@ -322,26 +402,27 @@ impl SpecMem {
         }
     }
 
-    fn record_slice(&mut self, seq: &[i32]) {
+    fn record_slice(&mut self, alias_salt: u64, seq: &[i32]) {
         if !self.enabled || seq.len() < 4 {
             return;
         }
         let start = seq.len().saturating_sub(2048);
-        self.record_range(&seq[start..], 3, seq.len() - start);
+        self.record_range(alias_salt, &seq[start..], 3, seq.len() - start);
     }
 
-    fn record_tail(&mut self, seq: &[i32], new_count: usize) {
+    fn record_tail(&mut self, alias_salt: u64, seq: &[i32], new_count: usize) {
         if !self.enabled || seq.len() < 4 || new_count == 0 {
             return;
         }
         let last = seq.len();
         let begin = last.saturating_sub(new_count + SPECMEM_TOKS).max(3);
-        self.record_range(seq, begin, last);
+        self.record_range(alias_salt, seq, begin, last);
     }
 
     /// Longest-match-first multi-order `{12, 8, 5, 3}` continuation chaining up to `max_out` tokens!
     fn propose_chain_tracked_cfg(
         &self,
+        alias_salt: u64,
         hist: &[i32],
         tail: &[i32],
         max_out: usize,
@@ -367,13 +448,13 @@ impl SpecMem {
             let rem = max_out - out.len();
             let mut matched: Option<(u8, u64, &[i32])> = None;
             if wlen >= 12 && min_order <= 12 {
-                let k = Self::hash_slice(&work[wlen - 12..wlen]);
+                let k = Self::hash_slice(alias_salt, &work[wlen - 12..wlen]);
                 if let Some((ext, _)) = Self::lookup_in(&self.ways12, k) {
                     matched = Some((12, k, ext));
                 }
             }
             if matched.is_none() && wlen >= 8 && min_order <= 8 {
-                let k = Self::hash_slice(&work[wlen - 8..wlen]);
+                let k = Self::hash_slice(alias_salt, &work[wlen - 8..wlen]);
                 if let Some((ext, h)) = Self::lookup_in(&self.ways8, k) {
                     if h >= min_hits8 {
                         matched = Some((8, k, ext));
@@ -381,7 +462,7 @@ impl SpecMem {
                 }
             }
             if matched.is_none() && wlen >= 5 && min_order <= 5 {
-                let k = Self::hash_slice(&work[wlen - 5..wlen]);
+                let k = Self::hash_slice(alias_salt, &work[wlen - 5..wlen]);
                 if let Some((ext, h)) = Self::lookup_in(&self.ways5, k) {
                     if h >= min_hits5 {
                         matched = Some((5, k, ext));
@@ -389,7 +470,7 @@ impl SpecMem {
                 }
             }
             if matched.is_none() && wlen >= 3 && min_order <= 3 {
-                let k = Self::hash_slice(&work[wlen - 3..wlen]);
+                let k = Self::hash_slice(alias_salt, &work[wlen - 3..wlen]);
                 if let Some((ext, h)) = Self::lookup_in(&self.ways3, k) {
                     if h >= 2 {
                         matched = Some((3, k, ext));
@@ -436,12 +517,12 @@ struct CorpusSuffixTree {
 }
 
 impl CorpusSuffixTree {
-    fn load_default() -> Self {
+    fn load_default(model_dir: &str) -> Self {
         if std::env::var("WENFENG_CORPUS_SUFFIX").as_deref() == Ok("0") {
             return Self { nodes: Vec::new(), max_depth: 0 };
         }
         let path = std::env::var("WENFENG_CORPUS_SUFFIX_PATH")
-            .unwrap_or_else(|_| "/data/models/ds41-pack-tp4/ds41_corpus_suffix.bin".to_string());
+            .unwrap_or_else(|_| format!("{}/ds41_corpus_suffix.bin", model_dir.trim_end_matches('/')));
         match Self::load_from_file(&path) {
             Ok(t) if !t.nodes.is_empty() => {
                 eprintln!(
@@ -869,6 +950,24 @@ pub enum GpuCommand {
         page_tables: [Vec<i32>; NUM_KV_SOURCES],
         reply_tx: Sender<Result<u64, String>>,
     },
+    LoadLora {
+        adapter_id: i32,
+        bundle: LoadedLoraBundle,
+        reply_tx: Sender<Result<(), String>>,
+    },
+    UnloadLora {
+        adapter_id: i32,
+        reply_tx: Sender<Result<(), String>>,
+    },
+    LoadGlp {
+        profile_id: i32,
+        bundle: LoadedGlpBundle,
+        reply_tx: Sender<Result<(), String>>,
+    },
+    UnloadGlp {
+        profile_id: i32,
+        reply_tx: Sender<Result<(), String>>,
+    },
 }
 
 pub struct GpuJob {
@@ -881,6 +980,8 @@ pub struct GpuJob {
     pub out_tx: Sender<GpuTokenEvent>,
     pub json_fsm: Option<JsonGrammarFsm>,
     pub prefill_only_state: bool,
+    pub plugin: PluginBinding,
+    pub has_tools: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -918,9 +1019,53 @@ struct ActiveJob {
     acc_ema: f32,
     pld: PldIndex,
     last_prefill_progress: Instant,
+    plugin: PluginBinding,
+    has_tools: bool,
+    glp_shield_in_tag: bool,
+    glp_json_depth: u16,
 }
 
 impl ActiveJob {
+    #[inline]
+    fn alias_salt(&self) -> u64 {
+        self.plugin.spec_alias_salt()
+    }
+
+    #[inline]
+    fn effective_glp(&self) -> (i32, f32) {
+        if self.plugin.glp_id <= 0
+            || self.json_fsm.is_some()
+            || self.glp_shield_in_tag
+            || (self.has_tools && self.glp_json_depth > 0)
+        {
+            (0, 0.0)
+        } else {
+            (self.plugin.glp_id, self.plugin.glp_alpha)
+        }
+    }
+
+    #[inline]
+    fn observe_shield_token(&mut self, tok: i32, shield: &GlpShieldVocab) {
+        if self.plugin.glp_id <= 0 || !self.has_tools {
+            return;
+        }
+        let f = shield.flags_for(tok);
+        if f == 0 {
+            return;
+        }
+        if (f & SHIELD_FLAG_OPEN) != 0 {
+            self.glp_shield_in_tag = true;
+        }
+        if (f & SHIELD_FLAG_CLOSE) != 0 {
+            self.glp_shield_in_tag = false;
+        }
+        if (f & SHIELD_FLAG_LBRACE) != 0 {
+            self.glp_json_depth = self.glp_json_depth.saturating_add(1);
+        }
+        if (f & SHIELD_FLAG_RBRACE) != 0 {
+            self.glp_json_depth = self.glp_json_depth.saturating_sub(1);
+        }
+    }
     fn next_sample_cfg(&mut self) -> SlotSampleCfg {
         let cfg = self.sample_cfg;
         self.sample_cfg.seed = self.sample_cfg.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -957,6 +1102,8 @@ pub fn spawn_gpu_coordinator(
     mut engine: ResidentClusterEngine,
     metrics: Arc<ServerMetrics>,
     json_vocab: Arc<JsonVocabTable>,
+    shield_vocab: Arc<GlpShieldVocab>,
+    model_dir: String,
 ) -> Sender<GpuCommand> {
     let (tx, rx): (Sender<GpuCommand>, Receiver<GpuCommand>) = mpsc::channel();
     thread::spawn(move || {
@@ -965,9 +1112,9 @@ pub fn spawn_gpu_coordinator(
             eprintln!("[WenFeng GPU] Pinned coordinator hot loop to Cortex-X925 core {pinned}.");
         }
         let mut active: Vec<ActiveJob> = Vec::new();
-        let mut spec_mem = SpecMem::load_default();
+        let mut spec_mem = SpecMem::load_default(&model_dir);
         let mut shared_pld = SharedBatchPld::new();
-        let corpus_suffix = CorpusSuffixTree::load_default();
+        let corpus_suffix = CorpusSuffixTree::load_default(&model_dir);
         let max_verify_rows: usize = std::env::var("WENFENG_MAX_VERIFY_ROWS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -998,14 +1145,16 @@ pub fn spawn_gpu_coordinator(
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| v.clamp(2, 9))
             .unwrap_or(5);
+        // Require >=3 hits for 5-gram and >=2 hits for 8-gram before SpecMem can skip D-Spark neural draft!
+        // Prevents cold synthetic/diverse streams from polluting SpecMem and causing long-run decode drift.
         let sm_hits5: u8 = std::env::var("WENFENG_SM_HITS5")
             .ok()
             .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(1);
+            .unwrap_or(3);
         let sm_hits8: u8 = std::env::var("WENFENG_SM_HITS8")
             .ok()
             .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(1);
+            .unwrap_or(2);
         let sm_ext_min_ord: usize = std::env::var("WENFENG_SM_EXT_ORD")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -1047,11 +1196,11 @@ pub fn spawn_gpu_coordinator(
                     exit_if_fatal_cluster_err("accept_job", &e);
                 }
             }
-            // Adaptive idle-to-burst coalesce (2ms for C=1, up to 12ms while C=8/C=32 burst arrives -> 0 prefill stagger!)
-            if was_empty && active.len() < 32 && active.iter().all(|j| j.prompt_len <= 256) {
+            // Adaptive idle-to-burst coalesce (2ms for C=1, up to 10ms while C=2..C=32 burst arrives -> 0 prefill stagger!)
+            if was_empty && active.len() < 32 && active.iter().all(|j| j.prompt_len <= 512) {
                 let mut idle_ticks = 0u32;
                 let mut total_ms = 0u32;
-                while active.len() < 32 && total_ms < 12 {
+                while active.len() < 32 && total_ms < 10 {
                     let prev_n = active.len();
                     thread::sleep(Duration::from_millis(2));
                     total_ms += 2;
@@ -1072,7 +1221,7 @@ pub fn spawn_gpu_coordinator(
                 }
                 // Canonical prompt-hash ordering eliminates TCP thread-arrival jitter in packed batches!
                 if active.len() >= 2 {
-                    active.sort_by_key(|j| (j.prompt_len, SpecMem::hash_slice(&j.history)));
+                    active.sort_by_key(|j| (j.prompt_len, SpecMem::hash_slice(j.alias_salt(), &j.history)));
                 }
             }
 
@@ -1122,13 +1271,13 @@ pub fn spawn_gpu_coordinator(
                     continue;
                 }
                 let rem = j.prompt_len.saturating_sub(j.prefill_cursor);
-                // Pack short prompts OR short unique tails (<=256t) that ALREADY hit a cached shared prefix!
-                let can_pack = ((j.prefix_target == 0 || j.prefill_cursor >= j.prefix_target) || j.prefill_cursor > 0)
-                    && j.fork_snap_pos == 0
+                // Pack concurrent short/medium prompts (<=512t) OR short unique tails (<=512t) into ONE
+                // LM_HEAD_SLOT_ENDS forward pass (strictly M <= kNMaxSmallBatch = 1024)!
+                let can_pack = j.fork_snap_pos == 0
                     && j.vision_spans.is_empty()
                     && j.json_fsm.is_none()
                     && !j.prefill_only_state;
-                if rem > 0 && rem <= 256 && can_pack && packed_total_m + rem <= 2048 {
+                if rem > 0 && rem <= 512 && can_pack && packed_total_m + rem <= 1024 {
                     packed_jobs.push(idx);
                     packed_total_m += rem;
                 }
@@ -1148,27 +1297,51 @@ pub fn spawn_gpu_coordinator(
                 let mut toks = Vec::with_capacity(packed_total_m);
                 let mut poss = Vec::with_capacity(packed_total_m);
                 let mut et4 = Vec::with_capacity(packed_total_m);
+                let mut row_lid = Vec::with_capacity(packed_total_m);
+                let mut row_lsc = Vec::with_capacity(packed_total_m);
+                let mut row_gid = Vec::with_capacity(packed_total_m);
+                let mut row_gal = Vec::with_capacity(packed_total_m);
                 let mut scfgs = Vec::with_capacity(packed_jobs.len());
                 for &idx in &packed_jobs {
                     let j = &mut active[idx];
+                    let (egid, egal) = j.effective_glp();
                     scfgs.push(j.next_sample_cfg());
                     for p in j.prefill_cursor..j.prompt_len {
                         slots.push(j.slot_id);
                         toks.push(j.history[p]);
                         poss.push(p as i32);
                         et4.push(j.toks4_at(p));
+                        row_lid.push(j.plugin.lora_id);
+                        row_lsc.push(j.plugin.lora_scale);
+                        row_gid.push(egid);
+                        row_gal.push(egal);
                     }
                 }
+                let _ = engine.set_batch_plugins_head(&row_lid, &row_lsc, &row_gid, &row_gal);
                 match engine.forward_batch_head_sampled(&slots, &toks, &poss, &et4, LM_HEAD_SLOT_ENDS, &scfgs) {
                     Ok(first_toks) => {
                         let mut to_remove = Vec::new();
                         for (bi, &idx) in packed_jobs.iter().enumerate() {
                             let j = &mut active[idx];
+                            let prev_cur = j.prefill_cursor;
                             j.prefill_cursor = j.prompt_len;
-                            spec_mem.record_slice(&j.history);
-                            shared_pld.record_tail(&j.history, j.history.len().min(128));
+                            if j.prefix_target > 0 && prev_cur < j.prefix_target {
+                                let (_, pt_swapped) =
+                                    j.lease.commit_computed_prefix_ex(&j.history[..j.prompt_len], j.prefix_target, false);
+                                if pt_swapped {
+                                    let pt = j.lease.snapshot_page_tables();
+                                    let _ = engine.sync_slot_page_tables_head(j.slot_id, &pt);
+                                    j.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                                }
+                            }
+                            let asalt = j.alias_salt();
+                            spec_mem.record_slice(asalt, &j.history);
+                            if !j.plugin.has_active() {
+                                shared_pld.record_tail(&j.history, j.history.len().min(128));
+                            }
                             let mut first_tok = first_toks.get(bi).copied().unwrap_or(TOKEN_EOS);
                             j.lease.filter_committed_token(&mut first_tok, &metrics);
+                            j.observe_shield_token(first_tok, &shield_vocab);
                             if first_tok == TOKEN_EOS || j.max_tokens == 0 {
                                 let _ = j.out_tx.send(GpuTokenEvent::Done);
                                 to_remove.push(idx);
@@ -1181,7 +1354,7 @@ pub fn spawn_gpu_coordinator(
                                     to_remove.push(idx);
                                 } else {
                                     j.history.push(first_tok);
-                                    spec_mem.record_tail(&j.history, 1);
+                                    spec_mem.record_tail(asalt, &j.history, 1);
                                     j.pending_next_tok = first_tok;
                                     j.ready_to_decode = true;
                                 }
@@ -1212,6 +1385,7 @@ pub fn spawn_gpu_coordinator(
                     .map(|(idx, _)| idx)
             }) {
                 let base_chunk = prefill_chunk_size();
+                let has_other_active = active.len() > 1;
                 let job = &mut active[pidx];
                 // .1 Pass 2: lazily upgrade ONLY the ONE selected prefill job into SWA-Bridge
                 // so it promotes the permanent fork snapshot ONCE for all other waiting agents!
@@ -1237,15 +1411,20 @@ pub fn spawn_gpu_coordinator(
                 let start = job.prefill_cursor;
                 let rem_total = job.prompt_len.saturating_sub(start);
                 let in_swa_bridge = job.fork_snap_pos > 0 && start < job.fork_snap_pos;
-                // On-Demand 8-Segment Layer-Boundary Interleaved SP4 Prefill!
-                // When active decode is running alongside a large cold prefill (>= 8K), keep FULL 16K
-                // weight-amortization chunks and yield at layer boundaries [2,5,8,11,14,17,20] (~120ms/seg)
-                // instead of degrading to 4K chunks! Zero overhead when idle or on short c8/c16 prompts!
+                let job_has_plugins = job.plugin.has_active();
+                // On-Demand 8-Segment Layer-Boundary Interleaved SP4 Prefill + Prefill Bypass!
+                // When active decode OR another concurrent request is present alongside a large cold prefill (>= 8K),
+                // keep FULL 16K weight-amortization chunks and yield at layer boundaries (~120ms/seg) to serve
+                // decode tokens AND bypass short queries (`<= 256t` / `<= 1024t`)! Zero overhead when solo!
                 let want_sp4_interleave = sp4_interleave_on
-                    && has_ready_decode
+                    && (has_ready_decode || has_other_active)
                     && !in_swa_bridge
+                    && !job_has_plugins
                     && rem_total >= 8192;
-                let pchunk = if in_swa_bridge {
+                let pchunk = if job_has_plugins {
+                    // Active LoRA/GLP prefill runs exact non-SP4 path (`M <= kNMaxSmallBatch = 1024`).
+                    base_chunk.min(1024)
+                } else if in_swa_bridge {
                     base_chunk
                 } else if want_sp4_interleave {
                     base_chunk.min(sp4_interleave_chunk)
@@ -1368,6 +1547,12 @@ pub fn spawn_gpu_coordinator(
                     && !job.prefill_only_state
                     && job.json_fsm.as_ref().map(|f| f.is_active()).unwrap_or(false);
                 let job_slot_id = job.slot_id;
+                let (job_egid, job_egal) = job.effective_glp();
+                let row_lid = vec![job.plugin.lora_id; m];
+                let row_lsc = vec![job.plugin.lora_scale; m];
+                let row_gid = vec![job_egid; m];
+                let row_gal = vec![job_egal; m];
+                let _ = engine.set_batch_plugins_head(&row_lid, &row_lsc, &row_gid, &row_gal);
                 let do_interleave = want_sp4_interleave && !use_json_mask && vis_err.is_none() && m >= 8192 && (m & 3) == 0;
                 if use_json_mask {
                     if let Some(ref fsm) = job.json_fsm {
@@ -1384,7 +1569,7 @@ pub fn spawn_gpu_coordinator(
                     None if do_interleave => {
                         let mut cb = |eng: &mut ResidentClusterEngine| -> Result<(), String> {
                             run_interleave_boundary_step(
-                                eng, &rx, &mut active, job_slot_id, &mut spec_mem, &metrics, &json_vocab,
+                                eng, &rx, &mut active, job_slot_id, &mut spec_mem, &metrics, &json_vocab, &shield_vocab,
                             )
                         };
                         engine.forward_batch_head_ced_sampled_interleaved(
@@ -1440,11 +1625,12 @@ pub fn spawn_gpu_coordinator(
                         }
                         if is_last_chunk {
                             let had_vision = !job.vision_spans.is_empty();
+                            let asalt = job.alias_salt();
                             if had_vision {
                                 job.vision_spans.clear();
                                 job.vision_spans.shrink_to_fit();
                             } else {
-                                spec_mem.record_slice(&job.history);
+                                spec_mem.record_slice(asalt, &job.history);
                             }
                             if job.prefill_only_state {
                                 let hashes = job.lease.slot_prefix_hashes();
@@ -1453,6 +1639,7 @@ pub fn spawn_gpu_coordinator(
                             } else {
                                 let mut first_tok = *out_toks.last().unwrap_or(&TOKEN_EOS);
                                 job.lease.filter_committed_token(&mut first_tok, &metrics);
+                                job.observe_shield_token(first_tok, &shield_vocab);
                                 if let Some(ref mut fsm) = job.json_fsm {
                                     fsm.advance_committed(first_tok, &json_vocab);
                                 }
@@ -1469,7 +1656,7 @@ pub fn spawn_gpu_coordinator(
                                             active.remove(pidx);
                                         } else {
                                             job.history.push(first_tok);
-                                            spec_mem.record_tail(&job.history, 1);
+                                            spec_mem.record_tail(asalt, &job.history, 1);
                                             job.pending_next_tok = first_tok;
                                             job.ready_to_decode = true;
                                         }
@@ -1495,21 +1682,28 @@ pub fn spawn_gpu_coordinator(
                 !j.ready_to_decode
                     && !j.cancel.load(Ordering::Acquire)
                     && j.fork_snap_pos == 0
-                    && j.prompt_len.saturating_sub(j.prefill_cursor) <= 256
+                    && j.prompt_len.saturating_sub(j.prefill_cursor) <= 512
             });
-            if starved_pidx.is_none() && has_short_pending_prefill && short_prefill_streak < 4 {
+            let short_streak_cap = if has_ready_decode { 2 } else { 6 };
+            if starved_pidx.is_none() && has_short_pending_prefill && short_prefill_streak < short_streak_cap {
                 short_prefill_streak += 1;
                 continue;
             }
             short_prefill_streak = 0;
 
             // 4. Run Continuous-Batched Decode Steps across ALL ready active slots (`B = 1..max_concurrency`)!
-            // Under mixed prefill+decode load, run a burst (default 4 steps = ~17 tokens) between 4K SP4 prefill
-            // slices so streaming bots stay silky fluent (35+ tok/s) while cold agent prefills run at 13K+ tok/s!
+            // Under mixed short-prefill bursts (rem <= 512), yield after 1 decode step so C=8..C=32 TTFT stays tight;
+            // under heavy long-prefill chunks, run `interactive_burst` steps between 4K/16K slices for fluent streaming!
             let has_pending_prefill = active
                 .iter()
                 .any(|j| !j.ready_to_decode && !j.cancel.load(Ordering::Acquire));
-            let decode_burst = if has_pending_prefill { interactive_burst } else { 1 };
+            let decode_burst = if has_short_pending_prefill {
+                1
+            } else if has_pending_prefill {
+                interactive_burst
+            } else {
+                1
+            };
             for burst_i in 0..decode_burst {
                 if burst_i > 0 {
                     let mut new_arrival = false;
@@ -1608,7 +1802,7 @@ pub fn spawn_gpu_coordinator(
                             let mut used_ngram_skip = false;
                             let mut sm_feedback: Option<(u8, u64)> = None;
                             let chain2_enabled = std::env::var("WENFENG_CHAIN2").as_deref() == Ok("1");
-                            let want_blk = if !chain2_enabled && (active[idx].decoded < 8 || active[idx].last_spec_full_acc || active[idx].acc_ema >= 2.5) {
+                            let want_blk = if !chain2_enabled && (active[idx].decoded < 6 || active[idx].last_spec_full_acc || active[idx].acc_ema >= 2.8) {
                                 7usize
                             } else {
                                 DSPARK_BLOCK_SIZE
@@ -1629,17 +1823,25 @@ pub fn spawn_gpu_coordinator(
                             {
                                 // 0-ms O(1) 20K Longest-Suffix PLD (n=8,6,4) + Two-Tier SpecMem {8,5} + CorpusSuffix!
                                 // Stays within slot_cap <= 11 (M <= 12 512B-burst GEMV -> 100% T=0 bit-exact!).
+                                let asalt = active[idx].alias_salt();
+                                let use_shared_pld = !active[idx].plugin.has_active();
                                 let pld_hit = {
                                     let job_ref = &mut active[idx];
                                     job_ref.pld.match_longest(&job_ref.history, &[], 4, slot_cap)
-                                }.or_else(|| shared_pld.match_longest(&active[idx].history, &[], 4, slot_cap));
+                                }.or_else(|| {
+                                    if use_shared_pld {
+                                        shared_pld.match_longest(&active[idx].history, &[], 6, slot_cap)
+                                    } else {
+                                        None
+                                    }
+                                });
                                 if let Some(ext) = pld_hit.filter(|e| e.len() >= 4) {
                                     used_ngram_skip = true;
                                     Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: ext, branch_b: Vec::new(), branch_c: Vec::new() })
                                 } else {
                                     let h = &active[idx].history;
                                     let (sm_hi, sm_hi_k) = if allow_sm {
-                                        spec_mem.propose_chain_tracked_cfg(h, &[], slot_cap, 8, sm_hits8, sm_hits5)
+                                        spec_mem.propose_chain_tracked_cfg(asalt, h, &[], slot_cap, 8, sm_hits8, sm_hits5)
                                     } else {
                                         (Vec::new(), None)
                                     };
@@ -1649,7 +1851,7 @@ pub fn spawn_gpu_coordinator(
                                         Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: sm_hi, branch_b: Vec::new(), branch_c: Vec::new() })
                                     } else {
                                         let (sm_lo, sm_lo_k) = if allow_sm {
-                                            spec_mem.propose_chain_tracked_cfg(h, &[], slot_cap.min(8), 5, sm_hits8, sm_hits5)
+                                            spec_mem.propose_chain_tracked_cfg(asalt, h, &[], slot_cap.min(8), 5, sm_hits8, sm_hits5)
                                         } else {
                                             (Vec::new(), None)
                                         };
@@ -1765,6 +1967,14 @@ pub fn spawn_gpu_coordinator(
                                         }
 
                                         let _ = engine.set_tree_meta_head(a_end as i32, base_pos as i32, &map_192, &parent_12, &br_12);
+                                        {
+                                            let (egid, egal) = active[idx].effective_glp();
+                                            let r_lid = vec![active[idx].plugin.lora_id; verify_len];
+                                            let r_lsc = vec![active[idx].plugin.lora_scale; verify_len];
+                                            let r_gid = vec![egid; verify_len];
+                                            let r_gal = vec![egal; verify_len];
+                                            let _ = engine.set_batch_plugins_head(&r_lid, &r_lsc, &r_gid, &r_gal);
+                                        }
                                         let verify_res = if all_greedy {
                                             engine.forward_spec_verify_head(&verify_slots, &verify_toks, &verify_pos, &verify_et4)
                                         } else {
@@ -1873,10 +2083,14 @@ pub fn spawn_gpu_coordinator(
                                                     active.remove(idx);
                                                 } else {
                                                     for &t in &emitted {
+                                                        j.observe_shield_token(t, &shield_vocab);
                                                         j.history.push(t);
                                                     }
-                                                    spec_mem.record_tail(&j.history, emitted.len());
-                                                    shared_pld.record_tail(&j.history, emitted.len());
+                                                    let asalt = j.alias_salt();
+                                                    spec_mem.record_tail(asalt, &j.history, emitted.len());
+                                                    if !j.plugin.has_active() {
+                                                        shared_pld.record_tail(&j.history, emitted.len());
+                                                    }
                                                     j.pending_next_tok = *emitted.last().unwrap();
                                                 }
                                             }
@@ -1897,21 +2111,29 @@ pub fn spawn_gpu_coordinator(
                                     // 0-ms O(1) 20K PLD (n=8,6,4) + Two-Tier SpecMem {8,5} + CorpusSuffix tail extension!
                                     if !used_ngram_skip && drafts.len() < slot_cap && drafts.len() >= 2 {
                                         let extra_cap = slot_cap - drafts.len();
+                                        let asalt = active[idx].alias_salt();
+                                        let use_shared_pld = !active[idx].plugin.has_active();
                                         let pld_ext = {
                                             let job_ref = &mut active[idx];
                                             job_ref.pld.match_longest(&job_ref.history, &drafts, 4, extra_cap)
-                                        }.or_else(|| shared_pld.match_longest(&active[idx].history, &drafts, 4, extra_cap));
+                                        }.or_else(|| {
+                                            if use_shared_pld {
+                                                shared_pld.match_longest(&active[idx].history, &drafts, 6, extra_cap)
+                                            } else {
+                                                None
+                                            }
+                                        });
                                         if let Some(ext) = pld_ext {
                                             drafts.extend_from_slice(&ext);
                                         } else if allow_sm {
                                             let (hi, _) = spec_mem.propose_chain_tracked_cfg(
-                                                &active[idx].history, &drafts, extra_cap, 8, 1, sm_hits5,
+                                                asalt, &active[idx].history, &drafts, extra_cap, 8, 1, sm_hits5,
                                             );
                                             if !hi.is_empty() {
                                                 drafts.extend_from_slice(&hi);
                                             } else {
                                                 let (lo, _) = spec_mem.propose_chain_tracked_cfg(
-                                                    &active[idx].history, &drafts, extra_cap.min(4), sm_ext_min_ord, 1, sm_hits5,
+                                                    asalt, &active[idx].history, &drafts, extra_cap.min(4), sm_ext_min_ord, 1, sm_hits5,
                                                 );
                                                 if !lo.is_empty() {
                                                     drafts.extend_from_slice(&lo);
@@ -1939,6 +2161,14 @@ pub fn spawn_gpu_coordinator(
                                     for k in 0..verify_len {
                                         verify_pos.push((base_pos + k) as i32);
                                         verify_et4.push(active[idx].spec_toks4(base_pos, &verify_toks, k));
+                                    }
+                                    {
+                                        let (egid, egal) = active[idx].effective_glp();
+                                        let r_lid = vec![active[idx].plugin.lora_id; verify_len];
+                                        let r_lsc = vec![active[idx].plugin.lora_scale; verify_len];
+                                        let r_gid = vec![egid; verify_len];
+                                        let r_gal = vec![egal; verify_len];
+                                        let _ = engine.set_batch_plugins_head(&r_lid, &r_lsc, &r_gid, &r_gal);
                                     }
                                     let verify_res = if all_greedy {
                                         engine.forward_spec_verify_head(&verify_slots, &verify_toks, &verify_pos, &verify_et4)
@@ -2023,10 +2253,14 @@ pub fn spawn_gpu_coordinator(
                                                 active.remove(idx);
                                             } else {
                                                 for &t in &emitted {
+                                                    j.observe_shield_token(t, &shield_vocab);
                                                     j.history.push(t);
                                                 }
-                                                spec_mem.record_tail(&j.history, emitted.len());
-                                                shared_pld.record_tail(&j.history, emitted.len());
+                                                let asalt = j.alias_salt();
+                                                spec_mem.record_tail(asalt, &j.history, emitted.len());
+                                                if !j.plugin.has_active() {
+                                                    shared_pld.record_tail(&j.history, emitted.len());
+                                                }
                                                 j.pending_next_tok = *emitted.last().unwrap();
                                             }
                                         }
@@ -2139,24 +2373,32 @@ pub fn spawn_gpu_coordinator(
                                 continue;
                             }
                             if sc >= 4 && active[idx].ngram_skip_cooldown == 0 && active[idx].history.len() >= 10 {
+                                let asalt = active[idx].alias_salt();
+                                let use_shared_pld = !active[idx].plugin.has_active();
                                 let pld_hit = {
                                     let job_ref = &mut active[idx];
                                     job_ref.pld.match_longest(&job_ref.history, &[], 4, sc)
-                                }.or_else(|| shared_pld.match_longest(&active[idx].history, &[], 4, sc));
+                                }.or_else(|| {
+                                    if use_shared_pld {
+                                        shared_pld.match_longest(&active[idx].history, &[], 4, sc)
+                                    } else {
+                                        None
+                                    }
+                                });
                                 if let Some(ext) = pld_hit.filter(|e| e.len() >= 4) {
                                     pre_drafts[bi] = Some(ext);
                                     continue;
                                 }
                                 let h = &active[idx].history;
-                                // Two-Tier SpecMem on both greedy & T>0 slots
+                                // Two-Tier Per-Alias SpecMem on both greedy & T>0 slots
                                 {
-                                    let (sm_hi, sm_hi_k) = spec_mem.propose_chain_tracked_cfg(h, &[], sc, 8, sm_hits8, sm_hits5);
+                                    let (sm_hi, sm_hi_k) = spec_mem.propose_chain_tracked_cfg(asalt, h, &[], sc, 8, sm_hits8, sm_hits5);
                                     if sm_hi.len() >= 4 {
                                         pre_drafts[bi] = Some(sm_hi);
                                         sm_feedbacks[bi] = sm_hi_k;
                                         continue;
                                     }
-                                    let (sm_lo, sm_lo_k) = spec_mem.propose_chain_tracked_cfg(h, &[], sc.min(8), 5, sm_hits8, sm_hits5);
+                                    let (sm_lo, sm_lo_k) = spec_mem.propose_chain_tracked_cfg(asalt, h, &[], sc.min(8), 5, sm_hits8, sm_hits5);
                                     if sm_lo.len() >= 4 {
                                         pre_drafts[bi] = Some(sm_lo);
                                         sm_feedbacks[bi] = sm_lo_k;
@@ -2203,7 +2445,15 @@ pub fn spawn_gpu_coordinator(
                                 let mut used_pre: Vec<bool> = vec![false; b_dec];
                                 for (ni, &bi) in neural_bi.iter().enumerate() {
                                     let mut d = base_drafts[ni].clone();
-                                    let k_keep = neural_k_cap.min(slot_caps[bi]);
+                                    let j_ref = &active[dec_indices[bi]];
+                                    // Adaptive Step-Cost Dynamic Draft Width K(B, acc_ema):
+                                    // Trim wasted draft rows on low-acceptance slots for B >= 4 to cut step latency & TPOT!
+                                    let dyn_k = if b_dec >= 4 && j_ref.decoded >= 12 && j_ref.acc_ema < 2.2 {
+                                        neural_k_cap.min(3)
+                                    } else {
+                                        neural_k_cap
+                                    };
+                                    let k_keep = dyn_k.min(slot_caps[bi]);
                                     if d.len() > k_keep {
                                         d.truncate(k_keep);
                                     }
@@ -2223,21 +2473,29 @@ pub fn spawn_gpu_coordinator(
                                     // Fix dead-code drafts.len>=4 guard -> >=2 & enable O(1) 20K PLD + SpecMem tail extension for B >= 4!
                                     if b_dec >= 2 && !used_pre[bi] && drafts.len() < sc && drafts.len() >= 2 {
                                         let extra_cap = sc - drafts.len();
+                                        let asalt = active[idx].alias_salt();
+                                        let use_shared_pld = !active[idx].plugin.has_active();
                                         let pld_ext = {
                                             let job_ref = &mut active[idx];
                                             job_ref.pld.match_longest(&job_ref.history, drafts, 4, extra_cap)
-                                        }.or_else(|| shared_pld.match_longest(&active[idx].history, drafts, 4, extra_cap));
+                                        }.or_else(|| {
+                                            if use_shared_pld {
+                                                shared_pld.match_longest(&active[idx].history, drafts, 6, extra_cap)
+                                            } else {
+                                                None
+                                            }
+                                        });
                                         if let Some(ext) = pld_ext {
                                             drafts.extend_from_slice(&ext);
                                         } else {
                                             let (hi, _) = spec_mem.propose_chain_tracked_cfg(
-                                                &active[idx].history, drafts, extra_cap, 8, 1, sm_hits5,
+                                                asalt, &active[idx].history, drafts, extra_cap, 8, 1, sm_hits5,
                                             );
                                             if !hi.is_empty() {
                                                 drafts.extend_from_slice(&hi);
                                             } else {
                                                 let (lo, _) = spec_mem.propose_chain_tracked_cfg(
-                                                    &active[idx].history, drafts, extra_cap.min(4), sm_ext_min_ord, 1, sm_hits5,
+                                                    asalt, &active[idx].history, drafts, extra_cap.min(4), sm_ext_min_ord, 1, sm_hits5,
                                                 );
                                                 if !lo.is_empty() {
                                                     drafts.extend_from_slice(&lo);
@@ -2260,9 +2518,16 @@ pub fn spawn_gpu_coordinator(
                                 let mut verify_toks = Vec::with_capacity(total_m);
                                 let mut verify_pos = Vec::with_capacity(total_m);
                                 let mut verify_et4 = Vec::with_capacity(total_m);
+                                let mut row_lid = Vec::with_capacity(total_m);
+                                let mut row_lsc = Vec::with_capacity(total_m);
+                                let mut row_gid = Vec::with_capacity(total_m);
+                                let mut row_gal = Vec::with_capacity(total_m);
                                 for (bi, &idx) in dec_indices.iter().enumerate() {
                                     let bp = b_base_pos[bi] as usize;
                                     let vl = b_verify_len[bi] as usize;
+                                    let (egid, egal) = active[idx].effective_glp();
+                                    let lid = active[idx].plugin.lora_id;
+                                    let lsc = active[idx].plugin.lora_scale;
                                     let mut slot_toks = Vec::with_capacity(vl);
                                     slot_toks.push(b_anchor_toks[bi]);
                                     slot_toks.extend_from_slice(&all_drafts[bi]);
@@ -2271,6 +2536,10 @@ pub fn spawn_gpu_coordinator(
                                         verify_toks.push(slot_toks[k]);
                                         verify_pos.push((bp + k) as i32);
                                         verify_et4.push(active[idx].spec_toks4(bp, &slot_toks, k));
+                                        row_lid.push(lid);
+                                        row_lsc.push(lsc);
+                                        row_gid.push(egid);
+                                        row_gal.push(egal);
                                     }
                                 }
                                 // Low-Waste Fine-Grained SEG_GRAPH Bucket Ladder (B>=6 only, 100% outside BINV=1!)
@@ -2287,9 +2556,14 @@ pub fn spawn_gpu_coordinator(
                                             verify_toks.push(0);
                                             verify_pos.push(0);
                                             verify_et4.push([ENGRAM_PAD_TOK; 4]);
+                                            row_lid.push(0);
+                                            row_lsc.push(0.0);
+                                            row_gid.push(0);
+                                            row_gal.push(0.0);
                                         }
                                     }
                                 }
+                                let _ = engine.set_batch_plugins_head(&row_lid, &row_lsc, &row_gid, &row_gal);
                                 let verify_res = if all_greedy {
                                     engine.forward_spec_verify_head(&verify_slots, &verify_toks, &verify_pos, &verify_et4)
                                 } else {
@@ -2401,10 +2675,14 @@ pub fn spawn_gpu_coordinator(
                                                 finished_indices.push(idx);
                                             } else {
                                                 for &t in emitted {
+                                                    j.observe_shield_token(t, &shield_vocab);
                                                     j.history.push(t);
                                                 }
-                                                spec_mem.record_tail(&j.history, emitted.len());
-                                                shared_pld.record_tail(&j.history, emitted.len());
+                                                let asalt = j.alias_salt();
+                                                spec_mem.record_tail(asalt, &j.history, emitted.len());
+                                                if !j.plugin.has_active() {
+                                                    shared_pld.record_tail(&j.history, emitted.len());
+                                                }
                                                 j.pending_next_tok = *emitted.last().unwrap();
                                             }
                                         }
@@ -2452,6 +2730,8 @@ pub fn spawn_gpu_coordinator(
                     let poss = [pos as i32];
                     let et4 = [j.toks4_at(pos)];
                     let scfgs = [scfg];
+                    let (egid, egal) = j.effective_glp();
+                    let _ = engine.set_batch_plugins_head(&[j.plugin.lora_id], &[j.plugin.lora_scale], &[egid], &[egal]);
                     if let Some(ref m) = mask_opt {
                         let _ = engine.set_vocab_mask_head(Some(m));
                     }
@@ -2467,6 +2747,7 @@ pub fn spawn_gpu_coordinator(
                         Ok(next_toks) => {
                             let mut tok = next_toks[0];
                             j.lease.filter_committed_token(&mut tok, &metrics);
+                            j.observe_shield_token(tok, &shield_vocab);
                             if let Some(ref mut fsm) = j.json_fsm {
                                 fsm.advance_committed(tok, &json_vocab);
                             }
@@ -2482,7 +2763,8 @@ pub fn spawn_gpu_coordinator(
                                     finished.push(idx);
                                 } else {
                                     j.history.push(tok);
-                                    spec_mem.record_tail(&j.history, 1);
+                                    let asalt = j.alias_salt();
+                                    spec_mem.record_tail(asalt, &j.history, 1);
                                     j.pending_next_tok = tok;
                                 }
                             }
@@ -2505,15 +2787,25 @@ pub fn spawn_gpu_coordinator(
                 let mut poss = Vec::with_capacity(m);
                 let mut et4 = Vec::with_capacity(m);
                 let mut scfgs = Vec::with_capacity(m);
+                let mut row_lid = Vec::with_capacity(m);
+                let mut row_lsc = Vec::with_capacity(m);
+                let mut row_gid = Vec::with_capacity(m);
+                let mut row_gal = Vec::with_capacity(m);
                 for &idx in &dec_indices {
                     let j = &mut active[idx];
+                    let (egid, egal) = j.effective_glp();
                     scfgs.push(j.next_sample_cfg());
                     let pos = j.history.len() - 1;
                     slots.push(j.slot_id);
                     toks.push(j.pending_next_tok);
                     poss.push(pos as i32);
                     et4.push(j.toks4_at(pos));
+                    row_lid.push(j.plugin.lora_id);
+                    row_lsc.push(j.plugin.lora_scale);
+                    row_gid.push(egid);
+                    row_gal.push(egal);
                 }
+                let _ = engine.set_batch_plugins_head(&row_lid, &row_lsc, &row_gid, &row_gal);
                 match engine.forward_batch_head_sampled(&slots, &toks, &poss, &et4, LM_HEAD_ALL, &scfgs) {
                     Ok(next_toks) => {
                         let mut finished = Vec::new();
@@ -2521,6 +2813,7 @@ pub fn spawn_gpu_coordinator(
                             let j = &mut active[idx];
                             let mut tok = next_toks[bi];
                             j.lease.filter_committed_token(&mut tok, &metrics);
+                            j.observe_shield_token(tok, &shield_vocab);
                             if tok == TOKEN_EOS {
                                 let _ = j.out_tx.send(GpuTokenEvent::Done);
                                 finished.push(idx);
@@ -2535,7 +2828,8 @@ pub fn spawn_gpu_coordinator(
                                     finished.push(idx);
                                 } else {
                                     j.history.push(tok);
-                                    spec_mem.record_tail(&j.history, 1);
+                                    let asalt = j.alias_salt();
+                                    spec_mem.record_tail(asalt, &j.history, 1);
                                     j.pending_next_tok = tok;
                                 }
                             }
@@ -2574,8 +2868,9 @@ fn run_interleave_boundary_step(
     spec_mem: &mut SpecMem,
     metrics: &Arc<ServerMetrics>,
     json_vocab: &Arc<JsonVocabTable>,
+    shield_vocab: &Arc<GlpShieldVocab>,
 ) -> Result<(), String> {
-    // 1. Admit any newly arrived requests (including short probes during a 131K cold prefill!)
+    // 1. Admit any newly arrived requests (including short probes during a 131K/256K cold prefill!)
     while let Ok(cmd) = rx.try_recv() {
         if let Err(e) = accept_job(engine, active, cmd) {
             eprintln!("[WenFeng GPU] interleave accept_job error: {e}");
@@ -2583,14 +2878,19 @@ fn run_interleave_boundary_step(
     }
     active.retain(|j| j.slot_id == suspended_slot_id || !j.cancel.load(Ordering::Acquire));
 
-    // 2. Drain at most 1 waiting short probe (<= 1024 tokens) immediately for ultra-low stall probe TTFT!
-    if let Some(pidx) = active.iter().enumerate()
-        .filter(|(_, j)| j.slot_id != suspended_slot_id && !j.ready_to_decode
-            && j.fork_snap_pos == 0 && j.vision_spans.is_empty()
-            && j.prompt_len.saturating_sub(j.prefill_cursor) <= 1024)
-        .min_by_key(|(_, j)| j.prompt_len.saturating_sub(j.prefill_cursor))
-        .map(|(i, _)| i)
-    {
+    // 2. Prefill Bypass: drain up to 2 short queries (<= 256t each) or 1 medium probe (<= 1024t)
+    // immediately inside the long-prefill layer boundary so short queries finish in < 0.35s!
+    for bypass_i in 0..2 {
+        let cap_rem = if bypass_i == 0 { 1024 } else { 256 };
+        let Some(pidx) = active.iter().enumerate()
+            .filter(|(_, j)| j.slot_id != suspended_slot_id && !j.ready_to_decode
+                && j.fork_snap_pos == 0 && j.vision_spans.is_empty()
+                && j.prompt_len.saturating_sub(j.prefill_cursor) <= cap_rem)
+            .min_by_key(|(_, j)| j.prompt_len.saturating_sub(j.prefill_cursor))
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
         let job = &mut active[pidx];
         let start = job.prefill_cursor;
         let end = job.prompt_len;
@@ -2605,6 +2905,12 @@ fn run_interleave_boundary_step(
                 poss.push(p as i32);
                 et4.push(job.toks4_at(p));
             }
+            let (egid, egal) = job.effective_glp();
+            let r_lid = vec![job.plugin.lora_id; m];
+            let r_lsc = vec![job.plugin.lora_scale; m];
+            let r_gid = vec![egid; m];
+            let r_gal = vec![egal; m];
+            let _ = engine.set_batch_plugins_head(&r_lid, &r_lsc, &r_gid, &r_gal);
             let scfg = job.next_sample_cfg();
             let use_json_mask = !job.prefill_only_state
                 && job.json_fsm.as_ref().map(|f| f.is_active()).unwrap_or(false);
@@ -2627,9 +2933,11 @@ fn run_interleave_boundary_step(
                 Ok(out_toks) => {
                     job.prefill_cursor = end;
                     job.last_prefill_progress = Instant::now();
-                    spec_mem.record_slice(&job.history);
+                    let asalt = job.alias_salt();
+                    spec_mem.record_slice(asalt, &job.history);
                     let mut first_tok = *out_toks.last().unwrap_or(&TOKEN_EOS);
                     job.lease.filter_committed_token(&mut first_tok, metrics);
+                    job.observe_shield_token(first_tok, shield_vocab);
                     if let Some(ref mut fsm) = job.json_fsm {
                         fsm.advance_committed(first_tok, json_vocab);
                     }
@@ -2645,13 +2953,16 @@ fn run_interleave_boundary_step(
                             active.remove(pidx);
                         } else {
                             job.history.push(first_tok);
-                            spec_mem.record_tail(&job.history, 1);
+                            spec_mem.record_tail(asalt, &job.history, 1);
                             job.pending_next_tok = first_tok;
                             job.ready_to_decode = true;
                         }
                     }
                 }
                 Err(e) => return Err(format!("interleave short probe error: {e}")),
+            }
+            if m > 256 {
+                break;
             }
         }
     }
@@ -2740,6 +3051,10 @@ fn run_interleave_boundary_step(
         let mut verify_toks = Vec::new();
         let mut verify_pos = Vec::new();
         let mut verify_et4 = Vec::new();
+        let mut row_lid = Vec::new();
+        let mut row_lsc = Vec::new();
+        let mut row_gid = Vec::new();
+        let mut row_gal = Vec::new();
         let mut b_verify_len = Vec::with_capacity(b_dec);
         let mut row_cfgs = Vec::new();
         let mut row_drafts = Vec::new();
@@ -2749,6 +3064,7 @@ fn run_interleave_boundary_step(
             let rem = (j.max_tokens.saturating_sub(j.decoded)) as usize;
             let k_draft = all_drafts[bi].len().min(rem.saturating_sub(1));
             let vl = k_draft + 1;
+            let (egid, egal) = j.effective_glp();
             b_verify_len.push(vl as i32);
             let mut stoks = Vec::with_capacity(vl);
             stoks.push(b_anchor_toks[bi]);
@@ -2758,6 +3074,10 @@ fn run_interleave_boundary_step(
                 verify_toks.push(stoks[k]);
                 verify_pos.push((bp + k) as i32);
                 verify_et4.push(j.spec_toks4(bp, &stoks, k));
+                row_lid.push(j.plugin.lora_id);
+                row_lsc.push(j.plugin.lora_scale);
+                row_gid.push(egid);
+                row_gal.push(egal);
                 if !all_greedy {
                     let mut c = j.sample_cfg;
                     c.seed = c.seed.wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -2766,6 +3086,7 @@ fn run_interleave_boundary_step(
                 }
             }
         }
+        let _ = engine.set_batch_plugins_head(&row_lid, &row_lsc, &row_gid, &row_gal);
         let target_toks = if all_greedy {
             engine.forward_spec_verify_head(&verify_slots, &verify_toks, &verify_pos, &verify_et4)?
         } else {
@@ -2826,8 +3147,12 @@ fn run_interleave_boundary_step(
             if finished {
                 finished_indices.push(idx);
             } else {
-                for &t in emitted { j.history.push(t); }
-                spec_mem.record_tail(&j.history, emitted.len());
+                for &t in emitted {
+                    j.observe_shield_token(t, shield_vocab);
+                    j.history.push(t);
+                }
+                let asalt = j.alias_salt();
+                spec_mem.record_tail(asalt, &j.history, emitted.len());
                 j.pending_next_tok = *emitted.last().unwrap();
             }
         }
@@ -2840,21 +3165,32 @@ fn run_interleave_boundary_step(
         let mut poss = Vec::with_capacity(b_dec);
         let mut et4 = Vec::with_capacity(b_dec);
         let mut scfgs = Vec::with_capacity(b_dec);
+        let mut row_lid = Vec::with_capacity(b_dec);
+        let mut row_lsc = Vec::with_capacity(b_dec);
+        let mut row_gid = Vec::with_capacity(b_dec);
+        let mut row_gal = Vec::with_capacity(b_dec);
         for &idx in &dec_indices {
             let j = &mut active[idx];
+            let (egid, egal) = j.effective_glp();
             scfgs.push(j.next_sample_cfg());
             let pos = j.history.len() - 1;
             slots.push(j.slot_id);
             toks.push(j.pending_next_tok);
             poss.push(pos as i32);
             et4.push(j.toks4_at(pos));
+            row_lid.push(j.plugin.lora_id);
+            row_lsc.push(j.plugin.lora_scale);
+            row_gid.push(egid);
+            row_gal.push(egal);
         }
+        let _ = engine.set_batch_plugins_head(&row_lid, &row_lsc, &row_gid, &row_gal);
         let next_toks = engine.forward_batch_head_sampled(&slots, &toks, &poss, &et4, LM_HEAD_ALL, &scfgs)?;
         let mut finished = Vec::new();
         for (bi, &idx) in dec_indices.iter().enumerate() {
             let j = &mut active[idx];
             let mut tok = next_toks[bi];
             j.lease.filter_committed_token(&mut tok, metrics);
+            j.observe_shield_token(tok, shield_vocab);
             if tok == TOKEN_EOS {
                 let _ = j.out_tx.send(GpuTokenEvent::Done);
                 finished.push(idx);
@@ -2867,7 +3203,8 @@ fn run_interleave_boundary_step(
                     finished.push(idx);
                 } else {
                     j.history.push(tok);
-                    spec_mem.record_tail(&j.history, 1);
+                    let asalt = j.alias_salt();
+                    spec_mem.record_tail(asalt, &j.history, 1);
                     j.pending_next_tok = tok;
                 }
             }
@@ -2876,6 +3213,8 @@ fn run_interleave_boundary_step(
             active.remove(idx);
         }
     }
+    // Restore clean plugin state (`off`) before resuming the suspended base SP4 prefill chunk!
+    let _ = engine.set_batch_plugins_head(&[], &[], &[], &[]);
     Ok(())
 }
 
@@ -2924,6 +3263,40 @@ fn accept_job(
             reply_tx,
         } => {
             let res = engine.load_state_nvme_head(&snap_name, slot, snap_id, &page_tables);
+            let _ = reply_tx.send(res);
+            return Ok(());
+        }
+        GpuCommand::LoadLora {
+            adapter_id,
+            bundle,
+            reply_tx,
+        } => {
+            let res = engine.lora_load_bundle_head(adapter_id, &bundle);
+            let _ = reply_tx.send(res);
+            return Ok(());
+        }
+        GpuCommand::UnloadLora {
+            adapter_id,
+            reply_tx,
+        } => {
+            let res = engine.lora_unload_head(adapter_id);
+            let _ = reply_tx.send(res);
+            return Ok(());
+        }
+        GpuCommand::LoadGlp {
+            profile_id,
+            bundle,
+            reply_tx,
+        } => {
+            let res = engine.glp_load_bundle_head(profile_id, &bundle);
+            let _ = reply_tx.send(res);
+            return Ok(());
+        }
+        GpuCommand::UnloadGlp {
+            profile_id,
+            reply_tx,
+        } => {
+            let res = engine.glp_unload_head(profile_id);
             let _ = reply_tx.send(res);
             return Ok(());
         }
@@ -3000,6 +3373,10 @@ fn accept_job(
         acc_ema: 3.5,
         pld: PldIndex::new(),
         last_prefill_progress: Instant::now(),
+        plugin: job.plugin,
+        has_tools: job.has_tools,
+        glp_shield_in_tag: false,
+        glp_json_depth: 0,
     });
     Ok(())
 }

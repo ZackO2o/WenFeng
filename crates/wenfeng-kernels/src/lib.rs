@@ -681,4 +681,39 @@ extern "C" {
     ) -> i32;
     pub fn nr_engine_gpu_bytes(handle: *mut std::ffi::c_void) -> u64;
     pub fn nr_engine_destroy(handle: *mut std::ffi::c_void);
+    // WenFeng v2.0 Hot-Plug PEFT LoRA & GLP v1-v4 C ABI
+    pub fn nr_engine_lora_clear(handle: *mut std::ffi::c_void, adapter_id: i32) -> i32;
+    pub fn nr_engine_lora_load_target(
+        handle: *mut std::ffi::c_void,
+        adapter_id: i32,
+        layer_id: i32,
+        tgt_id: i32,
+        rank: i32,
+        scale: f32,
+        h_a_bf16: *const u16,
+        h_b_bf16: *const u16,
+        k: i32,
+        n: i32,
+    ) -> i32;
+    pub fn nr_engine_glp_clear(handle: *mut std::ffi::c_void, profile_id: i32) -> i32;
+    pub fn nr_engine_glp_load_layer(
+        handle: *mut std::ffi::c_void,
+        profile_id: i32,
+        layer_id: i32,
+        rank: i32,
+        layer_scale: f32,
+        relu_mode: i32,
+        h_w_bf16: *const u16,
+        h_v_bf16: *const u16,
+        h_bias: *const f32,
+        h_tau: *const f32,
+    ) -> i32;
+    pub fn nr_engine_set_batch_plugins(
+        handle: *mut std::ffi::c_void,
+        h_lora_ids: *const i32,
+        h_lora_scales: *const f32,
+        h_glp_ids: *const i32,
+        h_glp_alphas: *const f32,
+        m: i32,
+    ) -> i32;
 }

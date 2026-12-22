@@ -310,6 +310,21 @@ impl SafetensorsIndex {
         false
     }
 
+    /// Opens either a single `.safetensors` file OR a directory of shards.
+    pub fn open_path<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let p = path.as_ref();
+        if p.is_file() {
+            let dir = p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            let sname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("invalid safetensors file name: {}", p.display()))?
+                .to_string();
+            return Self::open_shards(dir, vec![sname]);
+        }
+        Self::open(p)
+    }
+
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Self, String> {
         let dir = dir.as_ref().to_path_buf();
         let mut shard_names: Vec<String> = Vec::new();
@@ -342,6 +357,10 @@ impl SafetensorsIndex {
         if shard_names.is_empty() {
             return Err(format!("no .safetensors files found in {}", dir.display()));
         }
+        Self::open_shards(dir, shard_names)
+    }
+
+    fn open_shards(dir: PathBuf, shard_names: Vec<String>) -> Result<Self, String> {
 
         let mut tensors = HashMap::new();
         for sname in &shard_names {

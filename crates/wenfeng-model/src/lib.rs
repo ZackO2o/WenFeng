@@ -2,6 +2,7 @@
 
 pub mod hf_loader;
 pub mod kv_store;
+pub mod plugins;
 pub mod resident;
 pub mod resident_engine;
 

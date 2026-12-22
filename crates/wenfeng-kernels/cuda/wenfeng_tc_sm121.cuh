@@ -1334,6 +1334,195 @@ void ntc_mhc_splitk_bf16_tc_det_kernel(
     }
 }
 
+// ============================================================================
+// 12-Bit Absolute-Lossless (0-ULP Exact) BF16 Block-32 Packer & mHC TC Kernel
+// Layout per 32-element block (48 bytes = 3x uint4 vs 64 bytes raw -> -25% DRAM!):
+//   bytes [0..31]:  32x (sign<<7 | mant[6:0])
+//   bytes [32..47]: 16x packed 4-bit exp_delta nibbles (lo=even, hi=odd; 15 = exact +-0.0)
+//   meta[blk]:      shared exp_max (1..254), or 0xFF = exact fallback to raw BF16 W!
+// Guarantees 0.0000000 ULP bit-identical reconstruction for EVERY possible BF16 bit pattern!
+// ============================================================================
+__global__ void nr_pack12_bf16_block32_kernel(
+    const __nv_bfloat16* __restrict__ src, // [n_blks * 32]
+    uint8_t* __restrict__ out_data,        // [n_blks * 48]
+    uint8_t* __restrict__ out_meta,        // [n_blks]
+    int n_blks
+) {
+    const int blk = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (blk >= n_blks) return;
+    const uint16_t* s = reinterpret_cast<const uint16_t*>(src + static_cast<size_t>(blk) * 32ULL);
+    int emax = 0;
+    bool has_special = false;
+    uint16_t vals[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        uint16_t u = s[i];
+        vals[i] = u;
+        uint16_t e = (u >> 7) & 0xFFu;
+        uint16_t m = u & 0x7Fu;
+        if (e == 255u || (e == 0u && m != 0u)) {
+            has_special = true; // NaN / Inf / subnormal -> exact raw fallback
+        } else if (e > 0u && static_cast<int>(e) > emax) {
+            emax = static_cast<int>(e);
+        }
+    }
+    if (!has_special && emax > 0) {
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            uint16_t e = (vals[i] >> 7) & 0xFFu;
+            if (e > 0u && (emax - static_cast<int>(e)) > 14) {
+                has_special = true;
+                break;
+            }
+        }
+    }
+    if (has_special) {
+        out_meta[blk] = 0xFFu;
+        return;
+    }
+    out_meta[blk] = static_cast<uint8_t>(emax == 0 ? 1 : emax);
+    uint8_t* dst = out_data + static_cast<size_t>(blk) * 48ULL;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        uint16_t u = vals[i];
+        dst[i] = static_cast<uint8_t>(((u >> 8) & 0x80u) | (u & 0x7Fu));
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        uint16_t e0 = (vals[2 * i] >> 7) & 0xFFu;
+        uint16_t e1 = (vals[2 * i + 1] >> 7) & 0xFFu;
+        uint8_t d0 = (e0 == 0u) ? 15u : static_cast<uint8_t>(emax - static_cast<int>(e0));
+        uint8_t d1 = (e1 == 0u) ? 15u : static_cast<uint8_t>(emax - static_cast<int>(e1));
+        dst[32 + i] = static_cast<uint8_t>(d0 | (d1 << 4));
+    }
+}
+
+__device__ __forceinline__ uint4 nr_unpack8_bf16_pack12(uint2 sm8, uint32_t e4, uint32_t emax) {
+    auto dec1 = [&](uint32_t sm_b, uint32_t d) -> uint32_t {
+        uint32_t sbit = (sm_b & 0x80u) << 8;
+        return (d == 15u) ? sbit : (sbit | ((emax - d) << 7) | (sm_b & 0x7Fu));
+    };
+    uint32_t lo = sm8.x, hi = sm8.y;
+    uint32_t b0 = dec1(lo & 0xFFu,        e4 & 0xFu);
+    uint32_t b1 = dec1((lo >> 8) & 0xFFu, (e4 >> 4) & 0xFu);
+    uint32_t b2 = dec1((lo >> 16) & 0xFFu,(e4 >> 8) & 0xFu);
+    uint32_t b3 = dec1((lo >> 24) & 0xFFu,(e4 >> 12) & 0xFu);
+    uint32_t b4 = dec1(hi & 0xFFu,        (e4 >> 16) & 0xFu);
+    uint32_t b5 = dec1((hi >> 8) & 0xFFu, (e4 >> 20) & 0xFu);
+    uint32_t b6 = dec1((hi >> 16) & 0xFFu,(e4 >> 24) & 0xFu);
+    uint32_t b7 = dec1((hi >> 24) & 0xFFu,(e4 >> 28) & 0xFu);
+    return make_uint4(b0 | (b1 << 16), b2 | (b3 << 16), b4 | (b5 << 16), b6 | (b7 << 16));
+}
+
+__global__ __launch_bounds__(192, 4)
+void ntc_mhc_splitk_pack12_tc_det_kernel(
+    const __nv_bfloat16* __restrict__ h4,      // [M, 20480]
+    const uint8_t* __restrict__ W_p12,         // [24 * 640 * 48] (12-bit 0-ULP packed!)
+    const uint8_t* __restrict__ W_meta,        // [24 * 640]
+    const __nv_bfloat16* __restrict__ W_raw,   // [24, 20480] exact fallback for 0xFF blocks
+    float* __restrict__ part_mix,              // [split_k, M, 24]
+    float* __restrict__ part_sq,               // [split_k, M]
+    int M, int split_k
+) {
+    const int k_blk = static_cast<int>(blockIdx.x);
+    const int m0    = static_cast<int>(blockIdx.y) * 32;
+    if (m0 >= M) return;
+
+    const int tid  = static_cast<int>(threadIdx.x); // 0..191
+    const int wid  = tid >> 5;                      // 0..5
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    const int wm   = (wid / 3) * 16;
+    const int wn   = (wid % 3) * 8;
+
+    __shared__ __align__(16) __nv_bfloat16 smA[32][32];
+    __shared__ __align__(16) __nv_bfloat16 smB[24][32];
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    float sq_local = 0.0f;
+
+    const int a_r = tid >> 2;
+    const int a_c = (tid & 3) * 8;
+
+    constexpr int kNChunks32 = 20480 >> 5; // 640
+    const int c_beg = (kNChunks32 * k_blk) / split_k;
+    const int c_end = (kNChunks32 * (k_blk + 1)) / split_k;
+    if (c_beg >= c_end) return;
+
+    for (int ci = c_beg; ci < c_end; ++ci) {
+        const int k0 = ci * 32;
+        if (tid < 128) {
+            const int gm = m0 + a_r;
+            uint4 av = (gm < M)
+                ? __ldg(reinterpret_cast<const uint4*>(h4 + static_cast<size_t>(gm) * 20480 + k0 + a_c))
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&smA[a_r][a_c]) = av;
+            const __nv_bfloat162* ph = reinterpret_cast<const __nv_bfloat162*>(&av);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 fh = __bfloat1622float2(ph[j]);
+                sq_local = fmaf(fh.x, fh.x, fmaf(fh.y, fh.y, sq_local));
+            }
+        }
+        if (tid < 96) {
+            const int br = tid >> 2;      // 0..23
+            const int g8 = tid & 3;       // 0..3
+            const int bc = g8 * 8;
+            const size_t blk_id = static_cast<size_t>(br) * 640ULL + static_cast<size_t>(ci);
+            const uint8_t emax = __ldcs(W_meta + blk_id);
+            uint4 wv;
+            if (emax != 0xFFu) {
+                const uint8_t* bp = W_p12 + blk_id * 48ULL;
+                const uint2 sm8 = __ldcs(reinterpret_cast<const uint2*>(bp) + g8);
+                const uint32_t e4 = __ldcs(reinterpret_cast<const uint32_t*>(bp + 32) + g8);
+                wv = nr_unpack8_bf16_pack12(sm8, e4, static_cast<uint32_t>(emax));
+            } else {
+                wv = __ldcs(reinterpret_cast<const uint4*>(W_raw + static_cast<size_t>(br) * 20480 + k0 + bc));
+            }
+            *reinterpret_cast<uint4*>(&smB[br][bc]) = wv;
+        }
+        __syncthreads();
+
+        const int r0 = wm + g;
+        const int r1 = r0 + 8;
+        const int nr = wn + g;
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int kc = ks * 16;
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smA[r0][kc + t * 2]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smA[r1][kc + t * 2]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smA[r0][kc + 8 + t * 2]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smA[r1][kc + 8 + t * 2]);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smB[nr][kc + t * 2]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smB[nr][kc + 8 + t * 2]);
+            ntc_mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        }
+        __syncthreads();
+    }
+
+    if (tid < 128) {
+        sq_local += __shfl_down_sync(0xFFFFFFFFu, sq_local, 2);
+        sq_local += __shfl_down_sync(0xFFFFFFFFu, sq_local, 1);
+        if ((tid & 3) == 0 && (m0 + a_r) < M) {
+            part_sq[static_cast<size_t>(k_blk) * M + (m0 + a_r)] = sq_local;
+        }
+    }
+
+    const int gr0 = m0 + wm + g;
+    const int gr1 = gr0 + 8;
+    const int gc  = wn + t * 2;
+    float* pm = part_mix + static_cast<size_t>(k_blk) * M * 24;
+    if (gr0 < M) {
+        pm[static_cast<size_t>(gr0) * 24 + gc]     = d0;
+        pm[static_cast<size_t>(gr0) * 24 + gc + 1] = d1;
+    }
+    if (gr1 < M) {
+        pm[static_cast<size_t>(gr1) * 24 + gc]     = d2;
+        pm[static_cast<size_t>(gr1) * 24 + gc + 1] = d3;
+    }
+}
+
 __global__ void ntc_mhc_sinkhorn20_det_kernel(
     const float* __restrict__ part_mix,        // [split_k, M, 24]
     const float* __restrict__ part_sq,         // [split_k, M]

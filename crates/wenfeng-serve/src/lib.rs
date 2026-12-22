@@ -21,14 +21,18 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wenfeng_guard::{TOKEN_EOS, TOKEN_THINK_END};
+use wenfeng_model::plugins::{load_glp_safetensors, load_peft_lora_dir};
 use wenfeng_model::resident::PREFIX_BLOCK_TOKENS;
 use wenfeng_model::resident_engine::{
     default_state_snapshot_dir, validate_snapshot_name, ResidentClusterEngine, SlotSampleCfg,
 };
-use gpu_worker::{spawn_gpu_coordinator, GpuCommand, GpuJob, GpuTokenEvent};
+use gpu_worker::{spawn_gpu_coordinator, GlpShieldVocab, GpuCommand, GpuJob, GpuTokenEvent};
 use grammar::{JsonGrammarFsm, JsonVocabTable};
 use json::{json_escape, parse_json, JsonVal};
-use scheduler::{AcquireError, BatchScheduler, SamplingParams, ServerConfig, SlotLease, MAX_MODEL_CONTEXT};
+use scheduler::{
+    probe_gpu_telemetry_once, AcquireError, BatchScheduler, GpuTelemetry, PluginBinding, PluginRegistry,
+    SamplingParams, ServerConfig, SlotLease, MAX_MODEL_CONTEXT,
+};
 use tokenizer::{BpeTokenizer, ChatMessage, Utf8StreamDecoder, IMG_SENTINEL};
 use tool_stream::StreamToolParser;
 use vision::{prepare_image, ImageSource, PreparedImage, VisionConfig};
@@ -56,47 +60,44 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-fn model_name_matches(requested: &str, configured: &str) -> bool {
-    let req = requested.trim();
-    if req.is_empty()
-        || req.eq_ignore_ascii_case(configured)
-        || req.eq_ignore_ascii_case("default")
-        || req.eq_ignore_ascii_case("wenfeng")
-    {
-        return true;
+fn resolve_model_openai(
+    stream: &mut TcpStream,
+    state: &AppState,
+    val: &JsonVal,
+) -> Result<(String, PluginBinding), std::io::Result<()>> {
+    let req_m = val.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    let reg = state.plugins.lock().unwrap();
+    if let Some(resolved) = reg.resolve_model(req_m, &state.sched.cfg.model_name) {
+        return Ok(resolved);
     }
-    // Allow matching basename after last '/' (e.g. `deepseek-ai/DeepSeek-V4.1-Flash` vs `DeepSeek-V4.1-Flash`)
-    let req_base = req.rsplit('/').next().unwrap_or(req);
-    let cfg_base = configured.rsplit('/').next().unwrap_or(configured);
-    req_base.eq_ignore_ascii_case(cfg_base)
+    let avail = reg.active_model_ids(&state.sched.cfg.model_name).join("', '");
+    drop(reg);
+    let err = format!(
+        "{{\"error\":{{\"message\":\"The model '{}' does not exist (available: '{}').\",\"type\":\"invalid_request_error\",\"param\":\"model\",\"code\":\"model_not_found\"}}}}",
+        json_escape(req_m),
+        json_escape(&avail)
+    );
+    Err(send_http(stream, "404 Not Found", "application/json", &err))
 }
 
-fn validate_model_openai(stream: &mut TcpStream, state: &AppState, val: &JsonVal) -> Result<(), std::io::Result<()>> {
-    if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
-        if !model_name_matches(m, &state.sched.cfg.model_name) {
-            let err = format!(
-                "{{\"error\":{{\"message\":\"The model '{}' does not exist (available: '{}').\",\"type\":\"invalid_request_error\",\"param\":\"model\",\"code\":\"model_not_found\"}}}}",
-                json_escape(m),
-                json_escape(&state.sched.cfg.model_name)
-            );
-            return Err(send_http(stream, "404 Not Found", "application/json", &err));
-        }
+fn resolve_model_anthropic(
+    stream: &mut TcpStream,
+    state: &AppState,
+    val: &JsonVal,
+) -> Result<(String, PluginBinding), std::io::Result<()>> {
+    let req_m = val.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    let reg = state.plugins.lock().unwrap();
+    if let Some(resolved) = reg.resolve_model(req_m, &state.sched.cfg.model_name) {
+        return Ok(resolved);
     }
-    Ok(())
-}
-
-fn validate_model_anthropic(stream: &mut TcpStream, state: &AppState, val: &JsonVal) -> Result<(), std::io::Result<()>> {
-    if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
-        if !model_name_matches(m, &state.sched.cfg.model_name) {
-            let err = format!(
-                "{{\"type\":\"error\",\"error\":{{\"type\":\"not_found_error\",\"message\":\"model: '{}' not found (available: '{}')\"}}}}",
-                json_escape(m),
-                json_escape(&state.sched.cfg.model_name)
-            );
-            return Err(send_http(stream, "404 Not Found", "application/json", &err));
-        }
-    }
-    Ok(())
+    let avail = reg.active_model_ids(&state.sched.cfg.model_name).join("', '");
+    drop(reg);
+    let err = format!(
+        "{{\"type\":\"error\",\"error\":{{\"type\":\"not_found_error\",\"message\":\"model: '{}' not found (available: '{}')\"}}}}",
+        json_escape(req_m),
+        json_escape(&avail)
+    );
+    Err(send_http(stream, "404 Not Found", "application/json", &err))
 }
 
 struct AppState {
@@ -104,6 +105,16 @@ struct AppState {
     tok: BpeTokenizer,
     gpu_tx: Option<Sender<GpuCommand>>,
     has_vision: bool,
+    gpu_telemetry: Arc<std::sync::Mutex<GpuTelemetry>>,
+    plugins: Arc<std::sync::Mutex<PluginRegistry>>,
+}
+
+fn default_chat_thinking() -> bool {
+    // OpenAI /v1/chat/completions defaults to non-thinking (`false`) for instant TTFT and clean
+    // compatibility with standard benchmarks & agents; clients opt-in via `enable_thinking: true`,
+    // `thinking: true|{"type":"enabled"}`, `chat_template_kwargs.thinking: true`, or `reasoning_effort`,
+    // or operators can set `WENFENG_DEFAULT_THINKING=1` for global default-on thinking.
+    std::env::var("WENFENG_DEFAULT_THINKING").as_deref() == Ok("1")
 }
 
 /// Ensures GPU coordinator immediately cancels and frees `SlotLease` on ANY HTTP error or TCP abort!
@@ -1293,6 +1304,7 @@ where
             let seq = state.sched.metrics.requests_total.load(Ordering::Relaxed);
             ns ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         });
+        let plugin = lease.plugin;
         let job = GpuJob {
             lease,
             prompt_ids,
@@ -1312,6 +1324,8 @@ where
                 None
             },
             prefill_only_state: false,
+            plugin,
+            has_tools: params.has_tools,
         };
         if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
             return (0, true);
@@ -1385,11 +1399,26 @@ fn handle_health(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
         )
     };
     let live_gpu = state.gpu_tx.is_some();
+    let m = &state.sched.metrics;
+    let waiting = m.waiting_requests.load(Ordering::Relaxed);
+    let wd_tripped = m.watchdog_tripped.load(Ordering::Relaxed);
+    let wd_trips = m.watchdog_total_trips.load(Ordering::Relaxed);
+    let total_pages = state.sched.cfg.max_kv_pages;
+    let gt = state.gpu_telemetry.lock().map(|g| g.clone()).unwrap_or_default();
+    let temp_json = match gt.gpu_temp_c {
+        Some(t) => format!("{t:.1}"),
+        None => "null".to_string(),
+    };
+    let clk_json = match gt.gpu_clock_mhz {
+        Some(c) => format!("{c}"),
+        None => "null".to_string(),
+    };
     let body = format!(
-        "{{\"status\":\"ok\",\"engine\":\"WenFeng\",\"live_gpu\":{},\"vision\":{},\"mode\":\"{}\",\"max_concurrency\":{},\"active_slots\":{},\"kv_pages_used\":{},\"kv_pages_free\":{},\"prefix_cached_blocks\":{},\"prefix_hits\":{},\"swa_bridge_hits\":{},\"prefix_tokens_saved\":{},\"radix_leaves\":{},\"mem_available_mib\":{},\"swap_used_mib\":{},\"vocab_size\":{}}}",
-        live_gpu, state.has_vision, state.sched.cfg.mode.label(), state.sched.cfg.max_concurrency,
-        active, used_p, free_p, cached_blks, p_hits, bridge_hits, p_saved, radix_leaves,
-        avail_mib, swap_mib, state.tok.vocab_size()
+        "{{\"status\":\"ok\",\"engine\":\"WenFeng\",\"live_gpu\":{},\"gpu_name\":\"{}\",\"gpu_temp_c\":{},\"gpu_clock_mhz\":{},\"vision\":{},\"mode\":\"{}\",\"max_concurrency\":{},\"active_slots\":{},\"waiting_requests\":{},\"kv_pages_used\":{},\"kv_pages_free\":{},\"kv_pool_used_pages\":{},\"kv_pool_total_pages\":{},\"prefix_cached_blocks\":{},\"prefix_hits\":{},\"swa_bridge_hits\":{},\"prefix_tokens_saved\":{},\"radix_leaves\":{},\"watchdog_tripped\":{},\"watchdog_total_trips\":{},\"mem_available_mib\":{},\"swap_used_mib\":{},\"vocab_size\":{}}}",
+        live_gpu, json_escape(&gt.gpu_name), temp_json, clk_json,
+        state.has_vision, state.sched.cfg.mode.label(), state.sched.cfg.max_concurrency,
+        active, waiting, used_p, free_p, used_p, total_pages, cached_blks, p_hits, bridge_hits, p_saved, radix_leaves,
+        wd_tripped, wd_trips, avail_mib, swap_mib, state.tok.vocab_size()
     );
     send_http(stream, "200 OK", "application/json", &body)
 }
@@ -1405,12 +1434,20 @@ fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<(
         )
     };
     let m = &state.sched.metrics;
-    let body = format!(
+    let waiting = m.waiting_requests.load(Ordering::Relaxed);
+    let wd_tripped = usize::from(m.watchdog_tripped.load(Ordering::Relaxed));
+    let wd_trips = m.watchdog_total_trips.load(Ordering::Relaxed);
+    let total_pages = state.sched.cfg.max_kv_pages;
+    let gt = state.gpu_telemetry.lock().map(|g| g.clone()).unwrap_or_default();
+    let mut body = format!(
         concat!(
             "wenfeng_active_slots {}\n",
+            "wenfeng_waiting_requests {}\n",
             "wenfeng_max_concurrency {}\n",
             "wenfeng_kv_pages_used {}\n",
             "wenfeng_kv_pages_free {}\n",
+            "wenfeng_kv_pool_used_pages {}\n",
+            "wenfeng_kv_pool_total_pages {}\n",
             "wenfeng_prefix_cached_blocks {}\n",
             "wenfeng_prefix_hits_total {}\n",
             "wenfeng_swa_bridge_hits_total {}\n",
@@ -1424,10 +1461,12 @@ fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<(
             "wenfeng_tokens_generated {}\n",
             "wenfeng_guard_budget_triggers {}\n",
             "wenfeng_guard_loop_triggers {}\n",
+            "wenfeng_watchdog_tripped {}\n",
+            "wenfeng_watchdog_total_trips {}\n",
             "wenfeng_mem_available_mib {}\n",
             "wenfeng_swap_used_mib {}\n"
         ),
-        active, state.sched.cfg.max_concurrency, used_p, free_p,
+        active, waiting, state.sched.cfg.max_concurrency, used_p, free_p, used_p, total_pages,
         cached_blks, p_hits, bridge_hits, p_saved, p_evict, radix_leaves,
         m.requests_total.load(Ordering::Relaxed),
         m.requests_completed.load(Ordering::Relaxed),
@@ -1436,18 +1475,31 @@ fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<(
         m.tokens_generated.load(Ordering::Relaxed),
         m.guard_budget_triggers.load(Ordering::Relaxed),
         m.guard_loop_triggers.load(Ordering::Relaxed),
-        avail_mib, swap_mib
+        wd_tripped, wd_trips, avail_mib, swap_mib
     );
+    if let Some(t) = gt.gpu_temp_c {
+        body.push_str(&format!("wenfeng_gpu_temp_celsius {t:.1}\n"));
+    }
+    if let Some(c) = gt.gpu_clock_mhz {
+        body.push_str(&format!("wenfeng_gpu_clock_mhz {c}\n"));
+    }
     send_http(stream, "200 OK", "text/plain; version=0.0.4", &body)
 }
 
 fn handle_models(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
     let modalities = if state.has_vision { "[\"text\",\"image\"]" } else { "[\"text\"]" };
     let vis_flag = if state.has_vision { "true" } else { "false" };
-    let body = format!(
-        "{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"modalities\":{modalities},\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true}}}}]}}",
-        json_escape(&state.sched.cfg.model_name)
-    );
+    let ids = state.plugins.lock().unwrap().active_model_ids(&state.sched.cfg.model_name);
+    let items: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            format!(
+                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"modalities\":{modalities},\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"lora\":true,\"glp\":true}}}}",
+                json_escape(id)
+            )
+        })
+        .collect();
+    let body = format!("{{\"object\":\"list\",\"data\":[{}]}}", items.join(","));
     send_http(stream, "200 OK", "application/json", &body)
 }
 
@@ -1455,9 +1507,10 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     let Ok(val) = parse_json(body) else {
         return send_http(stream, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"invalid json\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_json\"}}");
     };
-    if let Err(res) = validate_model_openai(stream, state, &val) {
-        return res;
-    }
+    let (resolved_model, plugin) = match resolve_model_openai(stream, state, &val) {
+        Ok(x) => x,
+        Err(res) => return res,
+    };
     if !state.has_vision && request_has_image_input(&val) {
         return send_http(
             stream,
@@ -1516,7 +1569,8 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         .and_then(|so| so.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let (mut params, effort_str) = extract_sampling(&val, state, true);
+    let (mut params, effort_str) = extract_sampling(&val, state, default_chat_thinking());
+    params.has_tools = has_tools;
     // Parse OpenAI `response_format` (`json_object` / `json_schema`) and enable zero-crate GPU JSON bitmask!
     if let Some(rf) = val.get("response_format") {
         if let Some(rft) = rf.get("type").and_then(|v| v.as_str()) {
@@ -1559,14 +1613,14 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     let prompt_len = prompt_ids.len();
 
     let allow_prefix_cache = vision_images.is_empty();
-    let lease = match state.sched.acquire_slot_ex(&params, &prompt_ids, allow_prefix_cache) {
+    let lease = match state.sched.acquire_slot_tagged(&params, &prompt_ids, allow_prefix_cache, plugin) {
         Ok(l) => l,
         Err(e) => return send_acquire_error_openai(stream, e),
     };
     let cached_toks = lease.prefix_match.matched_tokens;
     let req_id = next_unique_id("chatcmpl-wenfeng");
     let call_prefix = next_unique_id("call_wenfeng");
-    let model = json_escape(&state.sched.cfg.model_name);
+    let model = json_escape(&resolved_model);
 
     if is_stream {
         if start_sse(stream).is_err() {
@@ -1886,22 +1940,23 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
     let Ok(val) = parse_json(body) else {
         return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
     };
-    if let Err(res) = validate_model_openai(stream, state, &val) {
-        return res;
-    }
+    let (resolved_model, plugin) = match resolve_model_openai(stream, state, &val) {
+        Ok(x) => x,
+        Err(res) => return res,
+    };
     let prompt_s = extract_content_text(val.get("prompt"));
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let (params, _) = extract_sampling(&val, state, false);
     let prompt_ids = state.tok.encode(&prompt_s, true);
     let prompt_len = prompt_ids.len();
 
-    let lease = match state.sched.acquire_slot(&params, &prompt_ids) {
+    let lease = match state.sched.acquire_slot_tagged(&params, &prompt_ids, true, plugin) {
         Ok(l) => l,
         Err(e) => return send_acquire_error_openai(stream, e),
     };
     let cached_toks = lease.prefix_match.matched_tokens;
     let req_id = next_unique_id("cmpl-wenfeng");
-    let model = json_escape(&state.sched.cfg.model_name);
+    let model = json_escape(&resolved_model);
 
     if is_stream {
         if start_sse(stream).is_err() {
@@ -2030,9 +2085,10 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
     let Ok(val) = parse_json(body) else {
         return send_http(stream, "400 Bad Request", "application/json", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"invalid json\"}}");
     };
-    if let Err(res) = validate_model_anthropic(stream, state, &val) {
-        return res;
-    }
+    let (resolved_model, plugin) = match resolve_model_anthropic(stream, state, &val) {
+        Ok(x) => x,
+        Err(res) => return res,
+    };
     if !state.has_vision && request_has_image_input(&val) {
         return send_http(
             stream,
@@ -2110,19 +2166,20 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
     }
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (params, effort_str) = extract_sampling(&val, state, false);
+    let (mut params, effort_str) = extract_sampling(&val, state, false);
+    params.has_tools = has_tools;
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     let (prompt_ids, vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
     let prompt_len = prompt_ids.len();
     let allow_prefix_cache = vision_images.is_empty();
-    let lease = match state.sched.acquire_slot_ex(&params, &prompt_ids, allow_prefix_cache) {
+    let lease = match state.sched.acquire_slot_tagged(&params, &prompt_ids, allow_prefix_cache, plugin) {
         Ok(l) => l,
         Err(e) => return send_acquire_error_anthropic(stream, e),
     };
     let msg_id = next_unique_id("msg_wenfeng");
     let toolu_prefix = next_unique_id("toolu_wenfeng");
     let sig_prefix = next_unique_id("wenfeng_sig");
-    let model = json_escape(&state.sched.cfg.model_name);
+    let model = json_escape(&resolved_model);
 
     if is_stream {
         if start_sse(stream).is_err() {
@@ -2529,9 +2586,10 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     let Ok(val) = parse_json(body) else {
         return send_http(stream, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"invalid json\",\"type\":\"invalid_request_error\",\"code\":\"invalid_json\"}}");
     };
-    if let Err(res) = validate_model_openai(stream, state, &val) {
-        return res;
-    }
+    let (resolved_model, plugin) = match resolve_model_openai(stream, state, &val) {
+        Ok(x) => x,
+        Err(res) => return res,
+    };
     if !state.has_vision && request_has_image_input(&val) {
         return send_http(
             stream,
@@ -2591,7 +2649,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     }
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (params, effort_str) = extract_sampling(&val, state, false);
+    let (mut params, effort_str) = extract_sampling(&val, state, false);
+    params.has_tools = has_tools;
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     let (mut prompt_ids, vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
     if let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) {
@@ -2612,7 +2671,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     }
     let prompt_len = prompt_ids.len();
     let allow_prefix_cache = vision_images.is_empty();
-    let lease = match state.sched.acquire_slot_ex(&params, &prompt_ids, allow_prefix_cache) {
+    let lease = match state.sched.acquire_slot_tagged(&params, &prompt_ids, allow_prefix_cache, plugin) {
         Ok(l) => l,
         Err(e) => return send_acquire_error_openai(stream, e),
     };
@@ -2620,7 +2679,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     let resp_id = next_unique_id("resp_wenfeng");
     let item_id = next_unique_id("msg_resp");
     let call_prefix = next_unique_id("fc_wenfeng");
-    let model = json_escape(&state.sched.cfg.model_name);
+    let model = json_escape(&resolved_model);
 
     if is_stream {
         if start_sse(stream).is_err() {
@@ -2839,7 +2898,7 @@ fn handle_anthropic_count_tokens(stream: &mut TcpStream, state: &AppState, body:
             "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"invalid json\"}}",
         );
     };
-    if let Err(res) = validate_model_anthropic(stream, state, &val) {
+    if let Err(res) = resolve_model_anthropic(stream, state, &val) {
         return res;
     }
     let mut messages = Vec::new();
@@ -2922,6 +2981,8 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
         out_tx,
         json_fsm: None,
         prefill_only_state: true,
+        plugin: PluginBinding::default(),
+        has_tools: false,
     };
     if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
         return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
@@ -3168,6 +3229,213 @@ fn handle_state_fork(stream: &mut TcpStream, state: &AppState, body: &str) -> st
     }
 }
 
+fn load_lora_into_state(
+    state: &AppState,
+    name: &str,
+    path: &str,
+    scale_override: Option<f32>,
+) -> Result<(scheduler::LoraMeta, f64), String> {
+    let t0 = Instant::now();
+    let bundle = load_peft_lora_dir(name, path, scale_override)?;
+    let adapter_id = {
+        let reg = state.plugins.lock().unwrap();
+        reg.alloc_lora_slot(name)?
+    };
+    if let Some(ref gpu_tx) = state.gpu_tx {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        gpu_tx
+            .send(GpuCommand::LoadLora {
+                adapter_id,
+                bundle: bundle.clone(),
+                reply_tx,
+            })
+            .map_err(|_| "gpu coordinator channel closed".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(120))
+            .map_err(|_| "4-node LoRA hot-load timeout".to_string())??;
+    }
+    let meta = state.plugins.lock().unwrap().register_lora(adapter_id, &bundle);
+    Ok((meta, t0.elapsed().as_secs_f64() * 1e3))
+}
+
+fn load_glp_into_state(
+    state: &AppState,
+    name: &str,
+    path: &str,
+    alpha_override: Option<f32>,
+) -> Result<(scheduler::GlpMeta, f64), String> {
+    let t0 = Instant::now();
+    let bundle = load_glp_safetensors(name, path, alpha_override)?;
+    let eff_alpha = alpha_override.unwrap_or(bundle.default_alpha);
+    let profile_id = {
+        let reg = state.plugins.lock().unwrap();
+        reg.alloc_glp_slot(name)?
+    };
+    if let Some(ref gpu_tx) = state.gpu_tx {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        gpu_tx
+            .send(GpuCommand::LoadGlp {
+                profile_id,
+                bundle: bundle.clone(),
+                reply_tx,
+            })
+            .map_err(|_| "gpu coordinator channel closed".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|_| "4-node GLP hot-load timeout".to_string())??;
+    }
+    let meta = state.plugins.lock().unwrap().register_glp(profile_id, &bundle, eff_alpha);
+    Ok((meta, t0.elapsed().as_secs_f64() * 1e3))
+}
+
+fn handle_plugins_list(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
+    let reg = state.plugins.lock().unwrap();
+    let loras_json: Vec<String> = reg
+        .list_loras()
+        .iter()
+        .map(|m| {
+            format!(
+                "{{\"id\":{},\"name\":\"{}\",\"path\":\"{}\",\"rank\":{},\"alpha\":{:.3},\"first_layer\":{},\"last_layer\":{},\"targets\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{}}}",
+                m.id, json_escape(&m.name), json_escape(&m.path), m.rank, m.alpha,
+                m.first_layer, m.last_layer, m.target_count, m.late_layer_swa_fork, m.gpu_bytes
+            )
+        })
+        .collect();
+    let glps_json: Vec<String> = reg
+        .list_glps()
+        .iter()
+        .map(|m| {
+            format!(
+                "{{\"id\":{},\"name\":\"{}\",\"path\":\"{}\",\"version\":{},\"default_alpha\":{:.3},\"relu_mode\":{},\"first_layer\":{},\"last_layer\":{},\"layers\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{}}}",
+                m.id, json_escape(&m.name), json_escape(&m.path), m.version, m.default_alpha,
+                m.relu_mode, m.first_layer, m.last_layer, m.layer_count, m.late_layer_swa_fork, m.gpu_bytes
+            )
+        })
+        .collect();
+    let models_json: Vec<String> = reg
+        .active_model_ids(&state.sched.cfg.model_name)
+        .iter()
+        .map(|s| format!("\"{}\"", json_escape(s)))
+        .collect();
+    let resp = format!(
+        "{{\"loras\":[{}],\"glps\":[{}],\"active_models\":[{}]}}",
+        loras_json.join(","),
+        glps_json.join(","),
+        models_json.join(",")
+    );
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
+fn handle_plugin_lora_load(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let Some(path) = val.get("path").and_then(|v| v.as_str()) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing 'path'\"}");
+    };
+    let name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("ultra");
+    let scale = val.get("scale").and_then(|v| v.as_f64()).map(|x| x as f32);
+    match load_lora_into_state(state, name, path, scale) {
+        Ok((m, ms)) => {
+            let resp = format!(
+                "{{\"status\":\"loaded\",\"id\":{},\"name\":\"{}\",\"rank\":{},\"alpha\":{:.3},\"first_layer\":{},\"last_layer\":{},\"targets\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{},\"load_ms\":{:.2}}}",
+                m.id, json_escape(&m.name), m.rank, m.alpha, m.first_layer, m.last_layer,
+                m.target_count, m.late_layer_swa_fork, m.gpu_bytes, ms
+            );
+            send_http(stream, "200 OK", "application/json", &resp)
+        }
+        Err(e) => {
+            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            send_http(stream, "400 Bad Request", "application/json", &msg)
+        }
+    }
+}
+
+fn handle_plugin_lora_unload(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let key = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| val.get("id").and_then(|v| v.as_f64()).map(|n| (n as i32).to_string()))
+        .unwrap_or_default();
+    let Some(removed) = state.plugins.lock().unwrap().remove_lora(&key) else {
+        return send_http(stream, "404 Not Found", "application/json", "{\"error\":\"lora adapter not found\"}");
+    };
+    if let Some(ref gpu_tx) = state.gpu_tx {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if gpu_tx.send(GpuCommand::UnloadLora { adapter_id: removed.id, reply_tx }).is_ok() {
+            let _ = reply_rx.recv_timeout(Duration::from_secs(30));
+        }
+    }
+    let resp = format!(
+        "{{\"status\":\"unloaded\",\"id\":{},\"name\":\"{}\",\"freed_bytes\":{}}}",
+        removed.id, json_escape(&removed.name), removed.gpu_bytes
+    );
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
+fn handle_plugin_glp_load(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let Some(path) = val.get("path").and_then(|v| v.as_str()) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing 'path'\"}");
+    };
+    let name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("uncensored");
+    let alpha = val.get("alpha").and_then(|v| v.as_f64()).map(|x| x as f32);
+    match load_glp_into_state(state, name, path, alpha) {
+        Ok((m, ms)) => {
+            let resp = format!(
+                "{{\"status\":\"loaded\",\"id\":{},\"name\":\"{}\",\"version\":{},\"default_alpha\":{:.3},\"relu_mode\":{},\"first_layer\":{},\"last_layer\":{},\"layers\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{},\"load_ms\":{:.2}}}",
+                m.id, json_escape(&m.name), m.version, m.default_alpha, m.relu_mode,
+                m.first_layer, m.last_layer, m.layer_count, m.late_layer_swa_fork, m.gpu_bytes, ms
+            );
+            send_http(stream, "200 OK", "application/json", &resp)
+        }
+        Err(e) => {
+            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            send_http(stream, "400 Bad Request", "application/json", &msg)
+        }
+    }
+}
+
+fn handle_plugin_glp_unload(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let key = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| val.get("id").and_then(|v| v.as_f64()).map(|n| (n as i32).to_string()))
+        .unwrap_or_default();
+    let Some(removed) = state.plugins.lock().unwrap().remove_glp(&key) else {
+        return send_http(stream, "404 Not Found", "application/json", "{\"error\":\"glp profile not found\"}");
+    };
+    if let Some(ref gpu_tx) = state.gpu_tx {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if gpu_tx.send(GpuCommand::UnloadGlp { profile_id: removed.id, reply_tx }).is_ok() {
+            let _ = reply_rx.recv_timeout(Duration::from_secs(30));
+        }
+    }
+    let resp = format!(
+        "{{\"status\":\"unloaded\",\"id\":{},\"name\":\"{}\",\"freed_bytes\":{}}}",
+        removed.id, json_escape(&removed.name), removed.gpu_bytes
+    );
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
 fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConnGuard) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(180)));
@@ -3193,12 +3461,17 @@ fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConn
             ("GET", "/health") => handle_health(&mut write_stream, &state),
             ("GET", "/metrics") => handle_metrics(&mut write_stream, &state),
             ("GET", "/v1/models") => handle_models(&mut write_stream, &state),
+            ("GET", "/v1/plugins") => handle_plugins_list(&mut write_stream, &state),
             ("GET", "/v1/state/saved") => handle_state_saved(&mut write_stream),
             ("POST", "/v1/chat/completions") => handle_chat_completions(&mut write_stream, &state, &body),
             ("POST", "/v1/completions") => handle_completions(&mut write_stream, &state, &body),
             ("POST", "/v1/messages") => handle_anthropic_messages(&mut write_stream, &state, &body),
             ("POST", "/v1/messages/count_tokens") => handle_anthropic_count_tokens(&mut write_stream, &state, &body),
             ("POST", "/v1/responses") => handle_responses_api(&mut write_stream, &state, &body),
+            ("POST", "/v1/plugins/lora/load") => handle_plugin_lora_load(&mut write_stream, &state, &body),
+            ("POST", "/v1/plugins/lora/unload") => handle_plugin_lora_unload(&mut write_stream, &state, &body),
+            ("POST", "/v1/plugins/glp/load") => handle_plugin_glp_load(&mut write_stream, &state, &body),
+            ("POST", "/v1/plugins/glp/unload") => handle_plugin_glp_unload(&mut write_stream, &state, &body),
             ("POST", "/v1/state/snapshot") => handle_state_snapshot(&mut write_stream, &state, &body),
             ("POST", "/v1/state/fork") => handle_state_fork(&mut write_stream, &state, &body),
             ("POST", "/v1/state/load") => handle_state_load(&mut write_stream, &state, &body),
@@ -3219,12 +3492,14 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let tok_path = format!("{}/tokenizer.json", cfg.model_dir);
     let tok = BpeTokenizer::from_file(&tok_path)?;
     let json_vocab = Arc::new(JsonVocabTable::from_tokenizer(&tok));
+    let shield_vocab = Arc::new(GlpShieldVocab::from_tokenizer(&tok));
     let bind = cfg.bind_addr.clone();
     let mode_lbl = cfg.mode.label();
     let max_c = cfg.max_concurrency;
     let dry = cfg.dry_verify;
     let cluster_cfg = cfg.cluster.clone();
 
+    let model_dir_for_gpu = cfg.model_dir.clone();
     let sched = BatchScheduler::new(cfg);
     let (gpu_tx, has_vision) = if !dry {
         if let Some(cc) = cluster_cfg {
@@ -3235,6 +3510,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
                     engine,
                     Arc::clone(&sched.metrics),
                     Arc::clone(&json_vocab),
+                    Arc::clone(&shield_vocab),
+                    model_dir_for_gpu,
                 )),
                 hv,
             )
@@ -3245,12 +3522,65 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         (None, false)
     };
 
+    let gpu_telemetry = Arc::new(std::sync::Mutex::new(probe_gpu_telemetry_once()));
+    {
+        let gt_bg = Arc::clone(&gpu_telemetry);
+        let _ = thread::Builder::new().name("wenfeng-telemetry".into()).spawn(move || loop {
+            thread::sleep(Duration::from_secs(2));
+            let snap = probe_gpu_telemetry_once();
+            if let Ok(mut g) = gt_bg.lock() {
+                *g = snap;
+            }
+        });
+    }
+
     let state = Arc::new(AppState {
         sched,
         tok,
         gpu_tx,
         has_vision,
+        gpu_telemetry,
+        plugins: Arc::new(std::sync::Mutex::new(PluginRegistry::new())),
     });
+
+    // Optional startup auto-load of PEFT LoRAs (`WENFENG_LORA_DIR=ultra=/path[,name2=/path2]`)
+    // and GLP v1-v4 steering vectors (`WENFENG_GLP_PATH=uncensored=/path.safetensors[@0.7]`).
+    if let Ok(spec) = std::env::var("WENFENG_LORA_DIR") {
+        for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (name, rest) = item.split_once('=').unwrap_or(("ultra", item));
+            let (path, sc) = if let Some((p, s)) = rest.rsplit_once('@') {
+                (p.trim(), s.trim().parse::<f32>().ok())
+            } else {
+                (rest.trim(), None)
+            };
+            match load_lora_into_state(&state, name.trim(), path, sc) {
+                Ok((m, ms)) => eprintln!(
+                    "[WenFeng Plugin] Auto-loaded LoRA '{}' (id={}, r={}, L{}..L{}, late_swa_fork={}, {:.2} MiB in {:.1} ms)",
+                    m.name, m.id, m.rank, m.first_layer, m.last_layer, m.late_layer_swa_fork,
+                    m.gpu_bytes as f64 / 1_048_576.0, ms
+                ),
+                Err(e) => eprintln!("[WenFeng Plugin] WARN: failed to auto-load LoRA '{item}': {e}"),
+            }
+        }
+    }
+    if let Ok(spec) = std::env::var("WENFENG_GLP_PATH") {
+        for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (name, rest) = item.split_once('=').unwrap_or(("uncensored", item));
+            let (path, al) = if let Some((p, s)) = rest.rsplit_once('@') {
+                (p.trim(), s.trim().parse::<f32>().ok())
+            } else {
+                (rest.trim(), None)
+            };
+            match load_glp_into_state(&state, name.trim(), path, al) {
+                Ok((m, ms)) => eprintln!(
+                    "[WenFeng Plugin] Auto-loaded GLP '{}' (id={}, v{}, relu={}, alpha={:.2}, L{}..L{}, {:.2} MiB in {:.1} ms)",
+                    m.name, m.id, m.version, m.relu_mode, m.default_alpha, m.first_layer, m.last_layer,
+                    m.gpu_bytes as f64 / 1_048_576.0, ms
+                ),
+                Err(e) => eprintln!("[WenFeng Plugin] WARN: failed to auto-load GLP '{item}': {e}"),
+            }
+        }
+    }
     let max_http_conns = std::env::var("WENFENG_MAX_HTTP_CONNS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -3378,5 +3708,75 @@ mod tests {
         assert!(request_has_image_input(&v_img));
         let v_txt = parse_json(r#"{"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}"#).unwrap();
         assert!(!request_has_image_input(&v_txt));
+    }
+
+    #[test]
+    fn test_plugin_registry_aliases_and_late_layer_swa_fork_salts() {
+        let mut reg = PluginRegistry::new();
+        let base = "DeepSeek-V4.1-Flash";
+        // Base stock resolves with kv_salt=0, swa_tag=0
+        let (m0, b0) = reg.resolve_model(base, base).expect("base stock");
+        assert_eq!(m0, base);
+        assert_eq!(b0, PluginBinding::default());
+        assert!(reg.resolve_model("DeepSeek-V4.1-Flash-ultra", base).is_none());
+
+        // Register a Late-Layer LoRA (L30..L37 -> first_layer=30 > 20 -> kv_salt MUST be 0!)
+        let lora_bundle = wenfeng_model::plugins::LoadedLoraBundle {
+            name: "ultra".into(),
+            path: "/tmp/ultra".into(),
+            rank: 32,
+            alpha: 32.0,
+            scale: 1.0,
+            first_layer: 30,
+            last_layer: 37,
+            targets: Vec::new(),
+        };
+        let lid = reg.alloc_lora_slot("ultra").unwrap();
+        assert_eq!(lid, 1);
+        reg.register_lora(lid, &lora_bundle);
+
+        let (_, bu) = reg.resolve_model("DeepSeek-V4.1-Flash-ultra", base).expect("ultra alias");
+        assert_eq!(bu.lora_id, 1);
+        assert_eq!(bu.glp_id, 0);
+        assert_eq!(bu.kv_salt, 0, "Late-layer LoRA L30..37 must share 100% of 1M CSA2 KV!");
+        assert_ne!(bu.swa_tag, 0);
+
+        // Register an Early-Layer GLP (L12..L35 -> first_layer=12 <= 20 -> kv_salt MUST be non-zero!)
+        let glp_bundle = wenfeng_model::plugins::LoadedGlpBundle {
+            name: "uncensored".into(),
+            path: "/tmp/glp.safetensors".into(),
+            version: 4,
+            default_alpha: 0.7,
+            relu_mode: true,
+            first_layer: 12,
+            last_layer: 35,
+            layers: Vec::new(),
+        };
+        let gid = reg.alloc_glp_slot("uncensored").unwrap();
+        reg.register_glp(gid, &glp_bundle, 0.7);
+
+        let (_, bg) = reg.resolve_model("DeepSeek-V4.1-Flash-uncensored", base).expect("uncensored alias");
+        assert_eq!(bg.lora_id, 0);
+        assert_eq!(bg.glp_id, 1);
+        assert_ne!(bg.kv_salt, 0, "Early-layer GLP L12..35 must isolate CSA2 KV tree!");
+
+        // Combined 4-in-1 alias + explicit composition syntax
+        let (_, bc) = reg.resolve_model("DeepSeek-V4.1-Flash-ultra-uncensored", base).expect("combo alias");
+        assert_eq!(bc.lora_id, 1);
+        assert_eq!(bc.glp_id, 1);
+        assert_ne!(bc.kv_salt, 0);
+
+        let (_, be) = reg.resolve_model("DeepSeek-V4.1-Flash+lora:ultra@0.5+glp:uncensored@0.9", base).expect("explicit");
+        assert_eq!(be.lora_id, 1);
+        assert!((be.lora_scale - 0.5).abs() < 1e-5);
+        assert_eq!(be.glp_id, 1);
+        assert!((be.glp_alpha - 0.9).abs() < 1e-5);
+        assert_ne!(be.swa_tag, bc.swa_tag);
+
+        let models = reg.active_model_ids(base);
+        assert!(models.contains(&"DeepSeek-V4.1-Flash".to_string()));
+        assert!(models.contains(&"DeepSeek-V4.1-Flash-ultra".to_string()));
+        assert!(models.contains(&"DeepSeek-V4.1-Flash-uncensored".to_string()));
+        assert!(models.contains(&"DeepSeek-V4.1-Flash-ultra-uncensored".to_string()));
     }
 }

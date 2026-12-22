@@ -128,6 +128,11 @@ pub struct CachedPrefixBlock {
     pub pages: [u32; 5],
     /// Optional 40-layer SWA-128 GPU snapshot ID (`0..MAX_SWA_SNAPSHOTS`) captured right after this block!
     pub swa_snap_id: Option<i32>,
+    /// Plugin tag (`0` = base stock) owning `swa_snap_id`.
+    pub swa_tag: i32,
+    /// Additional per-endpoint SWA-128 fork snapshots `(swa_tag, snap_id)` sharing the exact same
+    /// 0-copy CSA2 KV pages (powers World-First 1M Late-Layer SWA-Fork across `stock`/`ultra`/`uncensored`!).
+    pub alt_swa_snaps: Vec<(i32, i32)>,
     pub refcount: u32,
     pub last_used_tick: u64,
     /// Redis-inspired 8-bit logarithmic Morris LFU counter (initial 5, max 255) + decay tick
@@ -428,6 +433,14 @@ impl PagedKvPool {
                     self.remove_snap_owner(vh);
                     self.free_swa_snaps.push(sid);
                 }
+                for &(_, sid) in &blk.alt_swa_snaps {
+                    if !self.free_swa_snaps.contains(&sid) {
+                        self.free_swa_snaps.push(sid);
+                    }
+                }
+                if !blk.alt_swa_snaps.is_empty() {
+                    self.remove_snap_owner(vh);
+                }
                 if blk.parent_hash != 0 {
                     let parent_now_leaf = if let Some(parent) = self.prefix_cache.get_mut(&blk.parent_hash) {
                         parent.child_count = parent.child_count.saturating_sub(1);
@@ -455,7 +468,7 @@ impl PagedKvPool {
         let mut best_score = (u8::MAX, u64::MAX);
         for &h in &self.snap_owners {
             if let Some(b) = self.prefix_cache.get(&h) {
-                if b.refcount == 0 && b.swa_snap_id.is_some() {
+                if b.refcount == 0 && (b.swa_snap_id.is_some() || !b.alt_swa_snaps.is_empty()) {
                     let sc = Self::lfu_effective_score(b, now_tick);
                     if victim.is_none() || sc < best_score {
                         best_score = sc;
@@ -465,18 +478,43 @@ impl PagedKvPool {
             }
         }
         if let Some(vh) = victim {
-            self.remove_snap_owner(vh);
-            if let Some(blk) = self.prefix_cache.get_mut(&vh) {
-                return blk.swa_snap_id.take();
+            let (stolen, keep_owner) = if let Some(blk) = self.prefix_cache.get_mut(&vh) {
+                if let Some((_, sid)) = blk.alt_swa_snaps.pop() {
+                    (Some(sid), blk.swa_snap_id.is_some() || !blk.alt_swa_snaps.is_empty())
+                } else {
+                    (blk.swa_snap_id.take(), !blk.alt_swa_snaps.is_empty())
+                }
+            } else {
+                (None, false)
+            };
+            if !keep_owner {
+                self.remove_snap_owner(vh);
+            }
+            return stolen;
+        }
+        None
+    }
+
+    #[inline]
+    fn block_snap_for_tag(entry: &CachedPrefixBlock, swa_tag: i32) -> Option<i32> {
+        if let Some(sid) = entry.swa_snap_id {
+            if entry.swa_tag == swa_tag {
+                return Some(sid);
+            }
+        }
+        for &(tag, sid) in &entry.alt_swa_snaps {
+            if tag == swa_tag {
+                return Some(sid);
             }
         }
         None
     }
 
     /// Read-only radix probe returning `(chain_hashes, best_snap_blocks, best_snap_id)`.
-    fn probe_prefix_chain(&self, prompt_tokens: &[i32]) -> (Vec<u64>, usize, Option<i32>) {
+    /// `kv_salt == 0` shares the base CSA2 KV tree (`L2/L8/L14/L20`); `swa_tag` selects endpoint-exact SWA-128 snap!
+    fn probe_prefix_chain_tagged(&self, prompt_tokens: &[i32], kv_salt: u64, swa_tag: i32) -> (Vec<u64>, usize, Option<i32>) {
         let max_prefix_blocks = prompt_tokens.len().saturating_sub(1) / PREFIX_BLOCK_TOKENS;
-        let mut parent_h = 0u64;
+        let mut parent_h = kv_salt;
         let mut chain_hashes: Vec<u64> = Vec::with_capacity(max_prefix_blocks);
         let mut best_snap_blocks = 0usize;
         let mut best_snap: Option<i32> = None;
@@ -487,7 +525,7 @@ impl PagedKvPool {
             if let Some(entry) = self.prefix_cache.get(&h) {
                 if entry.tokens == chunk {
                     chain_hashes.push(h);
-                    if let Some(sid) = entry.swa_snap_id {
+                    if let Some(sid) = Self::block_snap_for_tag(entry, swa_tag) {
                         best_snap_blocks = b + 1;
                         best_snap = Some(sid);
                     }
@@ -506,6 +544,20 @@ impl PagedKvPool {
     /// pins ALL matched CSA2 KV blocks read-only, skips `(exact_blocks - 41) * 128` tokens, and reconstructs
     /// a 0-ULP bit-exact 40-layer SWA-128 ring in 5,248 tokens (then auto-promotes a permanent fork snapshot!).
     pub fn attach_prefix_and_reserve(&mut self, slot: usize, prompt_tokens: &[i32]) -> Result<PrefixMatch, &'static str> {
+        self.attach_prefix_and_reserve_tagged(slot, prompt_tokens, 0, 0)
+    }
+
+    /// Plugin-aware prefix matcher powering World-First 1M Late-Layer SWA-Fork:
+    /// - When `kv_salt == 0` (`first_layer > 20`, e.g. L30-37 LoRA): shares 100% of CSA2 KV pages with base `stock`
+    ///   with 0 extra KV RAM, using SWA-Bridge on first hit and promoting a per-`swa_tag` instant SWA-128 snapshot!
+    /// - When `kv_salt != 0` (`first_layer <= 20`): isolates CSA2 KV tree cleanly with zero cross-contamination!
+    pub fn attach_prefix_and_reserve_tagged(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[i32],
+        kv_salt: u64,
+        swa_tag: i32,
+    ) -> Result<PrefixMatch, &'static str> {
         if slot >= self.slot_active.len() || !self.slot_active[slot] {
             return Err("invalid or inactive slot");
         }
@@ -513,7 +565,7 @@ impl PagedKvPool {
         self.lru_tick += 1;
         let tick = self.lru_tick;
 
-        let (chain_hashes, best_snap_blocks, best_snap) = self.probe_prefix_chain(prompt_tokens);
+        let (chain_hashes, best_snap_blocks, best_snap) = self.probe_prefix_chain_tagged(prompt_tokens, kv_salt, swa_tag);
         let exact_blocks = chain_hashes.len();
         let use_bridge = exact_blocks >= SWA_BRIDGE_BLOCKS + 4
             && exact_blocks > best_snap_blocks + SWA_BRIDGE_BLOCKS;
@@ -589,10 +641,22 @@ impl PagedKvPool {
         cur_match: PrefixMatch,
         allow_bridge: bool,
     ) -> Result<Option<PrefixMatch>, &'static str> {
+        self.reattach_prefix_if_better_tagged(slot, prompt_tokens, cur_match, allow_bridge, 0, 0)
+    }
+
+    pub fn reattach_prefix_if_better_tagged(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[i32],
+        cur_match: PrefixMatch,
+        allow_bridge: bool,
+        kv_salt: u64,
+        swa_tag: i32,
+    ) -> Result<Option<PrefixMatch>, &'static str> {
         if slot >= self.slot_active.len() || !self.slot_active[slot] {
             return Err("invalid or inactive slot");
         }
-        let (chain_hashes, best_snap_blocks, best_snap) = self.probe_prefix_chain(prompt_tokens);
+        let (chain_hashes, best_snap_blocks, best_snap) = self.probe_prefix_chain_tagged(prompt_tokens, kv_salt, swa_tag);
         let exact_blocks = chain_hashes.len();
         let use_bridge = allow_bridge
             && exact_blocks >= SWA_BRIDGE_BLOCKS + 4
@@ -617,7 +681,7 @@ impl PagedKvPool {
                 entry.refcount = entry.refcount.saturating_sub(1);
             }
         }
-        let pm = self.attach_prefix_and_reserve(slot, prompt_tokens)?;
+        let pm = self.attach_prefix_and_reserve_tagged(slot, prompt_tokens, kv_salt, swa_tag)?;
         Ok(Some(pm))
     }
 
@@ -625,12 +689,20 @@ impl PagedKvPool {
     /// reconstructing `[fork_tokens - SWA_BRIDGE_TOKENS .. fork_tokens)`, boosting its LFU score so hot branch
     /// points remain resident for instant 0-bridge hits across all subsequent diverging agents!
     pub fn attach_fork_swa_snap(&mut self, slot: usize, fork_tokens: usize) -> Option<i32> {
+        self.attach_fork_swa_snap_tagged(slot, fork_tokens, 0)
+    }
+
+    pub fn attach_fork_swa_snap_tagged(&mut self, slot: usize, fork_tokens: usize, swa_tag: i32) -> Option<i32> {
         if slot >= self.slot_active.len() || !self.slot_active[slot] || fork_tokens < PREFIX_BLOCK_TOKENS {
             return None;
         }
         let bidx = (fork_tokens / PREFIX_BLOCK_TOKENS) - 1;
         let h = *self.slot_pinned_prefixes[slot].get(bidx)?;
-        let already_has = self.prefix_cache.get(&h).map(|e| e.swa_snap_id.is_some()).unwrap_or(true);
+        let already_has = self
+            .prefix_cache
+            .get(&h)
+            .map(|e| Self::block_snap_for_tag(e, swa_tag).is_some())
+            .unwrap_or(true);
         if already_has {
             return None;
         }
@@ -638,7 +710,12 @@ impl PagedKvPool {
         self.lru_tick += 1;
         let tick = self.lru_tick;
         if let Some(entry) = self.prefix_cache.get_mut(&h) {
-            entry.swa_snap_id = Some(sid);
+            if entry.swa_snap_id.is_none() {
+                entry.swa_snap_id = Some(sid);
+                entry.swa_tag = swa_tag;
+            } else {
+                entry.alt_swa_snaps.push((swa_tag, sid));
+            }
             entry.last_used_tick = tick;
             entry.lfu_counter = entry.lfu_counter.saturating_add(20);
             entry.lfu_decay_tick = tick;
@@ -653,7 +730,7 @@ impl PagedKvPool {
     /// slot (freeing duplicate private pages), so the caller should re-sync this slot's GPU page table.
     /// - If `save_snap` is true and `Some(snap_id)` is returned, the caller should call `save_swa_snap_head(slot, snap_id)`.
     pub fn commit_computed_prefix(&mut self, slot: usize, prompt_tokens: &[i32], computed_tokens: usize) -> (Option<i32>, bool) {
-        self.commit_computed_prefix_ex(slot, prompt_tokens, computed_tokens, true)
+        self.commit_computed_prefix_tagged(slot, prompt_tokens, computed_tokens, true, 0, 0)
     }
 
     pub fn commit_computed_prefix_ex(
@@ -662,6 +739,18 @@ impl PagedKvPool {
         prompt_tokens: &[i32],
         computed_tokens: usize,
         save_snap: bool,
+    ) -> (Option<i32>, bool) {
+        self.commit_computed_prefix_tagged(slot, prompt_tokens, computed_tokens, save_snap, 0, 0)
+    }
+
+    pub fn commit_computed_prefix_tagged(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[i32],
+        computed_tokens: usize,
+        save_snap: bool,
+        kv_salt: u64,
+        swa_tag: i32,
     ) -> (Option<i32>, bool) {
         if slot >= self.slot_active.len() || !self.slot_active[slot] {
             return (None, false);
@@ -675,13 +764,13 @@ impl PagedKvPool {
         self.lru_tick += 1;
         let tick = self.lru_tick;
 
-        let mut parent_h = 0u64;
+        let mut parent_h = kv_salt;
         let mut hashes: Vec<(u64, u64, [i32; PREFIX_BLOCK_TOKENS])> = Vec::with_capacity(total_blocks);
         for b in 0..total_blocks {
             let mut chunk = [0i32; PREFIX_BLOCK_TOKENS];
             chunk.copy_from_slice(&prompt_tokens[b * PREFIX_BLOCK_TOKENS..(b + 1) * PREFIX_BLOCK_TOKENS]);
             let h = hash_prefix_block(parent_h, &chunk);
-            hashes.push((h, parent_h, chunk));
+            hashes.push((h, if b == 0 { 0 } else { parent_h }, chunk));
             parent_h = h;
         }
 
@@ -720,7 +809,7 @@ impl PagedKvPool {
                     && self
                         .prefix_cache
                         .get(&h)
-                        .map(|e| e.swa_snap_id.is_none())
+                        .map(|e| Self::block_snap_for_tag(e, swa_tag).is_none())
                         .unwrap_or(false);
                 let new_sid = if needs_snap { self.alloc_swa_snap_id() } else { None };
                 if let Some(entry) = self.prefix_cache.get_mut(&h) {
@@ -728,7 +817,12 @@ impl PagedKvPool {
                     entry.last_used_tick = tick;
                     Self::lfu_touch(&mut entry.lfu_counter, &mut entry.lfu_decay_tick, tick, h);
                     if let Some(sid) = new_sid {
-                        entry.swa_snap_id = Some(sid);
+                        if entry.swa_snap_id.is_none() {
+                            entry.swa_snap_id = Some(sid);
+                            entry.swa_tag = swa_tag;
+                        } else {
+                            entry.alt_swa_snaps.push((swa_tag, sid));
+                        }
                         out_snap = Some(sid);
                     }
                 }
@@ -778,6 +872,8 @@ impl PagedKvPool {
                     tokens: chunk,
                     pages: [p0, p1, p2, p3a, p3b],
                     swa_snap_id: snap_opt,
+                    swa_tag,
+                    alt_swa_snaps: Vec::new(),
                     refcount: 1,
                     last_used_tick: tick,
                     lfu_counter: 5,
@@ -810,7 +906,10 @@ impl PagedKvPool {
         }
         if needed_total > self.free_count {
             let deficit = needed_total - self.free_count;
-            self.evict_lru_unpinned(deficit);
+            // Batch headroom eviction: keep ~2% free headroom (512..4096 pages) so the KV pool
+            // never pins at 100% (`free_pages == 0`) and thrashes eviction/TLB on every decode growth!
+            let headroom = (self.max_pages / 64).clamp(512, 4096);
+            self.evict_lru_unpinned(deficit + headroom);
         }
         if needed_total > self.free_count {
             return Err("KV pool capacity reached (hard 8 GiB free-RAM floor protected)");
@@ -1101,6 +1200,8 @@ impl PagedKvPool {
                     tokens: chunk,
                     pages: [p0, p1, p2, p3a, p3b],
                     swa_snap_id: snap_opt,
+                    swa_tag: 0,
+                    alt_swa_snaps: Vec::new(),
                     refcount: if pin_state { 1 } else { 0 },
                     last_used_tick: tick,
                     lfu_counter: 10,
@@ -1321,5 +1422,65 @@ mod tests {
         assert_eq!(reclaimed, 20);
         assert_eq!(pool.used_pages(), 0);
         assert_eq!(pool.free_pages(), 2_048);
+    }
+
+    #[test]
+    fn test_late_layer_swa_fork_1m_sharing_and_early_isolation() {
+        let mut pool = PagedKvPool::new(8, 16_384);
+        // 16K shared document (128 blocks = 16,384 tokens) + 32-tok query tail
+        let shared_doc: Vec<i32> = (10_000..26_384).collect();
+        let mut req_stock = shared_doc.clone();
+        req_stock.extend(50_000..50_032);
+
+        // 1. Base stock (kv_salt=0, swa_tag=0) prefills and commits 128 blocks + SWA snap 0
+        let s0 = pool.alloc_slot().unwrap();
+        let m0 = pool.attach_prefix_and_reserve_tagged(s0, &req_stock, 0, 0).unwrap();
+        assert_eq!(m0.matched_tokens, 0);
+        let (snap_stock, _) = pool.commit_computed_prefix_tagged(s0, &req_stock, 16_384, true, 0, 0);
+        assert!(snap_stock.is_some());
+        let pages_after_stock = pool.used_pages();
+        pool.free_slot(s0);
+
+        // 2. Late-Layer LoRA `ultra` (`first_layer=30 > 20` -> kv_salt=0, swa_tag=1) shares 100% of CSA2 blocks!
+        let mut req_ultra = shared_doc.clone();
+        req_ultra.extend(60_000..60_032);
+        let s1 = pool.alloc_slot().unwrap();
+        let m1 = pool.attach_prefix_and_reserve_tagged(s1, &req_ultra, 0, 1).unwrap();
+        assert_eq!(m1.matched_tokens, 16_384, "ultra MUST share all 16,384 CSA2 tokens from stock");
+        assert_eq!(m1.swa_snap_id, None, "ultra must NOT reuse stock's L30-37 SWA snap");
+        assert_eq!(m1.prefill_start_tokens, 16_384 - SWA_BRIDGE_TOKENS);
+        assert_eq!(m1.readonly_kv_end, 16_384);
+        // Promote ultra's own swa_tag=1 snapshot on the exact same shared CSA2 block!
+        let snap_ultra = pool.attach_fork_swa_snap_tagged(s1, m1.fork_snap_pos, 1);
+        assert!(snap_ultra.is_some());
+        assert_ne!(snap_ultra, snap_stock);
+        pool.free_slot(s1);
+        assert_eq!(pool.cached_prefix_blocks(), 128, "ZERO duplicate CSA2 prefix blocks allocated!");
+
+        // 3. Second `ultra` request hits instant 0-bridge SWA snap while `stock` ALSO keeps its instant snap!
+        let s2 = pool.alloc_slot().unwrap();
+        let m2 = pool.attach_prefix_and_reserve_tagged(s2, &req_ultra, 0, 1).unwrap();
+        assert_eq!(m2.matched_tokens, 16_384);
+        assert_eq!(m2.prefill_start_tokens, 16_384);
+        assert_eq!(m2.swa_snap_id, snap_ultra);
+        pool.free_slot(s2);
+
+        let s3 = pool.alloc_slot().unwrap();
+        let m3 = pool.attach_prefix_and_reserve_tagged(s3, &req_stock, 0, 0).unwrap();
+        assert_eq!(m3.matched_tokens, 16_384);
+        assert_eq!(m3.swa_snap_id, snap_stock);
+        pool.free_slot(s3);
+
+        // 4. Early-layer plugin (`first_layer <= 20` -> kv_salt=0xA55A, swa_tag=2) MUST NOT collide with stock!
+        let s4 = pool.alloc_slot().unwrap();
+        let m4 = pool.attach_prefix_and_reserve_tagged(s4, &req_stock, 0xA55A, 2).unwrap();
+        assert_eq!(m4.matched_tokens, 0);
+        pool.free_slot(s4);
+
+        // 5. Full eviction reclaims 100% of pages & BOTH SWA snapshots with zero leaks!
+        let _ = pool.evict_lru_unpinned(100_000);
+        assert_eq!(pool.used_pages(), 0);
+        assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
+        assert!(pages_after_stock > 0);
     }
 }
