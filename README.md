@@ -200,6 +200,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete low-level hardware, plug
 | `WENFENG_L2_PERSIST` | `1` | Dynamic GB10 `0 ↔ 16 MiB` hardware L2 persisting cache window around `resw2` |
 | `WENFENG_MAX_CONCURRENCY` | `32` | Maximum concurrent active KV slots (`1M` context capable) |
 | `WENFENG_MAX_HTTP_CONNS` | `256` | Bounded HTTP/1.1 Keep-Alive connection cap (returns 503 cleanly on overflow) |
+| `WENFENG_METRICS_VLLM_COMPAT` | `0` | Optional `vllm:*` Prometheus compatibility aliases on `/metrics` (`1` appends `vllm:num_requests_running/waiting`, `vllm:prompt_tokens_total`, `vllm:generation_tokens_total`, `vllm:gpu_cache_usage_perc`, `vllm:kv_cache_usage_perc`) |
 
 ---
 

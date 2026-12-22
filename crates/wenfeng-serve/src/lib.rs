@@ -1345,6 +1345,7 @@ where
     I: FnMut() -> bool,
 {
     let mut comp_toks = 0u32;
+    let prompt_toks = prompt_ids.len() as u64;
     if let Some(ref gpu_tx) = state.gpu_tx {
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
@@ -1383,6 +1384,7 @@ where
         if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
             return (0, true);
         }
+        state.sched.metrics.prompt_tokens_total.fetch_add(prompt_toks, Ordering::Relaxed);
         loop {
             match out_rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(GpuTokenEvent::Token(tok)) => {
@@ -1404,6 +1406,7 @@ where
         }
         (comp_toks, false)
     } else {
+        state.sched.metrics.prompt_tokens_total.fetch_add(prompt_toks, Ordering::Relaxed);
         for step in 0..params.max_tokens {
             if lease.reserve(prompt_ids.len() + step as usize + 1).is_err() {
                 break;
@@ -1476,22 +1479,41 @@ fn handle_health(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
     send_http(stream, "200 OK", "application/json", &body)
 }
 
-fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
-    let (avail_mib, swap_mib) = BatchScheduler::host_mem_mib();
-    let (active, used_p, free_p, cached_blks, p_hits, bridge_hits, p_saved, p_evict, radix_leaves) = {
-        let p = state.sched.kv_pool.lock().unwrap();
-        (
-            p.active_slots(), p.used_pages(), p.free_pages(),
-            p.cached_prefix_blocks(), p.prefix_hits_total, p.swa_bridge_hits,
-            p.prefix_tokens_saved, p.prefix_evictions, p.radix_leaf_count(),
-        )
-    };
-    let m = &state.sched.metrics;
-    let waiting = m.waiting_requests.load(Ordering::Relaxed);
-    let wd_tripped = usize::from(m.watchdog_tripped.load(Ordering::Relaxed));
-    let wd_trips = m.watchdog_total_trips.load(Ordering::Relaxed);
-    let total_pages = state.sched.cfg.max_kv_pages;
-    let gt = state.gpu_telemetry.lock().map(|g| g.clone()).unwrap_or_default();
+fn metrics_vllm_compat_enabled() -> bool {
+    std::env::var("WENFENG_METRICS_VLLM_COMPAT")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_metrics_body(
+    active: usize,
+    waiting: u64,
+    max_concurrency: usize,
+    used_p: usize,
+    free_p: usize,
+    total_pages: usize,
+    cached_blks: usize,
+    p_hits: u64,
+    bridge_hits: u64,
+    p_saved: u64,
+    p_evict: u64,
+    radix_leaves: usize,
+    requests_total: u64,
+    requests_completed: u64,
+    requests_aborted: u64,
+    requests_backpressured: u64,
+    prompt_tokens_total: u64,
+    tokens_generated: u64,
+    guard_budget_triggers: u64,
+    guard_loop_triggers: u64,
+    wd_tripped: usize,
+    wd_trips: u64,
+    avail_mib: u64,
+    swap_mib: u64,
+    gt: &GpuTelemetry,
+    vllm_compat: bool,
+) -> String {
     let mut body = format!(
         concat!(
             "wenfeng_active_slots {}\n",
@@ -1511,6 +1533,7 @@ fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<(
             "wenfeng_requests_completed {}\n",
             "wenfeng_requests_aborted {}\n",
             "wenfeng_requests_backpressured {}\n",
+            "wenfeng_prompt_tokens_total {}\n",
             "wenfeng_tokens_generated {}\n",
             "wenfeng_guard_budget_triggers {}\n",
             "wenfeng_guard_loop_triggers {}\n",
@@ -1519,15 +1542,10 @@ fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<(
             "wenfeng_mem_available_mib {}\n",
             "wenfeng_swap_used_mib {}\n"
         ),
-        active, waiting, state.sched.cfg.max_concurrency, used_p, free_p, used_p, total_pages,
+        active, waiting, max_concurrency, used_p, free_p, used_p, total_pages,
         cached_blks, p_hits, bridge_hits, p_saved, p_evict, radix_leaves,
-        m.requests_total.load(Ordering::Relaxed),
-        m.requests_completed.load(Ordering::Relaxed),
-        m.requests_aborted.load(Ordering::Relaxed),
-        m.requests_backpressured.load(Ordering::Relaxed),
-        m.tokens_generated.load(Ordering::Relaxed),
-        m.guard_budget_triggers.load(Ordering::Relaxed),
-        m.guard_loop_triggers.load(Ordering::Relaxed),
+        requests_total, requests_completed, requests_aborted, requests_backpressured,
+        prompt_tokens_total, tokens_generated, guard_budget_triggers, guard_loop_triggers,
         wd_tripped, wd_trips, avail_mib, swap_mib
     );
     if let Some(t) = gt.gpu_temp_c {
@@ -1536,6 +1554,71 @@ fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<(
     if let Some(c) = gt.gpu_clock_mhz {
         body.push_str(&format!("wenfeng_gpu_clock_mhz {c}\n"));
     }
+    if vllm_compat {
+        let kv_usage = if total_pages > 0 {
+            used_p as f64 / total_pages as f64
+        } else {
+            0.0
+        };
+        body.push_str(&format!(
+            concat!(
+                "vllm:num_requests_running {}\n",
+                "vllm:num_requests_waiting {}\n",
+                "vllm:prompt_tokens_total {}\n",
+                "vllm:generation_tokens_total {}\n",
+                "vllm:gpu_cache_usage_perc {:.6}\n",
+                "vllm:kv_cache_usage_perc {:.6}\n"
+            ),
+            active, waiting, prompt_tokens_total, tokens_generated, kv_usage, kv_usage
+        ));
+    }
+    body
+}
+
+fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
+    let (avail_mib, swap_mib) = BatchScheduler::host_mem_mib();
+    let (active, used_p, free_p, cached_blks, p_hits, bridge_hits, p_saved, p_evict, radix_leaves) = {
+        let p = state.sched.kv_pool.lock().unwrap();
+        (
+            p.active_slots(), p.used_pages(), p.free_pages(),
+            p.cached_prefix_blocks(), p.prefix_hits_total, p.swa_bridge_hits,
+            p.prefix_tokens_saved, p.prefix_evictions, p.radix_leaf_count(),
+        )
+    };
+    let m = &state.sched.metrics;
+    let waiting = m.waiting_requests.load(Ordering::Relaxed);
+    let wd_tripped = usize::from(m.watchdog_tripped.load(Ordering::Relaxed));
+    let wd_trips = m.watchdog_total_trips.load(Ordering::Relaxed);
+    let total_pages = state.sched.cfg.max_kv_pages;
+    let gt = state.gpu_telemetry.lock().map(|g| g.clone()).unwrap_or_default();
+    let body = format_metrics_body(
+        active,
+        waiting,
+        state.sched.cfg.max_concurrency,
+        used_p,
+        free_p,
+        total_pages,
+        cached_blks,
+        p_hits,
+        bridge_hits,
+        p_saved,
+        p_evict,
+        radix_leaves,
+        m.requests_total.load(Ordering::Relaxed),
+        m.requests_completed.load(Ordering::Relaxed),
+        m.requests_aborted.load(Ordering::Relaxed),
+        m.requests_backpressured.load(Ordering::Relaxed),
+        m.prompt_tokens_total.load(Ordering::Relaxed),
+        m.tokens_generated.load(Ordering::Relaxed),
+        m.guard_budget_triggers.load(Ordering::Relaxed),
+        m.guard_loop_triggers.load(Ordering::Relaxed),
+        wd_tripped,
+        wd_trips,
+        avail_mib,
+        swap_mib,
+        &gt,
+        metrics_vllm_compat_enabled(),
+    );
     send_http(stream, "200 OK", "text/plain; version=0.0.4", &body)
 }
 
@@ -3036,6 +3119,7 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     let (out_tx, out_rx) = mpsc::channel();
+    let snapshot_prompt_toks = prompt_ids.len() as u64;
     let job = GpuJob {
         lease,
         prompt_ids,
@@ -3052,6 +3136,7 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
     if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
         return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
     }
+    state.sched.metrics.prompt_tokens_total.fetch_add(snapshot_prompt_toks, Ordering::Relaxed);
     let prefix_hashes = match out_rx.recv_timeout(Duration::from_secs(300)) {
         Ok(GpuTokenEvent::StateReady(h)) => h,
         _ => {
@@ -3843,5 +3928,40 @@ mod tests {
         assert!(models.contains(&"DeepSeek-V4.1-Flash-ultra".to_string()));
         assert!(models.contains(&"DeepSeek-V4.1-Flash-uncensored".to_string()));
         assert!(models.contains(&"DeepSeek-V4.1-Flash-ultra-uncensored".to_string()));
+    }
+
+    #[test]
+    fn test_metrics_prompt_tokens_and_vllm_compat() {
+        let gt = GpuTelemetry {
+            gpu_name: "NVIDIA GB10".into(),
+            gpu_temp_c: Some(62.5),
+            gpu_clock_mhz: Some(2190),
+        };
+        let native = format_metrics_body(
+            2, 1, 32, 1000, 3000, 4000, 12, 5, 1, 256, 0, 4,
+            10, 8, 1, 0, 12345, 678, 0, 0, 0, 0, 18432, 0, &gt, false,
+        );
+        assert!(native.contains("wenfeng_prompt_tokens_total 12345\n"));
+        assert!(native.contains("wenfeng_tokens_generated 678\n"));
+        assert!(!native.contains("vllm:"));
+
+        let compat = format_metrics_body(
+            2, 1, 32, 1000, 3000, 4000, 12, 5, 1, 256, 0, 4,
+            10, 8, 1, 0, 12345, 678, 0, 0, 0, 0, 18432, 0, &gt, true,
+        );
+        assert!(compat.contains("wenfeng_prompt_tokens_total 12345\n"));
+        assert!(compat.contains("vllm:num_requests_running 2\n"));
+        assert!(compat.contains("vllm:num_requests_waiting 1\n"));
+        assert!(compat.contains("vllm:prompt_tokens_total 12345\n"));
+        assert!(compat.contains("vllm:generation_tokens_total 678\n"));
+        assert!(compat.contains("vllm:gpu_cache_usage_perc 0.250000\n"));
+        assert!(compat.contains("vllm:kv_cache_usage_perc 0.250000\n"));
+
+        // Zero total_pages must not produce NaN/inf
+        let zero_pages = format_metrics_body(
+            0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18432, 0, &gt, true,
+        );
+        assert!(zero_pages.contains("vllm:kv_cache_usage_perc 0.000000\n"));
     }
 }
