@@ -15,6 +15,10 @@ const TRIGGERS_BASE: &[&str] = &[
     "<|DSML|",
     "<dsml:",
     "<｜tool▁calls▁begin｜>",
+    "</｜DSML｜",
+    "</|DSML|",
+    "</dsml:",
+    "<｜tool▁calls▁end｜>",
 ];
 
 const TRIGGERS_WITH_JSON: &[&str] = &[
@@ -23,6 +27,10 @@ const TRIGGERS_WITH_JSON: &[&str] = &[
     "<|DSML|",
     "<dsml:",
     "<｜tool▁calls▁begin｜>",
+    "</｜DSML｜",
+    "</|DSML|",
+    "</dsml:",
+    "<｜tool▁calls▁end｜>",
     "```json",
     "{\"tool_calls\"",
     "{ \"tool_calls\"",
@@ -36,6 +44,39 @@ const DSML_INVOKE_CLOSES: &[&str] = &[
     "</dsml:invoke>",
     "</dsml: invoke>",
 ];
+
+pub(crate) const DSML_CLOSING_WRAPPERS: &[&str] = &[
+    "</｜DSML｜ calls>",
+    "</｜DSML｜calls>",
+    "</｜DSML｜function_calls>",
+    "</｜DSML｜ function_calls>",
+    "</|DSML| calls>",
+    "</|DSML|calls>",
+    "</|DSML|function_calls>",
+    "</|DSML| function_calls>",
+    "</dsml:function_calls>",
+    "</dsml:calls>",
+    "<｜tool▁calls▁end｜>",
+];
+
+/// Strips any stray/orphan leading DSML closing wrapper tag(s) (and at most one trailing `\r\n` or `\n`
+/// per stripped tag) without altering normal prose, markdown, or fenced code blocks.
+pub(crate) fn strip_leading_dsml_closing_wrappers(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        let Some(&tag) = DSML_CLOSING_WRAPPERS.iter().find(|&&t| trimmed.starts_with(t)) else {
+            return s;
+        };
+        let rest = &trimmed[tag.len()..];
+        s = if let Some(r) = rest.strip_prefix("\r\n") {
+            r
+        } else if let Some(r) = rest.strip_prefix('\n') {
+            r
+        } else {
+            rest
+        };
+    }
+}
 
 fn triggers(watch_json: bool) -> &'static [&'static str] {
     if watch_json {
@@ -75,6 +116,7 @@ pub struct StreamToolParser {
     watch_json: bool,
     valid_names: Vec<String>,
     buffering_tools: bool,
+    eat_one_leading_nl: bool,
     pending: String,
     tool_buf: String,
     pub next_call_idx: usize,
@@ -86,13 +128,19 @@ impl StreamToolParser {
             watch_json,
             valid_names,
             buffering_tools: false,
+            eat_one_leading_nl: false,
             pending: String::new(),
             tool_buf: String::new(),
             next_call_idx: 0,
         }
     }
 
-    fn drain_complete_xml_calls(&mut self, emit_text: &mut String, emit_calls: &mut Vec<ParsedToolCall>) {
+    fn drain_complete_xml_calls(
+        &mut self,
+        emit_text: &mut String,
+        emit_calls: &mut Vec<ParsedToolCall>,
+        watch_json: bool,
+    ) {
         loop {
             // 1. Complete `<tool_call>...</tool_call>` block
             if let Some(close_rel) = self.tool_buf.find("</tool_call>") {
@@ -102,7 +150,7 @@ impl StreamToolParser {
                     if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
                         if !parsed.calls.is_empty() {
                             if let Some(res) = parsed.residual_content {
-                                emit_text.push_str(&res);
+                                emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
                             }
                             emit_calls.extend(parsed.calls);
                             self.tool_buf.drain(..seg_end);
@@ -123,7 +171,7 @@ impl StreamToolParser {
                     if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
                         if !parsed.calls.is_empty() {
                             if let Some(res) = parsed.residual_content {
-                                emit_text.push_str(&res);
+                                emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
                             }
                             emit_calls.extend(parsed.calls);
                             self.tool_buf.drain(..seg_end);
@@ -132,7 +180,72 @@ impl StreamToolParser {
                     }
                 }
             }
+            // 3. Stray or post-invoke closing DSML wrapper (`</｜DSML｜ calls>`, `</dsml:function_calls>`, etc.):
+            // strip the wrapper (+ optional single newline) and immediately return to 0-delay prose streaming!
+            let ws_len = self.tool_buf.len() - self.tool_buf.trim_start().len();
+            let after_ws = &self.tool_buf[ws_len..];
+            if let Some(&tag) = DSML_CLOSING_WRAPPERS.iter().find(|&&t| after_ws.starts_with(t)) {
+                let mut drain_end = ws_len + tag.len();
+                if self.tool_buf[drain_end..].starts_with("\r\n") {
+                    drain_end += 2;
+                    self.eat_one_leading_nl = false;
+                } else if self.tool_buf[drain_end..].starts_with('\n') {
+                    drain_end += 1;
+                    self.eat_one_leading_nl = false;
+                } else if drain_end == self.tool_buf.len() {
+                    self.eat_one_leading_nl = true;
+                } else {
+                    self.eat_one_leading_nl = false;
+                }
+                self.tool_buf.drain(..drain_end);
+                self.buffering_tools = false;
+                if !self.tool_buf.is_empty() {
+                    let rest = std::mem::take(&mut self.tool_buf);
+                    self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                }
+                return;
+            }
             break;
+        }
+    }
+
+    fn push_non_buffering(
+        &mut self,
+        mut delta: &str,
+        watch_json: bool,
+        emit_text: &mut String,
+        emit_calls: &mut Vec<ParsedToolCall>,
+    ) {
+        if self.eat_one_leading_nl {
+            if let Some(r) = delta.strip_prefix("\r\n") {
+                delta = r;
+                self.eat_one_leading_nl = false;
+            } else if let Some(r) = delta.strip_prefix('\n') {
+                delta = r;
+                self.eat_one_leading_nl = false;
+            } else if delta == "\r" {
+                return;
+            } else {
+                self.eat_one_leading_nl = false;
+            }
+        }
+        if delta.is_empty() {
+            return;
+        }
+        self.pending.push_str(delta);
+        if let Some(pos) = find_earliest_trigger(&self.pending, watch_json) {
+            emit_text.push_str(&self.pending[..pos]);
+            self.tool_buf.push_str(&self.pending[pos..]);
+            self.pending.clear();
+            self.buffering_tools = true;
+            self.drain_complete_xml_calls(emit_text, emit_calls, watch_json);
+        } else {
+            let keep = longest_trigger_suffix(&self.pending, watch_json);
+            let flush_len = self.pending.len().saturating_sub(keep);
+            if flush_len > 0 && self.pending.is_char_boundary(flush_len) {
+                emit_text.push_str(&self.pending[..flush_len]);
+                self.pending.drain(..flush_len);
+            }
         }
     }
 
@@ -144,24 +257,10 @@ impl StreamToolParser {
             return (emit_text, emit_calls);
         }
         if !self.buffering_tools {
-            self.pending.push_str(delta);
-            if let Some(pos) = find_earliest_trigger(&self.pending, self.watch_json) {
-                emit_text.push_str(&self.pending[..pos]);
-                self.tool_buf.push_str(&self.pending[pos..]);
-                self.pending.clear();
-                self.buffering_tools = true;
-                self.drain_complete_xml_calls(&mut emit_text, &mut emit_calls);
-            } else {
-                let keep = longest_trigger_suffix(&self.pending, self.watch_json);
-                let flush_len = self.pending.len().saturating_sub(keep);
-                if flush_len > 0 && self.pending.is_char_boundary(flush_len) {
-                    emit_text.push_str(&self.pending[..flush_len]);
-                    self.pending.drain(..flush_len);
-                }
-            }
+            self.push_non_buffering(delta, self.watch_json, &mut emit_text, &mut emit_calls);
         } else {
             self.tool_buf.push_str(delta);
-            self.drain_complete_xml_calls(&mut emit_text, &mut emit_calls);
+            self.drain_complete_xml_calls(&mut emit_text, &mut emit_calls, self.watch_json);
         }
         (emit_text, emit_calls)
     }
@@ -175,31 +274,18 @@ impl StreamToolParser {
             return (emit_think, emit_calls);
         }
         if !self.buffering_tools {
-            self.pending.push_str(delta);
-            if let Some(pos) = find_earliest_trigger(&self.pending, false) {
-                emit_think.push_str(&self.pending[..pos]);
-                self.tool_buf.push_str(&self.pending[pos..]);
-                self.pending.clear();
-                self.buffering_tools = true;
-                self.drain_complete_xml_calls(&mut emit_think, &mut emit_calls);
-            } else {
-                let keep = longest_trigger_suffix(&self.pending, false);
-                let flush_len = self.pending.len().saturating_sub(keep);
-                if flush_len > 0 && self.pending.is_char_boundary(flush_len) {
-                    emit_think.push_str(&self.pending[..flush_len]);
-                    self.pending.drain(..flush_len);
-                }
-            }
+            self.push_non_buffering(delta, false, &mut emit_think, &mut emit_calls);
         } else {
             let mut dummy = String::new();
             self.tool_buf.push_str(delta);
-            self.drain_complete_xml_calls(&mut dummy, &mut emit_calls);
+            self.drain_complete_xml_calls(&mut dummy, &mut emit_calls, false);
         }
         (emit_think, emit_calls)
     }
 
     /// Flush any buffered reasoning suffix at the `</think>` boundary.
     pub fn flush_reasoning_boundary(&mut self) -> String {
+        self.eat_one_leading_nl = false;
         if !self.buffering_tools && !self.pending.is_empty() {
             std::mem::take(&mut self.pending)
         } else {
@@ -220,23 +306,15 @@ impl StreamToolParser {
             let rem = std::mem::take(&mut self.tool_buf);
             if let Some(parsed) = parse_model_tool_calls(&rem, &self.valid_names) {
                 if let Some(res) = parsed.residual_content {
-                    emit_text.push_str(&res);
+                    emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
                 }
                 emit_calls.extend(parsed.calls);
             } else {
-                // Not a real tool call (e.g., normal ```json code fence in prose) — emit untouched!
-                // Strip only stray empty closing wrapper tags like `</｜DSML｜function_calls>` if calls already fired.
-                let trimmed = rem.trim();
-                let is_closing_wrapper = self.next_call_idx > 0
-                    && (trimmed == "</｜DSML｜function_calls>"
-                        || trimmed == "</｜DSML｜ calls>"
-                        || trimmed == "</｜DSML｜calls>"
-                        || trimmed == "</|DSML|function_calls>"
-                        || trimmed == "</|DSML| calls>"
-                        || trimmed == "</dsml:function_calls>"
-                        || trimmed == "<｜tool▁calls▁end｜>");
-                if !is_closing_wrapper {
-                    emit_text.push_str(&rem);
+                // Not a real tool call (e.g., normal ```json code fence in prose) — emit untouched,
+                // while stripping any stray leading/standalone DSML closing wrapper tags!
+                let cleaned = strip_leading_dsml_closing_wrappers(&rem);
+                if !cleaned.is_empty() {
+                    emit_text.push_str(cleaned);
                 }
             }
         }
@@ -306,5 +384,62 @@ mod tests {
         calls.extend(cf);
         assert!(calls.is_empty());
         assert_eq!(prose, "Here is config:\n```json\n{\"port\": 8080}\n```");
+    }
+
+    #[test]
+    fn test_stream_tool_parser_strips_orphan_leading_dsml_closing_wrapper() {
+        // Case 1: Stray `</｜DSML｜ calls>\n正文` emitted at start of turn (`next_call_idx == 0`)
+        let mut p = StreamToolParser::new(true, vec!["get_weather".into()]);
+        let (t1, c1) = p.push_content("</｜DSML｜ calls>\n正文第一句。");
+        assert!(c1.is_empty());
+        assert_eq!(t1, "正文第一句。");
+        let (t2, c2) = p.push_content("第二句。");
+        assert!(c2.is_empty());
+        assert_eq!(t2, "第二句。");
+        let (tf, cf) = p.finish();
+        assert!(tf.is_empty());
+        assert!(cf.is_empty());
+
+        // Non-streaming helper also strips orphan closing wrappers while preserving normal prose
+        assert_eq!(strip_leading_dsml_closing_wrappers("</｜DSML｜ calls>\n正文"), "正文");
+        assert_eq!(strip_leading_dsml_closing_wrappers("</dsml:function_calls>\r\nOK"), "OK");
+        assert_eq!(strip_leading_dsml_closing_wrappers("```json\n{\"a\":1}\n```"), "```json\n{\"a\":1}\n```");
+    }
+
+    #[test]
+    fn test_stream_tool_parser_strips_post_invoke_closing_wrapper_before_prose() {
+        // Case 2: `invoke` followed by `</｜DSML｜ calls>\n后续正文` streams `后续正文` immediately with 0 delay
+        let mut p = StreamToolParser::new(true, vec!["get_weather".into()]);
+        let mut calls = Vec::new();
+        let (t1, c1) = p.push_content(
+            "<｜DSML｜ calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜parameter></｜DSML｜invoke>",
+        );
+        assert!(t1.is_empty());
+        p.next_call_idx += c1.len();
+        calls.extend(c1);
+        assert_eq!(calls.len(), 1);
+
+        let (t2, c2) = p.push_content("</｜DSML｜ calls>\n后续正文");
+        assert!(c2.is_empty());
+        assert_eq!(t2, "后续正文");
+        let (tf, cf) = p.finish();
+        assert!(tf.is_empty());
+        assert!(cf.is_empty());
+    }
+
+    #[test]
+    fn test_stream_tool_parser_strips_split_chunk_dsml_closing_wrapper() {
+        // Case 3: Cross-chunk split `</｜DSML｜` + ` calls>\n正文` (and even finer splits)
+        let mut p = StreamToolParser::new(false, Vec::new());
+        let mut out = String::new();
+        for tok in ["</｜DS", "ML｜", " calls>", "\n", "正文继续", "输出"] {
+            let (t, c) = p.push_content(tok);
+            assert!(c.is_empty());
+            out.push_str(&t);
+        }
+        let (tf, cf) = p.finish();
+        assert!(cf.is_empty());
+        out.push_str(&tf);
+        assert_eq!(out, "正文继续输出");
     }
 }

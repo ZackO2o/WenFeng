@@ -34,7 +34,7 @@ use scheduler::{
     SamplingParams, ServerConfig, SlotLease, MAX_MODEL_CONTEXT,
 };
 use tokenizer::{BpeTokenizer, ChatMessage, Utf8StreamDecoder, IMG_SENTINEL};
-use tool_stream::StreamToolParser;
+use tool_stream::{strip_leading_dsml_closing_wrappers, StreamToolParser};
 use vision::{prepare_image, ImageSource, PreparedImage, VisionConfig};
 
 const MAX_HTTP_BODY: usize = 64 * 1024 * 1024; // 64 MiB hard guard (covers 1M+ prompts & multi-image payloads safely)
@@ -1972,6 +1972,10 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             if st1 { hit_stop = true; }
         }
         content.push_str(&stop_flt.finish());
+        let cleaned_content = strip_leading_dsml_closing_wrappers(&content).to_string();
+        if cleaned_content.len() != content.len() {
+            content = cleaned_content;
+        }
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
         if has_tools {
             // Scrub stray DSML/XML tool calls emitted inside `<think>` as well as normal answer tool calls (0 DSML leaks!)
@@ -1986,7 +1990,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                 }
             }
             if let Some(parsed) = parse_model_tool_calls(&content, &valid_tool_names) {
-                final_content = parsed.residual_content;
+                final_content = parsed
+                    .residual_content
+                    .map(|s| strip_leading_dsml_closing_wrappers(&s).to_string());
                 all_calls.extend(parsed.calls);
             }
             if !all_calls.is_empty() {
@@ -2620,6 +2626,10 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             if st1 { hit_stop = true; }
         }
         out_text.push_str(&stop_flt.finish());
+        let cleaned_out = strip_leading_dsml_closing_wrappers(&out_text).to_string();
+        if cleaned_out.len() != out_text.len() {
+            out_text = cleaned_out;
+        }
 
         let mut blocks = Vec::new();
         if !think_text.is_empty() {
@@ -2636,7 +2646,10 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         };
         let stop_reason = if let Some(ref parsed) = parsed_tools {
             if let Some(ref pre_txt) = parsed.residual_content {
-                blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(pre_txt)));
+                let pre_clean = strip_leading_dsml_closing_wrappers(pre_txt);
+                if !pre_clean.is_empty() {
+                    blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(pre_clean)));
+                }
             }
             for (idx, c) in parsed.calls.iter().enumerate() {
                 let tid = format!("{toolu_prefix}_{idx}");
@@ -2927,12 +2940,21 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     }
     out_text.push_str(&ans_dec.finish());
     out_text.push_str(&stop_flt.finish());
+    let cleaned_resp_out = strip_leading_dsml_closing_wrappers(&out_text).to_string();
+    if cleaned_resp_out.len() != out_text.len() {
+        out_text = cleaned_resp_out;
+    }
     state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
     let mut out_items = Vec::new();
     let final_txt;
     if has_tools {
         if let Some(parsed) = parse_model_tool_calls(&out_text, &valid_tool_names) {
-            final_txt = parsed.residual_content.clone().unwrap_or_default();
+            final_txt = parsed
+                .residual_content
+                .as_deref()
+                .map(strip_leading_dsml_closing_wrappers)
+                .unwrap_or("")
+                .to_string();
             if !final_txt.is_empty() {
                 out_items.push(format!(
                     "{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}",
