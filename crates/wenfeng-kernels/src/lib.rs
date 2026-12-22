@@ -170,6 +170,13 @@ extern "C" {
         h_out_top1_ids: *mut i32,
         h_out_top1_scores: *mut f32,
     ) -> i32;
+    pub fn nr_engine_lm_head_nll_batch(
+        handle: *mut std::ffi::c_void,
+        m: i32,
+        last_only: i32,
+        h_targets: *const i32,
+        h_out_f64_4: *mut f64,
+    ) -> i32;
     pub fn nr_engine_load_dspark_globals(
         handle: *mut std::ffi::c_void,
         h_main_proj_w: *const u8,

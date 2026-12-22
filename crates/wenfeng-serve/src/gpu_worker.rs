@@ -15,8 +15,8 @@ use wenfeng_guard::TOKEN_EOS;
 use wenfeng_model::plugins::{LoadedGlpBundle, LoadedLoraBundle};
 use wenfeng_model::resident::{INLINE_SWA_SNAP_SLOT, NUM_KV_SOURCES, PREFIX_BLOCK_TOKENS};
 use wenfeng_model::resident_engine::{
-    ResidentClusterEngine, SlotSampleCfg, DSPARK_BLOCK_SIZE, LM_HEAD_ALL, LM_HEAD_LAST_ONLY, LM_HEAD_SKIP,
-    LM_HEAD_SLOT_ENDS,
+    NllEvalResult, ResidentClusterEngine, SlotSampleCfg, DSPARK_BLOCK_SIZE, LM_HEAD_ALL, LM_HEAD_LAST_ONLY,
+    LM_HEAD_SKIP, LM_HEAD_SLOT_ENDS,
 };
 use wenfeng_model::HIDDEN_SIZE;
 
@@ -966,6 +966,14 @@ pub enum GpuCommand {
     UnloadGlp {
         profile_id: i32,
         reply_tx: Sender<Result<(), String>>,
+    },
+    EvalNll {
+        lease: SlotLease,
+        prompt_ids: Vec<i32>,
+        cont_ids: Vec<i32>,
+        decode_ref: bool,
+        use_ced: bool,
+        reply_tx: Sender<Result<NllEvalResult, String>>,
     },
 }
 
@@ -3334,6 +3342,23 @@ fn accept_job(
             reply_tx,
         } => {
             let res = engine.glp_unload_head(profile_id);
+            let _ = reply_tx.send(res);
+            return Ok(());
+        }
+        GpuCommand::EvalNll {
+            lease,
+            prompt_ids,
+            cont_ids,
+            decode_ref,
+            use_ced,
+            reply_tx,
+        } => {
+            let slot_id = lease.slot_id as i32;
+            let pt = lease.snapshot_page_tables();
+            let res = engine
+                .sync_slot_page_tables_head(slot_id, &pt)
+                .and_then(|()| engine.eval_nll_head(slot_id, &prompt_ids, &cont_ids, decode_ref, use_ced));
+            drop(lease);
             let _ = reply_tx.send(res);
             return Ok(());
         }

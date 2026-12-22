@@ -2987,6 +2987,85 @@ fn handle_anthropic_count_tokens(stream: &mut TcpStream, state: &AppState, body:
     send_http(stream, "200 OK", "application/json", &resp)
 }
 
+/// `POST /v1/nll` — Exact 129,280-vocab FP64 LogSumExp NLL / Perplexity verification endpoint.
+/// Supports both `decode_ref: true` (pure M=1 sequential native decode gold reference) and
+/// `decode_ref: false` (production chunked SP=4/TP=4 prefill) so precision deltas (`ΔNLL`) are 100% auditable!
+fn handle_nll(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let prompt_ids: Vec<i32> = if let Some(arr) = val.get("prompt_ids").and_then(|v| v.as_arr()) {
+        arr.iter().filter_map(|x| x.as_i64().map(|n| n as i32)).collect()
+    } else if let Some(p) = val.get("prompt").and_then(|v| v.as_str()) {
+        state.tok.encode(p, true)
+    } else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing prompt or prompt_ids\"}");
+    };
+    let cont_ids: Vec<i32> = if let Some(arr) = val.get("continuation_ids").and_then(|v| v.as_arr()) {
+        arr.iter().filter_map(|x| x.as_i64().map(|n| n as i32)).collect()
+    } else if let Some(c) = val.get("continuation").and_then(|v| v.as_str()) {
+        state.tok.encode(c, false)
+    } else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing continuation or continuation_ids\"}");
+    };
+    if prompt_ids.is_empty() || cont_ids.is_empty() {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"prompt and continuation must be non-empty\"}");
+    }
+    let decode_ref = val.get("decode_ref").and_then(|v| v.as_bool()).unwrap_or(false);
+    let use_ced = val.get("ced").and_then(|v| v.as_bool()).unwrap_or(true);
+    let Some(ref gpu_tx) = state.gpu_tx else {
+        return send_http(stream, "503 Service Unavailable", "application/json", "{\"error\":\"live GPU cluster required\"}");
+    };
+    let (mut params, _) = extract_sampling(&val, state, false);
+    params.max_tokens = (cont_ids.len() + 16) as u32;
+    // Use unique non-matching sentinel token ids so acquire_slot_ex allocates 100% private cold KV pages (0 prefix-cache mutation!)
+    let mut cold_alloc = vec![-1i32; prompt_ids.len() + cont_ids.len()];
+    cold_alloc[0] = -999_999;
+    let lease = match state.sched.acquire_slot_ex(&params, &cold_alloc, false) {
+        Ok(l) => l,
+        Err(e) => return send_acquire_error_openai(stream, e),
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if gpu_tx
+        .send(GpuCommand::EvalNll {
+            lease,
+            prompt_ids,
+            cont_ids,
+            decode_ref,
+            use_ced,
+            reply_tx,
+        })
+        .is_err()
+    {
+        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
+    }
+    match reply_rx.recv_timeout(Duration::from_secs(900)) {
+        Ok(Ok(r)) => {
+            let resp = format!(
+                "{{\"prompt_tokens\":{},\"cont_tokens\":{},\"decode_ref\":{},\"ced\":{},\"prefill_ms\":{:.2},\"prefill_tok_s\":{:.1},\"mean_nll\":{:.6},\"ppl\":{:.6},\"first_tok_nll\":{:.6},\"top1_acc\":{:.6},\"first_pred_id\":{},\"first_target_id\":{}}}",
+                r.prompt_tokens,
+                r.cont_tokens,
+                r.decode_ref,
+                r.use_ced,
+                r.prefill_ms,
+                r.prefill_tok_s,
+                r.mean_nll,
+                r.ppl,
+                r.first_tok_nll,
+                r.top1_acc,
+                r.first_pred_id,
+                r.first_target_id
+            );
+            send_http(stream, "200 OK", "application/json", &resp)
+        }
+        Ok(Err(e)) => {
+            let resp = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            send_http(stream, "500 Internal Server Error", "application/json", &resp)
+        }
+        Err(_) => send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"nll eval timeout\"}"),
+    }
+}
+
 /// `POST /v1/state/snapshot` — prefills prompt (aligned to 128-tok prefix blocks),
 /// commits GPU KV + SWA-128 into `prefix_cache` (`share_to_prefix_cache` dual-write!),
 /// pins a resident `state_id`, and optionally persists immediately to 4-node parallel NVMe.
@@ -3533,6 +3612,7 @@ fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConn
             ("POST", "/v1/messages") => handle_anthropic_messages(&mut write_stream, &state, &body),
             ("POST", "/v1/messages/count_tokens") => handle_anthropic_count_tokens(&mut write_stream, &state, &body),
             ("POST", "/v1/responses") => handle_responses_api(&mut write_stream, &state, &body),
+            ("POST", "/v1/nll") => handle_nll(&mut write_stream, &state, &body),
             ("POST", "/v1/plugins/lora/load") => handle_plugin_lora_load(&mut write_stream, &state, &body),
             ("POST", "/v1/plugins/lora/unload") => handle_plugin_lora_unload(&mut write_stream, &state, &body),
             ("POST", "/v1/plugins/glp/load") => handle_plugin_glp_load(&mut write_stream, &state, &body),

@@ -47,6 +47,24 @@ pub const CMD_OP_GLP_CLEAR: u32 = 26;
 pub const CMD_OP_GLP_LOAD_LAYER: u32 = 27;
 pub const CMD_OP_SET_BATCH_PLUGINS: u32 = 28;
 pub const CMD_OP_COPY_KV_PAGES: u32 = 29;
+pub const CMD_OP_LM_HEAD_NLL: u32 = 30;
+
+/// Exact 129,280-vocab FP64 NLL / Perplexity verification result (`POST /v1/nll`).
+#[derive(Debug, Clone)]
+pub struct NllEvalResult {
+    pub prompt_tokens: usize,
+    pub cont_tokens: usize,
+    pub decode_ref: bool,
+    pub use_ced: bool,
+    pub prefill_ms: f64,
+    pub prefill_tok_s: f64,
+    pub mean_nll: f64,
+    pub ppl: f64,
+    pub first_tok_nll: f64,
+    pub top1_acc: f64,
+    pub first_pred_id: i32,
+    pub first_target_id: i32,
+}
 
 /// 100% Original Lossless 3-Branch Static-Mask Tree-DSpark Proposal (`M <= 12`).
 /// When `branch_b` and `branch_c` are empty, this is a standard linear / CHAIN2 proposal.
@@ -262,6 +280,7 @@ pub struct ResidentClusterEngine {
     tiered_kv: TieredKvStore,
     tree_active: bool,
     active_batch_has_plugins: bool,
+    last_lm_head_m: i32,
 }
 
 // Safety: ResidentClusterEngine is owned exclusively by the dedicated GPU coordinator thread.
@@ -821,6 +840,7 @@ impl ResidentClusterEngine {
                 },
                 tree_active: false,
                 active_batch_has_plugins: false,
+                last_lm_head_m: 1,
             })
         }
     }
@@ -2083,6 +2103,204 @@ impl ResidentClusterEngine {
         Ok(())
     }
 
+    /// Exact 129,280-vocab FP64 LogSumExp + Target NLL + Global Argmax across all 4 TP4 ranks.
+    pub fn lm_head_nll_head(
+        &mut self,
+        m: i32,
+        last_only: bool,
+        targets: &[i32],
+    ) -> Result<Vec<(f64, i32)>, String> {
+        let out_m = if last_only { 1usize } else { m as usize };
+        if out_m == 0 || targets.len() != out_m {
+            return Err(format!("lm_head_nll_head invalid out_m={out_m} targets={}", targets.len()));
+        }
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_LM_HEAD_NLL.to_le_bytes());
+        hdr[4..8].copy_from_slice(&m.to_le_bytes());
+        hdr[8..12].copy_from_slice(&(if last_only { 1i32 } else { 0i32 }).to_le_bytes());
+        hdr[12..16].copy_from_slice(&(out_m as i32).to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd LM_HEAD_NLL hdr rc={e}"))?;
+        let mut body = vec![0u8; out_m * 4];
+        for i in 0..out_m {
+            body[i * 4..(i + 1) * 4].copy_from_slice(&targets[i].to_le_bytes());
+        }
+        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd LM_HEAD_NLL body rc={e}"))?;
+        self.execute_lm_head_nll_local(m, last_only, targets)
+    }
+
+    fn execute_lm_head_nll_local(
+        &mut self,
+        m: i32,
+        last_only: bool,
+        targets: &[i32],
+    ) -> Result<Vec<(f64, i32)>, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (m, last_only, targets);
+            return Err("requires Linux".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let out_m = targets.len();
+            let mut loc_out = vec![0.0f64; out_m * 4];
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_lm_head_nll_batch(
+                    self.gpu,
+                    m,
+                    if last_only { 1 } else { 0 },
+                    targets.as_ptr(),
+                    loc_out.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("lm_head_nll_batch rc={rc}"));
+            }
+            let chunk_bytes = out_m * 32;
+            let mut send_b = vec![0u8; chunk_bytes];
+            for i in 0..(out_m * 4) {
+                send_b[i * 8..(i + 1) * 8].copy_from_slice(&loc_out[i].to_le_bytes());
+            }
+            let mut recv_4x = vec![0u8; chunk_bytes * 4];
+            self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG lm_head_nll rc={e}"))?;
+            let mut res = Vec::with_capacity(out_m);
+            for row in 0..out_m {
+                let mut lse_r = [0.0f64; 4];
+                let mut tgt_r = [0.0f64; 4];
+                let mut best_id = 0i32;
+                let mut best_lg = f64::NEG_INFINITY;
+                for r in 0..4usize {
+                    let off = r * chunk_bytes + row * 32;
+                    lse_r[r] = f64::from_le_bytes(recv_4x[off..off + 8].try_into().unwrap());
+                    tgt_r[r] = f64::from_le_bytes(recv_4x[off + 8..off + 16].try_into().unwrap());
+                    let rmax = f64::from_le_bytes(recv_4x[off + 16..off + 24].try_into().unwrap());
+                    let rarg = f64::from_le_bytes(recv_4x[off + 24..off + 32].try_into().unwrap()) as i32;
+                    let gid = (r as i32) * (VOCAB_LOCAL as i32) + rarg;
+                    if rmax > best_lg || (rmax == best_lg && gid < best_id) {
+                        best_lg = rmax;
+                        best_id = gid;
+                    }
+                }
+                let max_lse = lse_r[0].max(lse_r[1]).max(lse_r[2]).max(lse_r[3]);
+                let sum_exp = (lse_r[0] - max_lse).exp()
+                    + (lse_r[1] - max_lse).exp()
+                    + (lse_r[2] - max_lse).exp()
+                    + (lse_r[3] - max_lse).exp();
+                let lse_global = max_lse + sum_exp.ln();
+                let owner = ((targets[row] as usize) / VOCAB_LOCAL).min(3);
+                let nll = (lse_global - tgt_r[owner]).max(0.0);
+                res.push((nll, best_id));
+            }
+            Ok(res)
+        }
+    }
+
+    /// Evaluates exact 129,280-vocab FP64 NLL / Perplexity on `cont_ids` given `prompt_ids`.
+    /// - `decode_ref == true`: feeds every prompt token sequentially at `M=1` (pure native decode gold reference).
+    /// - `decode_ref == false`: feeds `prompt_ids` via exact production chunked SP=4 / TP=4 prefill, then scores `cont_ids` at `M=1`.
+    pub fn eval_nll_head(
+        &mut self,
+        slot: i32,
+        prompt_ids: &[i32],
+        cont_ids: &[i32],
+        decode_ref: bool,
+        use_ced: bool,
+    ) -> Result<NllEvalResult, String> {
+        if prompt_ids.is_empty() || cont_ids.is_empty() {
+            return Err("prompt_ids and cont_ids must both be non-empty".into());
+        }
+        const PAD: i32 = 2;
+        let plen = prompt_ids.len();
+        let clen = cont_ids.len();
+        let mut all_ids = Vec::with_capacity(plen + clen);
+        all_ids.extend_from_slice(prompt_ids);
+        all_ids.extend_from_slice(cont_ids);
+
+        let etok_at = |idx: usize| -> [i32; 4] {
+            let t0 = all_ids[idx];
+            let t1 = if idx >= 1 { all_ids[idx - 1] } else { PAD };
+            let t2 = if idx >= 2 { all_ids[idx - 2] } else { PAD };
+            let t3 = if idx >= 3 { all_ids[idx - 3] } else { PAD };
+            [t0, t1, t2, t3]
+        };
+
+        let t0 = Instant::now();
+        if decode_ref {
+            for p in 0..plen {
+                let s = [slot];
+                let t = [all_ids[p]];
+                let pos = [p as i32];
+                let e = [etok_at(p)];
+                let _ = self.forward_batch_head(&s, &t, &pos, &e, LM_HEAD_SKIP)?;
+            }
+        } else {
+            let ced_pos = if use_ced { plen as i32 } else { 0 };
+            let mut off = 0usize;
+            while off < plen {
+                let rem = plen - off;
+                let chunk_m = if self.sp4_enabled && rem >= 512 {
+                    rem.min(MAX_STEP_BATCH) & !3
+                } else if self.sp4_enabled {
+                    rem
+                } else {
+                    rem.min(4096)
+                };
+                let end = off + chunk_m;
+                let is_last = end == plen;
+                let slots_v = vec![slot; chunk_m];
+                let pos_v: Vec<i32> = (off..end).map(|i| i as i32).collect();
+                let et_v: Vec<[i32; 4]> = (off..end).map(etok_at).collect();
+                let lm_mode = if is_last { LM_HEAD_LAST_ONLY } else { LM_HEAD_SKIP };
+                let _ = self.forward_batch_head_ced(
+                    &slots_v,
+                    &all_ids[off..end],
+                    &pos_v,
+                    &et_v,
+                    lm_mode,
+                    ced_pos,
+                )?;
+                off = end;
+            }
+        }
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let prefill_tok_s = (plen as f64) / (prefill_ms / 1000.0).max(1e-9);
+
+        let first_m = if decode_ref { 1 } else { self.last_lm_head_m };
+        let r0 = self.lm_head_nll_head(first_m, true, &[cont_ids[0]])?;
+        let mut nll_sum = r0[0].0;
+        let first_tok_nll = r0[0].0;
+        let first_pred_id = r0[0].1;
+        let mut top1_hits = usize::from(r0[0].1 == cont_ids[0]);
+
+        for k in 0..(clen - 1) {
+            let idx = plen + k;
+            let s = [slot];
+            let t = [all_ids[idx]];
+            let pos = [idx as i32];
+            let e = [etok_at(idx)];
+            let _ = self.forward_batch_head(&s, &t, &pos, &e, LM_HEAD_SKIP)?;
+            let rk = self.lm_head_nll_head(1, true, &[cont_ids[k + 1]])?;
+            nll_sum += rk[0].0;
+            if rk[0].1 == cont_ids[k + 1] {
+                top1_hits += 1;
+            }
+        }
+        let mean_nll = nll_sum / (clen as f64);
+        Ok(NllEvalResult {
+            prompt_tokens: plen,
+            cont_tokens: clen,
+            decode_ref,
+            use_ced,
+            prefill_ms,
+            prefill_tok_s,
+            mean_nll,
+            ppl: mean_nll.exp(),
+            first_tok_nll,
+            top1_acc: (top1_hits as f64) / (clen as f64),
+            first_pred_id,
+            first_target_id: cont_ids[0],
+        })
+    }
+
     /// Runs the zero-CPU-waste worker loop on Ranks 1, 2, 3 until Rank 0 sends `CMD_OP_SHUTDOWN`.
     pub fn run_worker_loop(&mut self) -> Result<(), String> {
         let pinned = wenfeng_fabric::pin_fast_cpu(-1);
@@ -2318,6 +2536,20 @@ impl ResidentClusterEngine {
                             );
                             if rc != 0 { return Err(format!("worker copy_kv_pages rc={rc}")); }
                         }
+                    }
+                }
+                CMD_OP_LM_HEAD_NLL => {
+                    let m = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let last_only = i32::from_le_bytes(hdr[8..12].try_into().unwrap()) != 0;
+                    let out_m = i32::from_le_bytes(hdr[12..16].try_into().unwrap()).max(0) as usize;
+                    if out_m > 0 {
+                        let mut body = vec![0u8; out_m * 4];
+                        self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv LM_HEAD_NLL rc={e}"))?;
+                        let targets: Vec<i32> = body
+                            .chunks_exact(4)
+                            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                            .collect();
+                        let _ = self.execute_lm_head_nll_local(m, last_only, &targets)?;
                     }
                 }
                 CMD_OP_SET_INLINE_SNAP => {
@@ -3621,6 +3853,7 @@ impl ResidentClusterEngine {
                 if rc != 0 { return Err(format!("dspark_seed_taps rc={rc}")); }
             }
 
+            self.last_lm_head_m = m as i32;
             if lm_head_mode == LM_HEAD_SKIP {
                 return Ok(Vec::new());
             }
@@ -3889,12 +4122,28 @@ impl ResidentClusterEngine {
             None
         };
 
+        let exact_f32_w2 = match std::env::var("WENFENG_PREFILL_MXFP4").as_deref() {
+            Ok("1") => false,
+            Ok("0") => true,
+            _ => self.mode == PrecisionMode::Lossless,
+        };
         let w2_nb10_max_m: usize = std::env::var("WENFENG_W2_NB10_MAX_M")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(16384); // Keep dev_band <= 16 MiB so GB10 dynamic L2 persist accelerates ALL 16K..32K chunks!
+            .unwrap_or(16384); // Keep dev_band <= 16 MiB so GB10 dynamic L2 persist accelerates ALL 4K..32K chunks!
         let w2_nb: i32 = if let Ok(v) = std::env::var("WENFENG_W2_NB").and_then(|s| s.parse::<i32>().map_err(|_| std::env::VarError::NotPresent)) {
-            if v == 20 || v == 10 || v == 5 || v == 4 { v } else { 20 }
+            if v == 40 || v == 20 || v == 10 || v == 5 || v == 4 { v } else { 20 }
+        } else if exact_f32_w2 {
+            // Exact FP32 dev_band (4 B/elem): keep <= 16 MiB inside GB10's 24 MiB L2 cache!
+            if m <= 4096 {
+                5
+            } else if m <= 8192 {
+                10
+            } else if m <= w2_nb10_max_m {
+                20
+            } else {
+                40
+            }
         } else if m <= 4096 {
             4
         } else if m <= 8192 {
@@ -4635,6 +4884,7 @@ impl ResidentClusterEngine {
                 };
                 if rc != 0 { return Err(format!("ced dspark_seed_taps rc={rc}")); }
             }
+            self.last_lm_head_m = cur_m as i32;
             if lm_head_mode == LM_HEAD_SKIP {
                 return Ok(Vec::new());
             }
@@ -4720,6 +4970,7 @@ impl ResidentClusterEngine {
         }
 
 
+        self.last_lm_head_m = 1;
         if lm_head_mode == LM_HEAD_SKIP {
             return Ok(Vec::new());
         }
