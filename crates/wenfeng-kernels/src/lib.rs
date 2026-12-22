@@ -77,6 +77,12 @@ extern "C" {
     ) -> i32;
     pub fn nr_engine_swa_snap_save(handle: *mut std::ffi::c_void, slot: i32, snap_id: i32) -> i32;
     pub fn nr_engine_swa_snap_load(handle: *mut std::ffi::c_void, slot: i32, snap_id: i32) -> i32;
+    pub fn nr_engine_copy_kv_pages(
+        handle: *mut std::ffi::c_void,
+        h_dst_pages: *const i32,
+        h_src_pages: *const i32,
+        n_pages: i32,
+    ) -> i32;
     pub fn nr_engine_embed_batch(
         handle: *mut std::ffi::c_void,
         h_tok_ids: *const i32,

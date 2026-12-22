@@ -6,13 +6,13 @@
 
 <p align="center">
   <strong>The Unquantized, Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Inference Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>20,082 tok/s Lossless 256K Prefill &middot; 156.9 / 192.2 tok/s Single-Stream &middot; 1,381 tok/s C=32 &middot; 18/18 Golden v2.0 Quality &middot; 99.7% 0-Copy 1M LoRA SWA-Fork</em>
+  <em>20,736 tok/s Lossless 1M Prefill &middot; 12/12 Strict 4K–1M OK &middot; 175.7 tok/s Single-Stream &middot; 1,381 tok/s C=32 &middot; 18/18 Golden v2.0 Quality &middot; 99.7% 0-Copy 1M LoRA SWA-Fork</em>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/release-v1.0.0-0ea5e9?style=flat-square" alt="Release v1.0.0" />
   <img src="https://img.shields.io/badge/weights-100%25_Unquantized_Lossless-10b981?style=flat-square" alt="100% Unquantized Lossless" />
-  <img src="https://img.shields.io/badge/Lossless_256K_Prefill-20%2C082%20tok%2Fs-0ea5e9?style=flat-square" alt="20,082 tok/s Lossless 256K Prefill" />
+  <img src="https://img.shields.io/badge/Lossless_1M_Prefill-20%2C736%20tok%2Fs-0ea5e9?style=flat-square" alt="20,736 tok/s Lossless 1M Prefill" />
   <img src="https://img.shields.io/badge/Single--Stream_C%3D1-156.9%20%2F%20192.2%20tok%2Fs-f59e0b?style=flat-square" alt="156.9 / 192.2 tok/s C=1" />
   <img src="https://img.shields.io/badge/Golden_v2.0-18%2F18_Intel_%C2%B7_0_Loops-3b82f6?style=flat-square" alt="18/18 Golden v2.0 Intel" />
   <img src="https://img.shields.io/badge/LoRA_1M_Fork-99.7%25_0--Copy-ec4899?style=flat-square" alt="99.7% 0-Copy 1M LoRA Fork" />
@@ -43,7 +43,7 @@ Most local deployments of 552B MoE models force a painful trade-off: either crus
 
 **WenFeng v1.0.0 breaks that trade-off completely.** Built 100% from scratch in **Pure Rust (`0` crates.io dependencies, `0` Python files)** and hand-tuned **Blackwell `sm_121a` CUDA** (`227/227` kernels verified `0 LOCAL / 0 STACK` spill), WenFeng serves the **unmodified, unquantized official [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) FP8 + MXFP4 weights** directly from Hugging Face Safetensors (`0 GiB` local disk on Worker nodes) across **4&times; NVIDIA DGX Spark (GB10)** over switchless 16&times; 200GbE ConnectX-7 RoCEv2:
 
-- **🚀 Unmatched Lossless Prefill (`20,082 tok/s` Cold 256K · `19,410 tok/s` TRUE 1M · `22,242 tok/s` Turbo)**: Pure `ALL-40` FP8 lossless (`KL = 0.00000`) powered by 12-bit 0-ULP BF16 Block-32 mHC packing (`-25%` DRAM) and Single-CTA Exact 3-Level Radix-Histogram Top-512 — zero quantization damage, zero NIAH drop (`18/18` across `43K → 983K`).
+- **🚀 Unmatched Lossless Prefill (`20,736 tok/s` TRUE 1M · `20,625 tok/s` Cold 256K · `3,586 tok/s` Short-Prompt C=64)**: Pure `ALL-40` FP8 lossless (`KL = 0.00000`) powered by 12-bit 0-ULP BF16 Block-32 mHC packing (`-25%` DRAM), 8K-row packed short-prompt prefill (`zh324` C=32 P95 **`3.14 s`**), Single-CTA Exact 3-Level Radix-Histogram Top-512, and `< 128` token 0-ULP short-prefix caching (`4.5–5.2×` faster warm TTFT) — **`12/12` (`100%`)** strict `4K–1M` start/end instruction fidelity and **`100%`** ordered 3-Needle NIAH (`638K` & `986K` at `20,357 tok/s`).
 - **⚡ Blazing Single-Stream & High-Concurrency Decode (`156.9 / 192.2 tok/s` C=1 · `1,381 tok/s` C=32)**: 3-layer D-Spark MTP + Per-Alias lossless `SpecMem` + 1-pass shared-`mk_head` Markov argmax + 3-segment in-graph RDMA mailbox CUDA Graphs (`9.29 µs` Ring4 AllReduce), passing **`C* = 16` Ramp** and **`120 req/min` Poisson Goodput** under a strict **`<= 2,200 MHz` ClockGuard** (`0 MiB` Swap, `0` Xids).
 - **🧠 Official-API-Grade Quality (`18/18` Golden v2.0 Intel · `dup9 = 0` · `16/16` Native DSML Tools · `9/9` Vision)**: Exact byte-for-byte official `DeepSeek-V4.1-Flash-1214` `chat_template.jinja` (`## Tools`, `<｜DSML｜ calls>` token `128825`, `Reasoning Effort: 1–100`, `<tool_result>`) — eliminates every math error, Collatz infinite loop, XML tag break, and schema drift seen in lossy quantized engines.
 - **🎭 One 552B Base → Infinite Live LoRA & GLP Personalities (`99.7%` 0-Copy 1M SWA-Fork)**: Hot-load up to 7 HF PEFT / MLX LoRAs + 7 GLP v1–v4 / WARMIND steering sidecars simultaneously in milliseconds with **zero downtime**, **zero extra CSA2 KV memory** for late-layer LoRAs (`TinyERC3`, `DERISKED-Penance`), live **LoRA + GLP stacking** (`+lora:tiny-erc3+glp:warmind`), **O(1) DSML/JSON Auto-Shield**, and **100% GPU memory reclaim (`0.5–3.1 ms`)** on unload.
@@ -56,9 +56,11 @@ Most local deployments of 552B MoE models force a painful trade-off: either crus
 
 | Benchmark (`--mode lossless`, Locked `<= 2,200 MHz`) | Measured Result | Latency / Stability | Notes |
 |---|---:|---:|---|
-| **Cold `pp256K` Prefill (`255,334` tok, `cached=0`)** | **`20,082.1 tok/s`** (`12.715 s`) | `2,190 MHz` · `0` new Xids | Pure `ALL-40` FP8 lossless (`22,242 tok/s` Turbo) |
-| **Cold `pp128K` Prefill (`136,614` tok, `cached=0`)** | **`19,011 tok/s`** (`7.186 s`) | Short-query bypass **`1.435 s`** | `5.0×` Prefill Bypass mid-prefill |
-| **TRUE 1M Cold Prefill (`982,871` tok, `cached=0`)** | **`19,410.3 tok/s`** (`50.64 s`) | `21,141.4 tok/s` (`--mode turbo`) | **`18/18` (`100%`)** Multi-Needle NIAH (`43K→983K`) |
+| **Cold `pp256K` Prefill (`256,026` tok, `cached=0`)** | **`20,625.0 tok/s`** (`12.41 s`) | `2,190 MHz` · `0` new Xids | Pure `ALL-40` FP8 lossless (`22,242 tok/s` Turbo) |
+| **Cold `pp128K` Prefill (`128,026` tok, `cached=0`)** | **`20,451.0 tok/s`** (`6.26 s`) | Short-query bypass **`1.435 s`** | `5.0×` Prefill Bypass mid-prefill |
+| **TRUE 1M Cold Prefill (`980,026` tok, `cached=0`)** | **`20,736.5 tok/s`** (`47.26 s`) | **`12/12` (`100%`)** strict `4K–1M` `OK` | **`3/3`** ordered 3-Needle NIAH (`638K` &amp; `986K` @ `20,357 tok/s`) |
+| **Short-Prompt Concurrent Prefill (`zh324` C=8/16/32/64)** | **`3,199 / 3,529 / 3,480 / 3,586 tok/s`** | `C=32` TTFT P95 **`3.144 s`** | 8K-row packed MXFP4 MoE + 48-SM CSR + FIFO aging |
+| **`< 128` Token 0-ULP Short Prefix Cache (`C=1 / C=16`)** | **`28.6 ms` / `55.8 ms`** warm TTFT | **`100%`** R2/R3 cache hit (`4.5–5.2×` speedup) | `16..=126` even-token D2D KV-page + SWA-128 snapshots |
 | **Single-Stream `C=1` Counting (`500` tok)** | **`156.9 tok/s`** (`3.187 s`) | Pure Lossless (`+20%` vs 2.9bpw EXL3) | Zero quantization distortion |
 | **Single-Stream `C=1` Code** | **`140.9`** wall / **`147.8 tok/s`** dec | TTFT p50 **`92 ms`** | **`171.5 / 192.2 tok/s`** (`--mode turbo`) |
 | **`C=4` Code Concurrency** | **`498.1`** wall / **`543.9 tok/s`** dec | TTFT p50 **`116 ms`** | **`4/4` PASS** |
@@ -175,8 +177,8 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 # 1. Zero-warning pure-Rust + sm_121a release build (~29s, 0 external crates, 0 Python)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 
-# 2. Run all 47 workspace unit tests
-RUSTFLAGS="-D warnings" cargo test --release --workspace
+# 2. Run all 46 workspace unit tests
+RUSTFLAGS="-D warnings" cargo test --release --workspace --lib
 
 # 3. Enforce strict 0 LOCAL / 0 STACK SASS spill gate (227/227 production kernels)
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

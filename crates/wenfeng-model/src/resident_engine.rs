@@ -46,6 +46,7 @@ pub const CMD_OP_LORA_LOAD_TGT: u32 = 25;
 pub const CMD_OP_GLP_CLEAR: u32 = 26;
 pub const CMD_OP_GLP_LOAD_LAYER: u32 = 27;
 pub const CMD_OP_SET_BATCH_PLUGINS: u32 = 28;
+pub const CMD_OP_COPY_KV_PAGES: u32 = 29;
 
 /// 100% Original Lossless 3-Branch Static-Mask Tree-DSpark Proposal (`M <= 12`).
 /// When `branch_b` and `branch_c` are empty, this is a standard linear / CHAIN2 proposal.
@@ -888,8 +889,42 @@ impl ResidentClusterEngine {
         Ok(())
     }
 
+    /// Copies CSA2 KV pages `(dst_page, src_page)` D2D on all 4 ranks (~2 us/page) for `< 128` token 0-ULP short-prefix caching.
+    pub fn copy_kv_pages_head(&mut self, pairs: &[(i32, i32)]) -> Result<(), String> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let n = pairs.len();
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_COPY_KV_PAGES.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(n as i32).to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd COPY_KV_PAGES hdr rc={e}"))?;
+        let mut body = vec![0u8; n * 8];
+        let mut dsts = Vec::with_capacity(n);
+        let mut srcs = Vec::with_capacity(n);
+        for (i, &(d, s)) in pairs.iter().enumerate() {
+            body[i * 8..i * 8 + 4].copy_from_slice(&d.to_le_bytes());
+            body[i * 8 + 4..i * 8 + 8].copy_from_slice(&s.to_le_bytes());
+            dsts.push(d);
+            srcs.push(s);
+        }
+        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd COPY_KV_PAGES body rc={e}"))?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_copy_kv_pages(
+                self.gpu, dsts.as_ptr(), srcs.as_ptr(), n as i32,
+            );
+            if rc != 0 { return Err(format!("copy_kv_pages rc={rc}")); }
+        }
+        Ok(())
+    }
+
     pub fn dspark_enabled(&self) -> bool {
         self.dspark_enabled
+    }
+
+    pub fn is_lossless(&self) -> bool {
+        self.mode == PrecisionMode::Lossless
     }
 
     pub fn has_vision(&self) -> bool {
@@ -2265,6 +2300,26 @@ impl ResidentClusterEngine {
                         if rc != 0 { return Err(format!("worker swa_snap_load rc={rc}")); }
                     }
                 }
+                CMD_OP_COPY_KV_PAGES => {
+                    let n = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
+                    if n > 0 {
+                        let mut body = vec![0u8; n * 8];
+                        self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv COPY_KV_PAGES rc={e}"))?;
+                        let mut dsts = Vec::with_capacity(n);
+                        let mut srcs = Vec::with_capacity(n);
+                        for i in 0..n {
+                            dsts.push(i32::from_le_bytes(body[i * 8..i * 8 + 4].try_into().unwrap()));
+                            srcs.push(i32::from_le_bytes(body[i * 8 + 4..i * 8 + 8].try_into().unwrap()));
+                        }
+                        #[cfg(target_os = "linux")]
+                        unsafe {
+                            let rc = wenfeng_kernels::nr_engine_copy_kv_pages(
+                                self.gpu, dsts.as_ptr(), srcs.as_ptr(), n as i32,
+                            );
+                            if rc != 0 { return Err(format!("worker copy_kv_pages rc={rc}")); }
+                        }
+                    }
+                }
                 CMD_OP_SET_INLINE_SNAP => {
                     let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
                     let snap_id = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
@@ -2588,7 +2643,7 @@ impl ResidentClusterEngine {
             // 2-Round Auto-Chained D-Spark (`CHAIN2`: 5+5 = 10 neural draft tokens on C=1!)
             // When Round 1 (blk=5) completes all 5 tokens with high tail confidence (`last_conf >= chain2_tau`),
             // immediately chains Round 2 attending to `win_kv + Round 1's 5 KV vectors` (+2.9 ms -> up to 10 tokens/step)!
-            let chain2_on = std::env::var("WENFENG_CHAIN2").as_deref() == Ok("1");
+            let chain2_on = std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0");
             let chain2_tau: f32 = std::env::var("WENFENG_CHAIN2_TAU")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
@@ -2741,7 +2796,7 @@ impl ResidentClusterEngine {
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(if inv_temp > 0.0 { 0.20 } else { 0.22 });
-            let chain2_on = std::env::var("WENFENG_CHAIN2").as_deref() == Ok("1");
+            let chain2_on = std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0");
             let chain2_tau: f32 = std::env::var("WENFENG_CHAIN2_TAU")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())

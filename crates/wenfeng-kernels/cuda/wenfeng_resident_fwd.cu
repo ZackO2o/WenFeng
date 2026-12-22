@@ -1649,6 +1649,38 @@ extern "C" int nr_engine_swa_snap_load(void* handle, int slot, int snap_id) {
     return 0;
 }
 
+extern "C" int nr_engine_copy_kv_pages(
+    void* handle, const int32_t* h_dst_pages, const int32_t* h_src_pages, int n_pages
+) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c || !h_dst_pages || !h_src_pages || n_pages <= 0 || n_pages > 16) return -1;
+    constexpr size_t kCompPageBytes = static_cast<size_t>(kNKvPageToks) * 288ULL; // 18,432 B
+    constexpr size_t kIdxKPageBytes = static_cast<size_t>(kNKvPageToks) * 128ULL; //  8,192 B
+    constexpr size_t kIdxSPageBytes = static_cast<size_t>(kNKvPageToks) * 4ULL;   //    256 B
+    for (int i = 0; i < n_pages; ++i) {
+        const int dst = h_dst_pages[i], src = h_src_pages[i];
+        if (dst < 0 || dst >= c->max_kv_pages || src < 0 || src >= c->max_kv_pages) return -2;
+        if (dst == src) continue;
+        WENFENG_CHECK(cudaMemcpyAsync(
+            c->d_comp_fp4 + static_cast<size_t>(dst) * kCompPageBytes,
+            c->d_comp_fp4 + static_cast<size_t>(src) * kCompPageBytes,
+            kCompPageBytes, cudaMemcpyDeviceToDevice, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(
+            c->d_idxk_fp8 + static_cast<size_t>(dst) * kIdxKPageBytes,
+            c->d_idxk_fp8 + static_cast<size_t>(src) * kIdxKPageBytes,
+            kIdxKPageBytes, cudaMemcpyDeviceToDevice, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(
+            c->d_idxk_sc + static_cast<size_t>(dst) * kIdxSPageBytes,
+            c->d_idxk_sc + static_cast<size_t>(src) * kIdxSPageBytes,
+            kIdxSPageBytes, cudaMemcpyDeviceToDevice, c->stream));
+        if (c->d_idxk_pvalid) {
+            WENFENG_CHECK(cudaMemsetAsync(c->d_idxk_pvalid + dst, 0, 1, c->stream));
+        }
+    }
+    c->idxk_cache_slot = -1;
+    return 0;
+}
+
 extern "C" int nr_engine_embed_batch(void* handle, const int32_t* h_tok_ids, const int32_t* h_slots, const int32_t* h_pos, int M) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || M <= 0 || M > kNMaxBatch) return -1;
@@ -1754,8 +1786,10 @@ extern "C" int nr_engine_layer_attn_batch(
     void* handle, int layer_id, const int32_t* h_slots, const int32_t* h_pos, int M, void* h_attn_partial, int use_bf16
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || layer_id < 0 || layer_id >= kNLayers || M <= 0 || M > kNMaxSmallBatch) return -1;
+    if (!c || layer_id < 0 || layer_id >= kNLayers || M <= 0) return -1;
     const auto& L = c->layers[layer_id];
+    const int attn_max_m = L.turbo_fp4 ? kNMaxSmallBatch : kNMaxSpBatch;
+    if (M > attn_max_m) return -1;
     const float* freqs = c->d_freqs + ((layer_id < 2) ? 0 : 32);
 
     // Detect contiguous single-slot chunk (`is_same_slot == 1`) vs distinct-slot decode (`0`)!
@@ -2361,7 +2395,7 @@ extern "C" int nr_engine_layer_ffn_batch(
     void* handle, int layer_id, const void* h_attn_reduced, int M, void* h_ffn_partial, int use_bf16
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || layer_id < 0 || layer_id >= kNLayers || M <= 0 || M > kNMaxSmallBatch) return -1;
+    if (!c || layer_id < 0 || layer_id >= kNLayers || M <= 0 || M > kNMaxSpBatch) return -1;
     const auto& L = c->layers[layer_id];
 
     const bool can_graph_m1 = (M == 1 && !use_bf16 && !c->batch_has_lora && !c->batch_has_glp && c->d_rdma_mapped
@@ -2385,8 +2419,9 @@ extern "C" int nr_engine_layer_ffn_batch(
         }
     }
     // 1+2. Attn mHC post-update + FFN pre-mix + ffn_norm + MXFP8 (FUSED single kernel when use_bf16==2!)
-    const bool sh_async = (M >= 2 && M <= 1024);
-    const bool use_decode_moe_tc = (M >= c->moe_tc_min_m && M <= 1024 && use_bf16);
+    const bool use_prefill_moe_mxfp4 = (M > 256 && c->prefill_mxfp4 && use_bf16);
+    const bool sh_async = (M >= 2 && M <= 1024 && !use_prefill_moe_mxfp4);
+    const bool use_decode_moe_tc = (M >= c->moe_tc_min_m && M <= 1024 && use_bf16 && !use_prefill_moe_mxfp4);
     const bool use_sh_m16_tc     = (M >= 2 && M <= 40 && (use_decode_moe_tc || c->smallm_tc));
     const bool need_x_f16        = (M == 1) || (M >= 2 && M <= 16 && (!use_decode_moe_tc || !use_sh_m16_tc));
     const bool need_x_fp8        = (M == 1 || M >= 17 || use_decode_moe_tc || use_sh_m16_tc);
@@ -2531,13 +2566,21 @@ extern "C" int nr_engine_layer_ffn_batch(
                            : reinterpret_cast<__nv_bfloat16*>(c->d_rdma_mapped))
         : c->d_sub_bf16;
     bool sh_fused_done = false;
-    if (M > 1024 && c->prefill_mxfp4 && use_bf16) {
+    if (use_prefill_moe_mxfp4) {
         const int q_blks = M * (kNH / 32);
         np4_quant_bf16_to_mxfp4_kernel<<<(q_blks + 7) / 8, 256, 0, c->stream>>>(
             c->d_x_bf16, c->d_x_fp4, c->d_x_sc4, M, kNH);
-        np4_moe_build_csr_chunks_kernel<<<1, 256, 0, c->stream>>>(
-            c->d_top6_ids, c->d_top6_rw, c->d_csr_offs, c->d_csr_tok, c->d_csr_pair, c->d_csr_rw,
-            c->d_chunk_eid, c->d_chunk_beg, c->d_chunk_end, c->d_num_chunks, M);
+        if (M >= 2048 && c->d_csr_blk_cnt) {
+            np4_moe_csr_hist48_kernel<<<kNp4CsrBlks, 256, 0, c->stream>>>(c->d_top6_ids, c->d_csr_blk_cnt, M);
+            np4_moe_csr_prefix1_kernel<<<1, 384, 0, c->stream>>>(
+                c->d_csr_blk_cnt, c->d_csr_offs, c->d_chunk_eid, c->d_chunk_beg, c->d_chunk_end, c->d_num_chunks);
+            np4_moe_csr_scatter48_kernel<<<kNp4CsrBlks, 256, 0, c->stream>>>(
+                c->d_top6_ids, c->d_top6_rw, c->d_csr_blk_cnt, c->d_csr_tok, c->d_csr_pair, c->d_csr_rw, M);
+        } else {
+            np4_moe_build_csr_chunks_kernel<<<1, 256, 0, c->stream>>>(
+                c->d_top6_ids, c->d_top6_rw, c->d_csr_offs, c->d_csr_tok, c->d_csr_pair, c->d_csr_rw,
+                c->d_chunk_eid, c->d_chunk_beg, c->d_chunk_end, c->d_num_chunks, M);
+        }
         const int max_chunks = min(2048, 384 + (M * 6 + 255) / 256);
         np4_moe_w1w3_mxfp4_256x64_k128_kernel<<<max_chunks * 9, 512, sizeof(Np4W13K128Smem), c->stream>>>(
             c->d_x_fp4, c->d_x_sc4, L.exp_w1, L.exp_s1, L.exp_w3, L.exp_s3,
@@ -2550,13 +2593,14 @@ extern "C" int nr_engine_layer_ffn_batch(
         // Xid-13 Root-Cause Fix: Always run hardware red.bf16x2 + cuBLASLt M_pad into GPU device RAM
         // (c->d_sub_bf16), NEVER directly onto cudaHostRegisterMapped RDMA memory!
         WENFENG_CHECK(cudaMemsetAsync(c->d_sub_bf16, 0, static_cast<size_t>(M) * kNH * 2, c->stream));
+        const int max_w2_chunks = min(2048, 384 + (M * 6 + 1023) / 1024);
         const int band_nt = (M > 8192) ? 2 : ((M > 4096) ? 4 : ((M > 1024) ? 5 : 20));
         for (int nt0 = 0; nt0 < 20; nt0 += band_nt) {
             const int cnt = (nt0 + band_nt <= 20) ? band_nt : (20 - nt0);
-            np4_moe_resw2_1shot_a_kernel<<<max_chunks * cnt, 512, sizeof(Np4ResW2FullASmem), c->stream>>>(
+            np4_moe_resw2_dbuf32_kernel<<<max_w2_chunks * cnt, 512, sizeof(Np4ResW2Dbuf32Smem), c->stream>>>(
                 c->d_moe_act_fp4, c->d_moe_act_sc4, L.exp_w2, L.exp_s2,
-                c->d_chunk_eid, c->d_chunk_beg, c->d_chunk_end, c->d_num_chunks,
-                c->d_csr_tok, c->d_sub_bf16, nt0, cnt, kNH, nt0 * 256);
+                c->d_chunk_eid + 2048, c->d_chunk_beg + 2048, c->d_chunk_end + 2048, c->d_num_chunks + 2,
+                c->d_csr_tok, c->d_sub_bf16, nt0, cnt, kNH, nt0 * 256, L.exp_s2_pk);
         }
         ffn_wrote_bf16 = true;
     } else if (use_decode_moe_tc) {
@@ -2685,7 +2729,7 @@ extern "C" int nr_engine_layer_ffn_batch(
                     c->d_sub_f32, c->d_sh_out_f32, n_el);
             }
         }
-    } else if (M > 1024 && ffn_wrote_bf16) {
+    } else if ((use_prefill_moe_mxfp4 || M > 1024) && ffn_wrote_bf16) {
         if (!np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
                 L.sh_w1, L.sh_s1_swz, reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->d_lt_a_swz,
                 c->d_sh_g, M, kNMoeI, kNH, kNH, kNMoeI, 0, 0.0f)) {
@@ -2703,16 +2747,20 @@ extern "C" int nr_engine_layer_ffn_batch(
         if (!np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
                 L.sh_w2, L.sh_s2_swz, reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, c->d_lt_a_swz,
                 c->d_sub_bf16, M, kNH, kNMoeI, kNMoeI, kNH, 0, 1.0f)) {
-            nr_bf16_to_f32_batch_kernel<<<(M * kNH + 255) / 256, 256, 0, c->stream>>>(c->d_sub_bf16, c->d_sub_f32, M * kNH);
+            // Write Shared Expert W2 directly in BF16 into d_sub_f32 scratch (<= 80 MiB at M=8192 <= 128 MiB)
+            // and fuse-add into d_sub_bf16 (avoids 154 MiB F32 OOB at M > 6553 AND deletes BF16->F32->BF16 traffic!).
+            __nv_bfloat16* sh_tmp_bf16 = reinterpret_cast<__nv_bfloat16*>(c->d_sub_f32);
             ntc_gemm_mxfp8_sm121_kernel<<<dim3((kNH + 127) / 128, (M + 63) / 64, 1), 256, 0, c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, L.sh_w2, L.sh_s2, nullptr, c->d_sub_f32, M, kNH, kNMoeI, 1, kNMoeI, kNH, 0, 0, 0);
-            ffn_wrote_bf16 = false;
+                reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, L.sh_w2, L.sh_s2, sh_tmp_bf16, nullptr, M, kNH, kNMoeI, 0, kNMoeI, kNH, 0, 0, 0);
+            const int n_el = M * kNH;
+            ntc_bf16_add_inplace_kernel<<<((n_el >> 3) + 255) / 256, 256, 0, c->stream>>>(
+                c->d_sub_bf16, sh_tmp_bf16, n_el);
         }
         if (ffn_wrote_bf16 && ffn_bf16_dst != c->d_sub_bf16) {
             ntc_bf16_copy_v4_kernel<<<((M * kNH >> 3) + 255) / 256, 256, 0, c->stream>>>(
                 c->d_sub_bf16, ffn_bf16_dst, M * kNH);
         }
-    } else if (M > 1024) {
+    } else if (use_prefill_moe_mxfp4 || M > 1024) {
         if (!np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
                 L.sh_w1, L.sh_s1_swz, reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->d_lt_a_swz,
                 c->d_sh_g, M, kNMoeI, kNH, kNH, kNMoeI, 0, 0.0f)) {
@@ -6262,9 +6310,10 @@ extern "C" int nr_engine_sp4_ced_gather_slice(
     } else {
         c->dev_band_zeroed_bytes = 0;
         uint8_t* stage = reinterpret_cast<uint8_t*>(c->d_sub_f32);
+        const uint8_t* h_slab = reinterpret_cast<const uint8_t*>(h_rdma_slab);
         const size_t pm_base = 2700ULL * static_cast<size_t>(kNH4) * 2ULL; // 110.6 MiB inside 320 MiB d_sub_f32!
-        WENFENG_CHECK(cudaMemcpyAsync(stage + static_cast<size_t>(dst_row_off) * kNH4 * 2ULL, slab, b_h4, cudaMemcpyDeviceToDevice, c->stream));
-        WENFENG_CHECK(cudaMemcpyAsync(stage + pm_base + static_cast<size_t>(dst_row_off) * 16ULL, slab + b_h4, b_pm, cudaMemcpyDeviceToDevice, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(stage + static_cast<size_t>(dst_row_off) * kNH4 * 2ULL, h_slab, b_h4, cudaMemcpyHostToDevice, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(stage + pm_base + static_cast<size_t>(dst_row_off) * 16ULL, h_slab + b_h4, b_pm, cudaMemcpyHostToDevice, c->stream));
         WENFENG_CHECK(cudaStreamSynchronize(c->stream));
     }
     return 0;
@@ -7115,10 +7164,11 @@ extern "C" int nr_engine_sp4_sync_tail(
         }
         WENFENG_CHECK(cudaStreamSynchronize(c->stream));
     } else {
-        WENFENG_CHECK(cudaMemcpyAsync(c->d_h4, slab, b_h4, cudaMemcpyDeviceToDevice, c->stream));
-        WENFENG_CHECK(cudaMemcpyAsync(c->d_pre_mix, slab + b_h4, b_pm, cudaMemcpyDeviceToDevice, c->stream));
+        const uint8_t* h_slab = reinterpret_cast<const uint8_t*>(h_rdma_slab);
+        WENFENG_CHECK(cudaMemcpyAsync(c->d_h4, h_slab, b_h4, cudaMemcpyHostToDevice, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(c->d_pre_mix, h_slab + b_h4, b_pm, cudaMemcpyHostToDevice, c->stream));
         if (b_tap > 0) {
-            WENFENG_CHECK(cudaMemcpyAsync(c->d_dspark_taps, slab + b_h4 + b_pm, b_tap, cudaMemcpyDeviceToDevice, c->stream));
+            WENFENG_CHECK(cudaMemcpyAsync(c->d_dspark_taps, h_slab + b_h4 + b_pm, b_tap, cudaMemcpyHostToDevice, c->stream));
         }
         WENFENG_CHECK(cudaStreamSynchronize(c->stream));
     }
@@ -7632,12 +7682,13 @@ extern "C" int nr_engine_set_batch_plugins(
     const int32_t* h_glp_ids, const float* h_glp_alphas, int M
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || M < 0 || M > kNMaxSpBatch) return -1;
+    if (!c || M < 0) return -1;
     if (M == 0 || (!h_lora_ids && !h_glp_ids)) {
         c->batch_has_lora = 0;
         c->batch_has_glp = 0;
         return 0;
     }
+    if (M > kNMaxSpBatch) return -1;
     int has_l = 0, has_g = 0;
     if (h_lora_ids) {
         for (int i = 0; i < M; ++i) {

@@ -607,6 +607,11 @@ impl SlotLease {
         p.commit_computed_prefix_tagged(self.slot_id, prompt_tokens, computed_tokens, save_snap, self.plugin.kv_salt, self.plugin.swa_tag)
     }
 
+    pub fn commit_short_prefix(&self, prompt_tokens: &[i32]) -> Option<(i32, [(i32, i32); 5], usize)> {
+        let mut p = self.pool.lock().unwrap();
+        p.commit_short_prefix_tagged(self.slot_id, prompt_tokens, self.plugin.kv_salt, self.plugin.swa_tag)
+    }
+
     pub fn reattach_prefix_if_better(&mut self, prompt_tokens: &[i32], allow_bridge: bool) -> Result<Option<PrefixMatch>, &'static str> {
         let mut p = self.pool.lock().unwrap();
         let res = p.reattach_prefix_if_better_tagged(

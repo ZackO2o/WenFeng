@@ -140,6 +140,25 @@ pub struct CachedPrefixBlock {
     pub lfu_decay_tick: u64,
 }
 
+/// Short `< 128` token 0-ULP Prefix Snapshot (`16..=126` even tokens) using 4–5 private snapshot pages + 1 SWA-128 snap.
+pub const MAX_SHORT_PREFIX_ENTRIES: usize = 64;
+pub const MIN_SHORT_PREFIX_TOKENS: usize = 16;
+
+#[derive(Debug, Clone)]
+pub struct ShortPrefixEntry {
+    pub key: u64,
+    pub kv_salt: u64,
+    pub swa_tag: i32,
+    pub tokens: Vec<i32>,
+    /// Snapshot pages `[src0_r2, src1_r2, src2_r2, src3_r1_lo, src3_r1_hi]` (`u32::MAX` for unused `pages[4]` when `len <= 64`).
+    pub pages: [u32; 5],
+    pub swa_snap_id: i32,
+    pub refcount: u32,
+    pub last_used_tick: u64,
+    pub lfu_counter: u8,
+    pub lfu_decay_tick: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrefixMatch {
     pub matched_blocks: usize,
@@ -153,6 +172,9 @@ pub struct PrefixMatch {
     pub readonly_kv_end: usize,
     /// When `> 0`, capture & promote a permanent SWA-128 fork snapshot at `fork_snap_pos` right after SWA-Bridge completes!
     pub fork_snap_pos: usize,
+    /// When `short_kv_copy_len > 0`, D2D `(dst_page, src_page)` pairs to restore a `< 128` token short-prefix snapshot!
+    pub short_kv_copy: [(i32, i32); 5],
+    pub short_kv_copy_len: u8,
 }
 
 /// 64-bit SplitMix chained block hash for 128-token KV prefix blocks.
@@ -184,9 +206,12 @@ pub struct PagedKvPool {
     free_swa_snaps: Vec<i32>,
     slot_pages: Vec<[Vec<u32>; NUM_KV_SOURCES]>,
     slot_pinned_prefixes: Vec<Vec<u64>>,
+    slot_pinned_short: Vec<Option<u64>>,
     slot_tokens: Vec<usize>,
     slot_active: Vec<bool>,
     prefix_cache: HashMap<u64, CachedPrefixBlock>,
+    short_prefixes: Vec<ShortPrefixEntry>,
+    next_short_key: u64,
     /// O(1) swap-remove index of all radix leaves (`child_count == 0`) for Sampled-16 LFU eviction.
     leaves: Vec<u64>,
     leaf_pos: HashMap<u64, usize>,
@@ -225,9 +250,12 @@ impl PagedKvPool {
             free_swa_snaps,
             slot_pages,
             slot_pinned_prefixes,
+            slot_pinned_short: vec![None; max_slots],
             slot_tokens: vec![0; max_slots],
             slot_active: vec![false; max_slots],
             prefix_cache: HashMap::new(),
+            short_prefixes: Vec::with_capacity(MAX_SHORT_PREFIX_ENTRIES),
+            next_short_key: 1,
             leaves: Vec::new(),
             leaf_pos: HashMap::new(),
             snap_owners: Vec::with_capacity(MAX_SWA_SNAPSHOTS),
@@ -368,7 +396,7 @@ impl PagedKvPool {
     pub fn evict_lru_unpinned(&mut self, needed_pages: usize) -> usize {
         let mut reclaimed = 0usize;
         let now_tick = self.lru_tick;
-        while reclaimed < needed_pages && !self.leaves.is_empty() {
+        while reclaimed < needed_pages && (!self.leaves.is_empty() || !self.short_prefixes.is_empty()) {
             let n = self.leaves.len();
             let mut best_h: Option<u64> = None;
             let mut best_score = (u8::MAX, u64::MAX);
@@ -422,7 +450,22 @@ impl PagedKvPool {
                     }
                 }
             }
-            let Some(vh) = best_h else { break; };
+            let Some(vh) = best_h else {
+                // Reclaim unpinned `< 128` short-prefix snapshots if radix leaves cannot cover the deficit.
+                if let Some((sidx, _)) = self.find_short_evict_victim(now_tick) {
+                    let e = self.short_prefixes.swap_remove(sidx);
+                    for &pg in &e.pages {
+                        if pg != u32::MAX {
+                            self.free_page(pg);
+                            reclaimed += 1;
+                        }
+                    }
+                    self.free_swa_snaps.push(e.swa_snap_id);
+                    self.prefix_evictions += 1;
+                    continue;
+                }
+                break;
+            };
             self.remove_leaf(vh);
             if let Some(blk) = self.prefix_cache.remove(&vh) {
                 for &pg in &blk.pages {
@@ -492,7 +535,33 @@ impl PagedKvPool {
             }
             return stolen;
         }
+        if let Some((sidx, _)) = self.find_short_evict_victim(now_tick) {
+            let e = self.short_prefixes.swap_remove(sidx);
+            for &pg in &e.pages {
+                if pg != u32::MAX {
+                    self.free_page(pg);
+                }
+            }
+            self.prefix_evictions += 1;
+            return Some(e.swa_snap_id);
+        }
         None
+    }
+
+    fn find_short_evict_victim(&self, now_tick: u64) -> Option<(usize, (u8, u64))> {
+        let mut best: Option<(usize, (u8, u64))> = None;
+        for (i, e) in self.short_prefixes.iter().enumerate() {
+            if e.refcount > 0 {
+                continue;
+            }
+            let elapsed = now_tick.saturating_sub(e.lfu_decay_tick);
+            let decays = (elapsed / 4096).min(255) as u8;
+            let sc = (e.lfu_counter.saturating_sub(decays), e.last_used_tick);
+            if best.is_none() || sc < best.unwrap().1 {
+                best = Some((i, sc));
+            }
+        }
+        best
     }
 
     #[inline]
@@ -565,8 +634,63 @@ impl PagedKvPool {
         self.lru_tick += 1;
         let tick = self.lru_tick;
 
-        let (chain_hashes, best_snap_blocks, best_snap) = self.probe_prefix_chain_tagged(prompt_tokens, kv_salt, swa_tag);
+        let (chain_hashes, best_snap_blocks, best_snap) =
+            self.probe_prefix_chain_tagged(prompt_tokens, kv_salt, swa_tag);
         let exact_blocks = chain_hashes.len();
+        if exact_blocks == 0 && prompt_tokens.len() > MIN_SHORT_PREFIX_TOKENS {
+            let mut best_short: Option<(usize, usize)> = None;
+            for (i, e) in self.short_prefixes.iter().enumerate() {
+                let elen = e.tokens.len();
+                if e.kv_salt == kv_salt
+                    && e.swa_tag == swa_tag
+                    && elen < prompt_tokens.len()
+                    && prompt_tokens.starts_with(&e.tokens)
+                    && best_short.map_or(true, |(_, bl)| elen > bl)
+                {
+                    best_short = Some((i, elen));
+                }
+            }
+            if let Some((sidx, matched_len)) = best_short {
+                let (skey, spages, ssnap) = {
+                    let e = &mut self.short_prefixes[sidx];
+                    e.refcount += 1;
+                    e.last_used_tick = tick;
+                    Self::lfu_touch(&mut e.lfu_counter, &mut e.lfu_decay_tick, tick, e.key);
+                    (e.key, e.pages, e.swa_snap_id)
+                };
+                self.slot_pinned_short[slot] = Some(skey);
+                if let Err(err) = self.reserve_private_tokens(slot, total, total) {
+                    if let Some(e) = self.short_prefixes.iter_mut().find(|e| e.key == skey) {
+                        e.refcount = e.refcount.saturating_sub(1);
+                    }
+                    self.slot_pinned_short[slot] = None;
+                    return Err(err);
+                }
+                let mut copy_pairs = [(0i32, 0i32); 5];
+                copy_pairs[0] = (self.slot_pages[slot][0][0] as i32, spages[0] as i32);
+                copy_pairs[1] = (self.slot_pages[slot][1][0] as i32, spages[1] as i32);
+                copy_pairs[2] = (self.slot_pages[slot][2][0] as i32, spages[2] as i32);
+                copy_pairs[3] = (self.slot_pages[slot][3][0] as i32, spages[3] as i32);
+                let mut copy_len = 4u8;
+                if spages[4] != u32::MAX && self.slot_pages[slot][3].len() >= 2 {
+                    copy_pairs[4] = (self.slot_pages[slot][3][1] as i32, spages[4] as i32);
+                    copy_len = 5;
+                }
+                self.prefix_hits_total += 1;
+                self.prefix_tokens_saved += matched_len as u64;
+                return Ok(PrefixMatch {
+                    matched_blocks: 0,
+                    matched_tokens: matched_len,
+                    uncached_tokens: total.saturating_sub(matched_len),
+                    swa_snap_id: Some(ssnap),
+                    prefill_start_tokens: matched_len,
+                    readonly_kv_end: 0,
+                    fork_snap_pos: 0,
+                    short_kv_copy: copy_pairs,
+                    short_kv_copy_len: copy_len,
+                });
+            }
+        }
         let use_bridge = exact_blocks >= SWA_BRIDGE_BLOCKS + 4
             && exact_blocks > best_snap_blocks + SWA_BRIDGE_BLOCKS;
 
@@ -608,6 +732,8 @@ impl PagedKvPool {
             prefill_start_tokens,
             readonly_kv_end,
             fork_snap_pos,
+            short_kv_copy: [(0, 0); 5],
+            short_kv_copy_len: 0,
         })
     }
 
@@ -627,6 +753,8 @@ impl PagedKvPool {
             prefill_start_tokens: 0,
             readonly_kv_end: 0,
             fork_snap_pos: 0,
+            short_kv_copy: [(0, 0); 5],
+            short_kv_copy_len: 0,
         })
     }
 
@@ -656,7 +784,8 @@ impl PagedKvPool {
         if slot >= self.slot_active.len() || !self.slot_active[slot] {
             return Err("invalid or inactive slot");
         }
-        let (chain_hashes, best_snap_blocks, best_snap) = self.probe_prefix_chain_tagged(prompt_tokens, kv_salt, swa_tag);
+        let (chain_hashes, best_snap_blocks, best_snap) =
+            self.probe_prefix_chain_tagged(prompt_tokens, kv_salt, swa_tag);
         let exact_blocks = chain_hashes.len();
         let use_bridge = allow_bridge
             && exact_blocks >= SWA_BRIDGE_BLOCKS + 4
@@ -678,6 +807,11 @@ impl PagedKvPool {
         }
         for h in self.slot_pinned_prefixes[slot].drain(..) {
             if let Some(entry) = self.prefix_cache.get_mut(&h) {
+                entry.refcount = entry.refcount.saturating_sub(1);
+            }
+        }
+        if let Some(sk) = self.slot_pinned_short[slot].take() {
+            if let Some(entry) = self.short_prefixes.iter_mut().find(|e| e.key == sk) {
                 entry.refcount = entry.refcount.saturating_sub(1);
             }
         }
@@ -892,6 +1026,104 @@ impl PagedKvPool {
         (out_snap, pt_swapped)
     }
 
+    /// Commits a `< 128` token short-prompt 0-ULP snapshot (`16..=126` even tokens) into `short_prefixes`.
+    /// Returns `Some((swa_snap_id, copy_pairs, n_pairs))` where each pair is `(snap_dst_page, slot_src_page)`
+    /// for GPU D2D copy + `save_swa_snap_head(slot, swa_snap_id)`.
+    pub fn commit_short_prefix_tagged(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[i32],
+        kv_salt: u64,
+        swa_tag: i32,
+    ) -> Option<(i32, [(i32, i32); 5], usize)> {
+        if slot >= self.slot_active.len()
+            || !self.slot_active[slot]
+            || !self.slot_pinned_prefixes[slot].is_empty()
+            || prompt_tokens.len() <= MIN_SHORT_PREFIX_TOKENS
+            || prompt_tokens.len() > PREFIX_BLOCK_TOKENS
+        {
+            return None;
+        }
+        let len = (prompt_tokens.len() - 1) & !1;
+        if len < MIN_SHORT_PREFIX_TOKENS {
+            return None;
+        }
+        let prefix = &prompt_tokens[..len];
+        self.lru_tick += 1;
+        let tick = self.lru_tick;
+        if let Some(existing) = self
+            .short_prefixes
+            .iter_mut()
+            .find(|e| e.kv_salt == kv_salt && e.swa_tag == swa_tag && e.tokens.as_slice() == prefix)
+        {
+            existing.last_used_tick = tick;
+            Self::lfu_touch(&mut existing.lfu_counter, &mut existing.lfu_decay_tick, tick, existing.key);
+            return None;
+        }
+        let need_hi = len > KV_PAGE_TOKENS;
+        let n_pages = if need_hi { 5usize } else { 4usize };
+        if self.slot_pages[slot][0].is_empty()
+            || self.slot_pages[slot][1].is_empty()
+            || self.slot_pages[slot][2].is_empty()
+            || self.slot_pages[slot][3].len() < (if need_hi { 2 } else { 1 })
+        {
+            return None;
+        }
+        let src_pages = [
+            self.slot_pages[slot][0][0],
+            self.slot_pages[slot][1][0],
+            self.slot_pages[slot][2][0],
+            self.slot_pages[slot][3][0],
+            if need_hi { self.slot_pages[slot][3][1] } else { u32::MAX },
+        ];
+        if self.short_prefixes.len() >= MAX_SHORT_PREFIX_ENTRIES {
+            let (sidx, _) = self.find_short_evict_victim(tick)?;
+            let old = self.short_prefixes.swap_remove(sidx);
+            for &pg in &old.pages {
+                if pg != u32::MAX {
+                    self.free_page(pg);
+                }
+            }
+            self.free_swa_snaps.push(old.swa_snap_id);
+            self.prefix_evictions += 1;
+        }
+        if self.free_count < n_pages {
+            self.evict_lru_unpinned(n_pages);
+        }
+        if self.free_count < n_pages {
+            return None;
+        }
+        let mut dst_pages = [u32::MAX; 5];
+        for i in 0..n_pages {
+            dst_pages[i] = self.alloc_page()?;
+        }
+        let Some(swa_snap_id) = self.alloc_swa_snap_id() else {
+            for &pg in &dst_pages[..n_pages] {
+                self.free_page(pg);
+            }
+            return None;
+        };
+        let key = self.next_short_key;
+        self.next_short_key = self.next_short_key.wrapping_add(1).max(1);
+        self.short_prefixes.push(ShortPrefixEntry {
+            key,
+            kv_salt,
+            swa_tag,
+            tokens: prefix.to_vec(),
+            pages: dst_pages,
+            swa_snap_id,
+            refcount: 0,
+            last_used_tick: tick,
+            lfu_counter: 5,
+            lfu_decay_tick: tick,
+        });
+        let mut pairs = [(0i32, 0i32); 5];
+        for i in 0..n_pages {
+            pairs[i] = (dst_pages[i] as i32, src_pages[i] as i32);
+        }
+        Some((swa_snap_id, pairs, n_pages))
+    }
+
     fn reserve_private_tokens(&mut self, slot: usize, private_tokens: usize, logical_total: usize) -> Result<(), &'static str> {
         let mut needed_total = 0usize;
         let mut needed_per_src = [0usize; NUM_KV_SOURCES];
@@ -946,6 +1178,11 @@ impl PagedKvPool {
         }
         for h in self.slot_pinned_prefixes[slot].drain(..) {
             if let Some(entry) = self.prefix_cache.get_mut(&h) {
+                entry.refcount = entry.refcount.saturating_sub(1);
+            }
+        }
+        if let Some(sk) = self.slot_pinned_short[slot].take() {
+            if let Some(entry) = self.short_prefixes.iter_mut().find(|e| e.key == sk) {
                 entry.refcount = entry.refcount.saturating_sub(1);
             }
         }
@@ -1482,5 +1719,58 @@ mod tests {
         assert_eq!(pool.used_pages(), 0);
         assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
         assert!(pages_after_stock > 0);
+    }
+
+    #[test]
+    fn short_prefix_cache_hit_evict_and_zero_leak() {
+        let mut pool = PagedKvPool::new(8, 2048);
+        let p50: Vec<i32> = (100..150).collect(); // 50 tokens -> L_short = 48 (4 pages)
+        let s0 = pool.alloc_slot().unwrap();
+        let m0 = pool.attach_prefix_and_reserve_tagged(s0, &p50, 0, 0).unwrap();
+        assert_eq!(m0.matched_tokens, 0);
+        assert_eq!(m0.short_kv_copy_len, 0);
+        let commit0 = pool.commit_short_prefix_tagged(s0, &p50, 0, 0);
+        assert!(commit0.is_some());
+        let (snap0, _pairs0, n_pairs0) = commit0.unwrap();
+        assert_eq!(n_pairs0, 4);
+        // Duplicate commit is a no-op
+        assert!(pool.commit_short_prefix_tagged(s0, &p50, 0, 0).is_none());
+        pool.free_slot(s0);
+
+        // Exact repeated prompt hits 48/50 tokens (96%) with 4 page copies + SWA snap!
+        let s1 = pool.alloc_slot().unwrap();
+        let m1 = pool.attach_prefix_and_reserve_tagged(s1, &p50, 0, 0).unwrap();
+        assert_eq!(m1.matched_tokens, 48);
+        assert_eq!(m1.prefill_start_tokens, 48);
+        assert_eq!(m1.uncached_tokens, 2);
+        assert_eq!(m1.swa_snap_id, Some(snap0));
+        assert_eq!(m1.short_kv_copy_len, 4);
+        // Pinned entry cannot be evicted while s1 is active
+        let _ = pool.evict_lru_unpinned(10_000);
+        assert_eq!(pool.short_prefixes.len(), 1);
+        pool.free_slot(s1);
+
+        // Longer prompt sharing the 48-token prefix ALSO hits (e.g. shared short system prompt)!
+        let mut p100 = p50[..48].to_vec();
+        p100.extend(500..552); // 100 tokens -> L_short = 98 (5 pages)
+        let s2 = pool.alloc_slot().unwrap();
+        let m2 = pool.attach_prefix_and_reserve_tagged(s2, &p100, 0, 0).unwrap();
+        assert_eq!(m2.matched_tokens, 48);
+        assert_eq!(m2.short_kv_copy_len, 4);
+        let commit2 = pool.commit_short_prefix_tagged(s2, &p100, 0, 0);
+        assert!(commit2.is_some());
+        assert_eq!(commit2.unwrap().2, 5);
+        pool.free_slot(s2);
+
+        // Plugin tag mismatch does NOT collide
+        let s3 = pool.alloc_slot().unwrap();
+        let m3 = pool.attach_prefix_and_reserve_tagged(s3, &p100, 0, 1).unwrap();
+        assert_eq!(m3.matched_tokens, 0);
+        pool.free_slot(s3);
+
+        // Full eviction reclaims 100% of short pages and SWA snaps with zero leaks
+        let _ = pool.evict_lru_unpinned(10_000);
+        assert_eq!(pool.used_pages(), 0);
+        assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
     }
 }

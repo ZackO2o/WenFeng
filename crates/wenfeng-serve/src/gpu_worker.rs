@@ -1124,26 +1124,22 @@ pub fn spawn_gpu_coordinator(
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| v.clamp(2, MAX_SPEC_MULTI_K))
             .unwrap_or(15);
-        let c8_blk: usize = std::env::var("WENFENG_C8_BLK")
+        let c8_blk_env: Option<usize> = std::env::var("WENFENG_C8_BLK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| match v { 9 => 9, 7 => 7, _ => DSPARK_BLOCK_SIZE })
-            .unwrap_or(7);
-        let c8_neural_k: usize = std::env::var("WENFENG_C8_K")
+            .map(|v| match v { 9 => 9, 7 => 7, _ => DSPARK_BLOCK_SIZE });
+        let c8_neural_k_env: Option<usize> = std::env::var("WENFENG_C8_K")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| v.clamp(2, 9))
-            .unwrap_or(6);
-        let c16_blk: usize = std::env::var("WENFENG_C16_BLK")
+            .map(|v| v.clamp(2, 9));
+        let c16_blk_env: Option<usize> = std::env::var("WENFENG_C16_BLK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| match v { 9 => 9, 7 => 7, _ => DSPARK_BLOCK_SIZE })
-            .unwrap_or(7);
-        let c16_neural_k: usize = std::env::var("WENFENG_C16_K")
+            .map(|v| match v { 9 => 9, 7 => 7, _ => DSPARK_BLOCK_SIZE });
+        let c16_neural_k_env: Option<usize> = std::env::var("WENFENG_C16_K")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| v.clamp(2, 9))
-            .unwrap_or(5);
+            .map(|v| v.clamp(2, 9));
         // Require >=3 hits for 5-gram and >=2 hits for 8-gram before SpecMem can skip D-Spark neural draft!
         // Prevents cold synthetic/diverse streams from polluting SpecMem and causing long-run decode drift.
         let sm_hits5: u8 = std::env::var("WENFENG_SM_HITS5")
@@ -1196,7 +1192,7 @@ pub fn spawn_gpu_coordinator(
                 }
             }
             // Adaptive idle-to-burst coalesce (2ms for C=1, up to 10ms while C=2..C=32 burst arrives -> 0 prefill stagger!)
-            if was_empty && active.len() < 32 && active.iter().all(|j| j.prompt_len <= 512) {
+            if was_empty && active.len() < 32 && active.iter().all(|j| j.prompt_len <= 1024) {
                 let mut idle_ticks = 0u32;
                 let mut total_ms = 0u32;
                 while active.len() < 32 && total_ms < 10 {
@@ -1265,30 +1261,46 @@ pub fn spawn_gpu_coordinator(
                     }
                 }
             }
+            // Pack concurrent short/medium prompts (<=1024t) into ONE LM_HEAD_SLOT_ENDS forward pass
+            // up to `max_pack_m` (8,192 tokens in lossless mode, 1,024 in turbo mode)!
+            // Prioritize oldest waiting short jobs first (FIFO aging) so zero short jobs ever starve!
+            let max_pack_m: usize = if engine.is_lossless() { 8192 } else { 1024 };
+            let mut pack_cands: Vec<(Instant, usize, usize)> = Vec::new();
             for (idx, j) in active.iter().enumerate() {
                 if j.ready_to_decode || j.cancel.load(Ordering::Acquire) {
                     continue;
                 }
                 let rem = j.prompt_len.saturating_sub(j.prefill_cursor);
-                // Pack concurrent short/medium prompts (<=512t) OR short unique tails (<=512t) into ONE
-                // LM_HEAD_SLOT_ENDS forward pass (strictly M <= kNMaxSmallBatch = 1024)!
                 let can_pack = j.fork_snap_pos == 0
                     && j.vision_spans.is_empty()
                     && j.json_fsm.is_none()
                     && !j.prefill_only_state;
-                if rem > 0 && rem <= 512 && can_pack && packed_total_m + rem <= 1024 {
+                if rem > 0 && rem <= 1024 && can_pack {
+                    pack_cands.push((j.last_prefill_progress, rem, idx));
+                }
+            }
+            pack_cands.sort_by_key(|&(ts, rem, _)| (ts, rem));
+            for (_, rem, idx) in pack_cands {
+                if packed_total_m + rem <= max_pack_m {
                     packed_jobs.push(idx);
                     packed_total_m += rem;
                 }
             }
-            // Anti-Starvation Prefill Aging: if any pending prefill has waited >= 1.2s
-            // under a continuous short-request flood, promote it ahead of SJF & packed short batches
-            // so long-context agents ALWAYS advance >= 4K tokens every <= 1.2s (0 starvation!).
+            // Anti-Starvation Prefill Aging: ONLY promote non-packable / long waiting prefills
+            // (rem > 1024 or vision/json/fork) that have waited >= 1.2s — NEVER disable short packed prefill!
             let starved_pidx = active
                 .iter()
                 .enumerate()
                 .filter(|(_, j)| !j.ready_to_decode && !j.cancel.load(Ordering::Acquire))
-                .filter(|(_, j)| j.last_prefill_progress.elapsed() >= Duration::from_millis(1200))
+                .filter(|(_, j)| {
+                    let rem = j.prompt_len.saturating_sub(j.prefill_cursor);
+                    let is_packable_short = rem <= 1024
+                        && j.fork_snap_pos == 0
+                        && j.vision_spans.is_empty()
+                        && j.json_fsm.is_none()
+                        && !j.prefill_only_state;
+                    !is_packable_short && j.last_prefill_progress.elapsed() >= Duration::from_millis(1200)
+                })
                 .max_by_key(|(_, j)| j.last_prefill_progress.elapsed())
                 .map(|(idx, _)| idx);
             if starved_pidx.is_none() && packed_jobs.len() >= 2 {
@@ -1331,6 +1343,14 @@ pub fn spawn_gpu_coordinator(
                                     let pt = j.lease.snapshot_page_tables();
                                     let _ = engine.sync_slot_page_tables_head(j.slot_id, &pt);
                                     j.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                                }
+                            } else if j.vision_spans.is_empty() && j.prompt_len > 16 && j.prompt_len <= PREFIX_BLOCK_TOKENS {
+                                let target_short = (j.prompt_len - 1) & !1;
+                                if prev_cur < target_short {
+                                    if let Some((snap_id, pairs, n_pairs)) = j.lease.commit_short_prefix(&j.history[..j.prompt_len]) {
+                                        let _ = engine.copy_kv_pages_head(&pairs[..n_pairs]);
+                                        let _ = engine.save_swa_snap_head(j.slot_id, snap_id);
+                                    }
                                 }
                             }
                             let asalt = j.alias_salt();
@@ -1458,8 +1478,10 @@ pub fn spawn_gpu_coordinator(
                 if !in_swa_bridge && start < job.prefix_target && end > job.prefix_target && job.prompt_len - start > pchunk {
                     end = job.prefix_target;
                 }
-                // Keep SP=4 prefill chunks (m >= 512) a multiple of 4 so M_sp = m / 4 hits Replicated-Dense SP=4!
-                if end - start >= 512 && ((end - start) & 3) != 0 {
+                // Keep large SP=4 prefill chunks (>= 1024) a multiple of 4 so M_sp = m / 4 hits Replicated-Dense SP=4;
+                // for 512..1023 non-multiple-of-4 prompts (e.g. 509t / 755t), finish in ONE TP4 MXFP4-dbuf32 pass
+                // instead of splitting off a slow 1..3-token remainder pass!
+                if end - start >= 1024 && ((end - start) & 3) != 0 {
                     end = start + ((end - start) & !3);
                 }
                 let is_last_chunk = end == job.prompt_len;
@@ -1624,6 +1646,15 @@ pub fn spawn_gpu_coordinator(
                         }
                         if is_last_chunk {
                             let had_vision = !job.vision_spans.is_empty();
+                            if !had_vision && job.prefix_target == 0 && job.prompt_len > 16 && job.prompt_len <= PREFIX_BLOCK_TOKENS {
+                                let target_short = (job.prompt_len - 1) & !1;
+                                if start < target_short {
+                                    if let Some((snap_id, pairs, n_pairs)) = job.lease.commit_short_prefix(&job.history[..job.prompt_len]) {
+                                        let _ = engine.copy_kv_pages_head(&pairs[..n_pairs]);
+                                        let _ = engine.save_swa_snap_head(job.slot_id, snap_id);
+                                    }
+                                }
+                            }
                             let asalt = job.alias_salt();
                             if had_vision {
                                 job.vision_spans.clear();
@@ -1681,9 +1712,9 @@ pub fn spawn_gpu_coordinator(
                 !j.ready_to_decode
                     && !j.cancel.load(Ordering::Acquire)
                     && j.fork_snap_pos == 0
-                    && j.prompt_len.saturating_sub(j.prefill_cursor) <= 512
+                    && j.prompt_len.saturating_sub(j.prefill_cursor) <= 1024
             });
-            let short_streak_cap = if has_ready_decode { 2 } else { 6 };
+            let short_streak_cap = if has_ready_decode { 4 } else { 8 };
             if starved_pidx.is_none() && has_short_pending_prefill && short_prefill_streak < short_streak_cap {
                 short_prefill_streak += 1;
                 continue;
@@ -1800,7 +1831,7 @@ pub fn spawn_gpu_coordinator(
                             let slot_cap = c1_max_k.min(MAX_SPEC_EXTEND_K).min(rem_toks.saturating_sub(1));
                             let mut used_ngram_skip = false;
                             let mut sm_feedback: Option<(u8, u64)> = None;
-                            let chain2_enabled = std::env::var("WENFENG_CHAIN2").as_deref() == Ok("1");
+                            let chain2_enabled = std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0");
                             let want_blk = if !chain2_enabled && (active[idx].decoded < 6 || active[idx].last_spec_full_acc || active[idx].acc_ema >= 2.8) {
                                 7usize
                             } else {
@@ -2318,18 +2349,25 @@ pub fn spawn_gpu_coordinator(
                             b_base_pos.push(bp as i32);
                         }
                         let slot_k_cap = (max_verify_rows / b_dec).saturating_sub(1).clamp(2, multi_max_k);
-                        let want_multi_blk = if b_dec >= 16 && slot_k_cap >= 7 {
-                            c16_blk
-                        } else if slot_k_cap >= 7 {
-                            c8_blk
+                        let avg_acc_ema: f32 = dec_indices
+                            .iter()
+                            .map(|&idx| active[idx].acc_ema)
+                            .sum::<f32>()
+                            / (b_dec as f32);
+                        let high_acc_batch = if b_dec >= 16 { avg_acc_ema >= 3.2 } else { avg_acc_ema >= 3.0 };
+                        let (eff_blk, eff_k) = if b_dec >= 16 {
+                            let def = if high_acc_batch { 7usize } else { DSPARK_BLOCK_SIZE };
+                            (c16_blk_env.unwrap_or(def), c16_neural_k_env.unwrap_or(def))
+                        } else {
+                            let def = if high_acc_batch { 7usize } else { DSPARK_BLOCK_SIZE };
+                            (c8_blk_env.unwrap_or(def), c8_neural_k_env.unwrap_or(def))
+                        };
+                        let want_multi_blk = if slot_k_cap >= 7 {
+                            eff_blk
                         } else {
                             DSPARK_BLOCK_SIZE
                         };
-                        let neural_k_cap = if b_dec >= 16 {
-                            c16_neural_k.min(want_multi_blk).min(slot_k_cap)
-                        } else {
-                            c8_neural_k.min(want_multi_blk).min(slot_k_cap)
-                        };
+                        let neural_k_cap = eff_k.min(want_multi_blk).min(slot_k_cap);
                         // True StragglerSync (for B>=6 outside BINV=1!) + High-Confidence SpecMem + Self-History!
                         // Throttle leading slots so stragglers run with smaller M & faster steps -> tight batch completion!
                         let max_rem: usize = dec_indices
@@ -3332,6 +3370,10 @@ fn accept_job(
     let start_pos = if has_vision {
         0
     } else if let Some(snap_id) = job.lease.prefix_match.swa_snap_id {
+        let short_n = job.lease.prefix_match.short_kv_copy_len as usize;
+        if short_n > 0 {
+            engine.copy_kv_pages_head(&job.lease.prefix_match.short_kv_copy[..short_n])?;
+        }
         engine.load_swa_snap_head(slot_id, snap_id)?;
         job.lease.prefix_match.prefill_start_tokens.min(prompt_len.saturating_sub(1))
     } else if readonly_kv_end > 0 {
