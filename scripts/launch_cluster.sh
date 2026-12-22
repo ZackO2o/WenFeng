@@ -51,6 +51,9 @@ export WENFENG_GPU_MIN_CLK_MHZ="${WENFENG_GPU_MIN_CLK_MHZ:-2200}"
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/local/cuda-13.5/lib64:${LD_LIBRARY_PATH:-}"
 
 lock_gpu_clock_local() {
+  if [[ "${WENFENG_GPU_MAX_CLK_MHZ}" == "0" ]]; then
+    return
+  fi
   if command -v nvidia-smi >/dev/null 2>&1; then
     nvidia-smi -pm 1 >/dev/null 2>&1 || true
     nvidia-smi -lgc "${WENFENG_GPU_MIN_CLK_MHZ},${WENFENG_GPU_MAX_CLK_MHZ}" >/dev/null 2>&1 || true
@@ -179,8 +182,12 @@ case "$CMD" in
     ;;
 
   status)
-    echo "=== HTTP Health (${NODE0}:${HTTP_PORT}) ==="
-    curl -s --max-time 3 "http://${NODE0}:${HTTP_PORT}/health" || echo "(offline)"
+    echo "=== HTTP Health (${NODE0} -> ${HTTP_HOST}:${HTTP_PORT}) ==="
+    if [[ "$HTTP_HOST" == "127.0.0.1" || "$HTTP_HOST" == "0.0.0.0" ]]; then
+      ssh_run "$NODE0" "curl -s --max-time 3 'http://127.0.0.1:${HTTP_PORT}/health'" || echo "(offline)"
+    else
+      curl -s --max-time 3 "http://${HTTP_HOST}:${HTTP_PORT}/health" || echo "(offline)"
+    fi
     echo ""
     echo "=== Node UMA & GPU Clocks ==="
     for idx in 0 1 2 3; do
