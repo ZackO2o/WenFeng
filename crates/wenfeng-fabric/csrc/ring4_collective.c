@@ -46,6 +46,9 @@ typedef struct {
 } QpWireInfo;
 
 typedef struct {
+    char                dev_name[64];
+    int                 owns_device_res;
+    enum ibv_mtu        active_mtu;
     struct ibv_context* ctx;
     struct ibv_pd*      base_pd;
     struct ibv_td*      td;
@@ -61,6 +64,63 @@ typedef struct {
     uint64_t            remote_vaddr;
     QpWireInfo          local_info;
 } RailLink;
+
+typedef struct {
+    int mtu_bytes;      /* 0 = auto from port active_mtu */
+    int traffic_class;  /* 0..255 (RoCEv2 DSCP/ECN TOS) */
+    int sl;             /* 0..7   (RoCEv2 service level / PCP) */
+    int hop_limit;      /* 1..255 (IPv4 TTL / IPv6 hop limit, default 64 for L2/L3 switched) */
+    int timeout;        /* 0..31  (IBV_QP_TIMEOUT, default 14 shared / 12 switchless) */
+    int retry_cnt;      /* 0..7   (default 7) */
+    int rnr_retry;      /* 0..7   (default 7) */
+} RoceLinkConfig;
+
+static int parse_env_int_clamped(const char* name, int def_val, int min_val, int max_val) {
+    const char* raw = getenv(name);
+    if (!raw || !raw[0]) return def_val;
+    char* end = NULL;
+    long v = strtol(raw, &end, 0);
+    if (end == raw) return def_val;
+    if (v < min_val) v = min_val;
+    if (v > max_val) v = max_val;
+    return (int)v;
+}
+
+static RoceLinkConfig load_roce_link_config(int shared_hca) {
+    RoceLinkConfig cfg;
+    cfg.mtu_bytes     = parse_env_int_clamped("WENFENG_ROCE_MTU", 0, 0, 4096);
+    cfg.traffic_class = parse_env_int_clamped("WENFENG_ROCE_TC", 0, 0, 255);
+    cfg.sl            = parse_env_int_clamped("WENFENG_ROCE_SL", 0, 0, 7);
+    cfg.hop_limit     = parse_env_int_clamped("WENFENG_ROCE_HOP_LIMIT", 64, 1, 255);
+    cfg.timeout       = parse_env_int_clamped("WENFENG_ROCE_TIMEOUT", shared_hca ? 14 : 12, 0, 31);
+    cfg.retry_cnt     = parse_env_int_clamped("WENFENG_ROCE_RETRY_CNT", 7, 0, 7);
+    cfg.rnr_retry     = 7;
+    return cfg;
+}
+
+static enum ibv_mtu resolve_path_mtu(int req_mtu_bytes, enum ibv_mtu active_mtu) {
+    enum ibv_mtu port_mtu = (active_mtu >= IBV_MTU_256 && active_mtu <= IBV_MTU_4096)
+        ? active_mtu : IBV_MTU_4096;
+    if (req_mtu_bytes <= 0) return port_mtu;
+    enum ibv_mtu req;
+    if (req_mtu_bytes <= 256)       req = IBV_MTU_256;
+    else if (req_mtu_bytes <= 512)  req = IBV_MTU_512;
+    else if (req_mtu_bytes <= 1024) req = IBV_MTU_1024;
+    else if (req_mtu_bytes <= 2048) req = IBV_MTU_2048;
+    else                            req = IBV_MTU_4096;
+    return (req < port_mtu) ? req : port_mtu;
+}
+
+static int mtu_enum_to_bytes(enum ibv_mtu m) {
+    switch (m) {
+        case IBV_MTU_256:  return 256;
+        case IBV_MTU_512:  return 512;
+        case IBV_MTU_1024: return 1024;
+        case IBV_MTU_2048: return 2048;
+        case IBV_MTU_4096: return 4096;
+        default:           return 0;
+    }
+}
 
 static double now_us(void) {
     struct timespec ts;
@@ -124,25 +184,64 @@ static int auto_detect_rocev2_ipv4_gid(struct ibv_context* ctx, const char* dev_
     return (fallback_v2 >= 0) ? fallback_v2 : 3;
 }
 
-static int init_rail(RailLink* r, const char* dev_name, void* slab, size_t slab_bytes, int gid_idx) {
+static int init_rail(
+    RailLink* r, const char* dev_name, void* slab, size_t slab_bytes,
+    int gid_idx, RailLink* existing[], int n_existing
+) {
     memset(r, 0, sizeof(*r));
-    int ndevs = 0;
-    struct ibv_device** list = ibv_get_device_list(&ndevs);
-    if (!list) return -1;
-    struct ibv_device* found = NULL;
-    for (int i = 0; i < ndevs; ++i) {
-        if (strcmp(ibv_get_device_name(list[i]), dev_name) == 0) {
-            found = list[i];
+    snprintf(r->dev_name, sizeof(r->dev_name), "%s", dev_name);
+
+    /* Switched dual-rail / shared-HCA optimization: when next & prev reuse the same physical HCA,
+     * share ctx + base_pd + 528 MiB MR (halving NIC MTT/MPT entries & registration latency) while
+     * keeping an independent lockless Thread Domain, CQ, and RC QP per logical ring link. */
+    RailLink* donor = NULL;
+    for (int i = 0; i < n_existing; ++i) {
+        if (existing[i] && existing[i]->ctx && existing[i]->base_pd && existing[i]->mr &&
+            strcmp(existing[i]->dev_name, dev_name) == 0) {
+            donor = existing[i];
             break;
         }
     }
-    if (!found) { ibv_free_device_list(list); return -2; }
-    r->ctx = ibv_open_device(found);
-    ibv_free_device_list(list);
-    if (!r->ctx) return -3;
 
-    r->base_pd = ibv_alloc_pd(r->ctx);
-    if (!r->base_pd) return -4;
+    if (donor) {
+        r->ctx = donor->ctx;
+        r->base_pd = donor->base_pd;
+        r->mr = donor->mr;
+        r->active_mtu = donor->active_mtu;
+        r->owns_device_res = 0;
+    } else {
+        int ndevs = 0;
+        struct ibv_device** list = ibv_get_device_list(&ndevs);
+        if (!list) return -1;
+        struct ibv_device* found = NULL;
+        for (int i = 0; i < ndevs; ++i) {
+            if (strcmp(ibv_get_device_name(list[i]), dev_name) == 0) {
+                found = list[i];
+                break;
+            }
+        }
+        if (!found) { ibv_free_device_list(list); return -2; }
+        r->ctx = ibv_open_device(found);
+        ibv_free_device_list(list);
+        if (!r->ctx) return -3;
+        r->owns_device_res = 1;
+
+        struct ibv_port_attr pattr;
+        if (ibv_query_port(r->ctx, 1, &pattr) == 0 &&
+            pattr.active_mtu >= IBV_MTU_256 && pattr.active_mtu <= IBV_MTU_4096) {
+            r->active_mtu = pattr.active_mtu;
+        } else {
+            r->active_mtu = IBV_MTU_4096;
+        }
+
+        r->base_pd = ibv_alloc_pd(r->ctx);
+        if (!r->base_pd) return -4;
+
+        r->mr = ibv_reg_mr(r->base_pd, slab, slab_bytes,
+                           IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
+        if (!r->mr) return -5;
+    }
+
     struct ibv_td_init_attr tda;
     memset(&tda, 0, sizeof(tda));
     r->td = ibv_alloc_td(r->ctx, &tda);
@@ -155,10 +254,6 @@ static int init_rail(RailLink* r, const char* dev_name, void* slab, size_t slab_
         r->parent_pd = ibv_alloc_parent_domain(r->ctx, &pda);
         if (r->parent_pd) use_pd = r->parent_pd;
     }
-
-    r->mr = ibv_reg_mr(r->base_pd, slab, slab_bytes,
-                       IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
-    if (!r->mr) return -5;
 
     r->cq = ibv_create_cq(r->ctx, 512, NULL, NULL, 0);
     if (!r->cq) return -6;
@@ -206,21 +301,64 @@ static int init_rail(RailLink* r, const char* dev_name, void* slab, size_t slab_
     return 0;
 }
 
-static int connect_rail(RailLink* r, const QpWireInfo* rem, int gid_idx) {
+static void destroy_rails(RailLink next_r[2], RailLink prev_r[2]) {
+    RailLink* all[4] = { &next_r[0], &next_r[1], &prev_r[0], &prev_r[1] };
+    /* Pass 1: destroy all QPs, CQs, parent domains, and TDs before freeing any shared MR/PD/ctx */
+    for (int i = 0; i < 4; ++i) {
+        if (all[i]->qp)        { ibv_destroy_qp(all[i]->qp);        all[i]->qp = NULL; }
+        if (all[i]->cq)        { ibv_destroy_cq(all[i]->cq);        all[i]->cq = NULL; }
+        if (all[i]->parent_pd) { ibv_dealloc_pd(all[i]->parent_pd); all[i]->parent_pd = NULL; }
+        if (all[i]->td)        { ibv_dealloc_td(all[i]->td);        all[i]->td = NULL; }
+    }
+    /* Pass 2: deregister MRs, dealloc base PDs, and close device contexts on owners only */
+    for (int i = 0; i < 4; ++i) {
+        if (all[i]->owns_device_res) {
+            if (all[i]->mr)      { ibv_dereg_mr(all[i]->mr);        all[i]->mr = NULL; }
+            if (all[i]->base_pd) { ibv_dealloc_pd(all[i]->base_pd); all[i]->base_pd = NULL; }
+            if (all[i]->ctx)     { ibv_close_device(all[i]->ctx);   all[i]->ctx = NULL; }
+        }
+    }
+}
+
+static int init_all_rails(
+    RailLink next_r[2], RailLink prev_r[2],
+    const char* next0, const char* next1, const char* prev0, const char* prev1,
+    void* slab, size_t slab_bytes, int gid_idx, int* out_unique_hcas
+) {
+    memset(next_r, 0, 2 * sizeof(RailLink));
+    memset(prev_r, 0, 2 * sizeof(RailLink));
+    RailLink* seen[4] = { &next_r[0], &next_r[1], &prev_r[0], &prev_r[1] };
+    if (init_rail(&next_r[0], next0, slab, slab_bytes, gid_idx, seen, 0) != 0 ||
+        init_rail(&next_r[1], next1, slab, slab_bytes, gid_idx, seen, 1) != 0 ||
+        init_rail(&prev_r[0], prev0, slab, slab_bytes, gid_idx, seen, 2) != 0 ||
+        init_rail(&prev_r[1], prev1, slab, slab_bytes, gid_idx, seen, 3) != 0) {
+        destroy_rails(next_r, prev_r);
+        return -1;
+    }
+    if (out_unique_hcas) {
+        *out_unique_hcas = next_r[0].owns_device_res + next_r[1].owns_device_res +
+                           prev_r[0].owns_device_res + prev_r[1].owns_device_res;
+    }
+    return 0;
+}
+
+static int connect_rail(RailLink* r, const QpWireInfo* rem, int gid_idx, const RoceLinkConfig* cfg) {
     int eff_gid = (r->gid_idx >= 0) ? r->gid_idx : ((gid_idx >= 0) ? gid_idx : 3);
     struct ibv_qp_attr attr;
     memset(&attr, 0, sizeof(attr));
     attr.qp_state = IBV_QPS_RTR;
-    attr.path_mtu = IBV_MTU_4096;
+    attr.path_mtu = resolve_path_mtu(cfg->mtu_bytes, r->active_mtu);
     attr.dest_qp_num = rem->qpn;
     attr.rq_psn = rem->psn;
     attr.max_dest_rd_atomic = 4;
     attr.min_rnr_timer = 12;
     attr.ah_attr.is_global = 1;
     attr.ah_attr.port_num = 1;
+    attr.ah_attr.sl = (uint8_t)cfg->sl;
     memcpy(attr.ah_attr.grh.dgid.raw, rem->gid, 16);
     attr.ah_attr.grh.sgid_index = (uint8_t)eff_gid;
-    attr.ah_attr.grh.hop_limit = 1;
+    attr.ah_attr.grh.traffic_class = (uint8_t)cfg->traffic_class;
+    attr.ah_attr.grh.hop_limit = (uint8_t)cfg->hop_limit;
     if (ibv_modify_qp(r->qp, &attr,
             IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
             IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0)
@@ -229,9 +367,9 @@ static int connect_rail(RailLink* r, const QpWireInfo* rem, int gid_idx) {
     memset(&attr, 0, sizeof(attr));
     attr.qp_state = IBV_QPS_RTS;
     attr.sq_psn = r->local_info.psn;
-    attr.timeout = 12;
-    attr.retry_cnt = 7;
-    attr.rnr_retry = 7;
+    attr.timeout = (uint8_t)cfg->timeout;
+    attr.retry_cnt = (uint8_t)cfg->retry_cnt;
+    attr.rnr_retry = (uint8_t)cfg->rnr_retry;
     attr.max_rd_atomic = 4;
     if (ibv_modify_qp(r->qp, &attr,
             IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
@@ -241,16 +379,6 @@ static int connect_rail(RailLink* r, const QpWireInfo* rem, int gid_idx) {
     r->remote_rkey = rem->rkey;
     r->remote_vaddr = rem->vaddr;
     return 0;
-}
-
-static void destroy_rail(RailLink* r) {
-    if (r->qp) ibv_destroy_qp(r->qp);
-    if (r->cq) ibv_destroy_cq(r->cq);
-    if (r->mr) ibv_dereg_mr(r->mr);
-    if (r->parent_pd) ibv_dealloc_pd(r->parent_pd);
-    if (r->td) ibv_dealloc_td(r->td);
-    if (r->base_pd) ibv_dealloc_pd(r->base_pd);
-    if (r->ctx) ibv_close_device(r->ctx);
 }
 
 /* Chained Single-Doorbell RDMA WRITE + trailing 8B inline epoch flag in ONE ibv_wr_complete()!
@@ -1420,13 +1548,12 @@ int wenfeng_run_ring4_bench(
     uint8_t* slab = (uint8_t*)slab_raw;
 
     RailLink next_r[2], prev_r[2];
-    if (init_rail(&next_r[0], next0, slab, SLAB_BYTES, gid_index) != 0 ||
-        init_rail(&next_r[1], next1, slab, SLAB_BYTES, gid_index) != 0 ||
-        init_rail(&prev_r[0], prev0, slab, SLAB_BYTES, gid_index) != 0 ||
-        init_rail(&prev_r[1], prev1, slab, SLAB_BYTES, gid_index) != 0) {
+    int unique_hcas = 4;
+    if (init_all_rails(next_r, prev_r, next0, next1, prev0, prev1, slab, SLAB_BYTES, gid_index, &unique_hcas) != 0) {
         free(slab_raw);
         return -11;
     }
+    const RoceLinkConfig rcfg = load_roce_link_config(unique_hcas < 4);
 
     /* Star TCP rendezvous on rank 0 to exchange 4-rank QP metadata */
     int peer_fds[4] = {-1, -1, -1, -1};
@@ -1503,10 +1630,12 @@ int wenfeng_run_ring4_bench(
 
     int next_rank = (rank + 1) & 3;
     int prev_rank = (rank + 3) & 3;
-    if (connect_rail(&next_r[0], &all_prev[next_rank][0], gid_index) != 0 ||
-        connect_rail(&next_r[1], &all_prev[next_rank][1], gid_index) != 0 ||
-        connect_rail(&prev_r[0], &all_next[prev_rank][0], gid_index) != 0 ||
-        connect_rail(&prev_r[1], &all_next[prev_rank][1], gid_index) != 0) {
+    if (connect_rail(&next_r[0], &all_prev[next_rank][0], gid_index, &rcfg) != 0 ||
+        connect_rail(&next_r[1], &all_prev[next_rank][1], gid_index, &rcfg) != 0 ||
+        connect_rail(&prev_r[0], &all_next[prev_rank][0], gid_index, &rcfg) != 0 ||
+        connect_rail(&prev_r[1], &all_next[prev_rank][1], gid_index, &rcfg) != 0) {
+        destroy_rails(next_r, prev_r);
+        free(slab_raw);
         return -18;
     }
 
@@ -1628,8 +1757,7 @@ int wenfeng_run_ring4_bench(
 
     for (int r = 0; r < 4; ++r) if (peer_fds[r] >= 0) close(peer_fds[r]);
     if (listen_fd >= 0) close(listen_fd);
-    destroy_rail(&next_r[0]); destroy_rail(&next_r[1]);
-    destroy_rail(&prev_r[0]); destroy_rail(&prev_r[1]);
+    destroy_rails(next_r, prev_r);
     free(slab_raw);
     out->ok = 1;
     return 0;
@@ -1738,12 +1866,11 @@ void* wenfeng_ring4_open(
     memset(raw, 0, h->slab_bytes);
     h->slab = (uint8_t*)raw;
 
-    if (init_rail(&h->next_r[0], next0, h->slab, h->slab_bytes, gid_index) != 0 ||
-        init_rail(&h->next_r[1], next1, h->slab, h->slab_bytes, gid_index) != 0 ||
-        init_rail(&h->prev_r[0], prev0, h->slab, h->slab_bytes, gid_index) != 0 ||
-        init_rail(&h->prev_r[1], prev1, h->slab, h->slab_bytes, gid_index) != 0) {
+    int unique_hcas = 4;
+    if (init_all_rails(h->next_r, h->prev_r, next0, next1, prev0, prev1, h->slab, h->slab_bytes, gid_index, &unique_hcas) != 0) {
         goto fail;
     }
+    const RoceLinkConfig rcfg = load_roce_link_config(unique_hcas < 4);
 
     QpWireInfo all_next[4][2], all_prev[4][2];
     memset(all_next, 0, sizeof(all_next));
@@ -1813,12 +1940,24 @@ void* wenfeng_ring4_open(
 
     int next_rank = (rank + 1) & 3;
     int prev_rank = (rank + 3) & 3;
-    if (connect_rail(&h->next_r[0], &all_prev[next_rank][0], gid_index) != 0 ||
-        connect_rail(&h->next_r[1], &all_prev[next_rank][1], gid_index) != 0 ||
-        connect_rail(&h->prev_r[0], &all_next[prev_rank][0], gid_index) != 0 ||
-        connect_rail(&h->prev_r[1], &all_next[prev_rank][1], gid_index) != 0) goto fail;
+    if (connect_rail(&h->next_r[0], &all_prev[next_rank][0], gid_index, &rcfg) != 0 ||
+        connect_rail(&h->next_r[1], &all_prev[next_rank][1], gid_index, &rcfg) != 0 ||
+        connect_rail(&h->prev_r[0], &all_next[prev_rank][0], gid_index, &rcfg) != 0 ||
+        connect_rail(&h->prev_r[1], &all_next[prev_rank][1], gid_index, &rcfg) != 0) goto fail;
 
     if (tcp_barrier(rank, h->peer_fds) != 0) goto fail;
+    fprintf(
+        stderr,
+        "[WenFeng Fabric rank=%d] mode=%s (unique_hcas=%d, mr_regs=%d) next=%s,%s prev=%s,%s gid=%d mtu=%dB tc=%d sl=%d hop=%d timeout=%d\n",
+        rank,
+        (unique_hcas < 4) ? "switched-shared-hca" : "ring4-4hca",
+        unique_hcas,
+        unique_hcas,
+        next0, next1, prev0, prev1,
+        h->next_r[0].gid_idx,
+        mtu_enum_to_bytes(resolve_path_mtu(rcfg.mtu_bytes, h->next_r[0].active_mtu)),
+        rcfg.traffic_class, rcfg.sl, rcfg.hop_limit, rcfg.timeout
+    );
     pthread_mutex_lock(&g_red_pool_mu);
     g_red_pool_sessions++;
     pthread_mutex_unlock(&g_red_pool_mu);
@@ -1829,8 +1968,7 @@ fail:
         if (h->peer_fds[r] >= 0) { close(h->peer_fds[r]); h->peer_fds[r] = -1; }
     }
     if (h->listen_fd >= 0) { close(h->listen_fd); h->listen_fd = -1; }
-    destroy_rail(&h->next_r[0]); destroy_rail(&h->next_r[1]);
-    destroy_rail(&h->prev_r[0]); destroy_rail(&h->prev_r[1]);
+    destroy_rails(h->next_r, h->prev_r);
     free(h->slab);
     free(h);
     return NULL;
@@ -2329,8 +2467,7 @@ void wenfeng_ring4_close(void* handle) {
     tcp_barrier(h->rank, h->peer_fds);
     for (int r = 0; r < 4; ++r) if (h->peer_fds[r] >= 0) close(h->peer_fds[r]);
     if (h->listen_fd >= 0) close(h->listen_fd);
-    destroy_rail(&h->next_r[0]); destroy_rail(&h->next_r[1]);
-    destroy_rail(&h->prev_r[0]); destroy_rail(&h->prev_r[1]);
+    destroy_rails(h->next_r, h->prev_r);
     free(h->slab);
     free(h);
     reduce_pool_shutdown_if_unused();

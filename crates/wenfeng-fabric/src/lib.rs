@@ -1,7 +1,120 @@
 //! `wenfeng-fabric`: Lockless ConnectX-7 Thread Domain (`ibv_alloc_td` + `ibv_create_qp_ex`)
-//! 400G switchless RoCEv2 Ring4 transport, 4-node AllReduce/AllGather/2-hop Bcast & HCA probe.
+//! RoCEv2 Ring4 transport supporting both 4-HCA switchless Ring4 and 2-HCA/1-HCA switched dual-rail fabrics,
+//! 4-node AllReduce/AllGather/2-hop Bcast & HCA probe.
 
+use std::collections::HashSet;
 use std::ffi::CString;
+
+/// Detected logical-to-physical HCA topology for a 4-node Ring4 session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FabricTopology {
+    /// Four distinct HCAs per node (switchless 4-HCA Ring4).
+    Switchless4Hca,
+    /// Two active HCAs reused across CW (`next`) and CCW (`prev`) over a RoCEv2 switch.
+    SwitchedDualRail2Hca,
+    /// Single active HCA shared across all 4 logical ring links over a RoCEv2 switch.
+    SwitchedSingleHca,
+    /// Custom partial HCA sharing (`unique_hcas` in 2..=3).
+    CustomShared { unique_hcas: usize },
+}
+
+impl FabricTopology {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Switchless4Hca => "ring4-4hca-switchless",
+            Self::SwitchedDualRail2Hca => "switched-dual-rail-2hca",
+            Self::SwitchedSingleHca => "switched-single-hca",
+            Self::CustomShared { .. } => "switched-shared-hca",
+        }
+    }
+
+    pub fn unique_hcas(self) -> usize {
+        match self {
+            Self::Switchless4Hca => 4,
+            Self::SwitchedDualRail2Hca => 2,
+            Self::SwitchedSingleHca => 1,
+            Self::CustomShared { unique_hcas } => unique_hcas,
+        }
+    }
+}
+
+/// Parses a strict comma-separated HCA pair (`hca0,hca1`).
+pub fn parse_hca_pair(s: &str) -> Result<(String, String), String> {
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return Err(format!("expected HCA pair 'hca0,hca1', got '{s}'"));
+    }
+    Ok((parts[0].to_string(), parts[1].to_string()))
+}
+
+/// Parses a switched-fabric `--rails` shorthand (`hca0,hca1` for dual-rail or `hca0` for single-rail),
+/// returning identical `(next, prev)` pairs so CW and CCW share the same physical HCA(s).
+pub fn parse_rails_spec(s: &str) -> Result<((String, String), (String, String)), String> {
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    match parts.as_slice() {
+        [a] if !a.is_empty() => {
+            let pair = ((*a).to_string(), (*a).to_string());
+            Ok((pair.clone(), pair))
+        }
+        [a, b] if !a.is_empty() && !b.is_empty() => {
+            let pair = ((*a).to_string(), (*b).to_string());
+            Ok((pair.clone(), pair))
+        }
+        _ => Err(format!(
+            "expected '--rails hca0,hca1' (dual-rail) or '--rails hca0' (single-rail), got '{s}'"
+        )),
+    }
+}
+
+/// Classifies the physical HCA topology from `(next, prev)` device names.
+pub fn detect_fabric_topology(next: (&str, &str), prev: (&str, &str)) -> FabricTopology {
+    let mut uniq = HashSet::with_capacity(4);
+    uniq.insert(next.0);
+    uniq.insert(next.1);
+    uniq.insert(prev.0);
+    uniq.insert(prev.1);
+    match uniq.len() {
+        4 => FabricTopology::Switchless4Hca,
+        1 => FabricTopology::SwitchedSingleHca,
+        2 if next.0 != next.1 && prev.0 != prev.1 => FabricTopology::SwitchedDualRail2Hca,
+        n => FabricTopology::CustomShared { unique_hcas: n },
+    }
+}
+
+/// Builds a concise CLI topology hint from probed local HCAs (for `wenfeng probe`).
+/// Prefers HCAs that completed RoCEv2 GID loopback (`loopback_post_us >= 0.0`) so dual-port
+/// multi-PF ConnectX-7 cards (where unconfigured sibling PFs still report `active=1`) accurately
+/// report 2-HCA switched dual-rail topologies.
+pub fn suggest_cli_topology(reports: &[WenfengHcaReport]) -> Option<String> {
+    let routable: Vec<String> = reports
+        .iter()
+        .filter(|r| r.active != 0 && r.loopback_post_us >= 0.0)
+        .map(WenfengHcaReport::name)
+        .filter(|n| !n.is_empty())
+        .collect();
+    let active: Vec<String> = if !routable.is_empty() {
+        routable
+    } else {
+        reports
+            .iter()
+            .filter(|r| r.active != 0)
+            .map(WenfengHcaReport::name)
+            .filter(|n| !n.is_empty())
+            .collect()
+    };
+    match active.as_slice() {
+        [a] => Some(format!(
+            "Detected 1 routable HCA (switched single-rail RoCEv2): --rails {a}"
+        )),
+        [a, b] => Some(format!(
+            "Detected 2 routable HCAs (switched dual-rail RoCEv2): --rails {a},{b} (equivalent to --next {a},{b} --prev {a},{b})"
+        )),
+        [a, b, c, d] => Some(format!(
+            "Detected 4 routable HCAs (switchless 4-HCA Ring4): --next {b},{d} --prev {a},{c} (adjust to match cabling)"
+        )),
+        _ => None,
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -503,5 +616,84 @@ impl Drop for Ring4Session {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         unsafe { wenfeng_ring4_close(self.handle); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_report(name: &str, active: i32, loopback_post_us: f64) -> WenfengHcaReport {
+        let mut r = WenfengHcaReport {
+            active,
+            mtu_bytes: 4096,
+            link_speed_gbps: 100,
+            td_supported: 1,
+            max_inline_data: 924,
+            loopback_post_us,
+            ..Default::default()
+        };
+        let nb = name.as_bytes();
+        let n = nb.len().min(r.dev_name.len() - 1);
+        r.dev_name[..n].copy_from_slice(&nb[..n]);
+        r
+    }
+
+    #[test]
+    fn test_parse_rails_spec_and_topology_detection() {
+        let (next, prev) = parse_rails_spec("rocep1s0f0,roceP2p1s0f1").unwrap();
+        assert_eq!(next, ("rocep1s0f0".to_string(), "roceP2p1s0f1".to_string()));
+        assert_eq!(prev, next);
+        assert_eq!(
+            detect_fabric_topology((&next.0, &next.1), (&prev.0, &prev.1)),
+            FabricTopology::SwitchedDualRail2Hca
+        );
+        assert_eq!(
+            detect_fabric_topology((&next.0, &next.1), (&prev.0, &prev.1)).unique_hcas(),
+            2
+        );
+
+        let (sn, sp) = parse_rails_spec("rocep1s0f0").unwrap();
+        assert_eq!(sn, ("rocep1s0f0".to_string(), "rocep1s0f0".to_string()));
+        assert_eq!(
+            detect_fabric_topology((&sn.0, &sn.1), (&sp.0, &sp.1)),
+            FabricTopology::SwitchedSingleHca
+        );
+
+        assert_eq!(
+            detect_fabric_topology(
+                ("rocep1s0f1", "roceP2p1s0f1"),
+                ("rocep1s0f0", "roceP2p1s0f0")
+            ),
+            FabricTopology::Switchless4Hca
+        );
+
+        assert!(parse_rails_spec("").is_err());
+        assert!(parse_rails_spec("a,b,c").is_err());
+        assert!(parse_hca_pair("a").is_err());
+    }
+
+    #[test]
+    fn test_probe_topology_hint_for_switched_dual_rail() {
+        // Multi-PF dual-port CX-7: all 4 PFs report active=1, only 2 have RoCEv2 GID loopback
+        let reps = vec![
+            mk_report("rocep1s0f0", 1, 1.5),
+            mk_report("rocep1s0f1", 1, -1.0),
+            mk_report("roceP2p1s0f0", 1, -1.0),
+            mk_report("roceP2p1s0f1", 1, 1.6),
+        ];
+        let hint = suggest_cli_topology(&reps).expect("2-HCA hint");
+        assert!(hint.contains("switched dual-rail RoCEv2"));
+        assert!(hint.contains("--rails rocep1s0f0,roceP2p1s0f1"));
+
+        // Switchless 4-HCA Ring4: all 4 PFs active & routable
+        let reps4 = vec![
+            mk_report("rocep1s0f0", 1, 1.4),
+            mk_report("rocep1s0f1", 1, 1.4),
+            mk_report("roceP2p1s0f0", 1, 1.5),
+            mk_report("roceP2p1s0f1", 1, 1.5),
+        ];
+        let hint4 = suggest_cli_topology(&reps4).expect("4-HCA hint");
+        assert!(hint4.contains("switchless 4-HCA Ring4"));
     }
 }
