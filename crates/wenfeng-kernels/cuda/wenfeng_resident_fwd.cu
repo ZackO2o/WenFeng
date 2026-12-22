@@ -479,7 +479,7 @@ struct NrEngineCtx {
     unsigned long long *d_top2_cta;       // [192 * 2]
     unsigned long long *d_top2_out;       // [2]
     int                bf16_pack12;       // 12-bit 0-ULP exact lossless BF16 packing (-25% DRAM!)
-    // WenFeng v2.0 Hot-Plug PEFT LoRA + GLP v1-v4 State (0-ULP base isolation when inactive!)
+    // WenFeng Hot-Plug PEFT LoRA + GLP v1-v4 State (0-ULP base isolation when inactive!)
     NrLoraAdapterGpu   loras[kNMaxLoraAdapters];
     NrGlpProfileGpu    glps[kNMaxGlpProfiles];
     int32_t           *d_row_lora_id;     // [kNMaxSpBatch]
@@ -7494,7 +7494,7 @@ extern "C" void nr_engine_destroy(void* handle) {
 }
 
 // ============================================================================
-// WenFeng v2.0 Hot-Plug PEFT LoRA & GLP v1-v4 C ABI
+// WenFeng Hot-Plug PEFT LoRA & GLP v1-v4 C ABI
 // ============================================================================
 extern "C" int nr_engine_lora_clear(void* handle, int adapter_id) {
     auto* c = static_cast<NrEngineCtx*>(handle);

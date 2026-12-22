@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// WenFeng v2.0 Hot-Plug PEFT LoRA + GLP v1-v4 (hc_fold_pre_engram) CUDA Kernels
+// WenFeng Hot-Plug PEFT LoRA + GLP v1-v4 (hc_fold_pre_engram) CUDA Kernels
 // - Zero-Spill sm_121a (0 LOCAL / 0 STACK)
 // - 0-ULP Base Isolation: rows with adapter_id==0 / glp_id==0 are mathematically untouched!
 // - In-Graph AG4-Preserving TP4 Sharding for wq_a, wkv, wq_b, wo_b, shexp_w2

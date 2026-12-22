@@ -1,4 +1,4 @@
-# WenFeng v2.0.0 — System & Kernel Architecture
+# WenFeng v1.0.0 — System & Kernel Architecture
 
 **Author**: ZackO2o · **License**: [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)
 
@@ -28,7 +28,7 @@ The `WenFeng` workspace compiles with **zero crates.io dependencies** (pure Rust
 
 | Crate | Core Responsibility |
 |---|---|
-| `crates/wenfeng-cli` | Unified `wenfeng` binary (`serve`, `worker`, `pack`, `inspect-pack`, `plan-memory`, `probe`, `bench`, `audit-sass`, `bench-ring4`, `bench-engram`, `env!("CARGO_PKG_VERSION")` `v2.0.0`) |
+| `crates/wenfeng-cli` | Unified `wenfeng` binary (`serve`, `worker`, `pack`, `inspect-pack`, `plan-memory`, `probe`, `bench`, `audit-sass`, `bench-ring4`, `bench-engram`, `env!("CARGO_PKG_VERSION")` `v1.0.0`) |
 | `crates/wenfeng-serve` | Zero-crate HTTP/1.1 + SSE server (OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`, Hot-Plug `/v1/plugins/*`, State `/v1/state/*`, & Anthropic `/v1/messages`), exact 3-stage DeepSeek-V4.1 BPE pretokenizer, 0-delay incremental `StreamToolParser`, `GlpShieldVocab` O(1) DSML/JSON Auto-Shield, pure-Rust PNG/JPEG/GIF/BMP/PPM decoder + SSRF IP filter, `PluginRegistry` 4-in-1 alias router, Per-Alias `SpecMem`, Prefill Bypass continuous-batching scheduler, and 11-path fatal-error self-healing GPU coordinator |
 | `crates/wenfeng-model` | 40-layer GPU-resident TP4/SP4 engine, direct HF Safetensors + 200GbE zero-disk Worker streaming (`hf_loader.rs`), zero-crate PEFT LoRA + GLP v1–v4 loader & TP4 sharder (`plugins.rs`), Radix-Superblock `PagedKvPool` (`262,144` pages = `6.71M` tokens, `SWA-Bridge`, **1M Late-Layer SWA-Fork**, headroom-preserving LFU eviction, `reserve_uncached_slot` multimodal isolation), `CMD_OP_VISION_INJECT` + 5 plugin Ring4 RPC opcodes, 3-layer D-Spark + `SpecMem` speculative controller |
 | `crates/wenfeng-kernels` | Modular Blackwell `sm_121a` CUDA headers + `.cu` (`227/227` kernels strictly `0 LOCAL / 0 STACK` verified by pure-Rust `wenfeng audit-sass`): 12-bit 0-ULP BF16 Block-32 mHC packing, Single-CTA Exact 3-Level Radix-Histogram Top-512, multi-adapter PEFT LoRA + GLP v4 `hc_fold_pre_engram` (`wenfeng_lora_glp.cuh`), SP4 exact FP8 / NVFP4 prefill, Small-M (`M<=12`) NVFP4 dense decode GEMV, GPU-resident orphan OEA CSR, MQA-64/16 CSA2 + SWA-128, Quest+HISA MXFP4 Indexer, 512B-burst `M<=12` `FP16x2` GEMV, 3L D-Spark MTP + Binary-Root Tree-DSpark (`M<=12` static mask), Blackwell PDL (`griddepcontrol`), and 32L BF16 ViT Tensor Core FlashAttn-2 (`wenfeng_vision.cu`) |
@@ -82,7 +82,7 @@ The `WenFeng` workspace compiles with **zero crates.io dependencies** (pure Rust
   - Applies Hybrid Grace CPU governor (`0..4, 9, 18, 19 = performance`, idle 12 cores `powersave`) to reclaim `5–8W` SoC TDP into the GB10 GPU rail under the strict **`<= 2,200 MHz` ClockGuard** envelope.
   - Sets `nvme_core.default_ps_max_latency_us=0` (prevents NVMe APST hangs), pins verified `7.0.0-1019-nvidia-64k` kernel + `nvidia-driver-580-open`, and applies `99-wenfeng-vm.conf` (`vm.swappiness=1`, `vm.min_free_kbytes=524288`, `vm.dirty_bytes=268435456`).
 
-### 3.8 v2.0.0 Lossless Kernels, Hot-Plug PEFT LoRA, GLP v4 & 1M Late-Layer SWA-Fork
+### 3.8 Lossless Kernels, Hot-Plug PEFT LoRA, GLP v4 & 1M Late-Layer SWA-Fork
 - **12-bit 0-ULP Exact BF16 Block-32 Packing (`nr_pack12_bf16_block32_kernel`, `ntc_mhc_splitk_pack12_tc_det_kernel`)**: Packs all 80 sub-layers of `hc_attn_fn_bf16` / `hc_ffn_fn_bf16` into 12-bit shared-exponent blocks (`-25%` DRAM reads) with `0xFF` lossless raw fallback (`0-ULP` exact) and extends `kNMaxSmallBatch` to `1024` across all async mHC paths.
 - **Single-CTA Exact 3-Level Radix-Histogram Top-512 (`nr_top512_radix_exact_kernel`)**: Replaces 3 bitonic sort/merge passes with a single zero-spill CTA (`31` regs) for `512 < S <= 32768`, maintaining exact IEEE-754 order and smaller-index tie-breaking.
 - **Hot-Plug PEFT LoRA & 1M Late-Layer SWA-Fork (`wenfeng_lora_glp.cuh`, `plugins.rs`, `resident.rs`)**: Loads standard HF PEFT LoRA adapters across 5 targets (`wq_a`, `wkv`, `wq_b`, `wo_b`, `shexp_w2`) via Ring4 RPC (`CMD_OP_LORA_CLEAR=24`, `CMD_OP_LORA_LOAD_TGT=25`, `CMD_OP_SET_BATCH_PLUGINS=28`) with automatic TP4 AG4-preserving sharding and 0-ULP base row isolation. When `first_layer > 20` (e.g., `L30–37`), `kv_salt == 0` shares 100% of 1M CSA2 KV blocks with `stock` while promoting independent per-`swa_tag` SWA-128 fork snapshots (`73 ms` 2nd-hit TTFT).

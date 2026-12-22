@@ -1329,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    fn test_wave21_radix_leaf_evict_swa_bridge_and_cold_burst_reattach() {
+    fn test_radix_leaf_evict_swa_bridge_and_cold_burst_reattach() {
         let mut pool = PagedKvPool::new(16, 16_384);
         // 1. Agent A prefills a 24K shared repo (192 blocks = 24,576 tok) + 4K Task A (32 blocks = 4,096 tok) = 28,672 + 32
         let shared_repo: Vec<i32> = (10_000..34_576).collect();
@@ -1396,7 +1396,7 @@ mod tests {
     }
 
     #[test]
-    fn test_wave30_snapshot_import_fork_dualwrite_and_zero_leak() {
+    fn test_snapshot_import_fork_dualwrite_and_zero_leak() {
         let mut pool = PagedKvPool::new(8, 2_048);
         let tokens: Vec<i32> = (500..1012).collect(); // 4 blocks = 512 tokens
         let (pts, snap_id) = pool.alloc_import_pages(4).unwrap();

@@ -213,16 +213,27 @@ fn parse_peft_json_num(text: &str, key: &str) -> Option<f64> {
 }
 
 fn classify_lora_key(name: &str) -> Option<(i32, i32, bool)> {
-    // Parse layer index from `layers.<L>.`
-    let lp = name.find("layers.")?;
-    let after = &name[lp + "layers.".len()..];
+    // Parse layer index from `layers.<L>.` (HF PEFT) or `blocks.<L>.` (MLX / TinyERC)
+    let after = if let Some(lp) = name.find("layers.") {
+        &name[lp + "layers.".len()..]
+    } else if let Some(bp) = name.find("blocks.") {
+        &name[bp + "blocks.".len()..]
+    } else {
+        return None;
+    };
     let dot = after.find('.')?;
     let layer_id = after[..dot].parse::<i32>().ok()?;
     if !(0..NUM_LAYERS as i32).contains(&layer_id) {
         return None;
     }
-    let is_a = name.contains("lora_A") || name.ends_with(".A") || name.ends_with("_A");
-    let is_b = name.contains("lora_B") || name.ends_with(".B") || name.ends_with("_B");
+    let is_a = name.contains("lora_A")
+        || name.contains("lora_a")
+        || name.ends_with(".A")
+        || name.ends_with("_A");
+    let is_b = name.contains("lora_B")
+        || name.contains("lora_b")
+        || name.ends_with(".B")
+        || name.ends_with("_B");
     if is_a == is_b {
         return None;
     }
@@ -235,7 +246,10 @@ fn classify_lora_key(name: &str) -> Option<(i32, i32, bool)> {
         LORA_TGT_WQB
     } else if sub.contains("o_proj") || sub.contains("wo_b") {
         LORA_TGT_WOB
-    } else if sub.contains("shared_experts.down_proj") || sub.contains("shexp_w2") {
+    } else if sub.contains("shared_experts.down_proj")
+        || sub.contains("shared_experts.w2")
+        || sub.contains("shexp_w2")
+    {
         LORA_TGT_SHW2
     } else {
         return None;
@@ -310,34 +324,68 @@ pub fn load_peft_lora_dir(
         if ma.shape.len() != 2 || mb.shape.len() != 2 {
             return Err(format!("LoRA tensor rank != 2 for {ka}/{kb}"));
         }
-        let rank = ma.shape[0] as i32;
-        let k_dim = ma.shape[1] as usize;
-        let n_dim = mb.shape[0] as usize;
-        let b_r = mb.shape[1] as i32;
-        if rank != b_r || rank <= 0 || rank > 64 {
-            return Err(format!("invalid LoRA rank {rank}/{b_r} for {ka}/{kb}"));
-        }
         let (exp_k, exp_n) = expected_lora_dims(tid);
-        if k_dim != exp_k || n_dim != exp_n {
-            return Err(format!(
-                "LoRA L{lid} tgt={tid} dim mismatch: got ({k_dim},{n_dim}), expected ({exp_k},{exp_n})"
-            ));
+        // Auto-detect BOTH standard HF PEFT layout (A=[r, K], B=[N, r])
+        // AND MLX / TinyERC layout (A=[K, r], B=[r, N])!
+        let (rank, a_is_kr, b_is_rn) =
+            if ma.shape[1] as usize == exp_k && mb.shape[0] as usize == exp_n {
+                let ra = ma.shape[0] as i32;
+                let rb = mb.shape[1] as i32;
+                if ra != rb {
+                    return Err(format!("invalid LoRA rank {ra}/{rb} for {ka}/{kb}"));
+                }
+                (ra, false, false)
+            } else if ma.shape[0] as usize == exp_k && mb.shape[1] as usize == exp_n {
+                let ra = ma.shape[1] as i32;
+                let rb = mb.shape[0] as i32;
+                if ra != rb {
+                    return Err(format!("invalid MLX LoRA rank {ra}/{rb} for {ka}/{kb}"));
+                }
+                (ra, true, true)
+            } else {
+                return Err(format!(
+                    "LoRA L{lid} tgt={tid} dim mismatch: A={:?}, B={:?}, expected K={exp_k}, N={exp_n}",
+                    ma.shape, mb.shape
+                ));
+            };
+        if rank <= 0 || rank > 64 {
+            return Err(format!("invalid LoRA rank {rank} for {ka}/{kb} (must be 1..=64)"));
         }
+        let k_dim = exp_k;
+        let n_dim = exp_n;
         if detected_rank == 0 {
             detected_rank = rank;
         }
         let (raw_a, _) = idx.read_raw(&ka)?;
         let (raw_b, _) = idx.read_raw(&kb)?;
-        let a_bf16 = raw_tensor_to_bf16(&raw_a, &ma.dtype)?;
-        let b_nr = raw_tensor_to_bf16(&raw_b, &mb.dtype)?;
-        // Transpose B from [N, rank] -> [rank, N] once on load for 100% coalesced GPU reads!
         let ru = rank as usize;
-        let mut b_bf16 = vec![0u16; ru * n_dim];
-        for ni in 0..n_dim {
-            for ri in 0..ru {
-                b_bf16[ri * n_dim + ni] = b_nr[ni * ru + ri];
+        let a_raw_bf16 = raw_tensor_to_bf16(&raw_a, &ma.dtype)?;
+        let a_bf16 = if a_is_kr {
+            // Transpose MLX A from [K, rank] -> [rank, K] once on load
+            let mut out = vec![0u16; ru * k_dim];
+            for ki in 0..k_dim {
+                for ri in 0..ru {
+                    out[ri * k_dim + ki] = a_raw_bf16[ki * ru + ri];
+                }
             }
-        }
+            out
+        } else {
+            a_raw_bf16
+        };
+        let b_raw_bf16 = raw_tensor_to_bf16(&raw_b, &mb.dtype)?;
+        let b_bf16 = if b_is_rn {
+            // MLX B is already [rank, N] row-major for coalesced GPU reads!
+            b_raw_bf16
+        } else {
+            // Transpose HF PEFT B from [N, rank] -> [rank, N] once on load
+            let mut out = vec![0u16; ru * n_dim];
+            for ni in 0..n_dim {
+                for ri in 0..ru {
+                    out[ri * n_dim + ni] = b_raw_bf16[ni * ru + ri];
+                }
+            }
+            out
+        };
         let eff_alpha = if cfg_alpha > 0.0 { cfg_alpha } else { (rank * 2) as f32 };
         let eff_scale = scale_override.unwrap_or(eff_alpha / (rank as f32));
         if lid < first_layer {
@@ -393,6 +441,7 @@ pub fn load_glp_safetensors(
         v: Option<String>,
         bias: Option<String>,
         tau: Option<String>,
+        alpha: Option<String>,
     }
     let mut per_layer: BTreeMap<i32, RawGlpL> = BTreeMap::new();
     for k in keys {
@@ -414,14 +463,25 @@ pub fn load_glp_safetensors(
         if !(0..NUM_LAYERS as i32).contains(&lid) {
             continue;
         }
+        // Skip auxiliary non-steering sidecar tensors (e.g. WARMIND `attn_row_gain`)
+        if k.ends_with(".attn_row_gain") || k.ends_with("_row_gain") {
+            continue;
+        }
         let ent = per_layer.entry(lid).or_default();
         if k.ends_with(".bias") || k.ends_with("_bias") {
             ent.bias = Some(k);
         } else if k.ends_with(".tau") || k.ends_with("_tau") || k.ends_with(".threshold") {
             ent.tau = Some(k);
+        } else if k.ends_with(".alpha") || k.ends_with("_alpha") {
+            ent.alpha = Some(k);
         } else if k.ends_with(".v") || k.ends_with(".steer") {
             ent.v = Some(k);
-        } else if k.ends_with(".w") || k.ends_with(".probe") || k.ends_with(".direction") || ent.w.is_none() {
+        } else if k.ends_with(".w")
+            || k.ends_with(".probe")
+            || k.ends_with(".direction")
+            || k.ends_with("_U")
+            || ent.w.is_none()
+        {
             ent.w = Some(k);
         }
     }
@@ -435,15 +495,27 @@ pub fn load_glp_safetensors(
     for (lid, raw) in per_layer {
         let Some(wk) = raw.w else { continue; };
         let (raw_w, mw) = idx.read_raw(&wk)?;
-        let (rank, dim) = match mw.shape.as_slice() {
-            [d] => (1usize, *d as usize),
-            [r, d] => (*r as usize, *d as usize),
+        let (rank, dim, w_col_major) = match mw.shape.as_slice() {
+            [d] if *d as usize == HIDDEN_DIM => (1usize, *d as usize, false),
+            [r, d] if *d as usize == HIDDEN_DIM && *r > 0 && *r <= 16 => (*r as usize, *d as usize, false),
+            [d, r] if *d as usize == HIDDEN_DIM && *r > 0 && *r <= 16 => (*r as usize, *d as usize, true),
             _ => return Err(format!("invalid GLP shape {:?} for {wk}", mw.shape)),
         };
         if dim != HIDDEN_DIM || rank == 0 || rank > 16 {
             return Err(format!("GLP L{lid} invalid (rank={rank}, dim={dim})"));
         }
-        let w_bf16 = raw_tensor_to_bf16(&raw_w, &mw.dtype)?;
+        let w_raw_bf16 = raw_tensor_to_bf16(&raw_w, &mw.dtype)?;
+        let w_bf16 = if w_col_major {
+            let mut out = vec![0u16; rank * dim];
+            for di in 0..dim {
+                for ri in 0..rank {
+                    out[ri * dim + di] = w_raw_bf16[di * rank + ri];
+                }
+            }
+            out
+        } else {
+            w_raw_bf16
+        };
         let v_bf16 = if let Some(vk) = raw.v {
             has_oblique_or_relu = true;
             let (raw_v, mv) = idx.read_raw(&vk)?;
@@ -464,12 +536,19 @@ pub fn load_glp_safetensors(
         } else {
             (vec![0.0f32; rank], true)
         };
+        let layer_scale = if let Some(ak) = raw.alpha {
+            let (raw_a, ma) = idx.read_raw(&ak)?;
+            let vals = raw_tensor_to_f32(&raw_a, &ma.dtype)?;
+            vals.first().copied().unwrap_or(1.0)
+        } else {
+            1.0
+        };
         if lid < first_layer { first_layer = lid; }
         if lid > last_layer { last_layer = lid; }
         layers.push(GlpLayerVectors {
             layer_id: lid,
             rank: rank as i32,
-            layer_scale: 1.0,
+            layer_scale,
             relu_mode: layer_relu,
             w_bf16,
             v_bf16,
@@ -507,6 +586,19 @@ mod tests {
             classify_lora_key("base_model.model.model.layers.34.mlp.shared_experts.down_proj.lora_A.weight"),
             Some((34, LORA_TGT_SHW2, true))
         );
+        // MLX / TinyERC3 (`blocks.<L>.` + lowercase `.lora_a`/`.lora_b` + `shared_experts.w2`)
+        assert_eq!(
+            classify_lora_key("blocks.30.attn.linears.wkv.lora_a"),
+            Some((30, LORA_TGT_WKV, true))
+        );
+        assert_eq!(
+            classify_lora_key("blocks.37.ffn.shared_experts.w2.lora_b"),
+            Some((37, LORA_TGT_SHW2, false))
+        );
+        assert_eq!(
+            classify_lora_key("base_model.model.layers.12.ffn.shared_experts.w2.lora_A.weight"),
+            Some((12, LORA_TGT_SHW2, true))
+        );
         let b = LoadedLoraBundle {
             name: "ultra".into(),
             path: "/tmp/ultra".into(),
@@ -539,5 +631,78 @@ mod tests {
         assert_eq!(b2.len(), 2 * 5120);
         assert_eq!(a2[0], t_wob.a_bf16[4096]);
         assert_eq!(a2[2048], t_wob.a_bf16[8192 + 4096]);
+    }
+
+    fn write_test_safetensors(path: &Path, entries: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
+        let mut offset = 0usize;
+        let mut hdr = String::from("{");
+        let mut body = Vec::new();
+        for (i, (name, dtype, shape, bytes)) in entries.iter().enumerate() {
+            if i > 0 { hdr.push(','); }
+            let start = offset;
+            let end = offset + bytes.len();
+            offset = end;
+            let shape_s = shape.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+            hdr.push_str(&format!(
+                "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_s}],\"data_offsets\":[{start},{end}]}}"
+            ));
+            body.extend_from_slice(bytes);
+        }
+        hdr.push('}');
+        let hb = hdr.as_bytes();
+        let mut file_bytes = Vec::with_capacity(8 + hb.len() + body.len());
+        file_bytes.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(hb);
+        file_bytes.extend_from_slice(&body);
+        fs::write(path, file_bytes).unwrap();
+    }
+
+    #[test]
+    fn test_mlx_tinyerc_and_warmind_glp_loaders() {
+        let tmp = std::env::temp_dir().join(format!("wenfeng_plugin_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. MLX / TinyERC3 transposed [K, r] / [r, N] + blocks.<L>. + shared_experts.w2
+        fs::write(tmp.join("adapter_config.json"), r#"{"r": 2, "lora_alpha": 4.0}"#).unwrap();
+        let mut a_f32 = vec![0.0f32; 5120 * 2];
+        a_f32[3 * 2 + 1] = 1.5; // A_mlx[k=3, r=1] -> A_gpu[r=1, k=3]
+        let mut b_f32 = vec![0.0f32; 2 * 512];
+        b_f32[1 * 512 + 7] = -2.0; // B_mlx[r=1, n=7] -> B_gpu[r=1, n=7]
+        let a_bytes: Vec<u8> = a_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = b_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let st_lora = tmp.join("adapter_model.safetensors");
+        write_test_safetensors(&st_lora, &[
+            ("blocks.30.attn.linears.wkv.lora_a", "F32", vec![5120, 2], a_bytes),
+            ("blocks.30.attn.linears.wkv.lora_b", "F32", vec![2, 512], b_bytes),
+        ]);
+        let bundle = load_peft_lora_dir("tinyerc3", tmp.to_str().unwrap(), None).unwrap();
+        assert_eq!(bundle.rank, 2);
+        assert!((bundle.scale - 2.0).abs() < 1e-6);
+        assert!(bundle.supports_late_layer_swa_fork());
+        assert_eq!(bundle.targets.len(), 1);
+        let t = &bundle.targets[0];
+        assert_eq!(t.a_bf16[1 * 5120 + 3], f32_to_bf16_rn(1.5));
+        assert_eq!(t.b_bf16[1 * 512 + 7], f32_to_bf16_rn(-2.0));
+
+        // 2. WARMIND-1214 GLP: layers.12.direction + layers.12.alpha + ignored attn_row_gain
+        let dir_bf16: Vec<u8> = (0..5120).flat_map(|i| {
+            let v = if i == 5 { 0.5f32 } else { 0.0f32 };
+            f32_to_bf16_rn(v).to_le_bytes()
+        }).collect();
+        let gain_bf16: Vec<u8> = vec![0u8; 5120 * 2];
+        let alpha_f32: Vec<u8> = 0.65f32.to_le_bytes().to_vec();
+        let st_glp = tmp.join("warmind.safetensors");
+        write_test_safetensors(&st_glp, &[
+            ("layers.12.attn_row_gain", "BF16", vec![5120], gain_bf16),
+            ("layers.12.alpha", "F32", vec![], alpha_f32),
+            ("layers.12.direction", "BF16", vec![5120], dir_bf16),
+        ]);
+        let glp = load_glp_safetensors("warmind", st_glp.to_str().unwrap(), Some(1.0)).unwrap();
+        assert_eq!(glp.layers.len(), 1);
+        assert_eq!(glp.layers[0].layer_id, 12);
+        assert!((glp.layers[0].layer_scale - 0.65).abs() < 1e-6);
+        assert_eq!(glp.layers[0].w_bf16[5], f32_to_bf16_rn(0.5));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

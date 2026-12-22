@@ -681,7 +681,7 @@ extern "C" {
     ) -> i32;
     pub fn nr_engine_gpu_bytes(handle: *mut std::ffi::c_void) -> u64;
     pub fn nr_engine_destroy(handle: *mut std::ffi::c_void);
-    // WenFeng v2.0 Hot-Plug PEFT LoRA & GLP v1-v4 C ABI
+    // WenFeng Hot-Plug PEFT LoRA & GLP v1-v4 C ABI
     pub fn nr_engine_lora_clear(handle: *mut std::ffi::c_void, adapter_id: i32) -> i32;
     pub fn nr_engine_lora_load_target(
         handle: *mut std::ffi::c_void,
