@@ -258,6 +258,10 @@ fn open_direct_or_fallback(path: &Path) -> Result<File, String> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        // Linux fcntl O_DIRECT differs by architecture: 0o200000 on aarch64/arm, 0o40000 on x86_64.
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        const O_DIRECT: i32 = 0o200000;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
         const O_DIRECT: i32 = 0o40000;
         if let Ok(f) = OpenOptions::new()
             .read(true)
