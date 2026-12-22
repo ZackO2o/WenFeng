@@ -313,7 +313,8 @@ impl WeightSource {
     }
 
     /// Loads `mtp.2.confidence_head` (`5377` f32s) from pre-packed `.bin` if present,
-    /// OR directly from Hugging Face `*.safetensors` (`mtp.2.confidence_head.weight` + `.bias`)!
+    /// OR directly from `.ds41` / Hugging Face `*.safetensors` (`mtp.2.confidence_head.proj.weight`
+    /// or legacy `mtp.2.confidence_head.weight`, zero-padding missing bias to `0.0f32`)!
     pub fn read_dspark_confidence_head(&mut self, bin_path: &str) -> Result<Option<Vec<f32>>, String> {
         if let Ok(raw) = std::fs::read(bin_path) {
             if raw.len() == 5377 * 4 {
@@ -324,9 +325,18 @@ impl WeightSource {
                 return Ok(Some(wf));
             }
         }
-        if self.has_optional("mtp.2.confidence_head.weight")? {
-            let mut wf = self.read_replicated_f32("mtp.2.confidence_head.weight")?;
-            if self.has_optional("mtp.2.confidence_head.bias")? {
+        let w_key = if self.has_optional("mtp.2.confidence_head.proj.weight")? {
+            Some("mtp.2.confidence_head.proj.weight")
+        } else if self.has_optional("mtp.2.confidence_head.weight")? {
+            Some("mtp.2.confidence_head.weight")
+        } else {
+            None
+        };
+        if let Some(wk) = w_key {
+            let mut wf = self.read_replicated_f32(wk)?;
+            if self.has_optional("mtp.2.confidence_head.proj.bias")? {
+                wf.extend_from_slice(&self.read_replicated_f32("mtp.2.confidence_head.proj.bias")?);
+            } else if self.has_optional("mtp.2.confidence_head.bias")? {
                 wf.extend_from_slice(&self.read_replicated_f32("mtp.2.confidence_head.bias")?);
             } else if wf.len() == 5376 {
                 wf.push(0.0f32);

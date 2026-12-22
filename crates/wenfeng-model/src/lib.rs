@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-use wenfeng_pack::{decode_scale_hybrid, PackIndex, TensorEntry};
+use wenfeng_pack::{decode_scale_hybrid, PackIndex, TensorDType, TensorEntry};
 
 pub const NUM_LAYERS: usize = 40;
 pub const HIDDEN_SIZE: usize = 5120;
@@ -67,8 +67,16 @@ impl FastPackReader {
     }
 
     pub(crate) fn read_f32(&mut self, name: &str) -> Result<Vec<f32>, String> {
+        let dtype = self.entry(name)?.dtype;
         let (raw, _) = self.read_raw(name)?;
-        Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+        if dtype == TensorDType::Bf16 {
+            Ok(raw
+                .chunks_exact(2)
+                .map(|c| wenfeng_pack::safetensors::bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect())
+        } else {
+            Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+        }
     }
 
     pub(crate) fn read_scale_decoded(&mut self, name: &str) -> Result<Vec<u8>, String> {

@@ -942,6 +942,42 @@ pub fn pack_engram_shards_from_safetensors(
     Ok(packed_files)
 }
 
+/// Extracts `dspark_confidence_head.bin` (`5377` little-endian `f32` = `5376` weights + `1` bias)
+/// from Hugging Face Safetensors (`mtp.2.confidence_head.proj.weight` or `mtp.2.confidence_head.weight`).
+/// Official DeepSeek-V4.1-Flash-1214 checkpoints omit the bias tensor, so a missing bias is zero-padded (`0.0f32`).
+pub fn pack_dspark_confidence_head_from_safetensors(
+    st: &mut SafetensorsIndex,
+    out_path: &Path,
+) -> Result<bool, String> {
+    let w_key = if st.has("mtp.2.confidence_head.proj.weight") {
+        "mtp.2.confidence_head.proj.weight"
+    } else if st.has("mtp.2.confidence_head.weight") {
+        "mtp.2.confidence_head.weight"
+    } else {
+        return Ok(false);
+    };
+    let mut wf = st.read_f32(w_key)?;
+    if st.has("mtp.2.confidence_head.proj.bias") {
+        wf.extend_from_slice(&st.read_f32("mtp.2.confidence_head.proj.bias")?);
+    } else if st.has("mtp.2.confidence_head.bias") {
+        wf.extend_from_slice(&st.read_f32("mtp.2.confidence_head.bias")?);
+    } else if wf.len() == 5376 {
+        wf.push(0.0f32);
+    }
+    if wf.len() != 5377 {
+        return Err(format!(
+            "unexpected D-Spark confidence head length {} (expected 5377)",
+            wf.len()
+        ));
+    }
+    let mut raw = Vec::with_capacity(5377 * 4);
+    for v in wf {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    fs::write(out_path, raw).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    Ok(true)
+}
+
 /// Converts an unmodified Hugging Face DeepSeek-V4.1-Flash safetensors directory into
 /// WenFeng's 4-rank `.ds41` + `DS41CI8H` + `engram` + `vision_bf16.bin` + `dspark_confidence_head.bin`.
 pub fn pack_hf_dir_to_ds41<P: AsRef<Path>, Q: AsRef<Path>>(
@@ -968,19 +1004,11 @@ pub fn pack_hf_dir_to_ds41<P: AsRef<Path>, Q: AsRef<Path>>(
     // Optional vision_bf16.bin
     let vis_ok = pack_vision_bf16_from_safetensors(&mut st, &out_dir.join("vision_bf16.bin"))?;
 
-    // Optional D-Spark confidence head
-    if st.has("mtp.2.confidence_head.weight") {
-        let mut wf = st.read_f32("mtp.2.confidence_head.weight")?;
-        if st.has("mtp.2.confidence_head.bias") {
-            wf.extend_from_slice(&st.read_f32("mtp.2.confidence_head.bias")?);
-        }
-        if wf.len() == 5377 {
-            let mut raw = Vec::with_capacity(5377 * 4);
-            for v in wf { raw.extend_from_slice(&v.to_le_bytes()); }
-            fs::write(out_dir.join("dspark_confidence_head.bin"), raw)
-                .map_err(|e| format!("write dspark_confidence_head.bin: {e}"))?;
-        }
-    }
+    // Optional D-Spark confidence head (supports biasless official `mtp.2.confidence_head.proj.weight`)
+    let _ = pack_dspark_confidence_head_from_safetensors(
+        &mut st,
+        &out_dir.join("dspark_confidence_head.bin"),
+    )?;
 
     // Optional Engram shards
     let eng_files = pack_engram_shards_from_safetensors(&mut st, out_dir, world_size)?;
@@ -1225,6 +1253,44 @@ mod tests {
         assert_eq!(n_tensors, 266);
         assert_eq!(vis_buf.len(), 8192 + total_data as usize);
         assert_eq!(total_data % 256, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pack_dspark_confidence_head_biasless_proj_weight() {
+        let dir = std::env::temp_dir().join(format!("wenfeng_st_conf_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Official DeepSeek-V4.1-Flash-1214 stores [1, 5376] BF16 under `mtp.2.confidence_head.proj.weight` with no bias
+        let mut payload = Vec::with_capacity(5376 * 2);
+        for i in 0..5376usize {
+            let val = if i == 0 { 0.25f32 } else if i == 5375 { -0.5f32 } else { 0.0f32 };
+            payload.extend_from_slice(&f32_to_bf16(val).to_le_bytes());
+        }
+        let hdr = format!(
+            "{{\"mtp.2.confidence_head.proj.weight\":{{\"dtype\":\"BF16\",\"shape\":[1,5376],\"data_offsets\":[0,{}]}}}}"
+            , payload.len()
+        );
+        let mut shard = Vec::new();
+        shard.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        shard.extend_from_slice(hdr.as_bytes());
+        shard.extend_from_slice(&payload);
+        fs::write(dir.join("model.safetensors"), &shard).unwrap();
+
+        let mut st = SafetensorsIndex::open(&dir).expect("open safetensors");
+        let out_bin = dir.join("dspark_confidence_head.bin");
+        let wrote = pack_dspark_confidence_head_from_safetensors(&mut st, &out_bin).unwrap();
+        assert!(wrote, "must write dspark_confidence_head.bin when bias tensor is absent");
+        let raw = fs::read(&out_bin).unwrap();
+        assert_eq!(raw.len(), 5377 * 4);
+        let f0 = f32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let f5375 = f32::from_le_bytes(raw[5375 * 4..5376 * 4].try_into().unwrap());
+        let fbias = f32::from_le_bytes(raw[5376 * 4..5377 * 4].try_into().unwrap());
+        assert_eq!(f0, 0.25f32);
+        assert_eq!(f5375, -0.5f32);
+        assert_eq!(fbias, 0.0f32);
 
         let _ = fs::remove_dir_all(&dir);
     }
