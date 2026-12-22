@@ -32,6 +32,27 @@ static int active_mtu_bytes(enum ibv_mtu m) {
     }
 }
 
+static int probe_env_int(const char* name, int def_val, int min_val, int max_val) {
+    const char* raw = getenv(name);
+    if (!raw || !raw[0]) return def_val;
+    char* end = NULL;
+    long v = strtol(raw, &end, 0);
+    if (end == raw) return def_val;
+    if (v < min_val) v = min_val;
+    if (v > max_val) v = max_val;
+    return (int)v;
+}
+
+static enum ibv_mtu probe_path_mtu(enum ibv_mtu active_mtu) {
+    enum ibv_mtu port_mtu = (active_mtu >= IBV_MTU_256 && active_mtu <= IBV_MTU_4096)
+        ? active_mtu : IBV_MTU_4096;
+    int req_b = probe_env_int("WENFENG_ROCE_MTU", 0, 0, 4096);
+    if (req_b <= 0) return port_mtu;
+    enum ibv_mtu req = (req_b <= 256) ? IBV_MTU_256 : (req_b <= 512) ? IBV_MTU_512 :
+                       (req_b <= 1024) ? IBV_MTU_1024 : (req_b <= 2048) ? IBV_MTU_2048 : IBV_MTU_4096;
+    return (req < port_mtu) ? req : port_mtu;
+}
+
 /* Safe non-disruptive ConnectX-7 probe:
  *  - Verifies lockless Thread Domain (`ibv_alloc_td` + `ibv_alloc_parent_domain`)
  *  - Verifies `ibv_create_qp_ex` with 924-byte inline payload capability
@@ -56,6 +77,7 @@ int wenfeng_cx7_probe_hcas(WenfengHcaReport* out, int max_out, int gid_index) {
             continue;
         }
         struct ibv_port_attr pattr;
+        memset(&pattr, 0, sizeof(pattr));
         if (ibv_query_port(ctx, 1, &pattr) == 0) {
             rep->active = (pattr.state == IBV_PORT_ACTIVE) ? 1 : 0;
             rep->mtu_bytes = active_mtu_bytes(pattr.active_mtu);
@@ -150,18 +172,23 @@ int wenfeng_cx7_probe_hcas(WenfengHcaReport* out, int max_out, int gid_index) {
                         int ok = (ibv_modify_qp(qp, &attr,
                             IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0);
                         if (ok) {
+                            int tc  = probe_env_int("WENFENG_ROCE_TC", 0, 0, 255);
+                            int sl  = probe_env_int("WENFENG_ROCE_SL", 0, 0, 7);
+                            int hop = probe_env_int("WENFENG_ROCE_HOP_LIMIT", 64, 1, 255);
                             memset(&attr, 0, sizeof(attr));
                             attr.qp_state = IBV_QPS_RTR;
-                            attr.path_mtu = IBV_MTU_4096;
+                            attr.path_mtu = probe_path_mtu(pattr.active_mtu);
                             attr.dest_qp_num = qp->qp_num;
                             attr.rq_psn = 0;
                             attr.max_dest_rd_atomic = 1;
                             attr.min_rnr_timer = 12;
                             attr.ah_attr.is_global = 1;
                             attr.ah_attr.port_num = 1;
+                            attr.ah_attr.sl = (uint8_t)sl;
                             attr.ah_attr.grh.dgid = gid;
                             attr.ah_attr.grh.sgid_index = (uint8_t)eff_gid;
-                            attr.ah_attr.grh.hop_limit = 1;
+                            attr.ah_attr.grh.traffic_class = (uint8_t)tc;
+                            attr.ah_attr.grh.hop_limit = (uint8_t)hop;
                             ok = (ibv_modify_qp(qp, &attr,
                                 IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU |
                                 IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
