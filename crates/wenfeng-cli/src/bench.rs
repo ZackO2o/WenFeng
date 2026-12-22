@@ -665,21 +665,54 @@ pub fn cmd_audit_sass(args: &[String]) -> ExitCode {
         eprintln!("ERROR: No compiled wenfeng_*.o objects found under target/release/build. Run 'cargo build --release' first.");
         return ExitCode::FAILURE;
     }
-    let cuobjdump = [
-        "/usr/local/cuda/bin/cuobjdump",
-        "/usr/local/cuda-13.5/bin/cuobjdump",
-        "/usr/local/cuda-13.0/bin/cuobjdump",
-        "cuobjdump",
-    ]
-    .iter()
-    .copied()
-    .find(|c| *c == "cuobjdump" || Path::new(c).exists())
-    .unwrap_or("cuobjdump");
+    let mut cuda_bin_dirs: Vec<String> = Vec::new();
+    if let Ok(cuda_home) = std::env::var("CUDA_HOME") {
+        let trimmed = cuda_home.trim();
+        if !trimmed.is_empty() {
+            cuda_bin_dirs.push(format!("{}/bin", trimmed.trim_end_matches('/')));
+        }
+    }
+    for d in ["/usr/local/cuda-13.5/bin", "/usr/local/cuda/bin", "/usr/local/cuda-13.0/bin"] {
+        if !cuda_bin_dirs.iter().any(|x| x == d) {
+            cuda_bin_dirs.push(d.to_string());
+        }
+    }
+    let cuobjdump_cands: Vec<String> = cuda_bin_dirs
+        .iter()
+        .map(|d| format!("{d}/cuobjdump"))
+        .chain(std::iter::once("cuobjdump".to_string()))
+        .collect();
+    // Prefer a cuobjdump that has a sibling nvdisasm; otherwise fall back to first existing cuobjdump
+    let cuobjdump = cuobjdump_cands
+        .iter()
+        .find(|c| {
+            let p = Path::new(c);
+            p.exists() && p.parent().is_some_and(|dir| dir.join("nvdisasm").exists())
+        })
+        .or_else(|| cuobjdump_cands.iter().find(|c| c.as_str() == "cuobjdump" || Path::new(c).exists()))
+        .map(String::as_str)
+        .unwrap_or("cuobjdump");
+    // Ensure cuobjdump can always locate nvdisasm even under minimal userland CUDA_HOME extracts
+    let mut path_parts: Vec<String> = cuda_bin_dirs
+        .iter()
+        .filter(|d| Path::new(d).is_dir())
+        .cloned()
+        .collect();
+    if let Ok(cur_path) = std::env::var("PATH") {
+        if !cur_path.is_empty() {
+            path_parts.push(cur_path);
+        }
+    }
+    let child_path = path_parts.join(":");
 
     let mut total_k = 0usize;
     let mut fail = 0usize;
     for obj in &targets {
-        let out = match std::process::Command::new(cuobjdump).arg("--dump-sass").arg(obj).output() {
+        let mut cmd = std::process::Command::new(cuobjdump);
+        if !child_path.is_empty() {
+            cmd.env("PATH", &child_path);
+        }
+        let out = match cmd.arg("--dump-sass").arg(obj).output() {
             Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
             Ok(o) => {
                 eprintln!("cuobjdump failed on {}: {}", obj.display(), String::from_utf8_lossy(&o.stderr));

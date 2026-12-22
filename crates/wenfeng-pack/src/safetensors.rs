@@ -881,8 +881,33 @@ pub fn pack_vision_bf16_from_safetensors(
     let Some(buf) = pack_vision_bf16_to_vec(st)? else {
         return Ok(false);
     };
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+    }
     fs::write(out_path, &buf).map_err(|e| format!("write {}: {e}", out_path.display()))?;
     Ok(true)
+}
+
+/// Exports ONLY `vision_bf16.bin` (`NZVIS1`, ~926 MiB) from an existing Hugging Face Safetensors directory
+/// without touching or re-packing `.ds41` text/MoE/Engram shards.
+pub fn pack_vision_only_from_hf_dir<P: AsRef<Path>, Q: AsRef<Path>>(
+    hf_dir: P,
+    out_path: Q,
+) -> Result<u64, String> {
+    let out_path = out_path.as_ref();
+    let mut st = SafetensorsIndex::open(hf_dir.as_ref())?;
+    let wrote = pack_vision_bf16_from_safetensors(&mut st, out_path)?;
+    if !wrote {
+        return Err(format!(
+            "no vision tensors found in {}",
+            hf_dir.as_ref().display()
+        ));
+    }
+    let meta = fs::metadata(out_path).map_err(|e| format!("stat {}: {e}", out_path.display()))?;
+    Ok(meta.len())
 }
 
 /// Packs Hugging Face Engram embedding tables (`layers.{1,14}.engram.embed.weight` + `.scale`)
@@ -1225,6 +1250,12 @@ mod tests {
         assert_eq!(n_tensors, 266);
         assert_eq!(vis_buf.len(), 8192 + total_data as usize);
         assert_eq!(total_data % 256, 0);
+
+        // Verify standalone vision-only export helper (`wenfeng pack-vision`)
+        let vis_out = dir.join("out/vision_bf16.bin");
+        let written = pack_vision_only_from_hf_dir(&dir, &vis_out).expect("pack_vision_only_from_hf_dir");
+        assert_eq!(written as usize, vis_buf.len());
+        assert_eq!(fs::read(&vis_out).unwrap(), vis_buf);
 
         let _ = fs::remove_dir_all(&dir);
     }

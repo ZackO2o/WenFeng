@@ -4,6 +4,7 @@
 //! wenfeng serve --cluster --model-dir <hf_or_ds41> [--bind 0.0.0.0:8199] [--mode lossless|turbo]
 //! wenfeng worker --rank <1..3> --head-ip <ip> [--model-dir <optional_ds41>]
 //! wenfeng pack --hf-dir <hf_safetensors> --out-dir <ds41_out> [--world-size 4]
+//! wenfeng pack-vision --hf-dir <hf_safetensors> --out <vision_bf16.bin>
 //! wenfeng inspect-pack <rank0.ds41> [--bench-mib 256]
 //! wenfeng plan-memory <rank0.ds41>
 //! wenfeng probe [gid|-1] | bench-ring4 ... | bench-engram <path>
@@ -71,10 +72,14 @@ fn enforce_gb10_clock_cap(role: &str) {
         }
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
+            let msg = if err.trim().is_empty() {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            } else {
+                err.trim().to_string()
+            };
             eprintln!(
-                "[WenFeng ClockGuard {role}] WARN: nvidia-smi -lgc {range} failed ({}): {}",
-                out.status,
-                err.trim()
+                "[WenFeng ClockGuard {role}] WARN: nvidia-smi -lgc {range} failed ({}): {} (set WENFENG_GPU_MAX_CLK_MHZ=0 if GPU clock is managed externally)",
+                out.status, msg
             );
         }
         Err(e) => {
@@ -118,6 +123,40 @@ fn cmd_pack(args: &[String]) -> ExitCode {
     match wenfeng_pack::safetensors::pack_hf_dir_to_ds41(&hf_dir, &out_dir, world_size) {
         Ok(msg) => { println!("[WenFeng Pack] OK: {msg}"); ExitCode::SUCCESS }
         Err(e) => { eprintln!("[WenFeng Pack] FAILED: {e}"); ExitCode::FAILURE }
+    }
+}
+
+fn cmd_pack_vision(args: &[String]) -> ExitCode {
+    let mut hf_dir = String::new();
+    let mut out_path = String::new();
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hf-dir" if i + 1 < args.len() => { hf_dir = args[i + 1].clone(); i += 2; }
+            "--out" if i + 1 < args.len() => { out_path = args[i + 1].clone(); i += 2; }
+            "--out-dir" if i + 1 < args.len() => {
+                out_path = format!("{}/vision_bf16.bin", args[i + 1].trim_end_matches('/'));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    if hf_dir.is_empty() || out_path.is_empty() {
+        eprintln!("Usage: wenfeng pack-vision --hf-dir <hf_safetensors_dir> --out <vision_bf16.bin> | --out-dir <dir>");
+        return ExitCode::FAILURE;
+    }
+    match wenfeng_pack::safetensors::pack_vision_only_from_hf_dir(&hf_dir, &out_path) {
+        Ok(bytes) => {
+            println!(
+                "[WenFeng PackVision] OK: wrote {out_path} ({:.2} MiB, NZVIS1 266 tensors)",
+                bytes as f64 / (1024.0 * 1024.0)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("[WenFeng PackVision] FAILED: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -351,6 +390,7 @@ fn main() -> ExitCode {
         Some("serve") => cmd_serve(&args[1..]),
         Some("worker") => cmd_worker(&args[1..]),
         Some("pack") => cmd_pack(&args[1..]),
+        Some("pack-vision") => cmd_pack_vision(&args[1..]),
         Some("inspect-pack") => {
             let path = args.get(2).map(String::as_str).unwrap_or("/root/models/ds41-pack-tp4/rank0.ds41");
             let bench_mib = args
@@ -374,7 +414,7 @@ fn main() -> ExitCode {
         ),
         _ => {
             println!("WenFeng v{} — Ultra-Lightweight Zero-Dependency Rust + CUDA (sm_121a) 4x GB10 Engine", env!("CARGO_PKG_VERSION"));
-            println!("Commands: serve | worker | pack | inspect-pack | plan-memory | probe | bench | audit-sass | bench-ring4 | bench-engram");
+            println!("Commands: serve | worker | pack | pack-vision | inspect-pack | plan-memory | probe | bench | audit-sass | bench-ring4 | bench-engram");
             ExitCode::SUCCESS
         }
     }
@@ -386,6 +426,7 @@ mod tests {
         "serve",
         "worker",
         "pack",
+        "pack-vision",
         "inspect-pack",
         "plan-memory",
         "probe",

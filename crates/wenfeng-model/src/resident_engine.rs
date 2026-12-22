@@ -564,8 +564,12 @@ impl ResidentClusterEngine {
                     return Err(format!("load D-Spark globals failed rc={rc}"));
                 }
                 // Load native DeepSeek-V4.1 `mtp.2.confidence_head` (`[5377] f32`, 21.5 KB)
-                // from `.bin` if present OR directly from Hugging Face `*.safetensors`!
-                let conf_path = format!("{}/dspark_confidence_head.bin", cfg.model_dir);
+                // from WENFENG_CONFIDENCE_HEAD_PATH, `{model_dir}/dspark_confidence_head.bin`,
+                // OR directly from Hugging Face `*.safetensors`!
+                let conf_path = std::env::var("WENFENG_CONFIDENCE_HEAD_PATH")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("{}/dspark_confidence_head.bin", cfg.model_dir));
                 if let Some(wf) = pack.read_dspark_confidence_head(&conf_path)? {
                     let crc = unsafe { wenfeng_kernels::nr_engine_load_dspark_confidence(gpu, wf.as_ptr(), 5377) };
                     if crc == 0 && cfg.rank == 0 {
@@ -756,11 +760,19 @@ impl ResidentClusterEngine {
             }
 
             // Optional Native 32L BF16 Vision Engine (loaded on Rank 0 ONLY -> ~926 MiB GPU on head, 0 B on workers!)
-            // Supports BOTH pre-packed `vision_bf16.bin` AND zero-disk direct loading from HF `*.safetensors`!
+            // Resolution order:
+            //   1) `WENFENG_VISION_PATH` (pre-packed `vision_bf16.bin` OR HF safetensors directory — keeps `.ds41` dirs read-only!)
+            //   2) `{model_dir}/vision_bf16.bin`
+            //   3) Zero-disk direct loading from HF `*.safetensors` when booting from an HF directory
             let mut vision_ctx: *mut std::ffi::c_void = ptr::null_mut();
             if cfg.rank == 0 && std::env::var("WENFENG_VISION").as_deref() != Ok("0") {
-                let vis_path = format!("{}/vision_bf16.bin", cfg.model_dir);
-                if std::path::Path::new(&vis_path).exists() {
+                let vis_override = std::env::var("WENFENG_VISION_PATH")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let vis_path = vis_override.unwrap_or_else(|| format!("{}/vision_bf16.bin", cfg.model_dir));
+                let vis_p = std::path::Path::new(&vis_path);
+                if vis_p.is_file() {
                     if let Ok(cpath) = std::ffi::CString::new(vis_path.as_str()) {
                         let t_vis = Instant::now();
                         vision_ctx = unsafe { wenfeng_kernels::nr_vision_load(cpath.as_ptr()) };
@@ -772,6 +784,27 @@ impl ResidentClusterEngine {
                         } else {
                             eprintln!("[WenFeng rank=0] WARN: nr_vision_load failed for {vis_path}; vision disabled");
                         }
+                    }
+                } else if vis_p.is_dir() && wenfeng_pack::safetensors::SafetensorsIndex::is_safetensors_dir(vis_p) {
+                    let t_vis = Instant::now();
+                    match wenfeng_pack::safetensors::SafetensorsIndex::open(vis_p)
+                        .and_then(|mut st| wenfeng_pack::safetensors::pack_vision_bf16_to_vec(&mut st))
+                    {
+                        Ok(Some(vis_buf)) => {
+                            vision_ctx = unsafe {
+                                wenfeng_kernels::nr_vision_load_from_mem(vis_buf.as_ptr(), vis_buf.len())
+                            };
+                            if !vision_ctx.is_null() {
+                                eprintln!(
+                                    "[WenFeng rank=0] Loaded 32L BF16 Vision Engine from WENFENG_VISION_PATH HF dir ({vis_path}) in {:.2}s (0 B disk, 0 B on workers)",
+                                    t_vis.elapsed().as_secs_f64()
+                                );
+                            } else {
+                                eprintln!("[WenFeng rank=0] WARN: nr_vision_load_from_mem failed for {vis_path}; vision disabled");
+                            }
+                        }
+                        Ok(None) => eprintln!("[WenFeng rank=0] WARN: no vision tensors found in {vis_path}"),
+                        Err(e) => eprintln!("[WenFeng rank=0] WARN: WENFENG_VISION_PATH HF load skipped: {e}"),
                     }
                 } else if pack.is_hf_head() {
                     let t_vis = Instant::now();
