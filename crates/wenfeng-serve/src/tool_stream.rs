@@ -229,7 +229,10 @@ impl StreamToolParser {
                 let trimmed = rem.trim();
                 let is_closing_wrapper = self.next_call_idx > 0
                     && (trimmed == "</｜DSML｜function_calls>"
+                        || trimmed == "</｜DSML｜ calls>"
+                        || trimmed == "</｜DSML｜calls>"
                         || trimmed == "</|DSML|function_calls>"
+                        || trimmed == "</|DSML| calls>"
                         || trimmed == "</dsml:function_calls>"
                         || trimmed == "<｜tool▁calls▁end｜>");
                 if !is_closing_wrapper {

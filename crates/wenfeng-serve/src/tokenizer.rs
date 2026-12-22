@@ -14,6 +14,7 @@ pub const TOK_USER: i32 = 128_803;
 pub const TOK_ASSISTANT: i32 = 128_804;
 pub const TOK_THINK_START: i32 = 128_821;
 pub const TOK_THINK_END: i32 = 128_822;
+pub const TOK_DSML: i32 = 128_825;
 pub const TOK_DEEPSEEK_IMAGE: i32 = 129_264;
 pub const IMG_SENTINEL: &str = "\x00<WENFENG_IMG>\x00";
 
@@ -331,10 +332,8 @@ impl BpeTokenizer {
         symbols.iter().filter_map(|s| self.vocab.get(s).copied()).collect()
     }
 
-    fn encode_slice_seq(&self, text: &str) -> Vec<i32> {
+    fn encode_slice_plain(&self, text: &str, out: &mut Vec<i32>, cache: &mut HashMap<String, Vec<i32>>) {
         let chunks = Self::pretokenize(text);
-        let mut out = Vec::with_capacity(chunks.len() + 4);
-        let mut cache: HashMap<&str, Vec<i32>> = HashMap::with_capacity(chunks.len().min(65536));
         for ch in chunks {
             if let Some(cached) = cache.get(ch) {
                 out.extend_from_slice(cached);
@@ -342,10 +341,46 @@ impl BpeTokenizer {
                 let ids = self.bpe_chunk(ch);
                 out.extend_from_slice(&ids);
                 if cache.len() < 131_072 {
-                    cache.insert(ch, ids);
+                    cache.insert(ch.to_string(), ids);
                 }
             }
         }
+    }
+
+    fn encode_slice_seq(&self, text: &str) -> Vec<i32> {
+        let mut out = Vec::with_capacity((text.len() / 3).max(16));
+        let mut cache: HashMap<String, Vec<i32>> = HashMap::with_capacity((text.len() / 4).clamp(16, 65536));
+        // Fast-path preserve native DeepSeek-V4.1 special tokens (`｜DSML｜`=128825, `<think>`=128821, `</think>`=128822)
+        // when present in official `## Tools` / multi-turn templates (zero overhead when absent!).
+        if text.contains("｜DSML｜") || text.contains("<think>") || text.contains("</think>") {
+            const SPECIALS: &[(&str, i32)] = &[
+                ("｜DSML｜", TOK_DSML),
+                ("<think>", TOK_THINK_START),
+                ("</think>", TOK_THINK_END),
+            ];
+            let mut rest = text;
+            while !rest.is_empty() {
+                let next = SPECIALS
+                    .iter()
+                    .filter_map(|&(pat, tid)| rest.find(pat).map(|pos| (pos, pat.len(), tid)))
+                    .min_by_key(|&(pos, _, _)| pos);
+                match next {
+                    Some((pos, len, tid)) => {
+                        if pos > 0 {
+                            self.encode_slice_plain(&rest[..pos], &mut out, &mut cache);
+                        }
+                        out.push(tid);
+                        rest = &rest[pos + len..];
+                    }
+                    None => {
+                        self.encode_slice_plain(rest, &mut out, &mut cache);
+                        break;
+                    }
+                }
+            }
+            return out;
+        }
+        self.encode_slice_plain(text, &mut out, &mut cache);
         out
     }
 
@@ -521,7 +556,7 @@ impl BpeTokenizer {
                 }
                 "tool" => {
                     ids.push(TOK_USER);
-                    let wrapped = format!("<tool_response>\n{}\n</tool_response>", m.content);
+                    let wrapped = format!("<tool_result>{}</tool_result>", m.content);
                     self.encode_content_with_images(&wrapped, &m.images, &mut ids, &mut out_images);
                 }
                 "assistant" => {

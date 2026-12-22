@@ -37,6 +37,7 @@ fn main() {
         "cuda/wenfeng_tc_sm121.cuh",
         "cuda/wenfeng_dspark_mtp.cuh",
         "cuda/wenfeng_prefill_mxfp4.cuh",
+        "cuda/wenfeng_lora_glp.cuh",
     ] {
         println!("cargo:rerun-if-changed={dep}");
     }

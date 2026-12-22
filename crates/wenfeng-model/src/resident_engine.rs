@@ -2980,20 +2980,6 @@ impl ResidentClusterEngine {
         }
     }
 
-    #[allow(dead_code)]
-    fn execute_dspark_draft_local(
-        &mut self,
-        slot: i32,
-        anchor_tok: i32,
-        anchor_pos: i32,
-    ) -> Result<[i32; DSPARK_BLOCK_SIZE], String> {
-        let v = self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, DSPARK_BLOCK_SIZE, 0.0, 0)?;
-        let mut out = [0i32; DSPARK_BLOCK_SIZE];
-        let n = v.len().min(DSPARK_BLOCK_SIZE);
-        out[..n].copy_from_slice(&v[..n]);
-        Ok(out)
-    }
-
     fn execute_spec_commit_local(&mut self, slot: i32, base_pos: i32, n_keep: i32, verify_len: i32) -> Result<(), String> {
         #[cfg(not(target_os = "linux"))]
         {

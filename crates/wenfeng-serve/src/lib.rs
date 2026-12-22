@@ -890,6 +890,56 @@ fn inject_system_note(messages: &mut Vec<ChatMessage>, note: &str) {
     }
 }
 
+fn prepend_system_note(messages: &mut Vec<ChatMessage>, note: &str) {
+    if let Some(sys_msg) = messages.iter_mut().find(|m| m.role == "system" || m.role == "developer") {
+        if sys_msg.content.is_empty() {
+            sys_msg.content = note.to_string();
+        } else {
+            sys_msg.content = format!("{note}\n\n{}", sys_msg.content);
+        }
+    } else {
+        messages.insert(0, ChatMessage::text("system", note));
+    }
+}
+
+/// Renders assistant `tool_calls` history in official DeepSeek-V4.1 `<｜DSML｜ calls>` format.
+fn format_dsml_assistant_calls(tc_arr: &[JsonVal]) -> String {
+    let mut blocks = Vec::new();
+    for tc in tc_arr {
+        let fn_obj = tc.get("function").unwrap_or(tc);
+        let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) else { continue; };
+        let args_parsed = match fn_obj.get("arguments") {
+            Some(JsonVal::Str(s)) => parse_json(s).ok(),
+            Some(other) => Some(other.clone()),
+            None => None,
+        };
+        let mut params = Vec::new();
+        if let Some(JsonVal::Obj(map)) = args_parsed {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                let v = &map[k];
+                let (is_str, rendered) = match v {
+                    JsonVal::Str(s) => ("true", s.clone()),
+                    other => ("false", other.to_json_string()),
+                };
+                params.push(format!(
+                    "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
+                ));
+            }
+        }
+        blocks.push(format!(
+            "<｜DSML｜ invoke name=\"{name}\">\n{}\n</｜DSML｜ invoke>",
+            params.join("\n")
+        ));
+    }
+    if blocks.is_empty() {
+        String::new()
+    } else {
+        format!("<｜DSML｜ calls>\n{}\n</｜DSML｜ calls>", blocks.join("\n"))
+    }
+}
+
 fn configure_tools_for_request(
     val: &JsonVal,
     messages: &mut Vec<ChatMessage>,
@@ -912,21 +962,29 @@ fn configure_tools_for_request(
         return (false, Vec::new());
     }
     let valid_names = extract_tool_names(arr);
-    let tools_json = tools_val.to_json_string();
+    // Exact Official DeepSeek-V4.1-Flash-1214 `chat_template.jinja` `## Tools` + `<｜DSML｜ calls>` schema format:
+    let mut flat_schemas = Vec::with_capacity(arr.len());
+    for item in arr {
+        let fn_val = item.get("function").unwrap_or(item);
+        flat_schemas.push(fn_val.to_json_string());
+    }
     let directive = match &tc_mode {
         ToolChoiceMode::Required => {
-            "You MUST call at least one of the tools above by responding ONLY with a valid JSON object of the form {\"tool_calls\":[{\"name\":\"<tool_name>\",\"arguments\":{...}}]} matching the schema."
+            "You MUST strictly follow the above defined tool name and parameter schemas and MUST invoke at least one of the tools above inside a <｜DSML｜ calls> block."
                 .to_string()
         }
         ToolChoiceMode::Function(fname) => {
             format!(
-                "You MUST call the tool \"{fname}\" now by responding ONLY with a valid JSON object of the form {{\"tool_calls\":[{{\"name\":\"{fname}\",\"arguments\":{{...}}}}]}} matching its schema."
+                "You MUST strictly follow the above defined tool name and parameter schemas and MUST invoke the exact tool \"{fname}\" inside a <｜DSML｜ calls> block."
             )
         }
-        _ => "When a user request requires calling a tool, respond ONLY with a valid JSON object of the form {\"tool_calls\":[{\"name\":\"<tool_name>\",\"arguments\":{...}}]} matching the schema."
+        _ => "You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls."
             .to_string(),
     };
-    let tool_sys = format!("You have access to the following tools (JSON Schema):\n{tools_json}\n\n{directive}");
+    let tool_sys = format!(
+        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\n{directive}",
+        flat_schemas.join("\n")
+    );
     inject_system_note(messages, &tool_sys);
     (true, valid_names)
 }
@@ -1049,13 +1107,11 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
         .or_else(|| val.get("enable_thinking").and_then(|v| v.as_bool()));
     let thinking = match explicit_thinking {
         Some(b) => b,
-        None => {
-            if matches!(effort_str.as_deref(), Some("none" | "off" | "disabled")) {
-                false
-            } else {
-                default_thinking
-            }
-        }
+        None => match effort_str.as_deref() {
+            Some("none" | "off" | "disabled") => false,
+            Some(_) => true, // Explicit reasoning_effort ("minimal"|"low"|"medium"|"high"|"max") enables thinking
+            None => default_thinking,
+        },
     };
     let explicit_budget = val
         .get("thinking")
@@ -1098,21 +1154,18 @@ fn apply_explicit_effort_hint(effort_str: Option<&str>, thinking: bool, messages
     if !thinking {
         return;
     }
-    match effort_str {
-        Some("minimal") => inject_system_note(
-            messages,
-            "Reasoning effort is minimal: keep internal thoughts extremely brief (1-2 short lines) and give the final answer immediately.",
-        ),
-        Some("low") => inject_system_note(
-            messages,
-            "Reasoning effort is low: keep internal reasoning brief and direct before giving the answer.",
-        ),
-        Some("high") | Some("max") => inject_system_note(
-            messages,
-            "Reasoning effort is high: think thoroughly step-by-step, verify edge cases and calculations carefully inside your thoughts before giving the final answer.",
-        ),
-        _ => {}
-    }
+    // Exact Official DeepSeek-V4.1-Flash-1214 native `Reasoning Effort:` header (chat_template.jinja)
+    let budget = match effort_str {
+        Some("minimal") => 25,
+        Some("low") => 50,
+        Some("medium") | Some("high") | Some("xhigh") => 75,
+        Some("max") => 100,
+        _ => 75,
+    };
+    prepend_system_note(
+        messages,
+        &format!("Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)"),
+    );
 }
 
 /// Extracts plain text from either a JSON string `"content": "..."` OR an OpenAI/Anthropic
@@ -1494,7 +1547,7 @@ fn handle_models(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
         .iter()
         .map(|id| {
             format!(
-                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"modalities\":{modalities},\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"lora\":true,\"glp\":true}}}}",
+                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"max_output_tokens\":393216,\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"lora\":true,\"glp\":true}}}}",
                 json_escape(id)
             )
         })
@@ -1534,25 +1587,18 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     return send_http(stream, "400 Bad Request", "application/json", &err_body);
                 }
             };
-            // Preserve multi-turn `assistant.tool_calls` (even when `content: null`) and `tool` metadata!
+            // Preserve multi-turn `assistant.tool_calls` in native `<｜DSML｜ calls>` format!
             if role == "assistant" {
                 if let Some(tc_val) = m.get("tool_calls") {
                     if let Some(tc_arr) = tc_val.as_arr() {
-                        if !tc_arr.is_empty() {
+                        let dsml_calls = format_dsml_assistant_calls(tc_arr);
+                        if !dsml_calls.is_empty() {
                             if !content.is_empty() {
-                                content.push('\n');
+                                content.push_str("\n\n");
                             }
-                            content.push_str("{\"tool_calls\":");
-                            content.push_str(&tc_val.to_json_string());
-                            content.push('}');
+                            content.push_str(&dsml_calls);
                         }
                     }
-                }
-            } else if role == "tool" {
-                let tname = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let tcid = m.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
-                if !tname.is_empty() || !tcid.is_empty() {
-                    content = format!("[tool:{tname} id:{tcid}]\n{content}");
                 }
             }
             if content.contains("__LOOP_TEST__") { loop_test = true; }
@@ -1628,6 +1674,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             return Ok(());
         }
         let mut in_think = params.thinking;
+        let mut reasoning_toks = 0u32;
         let mut think_dec = Utf8StreamDecoder::default();
         let mut ans_dec = Utf8StreamDecoder::default();
         let mut stop_flt = StopFilter::new(&params.stop);
@@ -1697,6 +1744,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     return true;
                 }
                 let raw_b = state.tok.decode_token_bytes(tok);
+                if in_think { reasoning_toks += 1; }
                 let piece_s = if in_think { think_dec.push_bytes(&raw_b) } else { ans_dec.push_bytes(&raw_b) };
                 if piece_s.is_empty() { return true; }
                 if in_think {
@@ -1860,8 +1908,8 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         let _ = write_sse_data(stream, &fin);
         if include_usage {
             let usage_chunk = format!(
-                "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}",
-                unix_ts(), prompt_len, comp_toks, prompt_len + comp_toks as usize, cached_toks
+                "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
+                unix_ts(), prompt_len, comp_toks, reasoning_toks, prompt_len + comp_toks as usize, cached_toks, reasoning_toks
             );
             let _ = write_sse_data(stream, &usage_chunk);
         }
@@ -1870,6 +1918,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         Ok(())
     } else {
         let mut in_think = params.thinking;
+        let mut reasoning_toks = 0u32;
         let mut think_dec = Utf8StreamDecoder::default();
         let mut ans_dec = Utf8StreamDecoder::default();
         let mut stop_flt = StopFilter::new(&params.stop);
@@ -1884,6 +1933,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             }
             let raw_b = state.tok.decode_token_bytes(tok);
             if in_think {
+                reasoning_toks += 1;
                 reasoning.push_str(&think_dec.push_bytes(&raw_b));
                 true
             } else {
@@ -1912,25 +1962,40 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         content.push_str(&stop_flt.finish());
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
         if has_tools {
+            // Scrub stray DSML/XML tool calls emitted inside `<think>` as well as normal answer tool calls (0 DSML leaks!)
+            let mut all_calls: Vec<ParsedToolCall> = Vec::new();
+            let mut final_content: Option<String> = Some(content.clone());
+            if !reasoning.is_empty() {
+                if let Some(rp) = parse_dsml_tool_calls(&reasoning, &valid_tool_names)
+                    .or_else(|| parse_legacy_deepseek_tool_calls(&reasoning))
+                {
+                    reasoning = rp.residual_content.unwrap_or_default();
+                    all_calls.extend(rp.calls);
+                }
+            }
             if let Some(parsed) = parse_model_tool_calls(&content, &valid_tool_names) {
-                let tc_json = format_openai_tool_calls(&parsed.calls, &call_prefix, false);
-                let content_field = match parsed.residual_content {
-                    Some(ref s) => format!("\"{}\"", json_escape(s)),
-                    None => "null".to_string(),
+                final_content = parsed.residual_content;
+                all_calls.extend(parsed.calls);
+            }
+            if !all_calls.is_empty() {
+                let tc_json = format_openai_tool_calls(&all_calls, &call_prefix, false);
+                let content_field = match final_content {
+                    Some(ref s) if !s.trim().is_empty() => format!("\"{}\"", json_escape(s)),
+                    _ => "null".to_string(),
                 };
                 let resp = format!(
-                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_field},\"reasoning_content\":\"{}\",\"tool_calls\":{tc_json}}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}",
+                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_field},\"reasoning_content\":\"{}\",\"tool_calls\":{tc_json}}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
                     unix_ts(), json_escape(&reasoning),
-                    prompt_len, comp_toks, prompt_len + comp_toks as usize, cached_toks
+                    prompt_len, comp_toks, reasoning_toks, prompt_len + comp_toks as usize, cached_toks, reasoning_toks
                 );
                 return send_http(stream, "200 OK", "application/json", &resp);
             }
         }
         let fin_reason = if !hit_stop && comp_toks >= params.max_tokens { "length" } else { "stop" };
         let resp = format!(
-            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"reasoning_content\":\"{}\"}},\"finish_reason\":\"{fin_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}",
+            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"reasoning_content\":\"{}\"}},\"finish_reason\":\"{fin_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
             unix_ts(), json_escape(&content), json_escape(&reasoning),
-            prompt_len, comp_toks, prompt_len + comp_toks as usize, cached_toks
+            prompt_len, comp_toks, reasoning_toks, prompt_len + comp_toks as usize, cached_toks, reasoning_toks
         );
         send_http(stream, "200 OK", "application/json", &resp)
     }

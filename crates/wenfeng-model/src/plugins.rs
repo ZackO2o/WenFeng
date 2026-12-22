@@ -212,6 +212,21 @@ fn parse_peft_json_num(text: &str, key: &str) -> Option<f64> {
     val[..end].parse::<f64>().ok()
 }
 
+fn parse_peft_json_bool(text: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let pos = text.find(&needle)?;
+    let rest = &text[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let val = rest[colon + 1..].trim_start();
+    if val.starts_with("true") {
+        Some(true)
+    } else if val.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn classify_lora_key(name: &str) -> Option<(i32, i32, bool)> {
     // Parse layer index from `layers.<L>.` (HF PEFT) or `blocks.<L>.` (MLX / TinyERC)
     let after = if let Some(lp) = name.find("layers.") {
@@ -283,6 +298,7 @@ pub fn load_peft_lora_dir(
     };
     let mut cfg_r = 0i32;
     let mut cfg_alpha = 0.0f32;
+    let mut cfg_rslora = false;
     let cfg_path = dir.join("adapter_config.json");
     if let Ok(txt) = fs::read_to_string(&cfg_path) {
         if let Some(r) = parse_peft_json_num(&txt, "r") {
@@ -290,6 +306,9 @@ pub fn load_peft_lora_dir(
         }
         if let Some(a) = parse_peft_json_num(&txt, "lora_alpha") {
             cfg_alpha = a as f32;
+        }
+        if let Some(rs) = parse_peft_json_bool(&txt, "use_rslora") {
+            cfg_rslora = rs;
         }
     }
 
@@ -387,7 +406,8 @@ pub fn load_peft_lora_dir(
             out
         };
         let eff_alpha = if cfg_alpha > 0.0 { cfg_alpha } else { (rank * 2) as f32 };
-        let eff_scale = scale_override.unwrap_or(eff_alpha / (rank as f32));
+        let denom = if cfg_rslora { (rank as f32).sqrt() } else { rank as f32 };
+        let eff_scale = scale_override.unwrap_or(eff_alpha / denom);
         if lid < first_layer {
             first_layer = lid;
         }
@@ -407,7 +427,12 @@ pub fn load_peft_lora_dir(
     }
     let eff_alpha = if cfg_alpha > 0.0 { cfg_alpha } else { (detected_rank * 2) as f32 };
     let eff_scale = scale_override.unwrap_or_else(|| {
-        if detected_rank > 0 { eff_alpha / (detected_rank as f32) } else { 1.0 }
+        if detected_rank > 0 {
+            let denom = if cfg_rslora { (detected_rank as f32).sqrt() } else { detected_rank as f32 };
+            eff_alpha / denom
+        } else {
+            1.0
+        }
     });
     Ok(LoadedLoraBundle {
         name: name.to_string(),
@@ -684,6 +709,11 @@ mod tests {
         let t = &bundle.targets[0];
         assert_eq!(t.a_bf16[1 * 5120 + 3], f32_to_bf16_rn(1.5));
         assert_eq!(t.b_bf16[1 * 512 + 7], f32_to_bf16_rn(-2.0));
+
+        // 1b. rsLoRA (`use_rslora: true` -> alpha / sqrt(r))
+        fs::write(tmp.join("adapter_config.json"), r#"{"r": 2, "lora_alpha": 4.0, "use_rslora": true}"#).unwrap();
+        let rs_bundle = load_peft_lora_dir("rslora", tmp.to_str().unwrap(), None).unwrap();
+        assert!((rs_bundle.scale - (4.0 / 2.0f32.sqrt())).abs() < 1e-5);
 
         // 2. WARMIND-1214 GLP: layers.12.direction + layers.12.alpha + ignored attn_row_gain
         let dir_bf16: Vec<u8> = (0..5120).flat_map(|i| {
