@@ -23,13 +23,17 @@ NEXT_3="${RANK3_NEXT:-rocep1s0f1,roceP2p1s0f1}"
 PREV_3="${RANK3_PREV:-rocep1s0f0,roceP2p1s0f0}"
 LOG_DIR="${WENFENG_LOG_DIR:-/var/log/wenfeng}"
 SSH_KEY="${WENFENG_SSH_KEY:-/root/.ssh/cluster-key}"
+CUDA_HOME_EFF="${CUDA_HOME:-/usr/local/cuda-13.5}"
 
 WORKERS=("$RANK1_IP" "$RANK2_IP" "$RANK3_IP")
 W_NEXT=("$NEXT_1" "$NEXT_2" "$NEXT_3")
 W_PREV=("$PREV_1" "$PREV_2" "$PREV_3")
 SSH_OPTS=(-i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5)
 
-export LD_LIBRARY_PATH="/usr/local/cuda-13.5/lib64:${LD_LIBRARY_PATH:-}"
+CUDA_LD=""
+[ -d "${CUDA_HOME_EFF}/compat" ] && CUDA_LD="${CUDA_HOME_EFF}/compat"
+[ -d "${CUDA_HOME_EFF}/lib64" ] && CUDA_LD="${CUDA_LD:+${CUDA_LD}:}${CUDA_HOME_EFF}/lib64"
+[ -n "$CUDA_LD" ] && export LD_LIBRARY_PATH="${CUDA_LD}:${LD_LIBRARY_PATH:-}"
 mkdir -p "$LOG_DIR"
 ulimit -l unlimited || true
 ulimit -n 65536 || true
@@ -91,7 +95,7 @@ for idx in 0 1 2; do
   wp="${W_PREV[$idx]}"
   echo "[wenfeng-start] launching worker rank=${rk}..."
   ssh "${SSH_OPTS[@]}" "$ip" "bash -lc '
-    export LD_LIBRARY_PATH=\"/usr/local/cuda-13.5/lib64:\${LD_LIBRARY_PATH:-}\"
+    export LD_LIBRARY_PATH=\"${CUDA_HOME_EFF}/compat:${CUDA_HOME_EFF}/lib64:\${LD_LIBRARY_PATH:-}\"
     ${WORKER_ENV_EXPORTS}
     ulimit -l unlimited || true
     ulimit -n 65536 || true

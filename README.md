@@ -171,7 +171,7 @@ curl -X POST http://127.0.0.1:8199/v1/plugins/glp/unload  -d '{"name":"warmind"}
 
 | Crate | Responsibility |
 |---|---|
-| `crates/wenfeng-cli` | Unified `wenfeng` binary (`serve`, `worker`, `pack`, `inspect-pack`, `plan-memory`, `probe`, `bench`, `audit-sass`, `bench-ring4`, `bench-engram`) |
+| `crates/wenfeng-cli` | Unified `wenfeng` binary (`serve`, `worker`, `pack`, `pack-vision`, `inspect-pack`, `plan-memory`, `probe`, `bench`, `audit-sass`, `bench-ring4`, `bench-engram`) |
 | `crates/wenfeng-serve` | Zero-crate HTTP/1.1 Keep-Alive SSE server (OpenAI + Anthropic + `/v1/responses` + `/v1/nll` exact FP64 NLL + `/v1/plugins` + `/v1/state/*`), official `chat_template.jinja` (`## Tools` / `<｜DSML｜ calls>` token `128825` / `Reasoning Effort: 1–100`), 16-core parallel BPE tokenizer, 0-delay `StreamToolParser`, `GlpShieldVocab` DSML/JSON Auto-Shield, pure-Rust PNG/JPEG/GIF/BMP/PPM decoder + SSRF filter, Per-Alias `SpecMem`, Prefill Bypass |
 | `crates/wenfeng-model` | 40-layer GPU-resident TP4/SP4 engine, direct HF Safetensors + 200GbE zero-disk Worker streaming (`hf_loader.rs`), universal HF PEFT / rsLoRA / MLX LoRA &amp; GLP v1–v4 / WARMIND loader + TP4 sharder (`plugins.rs`), 1M Radix-Superblock `PagedKvPool` with **Late-Layer SWA-Fork**, 3L D-Spark MTP + `ForeSpark` |
 | `crates/wenfeng-kernels` | Modular Blackwell `sm_121a` CUDA engine (`238/238` `0 LOCAL / 0 STACK`): true native 8-bit `MXFP8×MXFP4` MoE + L2-hot 24-bit FP32 W2 (`red.global.add.v2.f32`), 100% full-scan `MXFP8×MXFP8` Top-512 Sparse Indexer (prefill &amp; decode), 129,280-vocab FP64 LogSumExp NLL, 12-bit 0-ULP BF16 Block-32 mHC packing, multi-adapter LoRA + GLP v4 (`wenfeng_lora_glp.cuh`), Small-M NVFP4 GEMV, dynamic GB10 L2 persisting `resw2`, `MXFP4-S2`, 3L D-Spark MTP, 32L BF16 ViT FlashAttn-2 |
@@ -265,6 +265,7 @@ sudo reboot
 |---|---|---|
 | `WENFENG_MODE` | `lossless` | `lossless` (**100% True Native**: `prefill_mxfp4=0 quest=0 idx_2lvl=0 attn64_fp8=0 sp4_nvfp4=0 dec_nvfp4=0 turbo_oea=0 quest_pages=0`, native `MXFP8×MXFP4` MoE + exact FP32 W2 + exact full-scan `MXFP8×MXFP8` Top-512) or `turbo` (opt-in fast approximate: MXFP4 prefill MoE + Quest-256 + FP8-Q MQA-64 + NVFP4 SP4/decode) |
 | `WENFENG_GPU_MAX_CLK_MHZ` | `2200` | GB10 `ClockGuard` hard graphics clock cap (clamped `<= 2200 MHz` to prevent thermal/UMA instability) |
+| `WENFENG_VISION_PATH` | *(unset)* | External `vision_bf16.bin` file or HF safetensors dir (keeps pre-packed `.ds41` directories read-only) |
 | `WENFENG_BF16_PACK12` | `1` | 12-bit 0-ULP lossless BF16 Block-32 packing for all 80 mHC sub-layers (`-25%` DRAM reads) |
 | `WENFENG_LORA_DIR` | *(unset)* | Auto-load HF PEFT / rsLoRA / MLX LoRAs at startup (`tiny-erc3=/path/to/lora[@scale],...`) |
 | `WENFENG_GLP_PATH` | *(unset)* | Auto-load GLP v1–v4 / WARMIND steering `.safetensors` at startup (`warmind=/path/to/glp.safetensors[@1.0]`) |
