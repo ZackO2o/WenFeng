@@ -1142,12 +1142,12 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
         }
     }
 
-    (
-        SamplingParams::normalized(
-            temp, top_p, top_k, seed, max_tokens, thinking, effort, explicit_budget, stop, &state.sched.cfg.guard_cfg,
-        ),
-        effort_str,
-    )
+    let ignore_eos = val.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut sp = SamplingParams::normalized(
+        temp, top_p, top_k, seed, max_tokens, thinking, effort, explicit_budget, stop, &state.sched.cfg.guard_cfg,
+    );
+    sp.ignore_eos = ignore_eos;
+    (sp, effort_str)
 }
 
 fn apply_explicit_effort_hint(effort_str: Option<&str>, thinking: bool, messages: &mut Vec<ChatMessage>) {
@@ -1379,6 +1379,7 @@ where
             prefill_only_state: false,
             plugin,
             has_tools: params.has_tools,
+            ignore_eos: params.ignore_eos,
         };
         if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
             return (0, true);
@@ -1410,7 +1411,7 @@ where
             }
             let mut tok = BatchScheduler::dry_verify_step_token(step, params.thinking, loop_test);
             lease.filter_committed_token(&mut tok, &state.sched.metrics);
-            if tok == TOKEN_EOS {
+            if !params.ignore_eos && tok == TOKEN_EOS {
                 break;
             }
             comp_toks += 1;
@@ -2001,6 +2002,35 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     }
 }
 
+fn handle_tokenize(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let add_special = val
+        .get("add_special_tokens")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let prompt = val
+        .get("prompt")
+        .or_else(|| val.get("content"))
+        .map(|v| extract_content_text(Some(v)))
+        .unwrap_or_default();
+    let ids = state.tok.encode(&prompt, add_special);
+    let mut arr = String::with_capacity(ids.len() * 7 + 2);
+    arr.push('[');
+    for (i, id) in ids.iter().enumerate() {
+        if i > 0 { arr.push(','); }
+        use std::fmt::Write as _;
+        let _ = write!(arr, "{id}");
+    }
+    arr.push(']');
+    let resp = format!(
+        "{{\"count\":{},\"max_model_len\":1048576,\"tokens\":{arr}}}",
+        ids.len()
+    );
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
 fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
         return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
@@ -2009,19 +2039,130 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
         Ok(x) => x,
         Err(res) => return res,
     };
-    let prompt_s = extract_content_text(val.get("prompt"));
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_usage = val
+        .get("stream_options")
+        .and_then(|o| o.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let want_echo = val.get("echo").and_then(|v| v.as_bool()).unwrap_or(false);
+    let want_logprobs = val
+        .get("logprobs")
+        .and_then(|v| v.as_i64().map(|n| n > 0).or_else(|| v.as_bool()))
+        .unwrap_or(false);
+    let want_prompt_lp = val.get("prompt_logprobs").is_some();
+    let add_special = val
+        .get("add_special_tokens")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let (params, _) = extract_sampling(&val, state, false);
-    let prompt_ids = state.tok.encode(&prompt_s, true);
+    let (prompt_ids, raw_prompt_text) = if let Some(arr) = val.get("prompt").and_then(|v| v.as_arr()) {
+        if let Some(first) = arr.first() {
+            if first.as_i64().is_some() {
+                (
+                    arr.iter().filter_map(|x| x.as_i64().map(|n| n as i32)).collect::<Vec<i32>>(),
+                    None,
+                )
+            } else if let Some(inner) = first.as_arr() {
+                if inner.first().and_then(|x| x.as_i64()).is_some() {
+                    (
+                        inner.iter().filter_map(|x| x.as_i64().map(|n| n as i32)).collect::<Vec<i32>>(),
+                        None,
+                    )
+                } else {
+                    let s = extract_content_text(val.get("prompt"));
+                    (state.tok.encode(&s, add_special), Some(s))
+                }
+            } else {
+                let s = extract_content_text(val.get("prompt"));
+                (state.tok.encode(&s, add_special), Some(s))
+            }
+        } else {
+            (Vec::new(), Some(String::new()))
+        }
+    } else {
+        let s = extract_content_text(val.get("prompt"));
+        (state.tok.encode(&s, add_special), Some(s))
+    };
     let prompt_len = prompt_ids.len();
+    if prompt_len == 0 {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"empty prompt\"}");
+    }
+    let req_id = next_unique_id("cmpl-wenfeng");
+    let model = json_escape(&resolved_model);
+
+    // OpenAI exact prompt-logprob evaluation (`echo: true, logprobs: 1` or `prompt_logprobs`)
+    if !is_stream && ((want_echo && want_logprobs) || want_prompt_lp) {
+        let Some(ref gpu_tx) = state.gpu_tx else {
+            return send_http(stream, "503 Service Unavailable", "application/json", "{\"error\":\"live GPU cluster required\"}");
+        };
+        let mut lp_params = params.clone();
+        lp_params.max_tokens = 16;
+        // Private cold slot lease (0 prefix-cache mutation for exact teacher-forced NLL!)
+        let mut cold_alloc = vec![-1i32; prompt_len + 16];
+        cold_alloc[0] = -999_998;
+        let lease = match state.sched.acquire_slot_ex(&lp_params, &cold_alloc, false) {
+            Ok(l) => l,
+            Err(e) => return send_acquire_error_openai(stream, e),
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if gpu_tx
+            .send(GpuCommand::EvalPromptLogprobs {
+                lease,
+                prompt_ids,
+                reply_tx,
+            })
+            .is_err()
+        {
+            return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
+        }
+        return match reply_rx.recv_timeout(Duration::from_secs(900)) {
+            Ok(Ok((lps, next_tok))) => {
+                let mut lp_arr = String::with_capacity(lps.len() * 12);
+                lp_arr.push('[');
+                for (i, lp) in lps.iter().enumerate() {
+                    if i > 0 { lp_arr.push(','); }
+                    match lp {
+                        Some(v) if v.is_finite() => {
+                            use std::fmt::Write as _;
+                            let _ = write!(lp_arr, "{v:.6}");
+                        }
+                        _ => lp_arr.push_str("null"),
+                    }
+                }
+                lp_arr.push(']');
+                let mut gen_dec = Utf8StreamDecoder::default();
+                let gen_b = state.tok.decode_token_bytes(next_tok);
+                let mut gen_txt = gen_dec.push_bytes(&gen_b);
+                gen_txt.push_str(&gen_dec.finish());
+                let full_text = if want_echo {
+                    match raw_prompt_text {
+                        Some(p) => format!("{p}{gen_txt}"),
+                        None => gen_txt,
+                    }
+                } else {
+                    gen_txt
+                };
+                state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+                let resp = format!(
+                    "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"logprobs\":{{\"token_logprobs\":{lp_arr}}},\"finish_reason\":\"length\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":1,\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":0}}}}}}",
+                    unix_ts(), json_escape(&full_text), prompt_len, prompt_len + 1
+                );
+                send_http(stream, "200 OK", "application/json", &resp)
+            }
+            Ok(Err(e)) => {
+                let resp = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                send_http(stream, "500 Internal Server Error", "application/json", &resp)
+            }
+            Err(_) => send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"prompt logprobs timeout\"}"),
+        };
+    }
 
     let lease = match state.sched.acquire_slot_tagged(&params, &prompt_ids, true, plugin) {
         Ok(l) => l,
         Err(e) => return send_acquire_error_openai(stream, e),
     };
     let cached_toks = lease.prefix_match.matched_tokens;
-    let req_id = next_unique_id("cmpl-wenfeng");
-    let model = json_escape(&resolved_model);
 
     if is_stream {
         if start_sse(stream).is_err() {
@@ -2098,6 +2239,13 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
             unix_ts()
         );
         let _ = write_sse_data(stream, &fin);
+        if include_usage {
+            let usage_chunk = format!(
+                "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}",
+                unix_ts(), prompt_len, comp_toks, prompt_len + comp_toks as usize, cached_toks
+            );
+            let _ = write_sse_data(stream, &usage_chunk);
+        }
         let _ = write_sse_data(stream, "[DONE]");
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -3127,6 +3275,7 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
         prefill_only_state: true,
         plugin: PluginBinding::default(),
         has_tools: false,
+        ignore_eos: false,
     };
     if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
         return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
@@ -3609,6 +3758,7 @@ fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConn
             ("GET", "/v1/state/saved") => handle_state_saved(&mut write_stream),
             ("POST", "/v1/chat/completions") => handle_chat_completions(&mut write_stream, &state, &body),
             ("POST", "/v1/completions") => handle_completions(&mut write_stream, &state, &body),
+            ("POST", "/tokenize") | ("POST", "/v1/tokenize") => handle_tokenize(&mut write_stream, &state, &body),
             ("POST", "/v1/messages") => handle_anthropic_messages(&mut write_stream, &state, &body),
             ("POST", "/v1/messages/count_tokens") => handle_anthropic_count_tokens(&mut write_stream, &state, &body),
             ("POST", "/v1/responses") => handle_responses_api(&mut write_stream, &state, &body),

@@ -2245,6 +2245,74 @@ impl ResidentClusterEngine {
         })
     }
 
+    /// Evaluates exact 129,280-vocab FP64 per-token prompt logprobs for OpenAI `/v1/completions`
+    /// (`echo: true, logprobs: 1` / `prompt_logprobs`).
+    /// Uses full TP4 causal chunking (`chunk_m <= 958`, never triggering SP4) so every rank holds
+    /// all `chunk_m` hidden states and computes exact distributed FP64 LogSumExp in one batched LM-head pass.
+    /// Returns `(token_logprobs, greedy_next_token)` where `token_logprobs.len() == prompt_ids.len()`
+    /// with `token_logprobs[0] == None` and `token_logprobs[t] == Some(log P(p_t | p_0..p_{t-1}))`.
+    pub fn eval_prompt_logprobs_head(
+        &mut self,
+        slot: i32,
+        prompt_ids: &[i32],
+    ) -> Result<(Vec<Option<f64>>, i32), String> {
+        let plen = prompt_ids.len();
+        if plen == 0 {
+            return Err("prompt_ids must be non-empty".into());
+        }
+        const PAD: i32 = 2;
+        const CHUNK_CAP: usize = 958; // 958 % 4 == 2 (>512 avoids SEG_GRAPH capture, %4!=0 stays full TP4, 123.8 MiB < 128 MiB d_sub_f32)
+        let _ = self.set_batch_plugins_head(&[], &[], &[], &[]);
+        let etok_at = |idx: usize| -> [i32; 4] {
+            let t0 = prompt_ids[idx];
+            let t1 = if idx >= 1 { prompt_ids[idx - 1] } else { PAD };
+            let t2 = if idx >= 2 { prompt_ids[idx - 2] } else { PAD };
+            let t3 = if idx >= 3 { prompt_ids[idx - 3] } else { PAD };
+            [t0, t1, t2, t3]
+        };
+        let mut lps: Vec<Option<f64>> = vec![None; plen];
+        let mut next_tok: i32 = 0;
+        let mut off = 0usize;
+        while off < plen {
+            let rem = plen - off;
+            let chunk_m = if rem > CHUNK_CAP {
+                CHUNK_CAP
+            } else if rem >= 512 && (rem & 3) == 0 {
+                rem - 2
+            } else {
+                rem
+            };
+            let end = off + chunk_m;
+            let slots_v = vec![slot; chunk_m];
+            let pos_v: Vec<i32> = (off..end).map(|i| i as i32).collect();
+            let et_v: Vec<[i32; 4]> = (off..end).map(etok_at).collect();
+            let _ = self.forward_batch_head_ced(
+                &slots_v,
+                &prompt_ids[off..end],
+                &pos_v,
+                &et_v,
+                LM_HEAD_SKIP,
+                0,
+            )?;
+            let mut targets = Vec::with_capacity(chunk_m);
+            for i in 0..chunk_m {
+                let next_idx = off + i + 1;
+                targets.push(if next_idx < plen { prompt_ids[next_idx] } else { 0 });
+            }
+            let rows = self.lm_head_nll_head(chunk_m as i32, false, &targets)?;
+            for i in 0..chunk_m {
+                let next_idx = off + i + 1;
+                if next_idx < plen {
+                    lps[next_idx] = Some(-rows[i].0);
+                } else {
+                    next_tok = rows[i].1;
+                }
+            }
+            off = end;
+        }
+        Ok((lps, next_tok))
+    }
+
     /// Runs the zero-CPU-waste worker loop on Ranks 1, 2, 3 until Rank 0 sends `CMD_OP_SHUTDOWN`.
     pub fn run_worker_loop(&mut self) -> Result<(), String> {
         let pinned = wenfeng_fabric::pin_fast_cpu(-1);

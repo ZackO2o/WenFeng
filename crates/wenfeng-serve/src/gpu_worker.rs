@@ -797,6 +797,11 @@ pub enum GpuCommand {
         use_ced: bool,
         reply_tx: Sender<Result<NllEvalResult, String>>,
     },
+    EvalPromptLogprobs {
+        lease: SlotLease,
+        prompt_ids: Vec<i32>,
+        reply_tx: Sender<Result<(Vec<Option<f64>>, i32), String>>,
+    },
 }
 
 pub struct GpuJob {
@@ -811,6 +816,7 @@ pub struct GpuJob {
     pub prefill_only_state: bool,
     pub plugin: PluginBinding,
     pub has_tools: bool,
+    pub ignore_eos: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -850,6 +856,7 @@ struct ActiveJob {
     last_prefill_progress: Instant,
     plugin: PluginBinding,
     has_tools: bool,
+    ignore_eos: bool,
     glp_shield_in_tag: bool,
     glp_json_depth: u16,
 }
@@ -1190,7 +1197,7 @@ pub fn spawn_gpu_coordinator(
                             let mut first_tok = first_toks.get(bi).copied().unwrap_or(TOKEN_EOS);
                             j.lease.filter_committed_token(&mut first_tok, &metrics);
                             j.observe_shield_token(first_tok, &shield_vocab);
-                            if first_tok == TOKEN_EOS || j.max_tokens == 0 {
+                            if (!j.ignore_eos && first_tok == TOKEN_EOS) || j.max_tokens == 0 {
                                 let _ = j.out_tx.send(GpuTokenEvent::Done);
                                 to_remove.push(idx);
                             } else if j.out_tx.send(GpuTokenEvent::Token(first_tok)).is_err() {
@@ -1502,7 +1509,7 @@ pub fn spawn_gpu_coordinator(
                                 if let Some(ref mut fsm) = job.json_fsm {
                                     fsm.advance_committed(first_tok, &json_vocab);
                                 }
-                                if first_tok == TOKEN_EOS || job.max_tokens == 0 {
+                                if (!job.ignore_eos && first_tok == TOKEN_EOS) || job.max_tokens == 0 {
                                     let _ = job.out_tx.send(GpuTokenEvent::Done);
                                     active.remove(pidx);
                                 } else {
@@ -1857,7 +1864,7 @@ pub fn spawn_gpu_coordinator(
                                                     let mut tok = raw_y;
                                                     j.lease.filter_committed_token(&mut tok, &metrics);
                                                     win_rows.push(cur_row as i32);
-                                                    if tok == TOKEN_EOS {
+                                                    if !j.ignore_eos && tok == TOKEN_EOS {
                                                         finished = true;
                                                         break;
                                                     }
@@ -2045,7 +2052,7 @@ pub fn spawn_gpu_coordinator(
                                                 let raw_y = target_toks[k];
                                                 let mut tok = raw_y;
                                                 j.lease.filter_committed_token(&mut tok, &metrics);
-                                                if tok == TOKEN_EOS {
+                                                if !j.ignore_eos && tok == TOKEN_EOS {
                                                     finished = true;
                                                     break;
                                                 }
@@ -2458,7 +2465,7 @@ pub fn spawn_gpu_coordinator(
                                                 let raw_y = target_toks[row_off + k];
                                                 let mut tok = raw_y;
                                                 j.lease.filter_committed_token(&mut tok, &metrics);
-                                                if tok == TOKEN_EOS {
+                                                if !j.ignore_eos && tok == TOKEN_EOS {
                                                     finished = true;
                                                     break;
                                                 }
@@ -2599,7 +2606,7 @@ pub fn spawn_gpu_coordinator(
                             if let Some(ref mut fsm) = j.json_fsm {
                                 fsm.advance_committed(tok, &json_vocab);
                             }
-                            if tok == TOKEN_EOS {
+                            if !j.ignore_eos && tok == TOKEN_EOS {
                                 let _ = j.out_tx.send(GpuTokenEvent::Done);
                                 finished.push(idx);
                             } else if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
@@ -2662,7 +2669,7 @@ pub fn spawn_gpu_coordinator(
                             let mut tok = next_toks[bi];
                             j.lease.filter_committed_token(&mut tok, &metrics);
                             j.observe_shield_token(tok, &shield_vocab);
-                            if tok == TOKEN_EOS {
+                            if !j.ignore_eos && tok == TOKEN_EOS {
                                 let _ = j.out_tx.send(GpuTokenEvent::Done);
                                 finished.push(idx);
                             } else {
@@ -2789,7 +2796,7 @@ fn run_interleave_boundary_step(
                     if let Some(ref mut fsm) = job.json_fsm {
                         fsm.advance_committed(first_tok, json_vocab);
                     }
-                    if first_tok == TOKEN_EOS || job.max_tokens == 0 {
+                    if (!job.ignore_eos && first_tok == TOKEN_EOS) || job.max_tokens == 0 {
                         let _ = job.out_tx.send(GpuTokenEvent::Done);
                         active.remove(pidx);
                     } else if job.out_tx.send(GpuTokenEvent::Token(first_tok)).is_err() {
@@ -2953,7 +2960,7 @@ fn run_interleave_boundary_step(
                 let raw_y = target_toks[off + k];
                 let mut tok = raw_y;
                 j.lease.filter_committed_token(&mut tok, metrics);
-                if tok == TOKEN_EOS {
+                if !j.ignore_eos && tok == TOKEN_EOS {
                     finished = true;
                     break;
                 }
@@ -3039,7 +3046,7 @@ fn run_interleave_boundary_step(
             let mut tok = next_toks[bi];
             j.lease.filter_committed_token(&mut tok, metrics);
             j.observe_shield_token(tok, shield_vocab);
-            if tok == TOKEN_EOS {
+            if !j.ignore_eos && tok == TOKEN_EOS {
                 let _ = j.out_tx.send(GpuTokenEvent::Done);
                 finished.push(idx);
             } else if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
@@ -3165,6 +3172,20 @@ fn accept_job(
             let _ = reply_tx.send(res);
             return Ok(());
         }
+        GpuCommand::EvalPromptLogprobs {
+            lease,
+            prompt_ids,
+            reply_tx,
+        } => {
+            let slot_id = lease.slot_id as i32;
+            let pt = lease.snapshot_page_tables();
+            let res = engine
+                .sync_slot_page_tables_head(slot_id, &pt)
+                .and_then(|()| engine.eval_prompt_logprobs_head(slot_id, &prompt_ids));
+            drop(lease);
+            let _ = reply_tx.send(res);
+            return Ok(());
+        }
     };
     if job.cancel.load(Ordering::Acquire) || job.prompt_ids.is_empty() {
         let _ = job.out_tx.send(GpuTokenEvent::Done);
@@ -3244,6 +3265,7 @@ fn accept_job(
         last_prefill_progress: Instant::now(),
         plugin: job.plugin,
         has_tools: job.has_tools,
+        ignore_eos: job.ignore_eos,
         glp_shield_in_tag: false,
         glp_json_depth: 0,
     });

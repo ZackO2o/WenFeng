@@ -422,6 +422,8 @@ pub struct SamplingParams {
     pub json_strict: bool,
     /// True when the request binds external tools (activates Syntax-Exact DSML/JSON GLP Auto-Shield).
     pub has_tools: bool,
+    /// OpenAI / vLLM standard `ignore_eos`: continue generating until `max_tokens` even on EOS.
+    pub ignore_eos: bool,
 }
 
 impl SamplingParams {
@@ -455,6 +457,7 @@ impl SamplingParams {
             stop,
             json_strict: false,
             has_tools: false,
+            ignore_eos: false,
         }
     }
 }
