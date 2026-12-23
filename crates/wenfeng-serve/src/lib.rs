@@ -1638,15 +1638,19 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         }
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
-    let (mut prompt_ids, vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
+    let (mut prompt_ids, mut vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
     // Optional `state_id` continuation — prepends resident/forked/reloaded state tokens for 0 re-prefill!
     if let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) {
         if let Some(st_toks) = state.sched.get_state_tokens(sid) {
             if !prompt_ids.starts_with(&st_toks) {
-                let mut combined = Vec::with_capacity(st_toks.len() + prompt_ids.len());
+                let shift = st_toks.len();
+                let mut combined = Vec::with_capacity(shift + prompt_ids.len());
                 combined.extend_from_slice(&st_toks);
                 combined.extend_from_slice(&prompt_ids);
                 prompt_ids = combined;
+                for (pos, _) in &mut vision_images {
+                    *pos += shift;
+                }
             }
         } else {
             let err_body = format!(
@@ -1658,8 +1662,8 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     }
     let prompt_len = prompt_ids.len();
 
-    let allow_prefix_cache = vision_images.is_empty();
-    let lease = match state.sched.acquire_slot_tagged(&params, &prompt_ids, allow_prefix_cache, plugin) {
+    let image_spans = vision::image_span_hashes(&vision_images);
+    let lease = match state.sched.acquire_slot_tagged_mm(&params, &prompt_ids, true, plugin, image_spans) {
         Ok(l) => l,
         Err(e) => return send_acquire_error_openai(stream, e),
     };
@@ -2236,8 +2240,8 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     let (prompt_ids, vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
     let prompt_len = prompt_ids.len();
-    let allow_prefix_cache = vision_images.is_empty();
-    let lease = match state.sched.acquire_slot_tagged(&params, &prompt_ids, allow_prefix_cache, plugin) {
+    let image_spans = vision::image_span_hashes(&vision_images);
+    let lease = match state.sched.acquire_slot_tagged_mm(&params, &prompt_ids, true, plugin, image_spans) {
         Ok(l) => l,
         Err(e) => return send_acquire_error_anthropic(stream, e),
     };
@@ -2717,14 +2721,18 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     let (mut params, effort_str) = extract_sampling(&val, state, false);
     params.has_tools = has_tools;
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
-    let (mut prompt_ids, vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
+    let (mut prompt_ids, mut vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
     if let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) {
         if let Some(st_toks) = state.sched.get_state_tokens(sid) {
             if !prompt_ids.starts_with(&st_toks) {
-                let mut combined = Vec::with_capacity(st_toks.len() + prompt_ids.len());
+                let shift = st_toks.len();
+                let mut combined = Vec::with_capacity(shift + prompt_ids.len());
                 combined.extend_from_slice(&st_toks);
                 combined.extend_from_slice(&prompt_ids);
                 prompt_ids = combined;
+                for (pos, _) in &mut vision_images {
+                    *pos += shift;
+                }
             }
         } else {
             let err_body = format!(
@@ -2735,8 +2743,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         }
     }
     let prompt_len = prompt_ids.len();
-    let allow_prefix_cache = vision_images.is_empty();
-    let lease = match state.sched.acquire_slot_tagged(&params, &prompt_ids, allow_prefix_cache, plugin) {
+    let image_spans = vision::image_span_hashes(&vision_images);
+    let lease = match state.sched.acquire_slot_tagged_mm(&params, &prompt_ids, true, plugin, image_spans) {
         Ok(l) => l,
         Err(e) => return send_acquire_error_openai(stream, e),
     };

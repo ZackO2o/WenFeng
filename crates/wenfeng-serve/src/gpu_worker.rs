@@ -1261,6 +1261,10 @@ pub fn spawn_gpu_coordinator(
                             j.fork_snap_pos = new_pm.fork_snap_pos;
                             j.bridge_start_pos = new_pm.prefill_start_tokens.min(j.prompt_len.saturating_sub(1));
                             j.prefill_cursor = j.bridge_start_pos;
+                            let new_cur = j.prefill_cursor;
+                            j.vision_spans.retain(|(sp_start, sp_len, _)| {
+                                image_needs_vit_encoding(*sp_start, *sp_len, new_cur)
+                            });
                             if let Some(snap_id) = new_pm.swa_snap_id {
                                 let _ = engine.load_swa_snap_head(j.slot_id, snap_id);
                                 j.reattach_checked = true;
@@ -1362,9 +1366,11 @@ pub fn spawn_gpu_coordinator(
                                 }
                             }
                             let asalt = j.alias_salt();
-                            spec_mem.record_slice(asalt, &j.history);
-                            if !j.plugin.has_active() {
-                                shared_pld.record_tail(&j.history, j.history.len().min(128));
+                            if j.lease.image_spans().is_empty() {
+                                spec_mem.record_slice(asalt, &j.history);
+                                if !j.plugin.has_active() {
+                                    shared_pld.record_tail(&j.history, j.history.len().min(128));
+                                }
                             }
                             let mut first_tok = first_toks.get(bi).copied().unwrap_or(TOKEN_EOS);
                             j.lease.filter_committed_token(&mut first_tok, &metrics);
@@ -1428,6 +1434,10 @@ pub fn spawn_gpu_coordinator(
                             job.fork_snap_pos = new_pm.fork_snap_pos;
                             job.bridge_start_pos = new_pm.prefill_start_tokens.min(job.prompt_len.saturating_sub(1));
                             job.prefill_cursor = job.bridge_start_pos;
+                            let new_cur = job.prefill_cursor;
+                            job.vision_spans.retain(|(sp_start, sp_len, _)| {
+                                image_needs_vit_encoding(*sp_start, *sp_len, new_cur)
+                            });
                             if let Some(snap_id) = new_pm.swa_snap_id {
                                 let _ = engine.load_swa_snap_head(job.slot_id, snap_id);
                                 job.reattach_checked = true;
@@ -1552,20 +1562,8 @@ pub fn spawn_gpu_coordinator(
                 let scfg = if is_last_chunk { job.next_sample_cfg() } else { SlotSampleCfg::default() };
                 let mut vis_err: Option<String> = None;
                 if !job.vision_spans.is_empty() {
-                    let mut vis_rows: Vec<i32> = Vec::new();
-                    let mut vis_bf16: Vec<u16> = Vec::new();
-                    for (sp_start, sp_len, sp_buf) in &job.vision_spans {
-                        let sp_end = *sp_start + *sp_len;
-                        let ov_start = start.max(*sp_start);
-                        let ov_end = end.min(sp_end);
-                        if ov_start < ov_end {
-                            for p in ov_start..ov_end {
-                                vis_rows.push((p - start) as i32);
-                                let off = (p - *sp_start) * HIDDEN_SIZE;
-                                vis_bf16.extend_from_slice(&sp_buf[off..off + HIDDEN_SIZE]);
-                            }
-                        }
-                    }
+                    let (vis_rows, vis_bf16) =
+                        collect_chunk_vision_inject(&job.vision_spans, start, end, HIDDEN_SIZE);
                     if !vis_rows.is_empty() {
                         if let Err(e) = engine.set_vision_inject_head(&vis_rows, &vis_bf16) {
                             vis_err = Some(e);
@@ -1667,7 +1665,7 @@ pub fn spawn_gpu_coordinator(
                             if had_vision {
                                 job.vision_spans.clear();
                                 job.vision_spans.shrink_to_fit();
-                            } else {
+                            } else if job.lease.image_spans().is_empty() {
                                 spec_mem.record_slice(asalt, &job.history);
                             }
                             if job.prefill_only_state {
@@ -2979,7 +2977,9 @@ fn run_interleave_boundary_step(
                     job.prefill_cursor = end;
                     job.last_prefill_progress = Instant::now();
                     let asalt = job.alias_salt();
-                    spec_mem.record_slice(asalt, &job.history);
+                    if job.lease.image_spans().is_empty() {
+                        spec_mem.record_slice(asalt, &job.history);
+                    }
                     let mut first_tok = *out_toks.last().unwrap_or(&TOKEN_EOS);
                     job.lease.filter_committed_token(&mut first_tok, metrics);
                     job.observe_shield_token(first_tok, shield_vocab);
@@ -3282,6 +3282,39 @@ fn exit_if_fatal_cluster_err(ctx: &str, err: &str) {
     }
 }
 
+/// Returns `true` iff an image occupying `[start_tok_pos, start_tok_pos + n_tok)` has at least one
+/// token at or after `prefill_start_pos` and therefore requires GPU ViT encoding & embedding injection.
+/// Historical images completely inside `[0..prefill_start_pos)` are already captured in cached KV + SWA-128.
+#[inline]
+pub(crate) fn image_needs_vit_encoding(start_tok_pos: usize, n_tok: usize, prefill_start_pos: usize) -> bool {
+    n_tok > 0 && start_tok_pos.saturating_add(n_tok) > prefill_start_pos
+}
+
+/// Collects chunk-local `(vis_rows, vis_bf16)` slices for all `vision_spans` overlapping `[chunk_start, chunk_end)`.
+/// Handles full images, multi-chunk splits, images straddling `prefill_start_pos`, and SWA-Bridge replay windows.
+pub(crate) fn collect_chunk_vision_inject(
+    vision_spans: &[(usize, usize, Vec<u16>)],
+    chunk_start: usize,
+    chunk_end: usize,
+    hidden_size: usize,
+) -> (Vec<i32>, Vec<u16>) {
+    let mut vis_rows: Vec<i32> = Vec::new();
+    let mut vis_bf16: Vec<u16> = Vec::new();
+    for (sp_start, sp_len, sp_buf) in vision_spans {
+        let sp_end = sp_start.saturating_add(*sp_len);
+        let ov_start = chunk_start.max(*sp_start);
+        let ov_end = chunk_end.min(sp_end);
+        if ov_start < ov_end {
+            for p in ov_start..ov_end {
+                vis_rows.push((p - chunk_start) as i32);
+                let off = (p - *sp_start) * hidden_size;
+                vis_bf16.extend_from_slice(&sp_buf[off..off + hidden_size]);
+            }
+        }
+    }
+    (vis_rows, vis_bf16)
+}
+
 fn accept_job(
     engine: &mut ResidentClusterEngine,
     active: &mut Vec<ActiveJob>,
@@ -3376,10 +3409,35 @@ fn accept_job(
     }
 
     let prompt_len = job.prompt_ids.len();
-    let has_vision = !job.vision_images.is_empty();
-    let mut vision_spans: Vec<(usize, usize, Vec<u16>)> = Vec::with_capacity(job.vision_images.len());
+    let readonly_kv_end = job.lease.prefix_match.readonly_kv_end;
+    let fork_snap_pos = job.lease.prefix_match.fork_snap_pos;
+    let start_pos = if let Some(snap_id) = job.lease.prefix_match.swa_snap_id {
+        let short_n = job.lease.prefix_match.short_kv_copy_len as usize;
+        if short_n > 0 {
+            if let Err(e) = engine.copy_kv_pages_head(&job.lease.prefix_match.short_kv_copy[..short_n]) {
+                let _ = job.out_tx.send(GpuTokenEvent::Error);
+                return Err(e);
+            }
+        }
+        if let Err(e) = engine.load_swa_snap_head(slot_id, snap_id) {
+            let _ = job.out_tx.send(GpuTokenEvent::Error);
+            return Err(e);
+        }
+        job.lease.prefix_match.prefill_start_tokens.min(prompt_len.saturating_sub(1))
+    } else if readonly_kv_end > 0 {
+        job.lease.prefix_match.prefill_start_tokens.min(prompt_len.saturating_sub(1))
+    } else {
+        0
+    };
+    let prefix_target = (prompt_len.saturating_sub(1) / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
+
+    let mut vision_spans: Vec<(usize, usize, Vec<u16>)> = Vec::new();
     for (start_tok_pos, img) in job.vision_images {
         let n_tok = img.total_llm_tokens();
+        // Skip redundant GPU ViT encoding for historical images completely covered by [0..start_pos).
+        if !image_needs_vit_encoding(start_tok_pos, n_tok, start_pos) {
+            continue;
+        }
         let span_bf16 = match engine.encode_image_span_bf16(&img.patches_bf16, img.n_vit_h, img.n_vit_w, n_tok) {
             Ok(v) => v,
             Err(e) => {
@@ -3389,28 +3447,6 @@ fn accept_job(
         };
         vision_spans.push((start_tok_pos, n_tok, span_bf16));
     }
-
-    let readonly_kv_end = if has_vision { 0 } else { job.lease.prefix_match.readonly_kv_end };
-    let fork_snap_pos = if has_vision { 0 } else { job.lease.prefix_match.fork_snap_pos };
-    let start_pos = if has_vision {
-        0
-    } else if let Some(snap_id) = job.lease.prefix_match.swa_snap_id {
-        let short_n = job.lease.prefix_match.short_kv_copy_len as usize;
-        if short_n > 0 {
-            engine.copy_kv_pages_head(&job.lease.prefix_match.short_kv_copy[..short_n])?;
-        }
-        engine.load_swa_snap_head(slot_id, snap_id)?;
-        job.lease.prefix_match.prefill_start_tokens.min(prompt_len.saturating_sub(1))
-    } else if readonly_kv_end > 0 {
-        job.lease.prefix_match.prefill_start_tokens.min(prompt_len.saturating_sub(1))
-    } else {
-        0
-    };
-    let prefix_target = if has_vision {
-        0
-    } else {
-        (prompt_len.saturating_sub(1) / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS
-    };
 
     active.push(ActiveJob {
         lease: job.lease,
@@ -3423,7 +3459,7 @@ fn accept_job(
         readonly_kv_end,
         fork_snap_pos,
         bridge_start_pos: start_pos,
-        reattach_checked: has_vision || (start_pos > 0 && fork_snap_pos == 0),
+        reattach_checked: start_pos > 0 && fork_snap_pos == 0,
         synced_pt_lens,
         decoded: 0,
         max_tokens: job.max_tokens,
@@ -3468,5 +3504,47 @@ mod pld_tests {
         // Also test tail extension with extra draft tokens
         let got_ext = pld.match_longest(&hist, &[20001, 20002], 4, 4).expect("should extend extra");
         assert_eq!(&got_ext[..3], &[20003, 20004, 20005]);
+    }
+
+    #[test]
+    fn test_vit_skip_filter_and_straddling_slice_offsets() {
+        use super::{collect_chunk_vision_inject, image_needs_vit_encoding};
+
+        // 1. Historical images completely before `start_pos` skip GPU ViT encoding
+        assert!(!image_needs_vit_encoding(100, 184, 384));
+        assert!(!image_needs_vit_encoding(100, 156, 256)); // exact boundary [100..256) <= 256
+        assert!(!image_needs_vit_encoding(100, 0, 50));    // zero-token edge case
+        // 2. Straddling and future images MUST run ViT encoding
+        assert!(image_needs_vit_encoding(200, 184, 256));  // straddles 256: [200..384)
+        assert!(!image_needs_vit_encoding(255, 1, 256));   // [255..256) <= 256
+        assert!(image_needs_vit_encoding(255, 2, 256));    // [255..257) > 256
+        assert!(image_needs_vit_encoding(420, 184, 384));  // new Turn-2 image
+
+        // 3. Exact chunk-local row & BF16 offset slicing for straddling + SWA-Bridge replay windows
+        let h = 4usize;
+        let make_span = |start: usize, n: usize, tag: u16| -> (usize, usize, Vec<u16>) {
+            let mut buf = Vec::with_capacity(n * h);
+            for t in 0..n {
+                for d in 0..h {
+                    buf.push(tag + (t as u16) * 10 + (d as u16));
+                }
+            }
+            (start, n, buf)
+        };
+        let hist_img = make_span(100, 10, 1000);   // completely before chunk
+        let straddle = make_span(250, 10, 2000);   // straddles start_pos=256: uncovered [256..260) = local tok 6..10
+        let in_bridge = make_span(300, 3, 3000);   // fully inside [256..320)
+        let spans = vec![hist_img, straddle, in_bridge];
+
+        let (rows, bf16) = collect_chunk_vision_inject(&spans, 256, 320, h);
+        // Straddling image contributes local rows 0..4 (global 256..260) -> image token indices 6,7,8,9
+        // Inside-bridge image contributes local rows 44,45,46 (global 300..303) -> image token indices 0,1,2
+        assert_eq!(rows, vec![0, 1, 2, 3, 44, 45, 46]);
+        assert_eq!(bf16.len(), rows.len() * h);
+        // Verify exact payload values (zero off-by-one!)
+        assert_eq!(&bf16[0..4], &[2060, 2061, 2062, 2063]); // straddle tok 6
+        assert_eq!(&bf16[12..16], &[2090, 2091, 2092, 2093]); // straddle tok 9
+        assert_eq!(&bf16[16..20], &[3000, 3001, 3002, 3003]); // in_bridge tok 0
+        assert_eq!(&bf16[24..28], &[3020, 3021, 3022, 3023]); // in_bridge tok 2
     }
 }

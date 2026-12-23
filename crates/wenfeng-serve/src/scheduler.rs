@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wenfeng_guard::{GuardTrigger, RequestThinkingGuard, ThinkingGuardConfig, TOKEN_EOS, TOKEN_THINK_END};
 use wenfeng_model::plugins::{LoadedGlpBundle, LoadedLoraBundle, MAX_GLP_PROFILES, MAX_LORA_ADAPTERS};
-use wenfeng_model::resident::{PagedKvPool, PrecisionMode, PrefixMatch, NUM_KV_SOURCES, PREFIX_BLOCK_TOKENS};
+use wenfeng_model::resident::{ImageSpanHash, PagedKvPool, PrecisionMode, PrefixMatch, NUM_KV_SOURCES, PREFIX_BLOCK_TOKENS};
 use wenfeng_model::resident_engine::ClusterNodeConfig;
 
 /// Per-request hot-plug LoRA + GLP binding & 1M Late-Layer SWA-Fork KV routing tag.
@@ -589,9 +589,15 @@ pub struct SlotLease {
     pub prefix_match: PrefixMatch,
     pub guard: RequestThinkingGuard,
     pub plugin: PluginBinding,
+    image_spans: Vec<ImageSpanHash>,
 }
 
 impl SlotLease {
+    #[inline]
+    pub fn image_spans(&self) -> &[ImageSpanHash] {
+        &self.image_spans
+    }
+
     pub fn reserve(&self, total_tokens: usize) -> Result<(), &'static str> {
         let mut p = self.pool.lock().unwrap();
         p.reserve_tokens(self.slot_id, total_tokens)
@@ -599,23 +605,51 @@ impl SlotLease {
 
     pub fn commit_computed_prefix(&self, prompt_tokens: &[i32], computed_tokens: usize) -> (Option<i32>, bool) {
         let mut p = self.pool.lock().unwrap();
-        p.commit_computed_prefix_tagged(self.slot_id, prompt_tokens, computed_tokens, true, self.plugin.kv_salt, self.plugin.swa_tag)
+        p.commit_computed_prefix_tagged_mm(
+            self.slot_id,
+            prompt_tokens,
+            computed_tokens,
+            true,
+            self.plugin.kv_salt,
+            self.plugin.swa_tag,
+            &self.image_spans,
+        )
     }
 
     pub fn commit_computed_prefix_ex(&self, prompt_tokens: &[i32], computed_tokens: usize, save_snap: bool) -> (Option<i32>, bool) {
         let mut p = self.pool.lock().unwrap();
-        p.commit_computed_prefix_tagged(self.slot_id, prompt_tokens, computed_tokens, save_snap, self.plugin.kv_salt, self.plugin.swa_tag)
+        p.commit_computed_prefix_tagged_mm(
+            self.slot_id,
+            prompt_tokens,
+            computed_tokens,
+            save_snap,
+            self.plugin.kv_salt,
+            self.plugin.swa_tag,
+            &self.image_spans,
+        )
     }
 
     pub fn commit_short_prefix(&self, prompt_tokens: &[i32]) -> Option<(i32, [(i32, i32); 5], usize)> {
         let mut p = self.pool.lock().unwrap();
-        p.commit_short_prefix_tagged(self.slot_id, prompt_tokens, self.plugin.kv_salt, self.plugin.swa_tag)
+        p.commit_short_prefix_tagged_mm(
+            self.slot_id,
+            prompt_tokens,
+            self.plugin.kv_salt,
+            self.plugin.swa_tag,
+            &self.image_spans,
+        )
     }
 
     pub fn reattach_prefix_if_better(&mut self, prompt_tokens: &[i32], allow_bridge: bool) -> Result<Option<PrefixMatch>, &'static str> {
         let mut p = self.pool.lock().unwrap();
-        let res = p.reattach_prefix_if_better_tagged(
-            self.slot_id, prompt_tokens, self.prefix_match, allow_bridge, self.plugin.kv_salt, self.plugin.swa_tag,
+        let res = p.reattach_prefix_if_better_tagged_mm(
+            self.slot_id,
+            prompt_tokens,
+            self.prefix_match,
+            allow_bridge,
+            self.plugin.kv_salt,
+            self.plugin.swa_tag,
+            &self.image_spans,
         )?;
         if let Some(new_pm) = res {
             self.prefix_match = new_pm;
@@ -881,6 +915,17 @@ impl BatchScheduler {
         allow_prefix_cache: bool,
         plugin: PluginBinding,
     ) -> Result<SlotLease, AcquireError> {
+        self.acquire_slot_tagged_mm(params, prompt_tokens, allow_prefix_cache, plugin, Vec::new())
+    }
+
+    pub fn acquire_slot_tagged_mm(
+        &self,
+        params: &SamplingParams,
+        prompt_tokens: &[i32],
+        allow_prefix_cache: bool,
+        plugin: PluginBinding,
+        image_spans: Vec<ImageSpanHash>,
+    ) -> Result<SlotLease, AcquireError> {
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         if prompt_tokens.len() > MAX_MODEL_CONTEXT {
             return Err(AcquireError::ContextLengthExceeded {
@@ -903,7 +948,13 @@ impl BatchScheduler {
             loop {
                 if let Some(sid) = p.alloc_slot() {
                     let res = if allow_prefix_cache {
-                        p.attach_prefix_and_reserve_tagged(sid, prompt_tokens, plugin.kv_salt, plugin.swa_tag)
+                        p.attach_prefix_and_reserve_tagged_mm(
+                            sid,
+                            prompt_tokens,
+                            plugin.kv_salt,
+                            plugin.swa_tag,
+                            &image_spans,
+                        )
                     } else {
                         p.reserve_uncached_slot(sid, prompt_tokens.len())
                     };
@@ -956,6 +1007,7 @@ impl BatchScheduler {
             prefix_match,
             guard,
             plugin,
+            image_spans,
         })
     }
 
@@ -1060,5 +1112,66 @@ mod tests {
         assert_eq!(sched.metrics.requests_backpressured.load(Ordering::Relaxed), 0);
         assert_eq!(sched.metrics.waiting_requests.load(Ordering::Relaxed), 0);
         drop(lease2);
+    }
+
+    #[test]
+    fn test_scheduler_vision_lease_commit_reattach_and_isolation() {
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 1024;
+        let sched = BatchScheduler::new(cfg);
+        let params = SamplingParams::normalized(
+            0.0,
+            1.0,
+            0,
+            None,
+            64,
+            false,
+            None,
+            None,
+            Vec::new(),
+            &ThinkingGuardConfig::default(),
+        );
+        let mut prompt: Vec<i32> = (100..228).collect();
+        prompt.extend(std::iter::repeat(129_264i32).take(184));
+        prompt.extend(500..596); // 408 tokens -> prefix_target = 384
+
+        let span_a = vec![ImageSpanHash {
+            start_tok: 128,
+            n_tok: 184,
+            content_hash: [0x11, 0x22],
+        }];
+        let span_b = vec![ImageSpanHash {
+            start_tok: 128,
+            n_tok: 184,
+            content_hash: [0x33, 0x44],
+        }];
+
+        // Cold burst: lease_a and lease_a2 arrive together before commit
+        let lease_a = sched
+            .acquire_slot_tagged_mm(&params, &prompt, true, PluginBinding::default(), span_a.clone())
+            .unwrap();
+        let mut lease_a2 = sched
+            .acquire_slot_tagged_mm(&params, &prompt, true, PluginBinding::default(), span_a.clone())
+            .unwrap();
+        let mut lease_b = sched
+            .acquire_slot_tagged_mm(&params, &prompt, true, PluginBinding::default(), span_b)
+            .unwrap();
+        assert_eq!(lease_a.prefix_match.matched_tokens, 0);
+        assert_eq!(lease_a2.prefix_match.matched_tokens, 0);
+        assert_eq!(lease_b.prefix_match.matched_tokens, 0);
+
+        let (snap_a, _) = lease_a.commit_computed_prefix(&prompt, 384);
+        assert!(snap_a.is_some());
+
+        // Same-image cold-burst peer upgrades via reattach; different-image peer MUST NOT!
+        let up_a2 = lease_a2.reattach_prefix_if_better(&prompt, false).unwrap();
+        assert_eq!(up_a2.unwrap().matched_tokens, 384);
+        assert_eq!(lease_a2.prefix_match.swa_snap_id, snap_a);
+        assert!(lease_b.reattach_prefix_if_better(&prompt, false).unwrap().is_none());
+
+        drop(lease_a);
+        drop(lease_a2);
+        drop(lease_b);
     }
 }
