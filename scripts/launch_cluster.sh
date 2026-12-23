@@ -35,9 +35,20 @@ KV_PAGES="${WENFENG_KV_PAGES:-262144}"
 MODEL_DIR="${MODEL_ARG:-${WENFENG_MODEL_DIR:-/data/models/DeepSeek-V4.1-Flash-1214}}"
 LOG_DIR="${WENFENG_LOG_DIR:-/var/log/wenfeng}"
 
+# Optional per-node dual-rail ConnectX-7 HCA wiring overrides (defaults match standard symmetric ring)
+RANK0_NEXT="${RANK0_NEXT:-rocep1s0f1,roceP2p1s0f1}"
+RANK0_PREV="${RANK0_PREV:-rocep1s0f0,roceP2p1s0f0}"
+RANK1_NEXT="${RANK1_NEXT:-rocep1s0f1,roceP2p1s0f1}"
+RANK1_PREV="${RANK1_PREV:-rocep1s0f0,roceP2p1s0f0}"
+RANK2_NEXT="${RANK2_NEXT:-rocep1s0f1,roceP2p1s0f1}"
+RANK2_PREV="${RANK2_PREV:-rocep1s0f0,roceP2p1s0f0}"
+RANK3_NEXT="${RANK3_NEXT:-rocep1s0f1,roceP2p1s0f1}"
+RANK3_PREV="${RANK3_PREV:-rocep1s0f0,roceP2p1s0f0}"
+
 # Production GB10 sm_121a Tuning Profile (0-Spill SASS, 100% Exact Lossless, 2200 MHz Safe ClockGuard)
 export WENFENG_GPU_MAX_CLK_MHZ="${WENFENG_GPU_MAX_CLK_MHZ:-2200}"
 export WENFENG_GPU_MIN_CLK_MHZ="${WENFENG_GPU_MIN_CLK_MHZ:-2200}"
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/local/cuda-13.5/lib64:${LD_LIBRARY_PATH:-}"
 
 lock_gpu_clock_local() {
   if command -v nvidia-smi >/dev/null 2>&1; then
@@ -67,6 +78,8 @@ ssh_run() {
 case "$CMD" in
   rank0|serve)
     lock_gpu_clock_local
+    ulimit -l unlimited 2>/dev/null || true
+    ulimit -n 65536 2>/dev/null || true
     verify_model_dir "$MODEL_DIR"
     echo "[WenFeng v1.0.0] Starting Rank 0 Head (model_dir=$MODEL_DIR, mode=$MODE, gid=$ROCE_GID)..."
     exec "$BIN" serve --cluster \
@@ -77,13 +90,21 @@ case "$CMD" in
       --mode "$MODE" \
       --max-concurrency "$MAX_CONC" \
       --kv-pages "$KV_PAGES" \
-      --gid "$ROCE_GID"
+      --gid "$ROCE_GID" \
+      --next "$RANK0_NEXT" \
+      --prev "$RANK0_PREV"
     ;;
 
   worker)
     lock_gpu_clock_local
+    ulimit -l unlimited 2>/dev/null || true
+    ulimit -n 65536 2>/dev/null || true
     RANK="${2:?Usage: $0 worker <rank 1|2|3> [model_dir]}"
     WMODEL="${3:-$MODEL_DIR}"
+    nvar="RANK${RANK}_NEXT"
+    pvar="RANK${RANK}_PREV"
+    WNEXT="${!nvar:-rocep1s0f1,roceP2p1s0f1}"
+    WPREV="${!pvar:-rocep1s0f0,roceP2p1s0f0}"
     echo "[WenFeng v1.0.0] Starting Rank $RANK Worker (head=$HEAD_IP:$CTRL_PORT, gid=$ROCE_GID)..."
     exec "$BIN" worker \
       --rank "$RANK" \
@@ -93,7 +114,9 @@ case "$CMD" in
       --mode "$MODE" \
       --max-concurrency "$MAX_CONC" \
       --kv-pages "$KV_PAGES" \
-      --gid "$ROCE_GID"
+      --gid "$ROCE_GID" \
+      --next "$WNEXT" \
+      --prev "$WPREV"
     ;;
 
   up)
@@ -104,23 +127,43 @@ case "$CMD" in
     verify_model_dir "$MODEL_DIR"
     echo "[WenFeng v1.0.0] Launching 4-node cluster (model_dir=$MODEL_DIR, mode=$MODE, gid=$ROCE_GID)..."
     mkdir -p "$LOG_DIR"
+    EXTRA_ENV=""
+    while IFS='=' read -r k v; do
+      case "$k" in
+        WENFENG_BIN|WENFENG_MODEL_DIR|WENFENG_CTRL_PORT|WENFENG_ROCE_GID|WENFENG_MODE|WENFENG_MAX_CONCURRENCY|WENFENG_KV_PAGES|WENFENG_LOG_DIR)
+          continue ;;
+        WENFENG_*)
+          printf -v qv '%q' "$v"
+          EXTRA_ENV+="export ${k}=${qv}; " ;;
+      esac
+    done < <(env)
     for idx in 1 2 3; do
       var="NODE${idx}"
       host="${!var}"
+      nvar="RANK${idx}_NEXT"
+      pvar="RANK${idx}_PREV"
+      wn="${!nvar}"
+      wp="${!pvar}"
       echo "  -> Rank $idx ($host)..."
       ssh_run "$host" "mkdir -p '$LOG_DIR'; pkill -x wenfeng 2>/dev/null || true; sleep 0.3; \
+        ulimit -l unlimited 2>/dev/null || true; ulimit -n 65536 2>/dev/null || true; \
+        export LD_LIBRARY_PATH='/usr/local/cuda/lib64:/usr/local/cuda-13.5/lib64:'\"\${LD_LIBRARY_PATH:-}\"; \
+        ${EXTRA_ENV} \
         (nvidia-smi -pm 1 >/dev/null 2>&1 && nvidia-smi -lgc '${WENFENG_GPU_MIN_CLK_MHZ},${WENFENG_GPU_MAX_CLK_MHZ}' >/dev/null 2>&1) || true; \
-        WENFENG_GPU_MAX_CLK_MHZ='$WENFENG_GPU_MAX_CLK_MHZ' WENFENG_GPU_MIN_CLK_MHZ='$WENFENG_GPU_MIN_CLK_MHZ' \
         nohup '$BIN' worker --rank $idx --head-ip '$HEAD_IP' --port '$CTRL_PORT' \
         --model-dir '$MODEL_DIR' --mode '$MODE' --max-concurrency '$MAX_CONC' --kv-pages '$KV_PAGES' --gid '$ROCE_GID' \
+        --next '$wn' --prev '$wp' \
         >'$LOG_DIR/rank${idx}.log' 2>&1 </dev/null &"
     done
     echo "  -> Rank 0 Head ($NODE0, HTTP ${HTTP_HOST}:${HTTP_PORT})..."
     ssh_run "$NODE0" "mkdir -p '$LOG_DIR'; pkill -x wenfeng 2>/dev/null || true; sleep 0.3; \
+      ulimit -l unlimited 2>/dev/null || true; ulimit -n 65536 2>/dev/null || true; \
+      export LD_LIBRARY_PATH='/usr/local/cuda/lib64:/usr/local/cuda-13.5/lib64:'\"\${LD_LIBRARY_PATH:-}\"; \
+      ${EXTRA_ENV} \
       (nvidia-smi -pm 1 >/dev/null 2>&1 && nvidia-smi -lgc '${WENFENG_GPU_MIN_CLK_MHZ},${WENFENG_GPU_MAX_CLK_MHZ}' >/dev/null 2>&1) || true; \
-      WENFENG_GPU_MAX_CLK_MHZ='$WENFENG_GPU_MAX_CLK_MHZ' WENFENG_GPU_MIN_CLK_MHZ='$WENFENG_GPU_MIN_CLK_MHZ' \
       nohup '$BIN' serve --cluster --model-dir '$MODEL_DIR' --head-ip '$HEAD_IP' --port '$CTRL_PORT' \
       --bind '${HTTP_HOST}:${HTTP_PORT}' --mode '$MODE' --max-concurrency '$MAX_CONC' --kv-pages '$KV_PAGES' --gid '$ROCE_GID' \
+      --next '$RANK0_NEXT' --prev '$RANK0_PREV' \
       >'$LOG_DIR/rank0.log' 2>&1 </dev/null &"
     echo "[WenFeng v1.0.0] All 4 ranks spawned. Logs: $LOG_DIR/rank{0..3}.log"
     echo "[WenFeng v1.0.0] Poll readiness: curl -s http://${NODE0}:${HTTP_PORT}/health"
@@ -188,7 +231,9 @@ case "$CMD" in
     for host in "$NODE1" "$NODE2" "$NODE3"; do
       [[ -z "$host" ]] && continue
       echo "  -> Syncing binary to $host..."
-      scp $SSH_OPTS "$ROOT_DIR/target/release/wenfeng" "${SSH_USER}@${host}:${BIN}"
+      ssh_run "$host" "mkdir -p '$(dirname "$BIN")'"
+      scp $SSH_OPTS "$ROOT_DIR/target/release/wenfeng" "${SSH_USER}@${host}:${BIN}.tmp"
+      ssh_run "$host" "mv -f '${BIN}.tmp' '$BIN' && chmod +x '$BIN'"
     done
     ;;
 

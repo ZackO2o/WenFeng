@@ -231,7 +231,14 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             "--next" if i + 1 < args.len() => { next_s = args[i + 1].clone(); i += 2; }
             "--prev" if i + 1 < args.len() => { prev_s = args[i + 1].clone(); i += 2; }
             "--dry-verify" => { cfg.dry_verify = true; i += 1; }
-            _ => { i += 1; }
+            "-h" | "--help" => {
+                println!("Usage: wenfeng serve --cluster --model-dir <hf_dir> [--bind 0.0.0.0:8199] [--head-ip <ip>] [--port 29799] [--gid -1] [--mode lossless|turbo] [--max-concurrency 32] [--kv-pages 262144] [--next hca0,hca1] [--prev hca0,hca1]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("[WenFeng Serve] ERROR: unknown or incomplete argument '{other}' (run 'wenfeng serve --help')");
+                return ExitCode::FAILURE;
+            }
         }
     }
     if enable_cluster {
@@ -291,7 +298,14 @@ fn cmd_worker(args: &[String]) -> ExitCode {
             }
             "--max-concurrency" if i + 1 < args.len() => { max_slots = args[i + 1].parse().unwrap_or(32).clamp(1, 256); i += 2; }
             "--kv-pages" if i + 1 < args.len() => { max_kv_pages = args[i + 1].parse().unwrap_or(262_144).clamp(512, 524_288); i += 2; }
-            _ => { i += 1; }
+            "-h" | "--help" => {
+                println!("Usage: wenfeng worker --rank <1|2|3> --head-ip <ip> [--port 29799] [--gid -1] [--model-dir <hf_dir>] [--mode lossless|turbo] [--max-concurrency 32] [--kv-pages 262144] [--next hca0,hca1] [--prev hca0,hca1]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("[WenFeng Worker] ERROR: unknown or incomplete argument '{other}' (run 'wenfeng worker --help')");
+                return ExitCode::FAILURE;
+            }
         }
     }
     enforce_gb10_clock_cap(&format!("rank{rank}"));

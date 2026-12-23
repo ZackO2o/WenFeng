@@ -359,6 +359,12 @@ impl SafetensorsIndex {
         let mut tensors = HashMap::new();
         for sname in &shard_names {
             let spath = dir.join(sname);
+            if !spath.exists() {
+                return Err(format!(
+                    "missing Hugging Face safetensors shard {} (checkpoint download incomplete?)",
+                    spath.display()
+                ));
+            }
             let mut f = File::open(&spath).map_err(|e| format!("open {}: {e}", spath.display()))?;
             let mut len_b = [0u8; 8];
             f.read_exact(&mut len_b).map_err(|e| format!("read header len {sname}: {e}"))?;

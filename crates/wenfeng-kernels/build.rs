@@ -12,7 +12,9 @@ fn detect_cuda_home() -> PathBuf {
     for cand in [
         "/usr/local/cuda-13.5",
         "/usr/local/cuda-13.4",
+        "/usr/local/cuda-13.3",
         "/usr/local/cuda-13.2",
+        "/usr/local/cuda-13.1",
         "/usr/local/cuda-13.0",
         "/usr/local/cuda",
     ] {

@@ -148,6 +148,78 @@ impl WeightSource {
         ring4_bcast_blob(ring, r, src.as_deref())
     }
 
+    /// Reads a replicated tensor (same bytes for all 4 ranks) and asserts exact byte length.
+    pub fn read_replicated_raw_exact(
+        &mut self,
+        ring: &mut Ring4Session,
+        name: &str,
+        expected_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        let buf = self.read_replicated_raw(ring, name)?;
+        if buf.len() != expected_bytes {
+            return Err(format!(
+                "tensor {name} exact byte-size mismatch: got {} B, expected {} B (verify unmodified full HF checkpoint)",
+                buf.len(),
+                expected_bytes
+            ));
+        }
+        Ok(buf)
+    }
+
+    /// Reads a replicated BF16 tensor and asserts exact byte length.
+    pub fn read_replicated_bf16_exact(
+        &mut self,
+        ring: &mut Ring4Session,
+        name: &str,
+        expected_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        let buf = self.read_replicated_bf16(ring, name)?;
+        if buf.len() != expected_bytes {
+            return Err(format!(
+                "BF16 tensor {name} exact byte-size mismatch: got {} B, expected {} B",
+                buf.len(),
+                expected_bytes
+            ));
+        }
+        Ok(buf)
+    }
+
+    /// Reads a replicated F32 vector and asserts exact element count.
+    pub fn read_replicated_f32_exact(
+        &mut self,
+        ring: &mut Ring4Session,
+        name: &str,
+        expected_elems: usize,
+    ) -> Result<Vec<f32>, String> {
+        let v = self.read_replicated_f32(ring, name)?;
+        if v.len() != expected_elems {
+            return Err(format!(
+                "F32 tensor {name} exact element-count mismatch: got {}, expected {}",
+                v.len(),
+                expected_elems
+            ));
+        }
+        Ok(v)
+    }
+
+    /// Reads a replicated UE8M0 scale tensor and asserts exact byte length.
+    pub fn read_replicated_scale_exact(
+        &mut self,
+        ring: &mut Ring4Session,
+        name: &str,
+        expected_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        let buf = self.read_replicated_scale(ring, name)?;
+        if buf.len() != expected_bytes {
+            return Err(format!(
+                "scale tensor {name} exact byte-size mismatch: got {} B, expected {} B",
+                buf.len(),
+                expected_bytes
+            ));
+        }
+        Ok(buf)
+    }
+
     /// Reads a rank-contiguous row-sharded slice `[rank * per_rank_bytes .. (rank + 1) * per_rank_bytes]`
     /// (e.g., `head.weight`, `wq_b`, `wo_a`, `shared_experts.w1/w3`, `markov_head.head`).
     pub fn read_rank_contig_slice(
@@ -159,10 +231,12 @@ impl WeightSource {
         let r = self.rank();
         let full = self.read_replicated_raw(ring, name)?;
         let need = per_rank_bytes * 4;
-        if full.len() < need {
+        if full.len() != need {
             return Err(format!(
-                "tensor {name} len={} smaller than 4 * {per_rank_bytes}={need}",
-                full.len()
+                "tensor {name} exact size mismatch: got {} B, expected 4 x {} = {} B (must be unmodified unsharded HF checkpoint)",
+                full.len(),
+                per_rank_bytes,
+                need
             ));
         }
         Ok(full[r * per_rank_bytes..(r + 1) * per_rank_bytes].to_vec())
@@ -178,10 +252,12 @@ impl WeightSource {
         let r = self.rank();
         let full = self.read_replicated_scale(ring, name)?;
         let need = per_rank_bytes * 4;
-        if full.len() < need {
+        if full.len() != need {
             return Err(format!(
-                "scale {name} len={} smaller than 4 * {per_rank_bytes}={need}",
-                full.len()
+                "scale {name} exact size mismatch: got {} B, expected 4 x {} = {} B",
+                full.len(),
+                per_rank_bytes,
+                need
             ));
         }
         Ok(full[r * per_rank_bytes..(r + 1) * per_rank_bytes].to_vec())
@@ -199,9 +275,10 @@ impl WeightSource {
         let r = self.rank();
         let full = self.read_replicated_raw(ring, name)?;
         let full_stride = col_loc_bytes * 4;
-        if full.len() < rows * full_stride {
+        let need = rows * full_stride;
+        if full.len() != need {
             return Err(format!(
-                "tensor {name} len={} smaller than {rows}x{full_stride}",
+                "tensor {name} exact size mismatch: got {} B, expected {rows}x{full_stride}={need} B",
                 full.len()
             ));
         }
@@ -224,9 +301,10 @@ impl WeightSource {
         let r = self.rank();
         let full = self.read_replicated_scale(ring, name)?;
         let full_stride = col_loc_bytes * 4;
-        if full.len() < rows * full_stride {
+        let need = rows * full_stride;
+        if full.len() != need {
             return Err(format!(
-                "scale {name} len={} smaller than {rows}x{full_stride}",
+                "scale {name} exact size mismatch: got {} B, expected {rows}x{full_stride}={need} B",
                 full.len()
             ));
         }
@@ -288,8 +366,8 @@ impl WeightSource {
                             let eid = b_start + i;
                             let k = format!("{prefix}.ffn.experts.{eid}.{tag}");
                             let raw = if is_scale { st.read_scale_ue8m0(&k)? } else { st.read_raw(&k)?.0 };
-                            if raw.len() < 4 * exp_loc {
-                                return Err(format!("expert tensor {k} len={} < {}", raw.len(), 4 * exp_loc));
+                            if raw.len() != 4 * exp_loc {
+                                return Err(format!("expert tensor {k} exact size mismatch: got {} B, expected {} B", raw.len(), 4 * exp_loc));
                             }
                             for rk in 0..4 {
                                 let dst_off = (rk * cnt + i) * exp_loc;
@@ -319,8 +397,8 @@ impl WeightSource {
                             let eid = b_start + i;
                             let k = format!("{prefix}.ffn.experts.{eid}.{tag}");
                             let raw = if is_scale { st.read_scale_ue8m0(&k)? } else { st.read_raw(&k)?.0 };
-                            if raw.len() < 5120 * full_stride {
-                                return Err(format!("expert tensor {k} len={} < {}", raw.len(), 5120 * full_stride));
+                            if raw.len() != 5120 * full_stride {
+                                return Err(format!("expert tensor {k} exact size mismatch: got {} B, expected {} B", raw.len(), 5120 * full_stride));
                             }
                             for rk in 0..4 {
                                 let base = (rk * cnt + i) * exp_loc;

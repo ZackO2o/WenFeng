@@ -360,9 +360,9 @@ impl ResidentClusterEngine {
                 return Err("nr_engine_create failed (out of GPU memory?)".into());
             }
 
-            // 1. Load Global Tensors (embed + norm + head + in-memory 0-ULP Cert-INT8)
-            let embed_b = pack.read_replicated_bf16(&mut ring, "embed.weight")?;
-            let norm_b = pack.read_replicated_bf16(&mut ring, "norm.weight")?;
+            // 1. Load Global Tensors (embed + norm + head + in-memory 0-ULP Cert-INT8, exact byte-size verified)
+            let embed_b = pack.read_replicated_bf16_exact(&mut ring, "embed.weight", (VOCAB_LOCAL * 4) * HIDDEN_SIZE * 2)?;
+            let norm_b = pack.read_replicated_bf16_exact(&mut ring, "norm.weight", HIDDEN_SIZE * 2)?;
             let (head_b, cert) = pack.read_head_and_cert(&mut ring)?;
             let (cw, cs, cb) = match &cert {
                 Some(c) => (c.w_int8.as_ptr(), c.row_scale.as_ptr(), c.row_bound.as_ptr()),
@@ -390,25 +390,26 @@ impl ResidentClusterEngine {
             let mut w2_all = Vec::with_capacity(384 * 5120 * 288);
             let mut s2_all = Vec::with_capacity(384 * 5120 * 18);
 
-            // 2. Load All 40 Real Layers (L0..L39) directly from HF Safetensors with 200GbE Ring4 RDMA streaming!
+            // 2. Load All 40 Real Layers (L0..L39) directly from HF Safetensors with 200GbE Ring4 RDMA streaming
+            //    and strict exact byte-size assertions on every single tensor (zero silent truncation!).
             for lid in 0..NUM_LAYERS {
                 let p = format!("layers.{lid}");
-                let attn_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn_norm.weight"))?;
-                let ffn_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.ffn_norm.weight"))?;
-                let q_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.q_norm.weight"))?;
-                let kv_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.kv_norm.weight"))?;
-                let hc_a_fn = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_attn_fn"))?;
-                let hc_a_sc = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_attn_scale"))?;
-                let hc_a_bs = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_attn_base"))?;
-                let hc_f_fn = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_ffn_fn"))?;
-                let hc_f_sc = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_ffn_scale"))?;
-                let hc_f_bs = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_ffn_base"))?;
-                let attn_sink = pack.read_replicated_f32(&mut ring, &format!("{p}.attn.attn_sink"))?;
+                let attn_norm = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.attn_norm.weight"), HIDDEN_SIZE * 2)?;
+                let ffn_norm = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.ffn_norm.weight"), HIDDEN_SIZE * 2)?;
+                let q_norm = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.attn.q_norm.weight"), 1280 * 2)?;
+                let kv_norm = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.attn.kv_norm.weight"), 512 * 2)?;
+                let hc_a_fn = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.hc_attn_fn"), 24 * 20480)?;
+                let hc_a_sc = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.hc_attn_scale"), 3)?;
+                let hc_a_bs = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.hc_attn_base"), 24)?;
+                let hc_f_fn = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.hc_ffn_fn"), 24 * 20480)?;
+                let hc_f_sc = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.hc_ffn_scale"), 3)?;
+                let hc_f_bs = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.hc_ffn_base"), 24)?;
+                let attn_sink = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.attn.attn_sink"), 64)?;
 
-                let wqa = pack.read_replicated_raw(&mut ring, &format!("{p}.attn.wq_a.weight"))?;
-                let wqa_s = pack.read_replicated_scale(&mut ring, &format!("{p}.attn.wq_a.scale"))?;
-                let wkv = pack.read_replicated_raw(&mut ring, &format!("{p}.attn.wkv.weight"))?;
-                let wkv_s = pack.read_replicated_scale(&mut ring, &format!("{p}.attn.wkv.scale"))?;
+                let wqa = pack.read_replicated_raw_exact(&mut ring, &format!("{p}.attn.wq_a.weight"), 1280 * 5120)?;
+                let wqa_s = pack.read_replicated_scale_exact(&mut ring, &format!("{p}.attn.wq_a.scale"), 40 * 160)?;
+                let wkv = pack.read_replicated_raw_exact(&mut ring, &format!("{p}.attn.wkv.weight"), 512 * 5120)?;
+                let wkv_s = pack.read_replicated_scale_exact(&mut ring, &format!("{p}.attn.wkv.scale"), 16 * 160)?;
 
                 let wqb_loc = pack.read_rank_contig_slice(&mut ring, &format!("{p}.attn.wq_b.weight"), 8192 * 1280)?;
                 let wqb_loc_s = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.attn.wq_b.scale"), 256 * 40)?;
@@ -419,8 +420,8 @@ impl ResidentClusterEngine {
                 let wob_loc = pack.read_rank_col_shard_raw(&mut ring, &format!("{p}.attn.wo_b.weight"), 5120, 2048)?;
                 let wob_loc_s = pack.read_rank_col_shard_scale(&mut ring, &format!("{p}.attn.wo_b.scale"), 160, 64)?;
 
-                let gate_w = pack.read_replicated_bf16(&mut ring, &format!("{p}.ffn.gate.weight"))?;
-                let gate_b = pack.read_replicated_f32(&mut ring, &format!("{p}.ffn.gate.bias"))?;
+                let gate_w = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.ffn.gate.weight"), 384 * 5120 * 2)?;
+                let gate_b = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.ffn.gate.bias"), 384)?;
                 let sh_w1 = pack.read_rank_contig_slice(&mut ring, &format!("{p}.ffn.shared_experts.w1.weight"), 576 * 5120)?;
                 let sh_s1 = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.ffn.shared_experts.w1.scale"), 18 * 160)?;
                 let sh_w3 = pack.read_rank_contig_slice(&mut ring, &format!("{p}.ffn.shared_experts.w3.weight"), 576 * 5120)?;
@@ -430,10 +431,10 @@ impl ResidentClusterEngine {
 
                 // Optional Engram (L1, L14)
                 let eng_opt = if lid == 1 || lid == 14 {
-                    let ew = pack.read_replicated_raw(&mut ring, &format!("{p}.engram.wkv.weight"))?;
-                    let es = pack.read_replicated_scale(&mut ring, &format!("{p}.engram.wkv.scale"))?;
-                    let eq = pack.read_replicated_bf16(&mut ring, &format!("{p}.engram.q_weight"))?;
-                    let ek = pack.read_replicated_bf16(&mut ring, &format!("{p}.engram.k_weight"))?;
+                    let ew = pack.read_replicated_raw_exact(&mut ring, &format!("{p}.engram.wkv.weight"), 25600 * 6144)?;
+                    let es = pack.read_replicated_scale_exact(&mut ring, &format!("{p}.engram.wkv.scale"), 800 * 192)?;
+                    let eq = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.engram.q_weight"), 4 * 5120 * 2)?;
+                    let ek = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.engram.k_weight"), 4 * 5120 * 2)?;
                     Some((ew, es, eq, ek))
                 } else {
                     None
@@ -441,12 +442,12 @@ impl ResidentClusterEngine {
 
                 // Optional CSA2 Compressor (L2, L8, L14, L20)
                 let comp_opt = if matches!(lid, 2 | 8 | 14 | 20) {
-                    let cwkv = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.compressor.wkv.weight"))?;
-                    let cnorm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.compressor.norm.weight"))?;
-                    let iwk = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.indexer.wk.weight"))?;
-                    let ikn = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.indexer.k_norm.weight"))?;
+                    let cwkv = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.attn.compressor.wkv.weight"), 512 * 5120 * 2)?;
+                    let cnorm = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.attn.compressor.norm.weight"), 512 * 2)?;
+                    let iwk = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.attn.indexer.wk.weight"), 128 * 512 * 2)?;
+                    let ikn = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.attn.indexer.k_norm.weight"), 128 * 2)?;
                     let cwgate = if lid < 20 {
-                        Some(pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.compressor.wgate.weight"))?)
+                        Some(pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.attn.compressor.wgate.weight"), 512 * 5120 * 2)?)
                     } else {
                         None
                     };
@@ -457,9 +458,9 @@ impl ResidentClusterEngine {
 
                 // Optional CSA2 Indexer Q (8 sparse layers)
                 let idx_opt = if matches!(lid, 2 | 8 | 14 | 20 | 24 | 28 | 32 | 36) {
-                    let iwqb = pack.read_replicated_raw(&mut ring, &format!("{p}.attn.indexer.wq_b.weight"))?;
-                    let iwqbs = pack.read_replicated_scale(&mut ring, &format!("{p}.attn.indexer.wq_b.scale"))?;
-                    let iwp = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.indexer.weights_proj.weight"))?;
+                    let iwqb = pack.read_replicated_raw_exact(&mut ring, &format!("{p}.attn.indexer.wq_b.weight"), 4096 * 1280)?;
+                    let iwqbs = pack.read_replicated_scale_exact(&mut ring, &format!("{p}.attn.indexer.wq_b.scale"), 128 * 40)?;
+                    let iwp = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.attn.indexer.weights_proj.weight"), 32 * 5120 * 2)?;
                     Some((iwqb, iwqbs, iwp))
                 } else {
                     None
@@ -529,12 +530,12 @@ impl ResidentClusterEngine {
             let dspark_want = std::env::var("WENFENG_DSPARK").map(|v| v != "0").unwrap_or(true);
             let mut dspark_enabled = false;
             if dspark_want && pack.has_optional(&mut ring, "mtp.0.main_proj.weight")? {
-                let mp_w = pack.read_replicated_raw(&mut ring, "mtp.0.main_proj.weight")?;
-                let mp_s = pack.read_replicated_scale(&mut ring, "mtp.0.main_proj.scale")?;
-                let m_norm = pack.read_replicated_bf16(&mut ring, "mtp.0.main_norm.weight")?;
-                let f_norm = pack.read_replicated_bf16(&mut ring, "mtp.2.norm.weight")?;
+                let mp_w = pack.read_replicated_raw_exact(&mut ring, "mtp.0.main_proj.weight", 5120 * 15360)?;
+                let mp_s = pack.read_replicated_scale_exact(&mut ring, "mtp.0.main_proj.scale", 160 * 480)?;
+                let m_norm = pack.read_replicated_bf16_exact(&mut ring, "mtp.0.main_norm.weight", HIDDEN_SIZE * 2)?;
+                let f_norm = pack.read_replicated_bf16_exact(&mut ring, "mtp.2.norm.weight", HIDDEN_SIZE * 2)?;
                 let mk_emb = if pack.has_optional(&mut ring, "mtp.2.markov_head.embed.weight")? {
-                    Some(pack.read_replicated_bf16(&mut ring, "mtp.2.markov_head.embed.weight")?)
+                    Some(pack.read_replicated_bf16_exact(&mut ring, "mtp.2.markov_head.embed.weight", (VOCAB_LOCAL * 4) * 256 * 2)?)
                 } else {
                     None
                 };
@@ -565,29 +566,29 @@ impl ResidentClusterEngine {
                 }
                 for mid in 0..3usize {
                     let p = format!("mtp.{mid}");
-                    let attn_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn_norm.weight"))?;
-                    let ffn_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.ffn_norm.weight"))?;
-                    let q_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.q_norm.weight"))?;
-                    let kv_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.kv_norm.weight"))?;
-                    let hc_a_fn = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_attn_fn"))?;
-                    let hc_a_sc = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_attn_scale"))?;
-                    let hc_a_bs = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_attn_base"))?;
-                    let hc_f_fn = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_ffn_fn"))?;
-                    let hc_f_sc = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_ffn_scale"))?;
-                    let hc_f_bs = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_ffn_base"))?;
-                    let attn_sink = pack.read_replicated_f32(&mut ring, &format!("{p}.attn.attn_sink"))?;
-                    let wqa = pack.read_replicated_raw(&mut ring, &format!("{p}.attn.wq_a.weight"))?;
-                    let wqa_s = pack.read_replicated_scale(&mut ring, &format!("{p}.attn.wq_a.scale"))?;
-                    let wkv = pack.read_replicated_raw(&mut ring, &format!("{p}.attn.wkv.weight"))?;
-                    let wkv_s = pack.read_replicated_scale(&mut ring, &format!("{p}.attn.wkv.scale"))?;
+                    let attn_norm = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.attn_norm.weight"), HIDDEN_SIZE * 2)?;
+                    let ffn_norm = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.ffn_norm.weight"), HIDDEN_SIZE * 2)?;
+                    let q_norm = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.attn.q_norm.weight"), 1280 * 2)?;
+                    let kv_norm = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.attn.kv_norm.weight"), 512 * 2)?;
+                    let hc_a_fn = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.hc_attn_fn"), 24 * 20480)?;
+                    let hc_a_sc = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.hc_attn_scale"), 3)?;
+                    let hc_a_bs = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.hc_attn_base"), 24)?;
+                    let hc_f_fn = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.hc_ffn_fn"), 24 * 20480)?;
+                    let hc_f_sc = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.hc_ffn_scale"), 3)?;
+                    let hc_f_bs = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.hc_ffn_base"), 24)?;
+                    let attn_sink = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.attn.attn_sink"), 64)?;
+                    let wqa = pack.read_replicated_raw_exact(&mut ring, &format!("{p}.attn.wq_a.weight"), 1280 * 5120)?;
+                    let wqa_s = pack.read_replicated_scale_exact(&mut ring, &format!("{p}.attn.wq_a.scale"), 40 * 160)?;
+                    let wkv = pack.read_replicated_raw_exact(&mut ring, &format!("{p}.attn.wkv.weight"), 512 * 5120)?;
+                    let wkv_s = pack.read_replicated_scale_exact(&mut ring, &format!("{p}.attn.wkv.scale"), 16 * 160)?;
                     let wqb_loc = pack.read_rank_contig_slice(&mut ring, &format!("{p}.attn.wq_b.weight"), 8192 * 1280)?;
                     let wqb_loc_s = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.attn.wq_b.scale"), 256 * 40)?;
                     let woa_loc = pack.read_rank_contig_slice(&mut ring, &format!("{p}.attn.wo_a.weight"), 2048 * 4096)?;
                     let woa_loc_s = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.attn.wo_a.scale"), 64 * 128)?;
                     let wob_loc = pack.read_rank_col_shard_raw(&mut ring, &format!("{p}.attn.wo_b.weight"), 5120, 2048)?;
                     let wob_loc_s = pack.read_rank_col_shard_scale(&mut ring, &format!("{p}.attn.wo_b.scale"), 160, 64)?;
-                    let gate_w = pack.read_replicated_bf16(&mut ring, &format!("{p}.ffn.gate.weight"))?;
-                    let gate_b = pack.read_replicated_f32(&mut ring, &format!("{p}.ffn.gate.bias"))?;
+                    let gate_w = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.ffn.gate.weight"), 128 * 5120 * 2)?;
+                    let gate_b = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.ffn.gate.bias"), 128)?;
                     let sh_w1 = pack.read_rank_contig_slice(&mut ring, &format!("{p}.ffn.shared_experts.w1.weight"), 576 * 5120)?;
                     let sh_s1 = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.ffn.shared_experts.w1.scale"), 18 * 160)?;
                     let sh_w3 = pack.read_rank_contig_slice(&mut ring, &format!("{p}.ffn.shared_experts.w3.weight"), 576 * 5120)?;

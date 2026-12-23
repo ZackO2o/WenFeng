@@ -136,10 +136,19 @@ static int init_rail(RailLink* r, const char* dev_name, void* slab, size_t slab_
             break;
         }
     }
-    if (!found) { ibv_free_device_list(list); return -2; }
+    if (!found) {
+        fprintf(stderr, "[WenFeng Ring4] ERROR: IB device '%s' not found! Available devices (%d):", dev_name, ndevs);
+        for (int i = 0; i < ndevs; ++i) fprintf(stderr, " %s", ibv_get_device_name(list[i]));
+        fprintf(stderr, " (pass --next/--prev or set RANK*_NEXT/RANK*_PREV)\n");
+        ibv_free_device_list(list);
+        return -2;
+    }
     r->ctx = ibv_open_device(found);
     ibv_free_device_list(list);
-    if (!r->ctx) return -3;
+    if (!r->ctx) {
+        fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_open_device('%s') failed (errno=%d)\n", dev_name, errno);
+        return -3;
+    }
 
     r->base_pd = ibv_alloc_pd(r->ctx);
     if (!r->base_pd) return -4;
@@ -158,7 +167,11 @@ static int init_rail(RailLink* r, const char* dev_name, void* slab, size_t slab_
 
     r->mr = ibv_reg_mr(r->base_pd, slab, slab_bytes,
                        IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
-    if (!r->mr) return -5;
+    if (!r->mr) {
+        fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_reg_mr('%s', %zu MiB) failed (errno=%d) — run 'ulimit -l unlimited' on all 4 nodes!\n",
+                dev_name, slab_bytes >> 20, errno);
+        return -5;
+    }
 
     r->cq = ibv_create_cq(r->ctx, 512, NULL, NULL, 0);
     if (!r->cq) return -6;
@@ -197,7 +210,11 @@ static int init_rail(RailLink* r, const char* dev_name, void* slab, size_t slab_
     int eff_gid = (gid_idx >= 0) ? gid_idx : auto_detect_rocev2_ipv4_gid(r->ctx, dev_name, 1);
     r->gid_idx = eff_gid;
     union ibv_gid gid;
-    if (ibv_query_gid(r->ctx, 1, eff_gid, &gid) != 0) return -9;
+    if (ibv_query_gid(r->ctx, 1, eff_gid, &gid) != 0) {
+        fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_query_gid('%s', gid=%d) failed (errno=%d) — check --gid / RoCEv2 IP config\n",
+                dev_name, eff_gid, errno);
+        return -9;
+    }
     r->local_info.qpn = r->qp->qp_num;
     r->local_info.psn = 0;
     r->local_info.rkey = r->mr->rkey;
@@ -223,8 +240,11 @@ static int connect_rail(RailLink* r, const QpWireInfo* rem, int gid_idx) {
     attr.ah_attr.grh.hop_limit = 1;
     if (ibv_modify_qp(r->qp, &attr,
             IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
-            IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0)
+            IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0) {
+        fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_modify_qp(RTR, gid=%d, dest_qpn=%u) failed (errno=%d) — check RoCEv2 GID / MTU 9000 / cable wiring!\n",
+                eff_gid, rem->qpn, errno);
         return -1;
+    }
 
     memset(&attr, 0, sizeof(attr));
     attr.qp_state = IBV_QPS_RTS;

@@ -9,14 +9,14 @@ BIN="${WENFENG_BIN:-/opt/wenfeng/bin/wenfeng}"
 MODEL_DIR="${WENFENG_MODEL_DIR:-/data/models/DeepSeek-V4.1-Flash-1214}"
 BIND_ADDR="${WENFENG_BIND:-127.0.0.1:8199}"
 CTRL_PORT="${WENFENG_CTRL_PORT:-29799}"
-ROCE_GID="${WENFENG_ROCE_GID:-3}"
+ROCE_GID="${WENFENG_ROCE_GID:--1}"
 MODE="${WENFENG_MODE:-lossless}"
 MAX_CONC="${WENFENG_MAX_CONCURRENCY:-32}"
 KV_PAGES="${WENFENG_KV_PAGES:-262144}"
 NEXT_0="${RANK0_NEXT:-rocep1s0f1,roceP2p1s0f1}"
 PREV_0="${RANK0_PREV:-rocep1s0f0,roceP2p1s0f0}"
-NEXT_1="${RANK1_NEXT:-rocep1s0f0,roceP2p1s0f0}"
-PREV_1="${RANK1_PREV:-rocep1s0f1,roceP2p1s0f1}"
+NEXT_1="${RANK1_NEXT:-rocep1s0f1,roceP2p1s0f1}"
+PREV_1="${RANK1_PREV:-rocep1s0f0,roceP2p1s0f0}"
 NEXT_2="${RANK2_NEXT:-rocep1s0f1,roceP2p1s0f1}"
 PREV_2="${RANK2_PREV:-rocep1s0f0,roceP2p1s0f0}"
 NEXT_3="${RANK3_NEXT:-rocep1s0f1,roceP2p1s0f1}"
@@ -29,7 +29,7 @@ W_NEXT=("$NEXT_1" "$NEXT_2" "$NEXT_3")
 W_PREV=("$PREV_1" "$PREV_2" "$PREV_3")
 SSH_OPTS=(-i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5)
 
-export LD_LIBRARY_PATH="/usr/local/cuda-13.5/lib64:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/local/cuda-13.5/lib64:${LD_LIBRARY_PATH:-}"
 mkdir -p "$LOG_DIR"
 ulimit -l unlimited || true
 ulimit -n 65536 || true
@@ -91,7 +91,7 @@ for idx in 0 1 2; do
   wp="${W_PREV[$idx]}"
   echo "[wenfeng-start] launching worker rank=${rk}..."
   ssh "${SSH_OPTS[@]}" "$ip" "bash -lc '
-    export LD_LIBRARY_PATH=\"/usr/local/cuda-13.5/lib64:\${LD_LIBRARY_PATH:-}\"
+    export LD_LIBRARY_PATH=\"/usr/local/cuda/lib64:/usr/local/cuda-13.5/lib64:\${LD_LIBRARY_PATH:-}\"
     ${WORKER_ENV_EXPORTS}
     ulimit -l unlimited || true
     ulimit -n 65536 || true
