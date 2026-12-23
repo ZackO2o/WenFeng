@@ -3240,9 +3240,20 @@ extern "C" int nr_engine_launch_segment_ag4(
             ntc_gemm_bf16_sm121_kernel<<<dim3(1, (M + 31) / 32), 256, 0, c->copy_stream>>>(c->d_x_bf16, L.idx_wproj, c->d_iw, M, 32, kNH);
             nr_tail64_rope_batch_kernel<<<dim3(32, M), 32, 0, c->copy_stream>>>(c->d_iq, freqs, c->d_pos, M, 32, kNIdxDim);
             if (!c->prefill_mxfp4) {
-                np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), c->copy_stream>>>(
-                    c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
-                    c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
+                if (need_idx == 2 && is_same_slot && M <= 16) {
+                    float*   part_v = c->d_idx_blk_scores;
+                    int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
+                    np4_idx_paged_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->copy_stream>>>(
+                        c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
+                        c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_cand_v, c->d_idx_cand_i,
+                        part_v, part_i, M, src_idx, ratio);
+                    np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->copy_stream>>>(
+                        part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
+                } else {
+                    np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), c->copy_stream>>>(
+                        c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
+                        c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
+                }
             } else {
                 np4_idx_paged_mxfp4_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedSmem), c->copy_stream>>>(
                     c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
@@ -3334,9 +3345,20 @@ extern "C" int nr_engine_launch_segment_ag4(
             ntc_gemm_bf16_sm121_kernel<<<dim3(1, (M + 31) / 32), 256, 0, c->stream>>>(c->d_x_bf16, L.idx_wproj, c->d_iw, M, 32, kNH);
             nr_tail64_rope_batch_kernel<<<dim3(32, M), 32, 0, c->stream>>>(c->d_iq, freqs, c->d_pos, M, 32, kNIdxDim);
             if (!c->prefill_mxfp4) {
-                np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), c->stream>>>(
-                    c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
-                    c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
+                if (need_idx == 2 && is_same_slot && M <= 16) {
+                    float*   part_v = c->d_idx_blk_scores;
+                    int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
+                    np4_idx_paged_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
+                        c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
+                        c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_cand_v, c->d_idx_cand_i,
+                        part_v, part_i, M, src_idx, ratio);
+                    np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
+                        part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
+                } else {
+                    np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), c->stream>>>(
+                        c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
+                        c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
+                }
             } else {
                 np4_idx_paged_mxfp4_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedSmem), c->stream>>>(
                     c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,

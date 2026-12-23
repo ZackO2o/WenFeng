@@ -12,6 +12,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub const MAX_IMAGE_RAW_BYTES: usize = 25 * 1024 * 1024;
@@ -551,8 +552,62 @@ fn pad_resize_rgb8(src: &[u8], sw: usize, sh: usize, bw: usize, bh: usize, direc
     canvas
 }
 
+/// Pure-Rust 128-bit fingerprint of raw inline image source + VisionConfig for multi-turn CPU decode cache.
+fn image_source_cache_key(src: &ImageSource, vc: &VisionConfig) -> Option<[u64; 3]> {
+    let bytes = match src {
+        ImageSource::DataUrl(s) => s.as_bytes(),
+        ImageSource::Base64(s) => s.as_bytes(),
+        ImageSource::HttpUrl(_) => return None,
+    };
+    let mut h0: u64 = 0x517C_C1B7_2722_0A95
+        ^ (bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ ((vc.patch_size as u64) << 32)
+        ^ ((vc.downsample_ratio as u64) << 16)
+        ^ (vc.max_image_tokens as u64);
+    let mut h1: u64 = 0x94D0_49BB_1331_11EB
+        ^ (vc.min_pixels as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ vc.max_wh_ratio.map(f64::to_bits).unwrap_or(0);
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        h0 = (h0 ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
+        h1 = (h1 ^ w.rotate_left(13)).wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_right(19);
+        i += 8;
+    }
+    if i < bytes.len() {
+        let mut tail = 0u64;
+        for (k, &b) in bytes[i..].iter().enumerate() {
+            tail |= (b as u64) << (k * 8);
+        }
+        h0 = (h0 ^ tail).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h1 = (h1 ^ tail.rotate_left(7)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    }
+    Some([h0, h1, bytes.len() as u64])
+}
+
+fn prep_image_cache() -> &'static Mutex<Vec<([u64; 3], PreparedImage)>> {
+    static CACHE: OnceLock<Mutex<Vec<([u64; 3], PreparedImage)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
+}
+
 /// Prepares one image source into exact BF16 ViT patches `[n_vit_h * n_vit_w, 3, p, p]`.
+/// Uses a bounded 64-entry content-addressed CPU cache for inline DataUrl/Base64 images so
+/// multi-turn multimodal conversations skip redundant Base64/PNG/JPEG decoding & resizing!
 pub fn prepare_image(src: &ImageSource, vc: &VisionConfig) -> Result<PreparedImage, String> {
+    let cache_key = image_source_cache_key(src, vc);
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = prep_image_cache().lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+                let entry = guard.remove(pos);
+                let cloned = entry.1.clone();
+                guard.push(entry);
+                return Ok(cloned);
+            }
+        }
+    }
     let raw = fetch_image_bytes(src)?;
     let (sw, sh, rgb) = decode_rgb8(&raw)?;
     let p = vc.patch_size;
@@ -589,13 +644,22 @@ pub fn prepare_image(src: &ImageSource, vc: &VisionConfig) -> Result<PreparedIma
         }
     }
 
-    Ok(PreparedImage {
+    let prepared = PreparedImage {
         patches_bf16,
         n_vit_h,
         n_vit_w,
         n_llm_h,
         n_llm_w,
-    })
+    };
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = prep_image_cache().lock() {
+            if guard.len() >= 64 {
+                guard.remove(0);
+            }
+            guard.push((key, prepared.clone()));
+        }
+    }
+    Ok(prepared)
 }
 
 #[cfg(test)]

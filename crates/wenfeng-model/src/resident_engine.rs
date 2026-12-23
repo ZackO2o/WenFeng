@@ -3682,13 +3682,18 @@ impl ResidentClusterEngine {
                     let is_same_slot_dec = m > 1
                         && slots.iter().all(|&s| s == slots[0])
                         && (self.tree_active || positions.windows(2).all(|w| w[1] == w[0] + 1));
-                    let need_idx = (max_pos + 1 >= 512) as i32;
-                    // Unlock FULL 1M-Context SEG_GRAPH (np4_idx_paged_mxfp4_top512 is 100% fixed-pointer Graph-safe!)
+                    let need_idx = if max_pos >= 32_768 && m <= 16 && is_same_slot_dec {
+                        2i32 // 48-SM Split-K Exact MXFP8 Indexer inside SEG_GRAPH (32K..1M!)
+                    } else if max_pos + 1 >= 512 {
+                        1i32
+                    } else {
+                        0i32
+                    };
+                    // Unlock FULL 1M-Context SEG_GRAPH (48-SM Split-K MXFP8 & Paged Top-512 are 100% fixed-pointer Graph-safe!)
                     let seg_graph_on = use_bf16 == 2
                         && !self.active_batch_has_plugins
                         && m >= 2
                         && m <= 512
-                        && (max_pos <= 65_536 || m > 16)
                         && max_pos <= 1_048_576
                         && std::env::var("WENFENG_SEG_GRAPH").as_deref() != Ok("0");
 
