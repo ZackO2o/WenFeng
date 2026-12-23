@@ -474,7 +474,7 @@ static inline cudaError_t nv_gemm_bf16(
 
 extern "C" void* nr_vision_load_from_mem(const uint8_t* data, size_t nbytes) {
     if (!data || nbytes < kVisHeaderBytes) return nullptr;
-    if (std::memcmp(data, "NZVIS1\0\0", 8) != 0) return nullptr;
+    if (std::memcmp(data, "WFVIS1\0\0", 8) != 0) return nullptr;
     uint64_t n_tensors = 0, total_data = 0;
     std::memcpy(&n_tensors, data + 8, 8);
     std::memcpy(&total_data, data + 16, 8);

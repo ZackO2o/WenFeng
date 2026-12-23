@@ -1257,7 +1257,7 @@ fn extract_multimodal_content(
     for part in arr {
         if let Some(src) = extract_image_source_from_part(part) {
             if !allow_vision {
-                return Err("Image/vision inputs are not supported by this deployment (vision_bf16.bin not loaded).".into());
+                return Err("Image/vision inputs are not supported by this deployment (vision tensors not loaded).".into());
             }
             let prep = prepare_image(&src, &vc)?;
             if !out.is_empty() {
@@ -1569,7 +1569,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             stream,
             "400 Bad Request",
             "application/json",
-            "{\"error\":{\"message\":\"Image/vision inputs are not supported by this deployment (vision_bf16.bin not loaded; modalities: [\\\"text\\\"]).\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"unsupported_modality\"}}",
+            "{\"error\":{\"message\":\"Image/vision inputs are not supported by this deployment (vision tensors not loaded; modalities: [\\\"text\\\"]).\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"unsupported_modality\"}}",
         );
     }
     let mut messages = Vec::new();
@@ -2159,7 +2159,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             stream,
             "400 Bad Request",
             "application/json",
-            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Image/vision inputs are not supported by this deployment (vision_bf16.bin not loaded; modalities: [\\\"text\\\"]).\"}}",
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Image/vision inputs are not supported by this deployment (vision tensors not loaded; modalities: [\\\"text\\\"]).\"}}",
         );
     }
     let mut messages = Vec::new();
@@ -2660,7 +2660,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             stream,
             "400 Bad Request",
             "application/json",
-            "{\"error\":{\"message\":\"Image/vision inputs are not supported by this deployment (vision_bf16.bin not loaded; modalities: [\\\"text\\\"]).\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":\"unsupported_modality\"}}",
+            "{\"error\":{\"message\":\"Image/vision inputs are not supported by this deployment (vision tensors not loaded; modalities: [\\\"text\\\"]).\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":\"unsupported_modality\"}}",
         );
     }
     let mut messages = Vec::new();

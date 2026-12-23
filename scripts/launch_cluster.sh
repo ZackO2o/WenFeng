@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # WenFeng v1.0.0 — Effortless 1-Command 4x GB10 Cluster Launcher
-# Supports BOTH:
-#   1) Raw Hugging Face Safetensors dir (zero-disk 200GbE streaming to Workers!)
-#   2) Pre-packed .ds41 rank shards dir (instant parallel load)
+# Direct unmodified Hugging Face *.safetensors on Rank 0 + 200GbE zero-disk streaming to Workers (0 GiB disk on Ranks 1..3)!
 #
 # Quickstart:
 #   NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100.13 \
@@ -50,10 +48,10 @@ lock_gpu_clock_local() {
 
 verify_model_dir() {
   local dir="$1"
-  if [[ -f "$dir/rank0.ds41" ]] || ls "$dir"/*.safetensors >/dev/null 2>&1 || [[ -f "$dir/model.safetensors.index.json" ]]; then
+  if ls "$dir"/*.safetensors >/dev/null 2>&1 || [[ -f "$dir/model.safetensors.index.json" ]]; then
     return 0
   fi
-  echo "[WenFeng] ERROR: Neither rank0.ds41 nor *.safetensors found in $dir" >&2
+  echo "[WenFeng] ERROR: No Hugging Face *.safetensors checkpoint found in $dir" >&2
   exit 1
 }
 
@@ -199,7 +197,7 @@ case "$CMD" in
 WenFeng v1.0.0 — Ultra-Lightweight 4x GB10 Cluster Launcher
 
 Usage:
-  $0 up [model_dir]         Start all 4 nodes (auto-detects HF Safetensors or .ds41, auto-GID!)
+  $0 up [model_dir]         Start all 4 nodes (direct HF *.safetensors, 0 GiB Worker disk, auto-GID!)
   $0 stop                   Stop all 4 nodes cleanly
   $0 status                 Check /health, UMA free memory, GPU clocks & temps across all 4 nodes
   $0 check-fw               Verify DGX OTA, Kernel, NVIDIA Driver & ConnectX-7 NIC FW parity

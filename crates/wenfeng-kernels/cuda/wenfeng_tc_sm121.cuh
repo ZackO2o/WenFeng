@@ -1900,7 +1900,10 @@ __global__ void ntc_moe_build_csr_kernel(
             for (int e = 0; e < 384; ++e) if (sm_cnt[e] > 0) nact++;
         }
         if (csr_num_active) csr_num_active[0] = nact;
-        if (work_ctr) { work_ctr[0] = 0u; work_ctr[1] = 0u; }
+        if (work_ctr) {
+            #pragma unroll
+            for (int wi = 0; wi < 8; ++wi) work_ctr[wi] = 0u;
+        }
     }
     __syncthreads();
     for (int p = tid; p < total; p += 256) {
@@ -2522,13 +2525,15 @@ void ntc_moe_decode_w2_fast576_sm121_kernel(
     const int32_t* __restrict__ csr_active_eid, // [E]
     const int32_t* __restrict__ csr_num_active, // [1]
     uint32_t* __restrict__ work_ctr,            // [1] zeroed before launch
-    __nv_bfloat16* __restrict__ out_pair_bf16,  // [M * topK, 5120]
-    const uint64_t* __restrict__ exp_s2_pk = nullptr // [E, 5120] Bit-Exact MXFP4-S2 2-bit packed UE8M0 (0.00000 KL!)
+    __nv_bfloat16* __restrict__ out_pair_bf16,  // [M * topK, out_stride_cols]
+    const uint64_t* __restrict__ exp_s2_pk = nullptr, // [E, 5120] Bit-Exact MXFP4-S2 2-bit packed UE8M0 (0.00000 KL!)
+    int nb_start = 0,
+    int nb_cnt = 40,
+    int out_stride_cols = 5120
 ) {
     constexpr int M_TILE = M_SUB * 16;
-    constexpr int N_TILES = 40; // 5120 / 128
     nr_pdl_wait();
-    const int total_tasks = csr_num_active[0] * N_TILES;
+    const int total_tasks = csr_num_active[0] * nb_cnt;
     if (total_tasks <= 0) { nr_pdl_launch_dependents(); return; }
 
     const int tid  = static_cast<int>(threadIdx.x); // 0..127
@@ -2572,8 +2577,9 @@ void ntc_moe_decode_w2_fast576_sm121_kernel(
         const int task = smTask;
         if (task >= total_tasks) break;
 
-        const int ei = task / N_TILES;
-        const int nb = task - ei * N_TILES;
+        const int ei = task / nb_cnt;
+        const int nb_loc = task - ei * nb_cnt;
+        const int nb = nb_start + nb_loc;
         const int n_cta_base = nb * 128;
         const int eid = csr_active_eid[ei];
         const int p0  = csr_offs[eid];
@@ -2715,10 +2721,13 @@ void ntc_moe_decode_w2_fast576_sm121_kernel(
                     if (tid < 64 && ep_r < r_cnt) {
                         const int pair = smPair[ms * 16 + ep_r];
                         const uint4 ov = *reinterpret_cast<const uint4*>(&smb.smOut[ep_r][ep_q * 8]);
-                        uint4* dst4 = reinterpret_cast<uint4*>(out_pair_bf16 + static_cast<size_t>(pair) * 5120ULL + n_tile + ep_q * 8);
                         if constexpr (DIRECT_RED) {
+                            uint4* dst4 = reinterpret_cast<uint4*>(out_pair_bf16 + static_cast<size_t>(pair) * 5120ULL + n_tile + ep_q * 8);
                             ntc_red_add_v4_bf16x2(dst4, ov);
                         } else {
+                            uint4* dst4 = reinterpret_cast<uint4*>(
+                                out_pair_bf16 + static_cast<size_t>(pair) * static_cast<size_t>(out_stride_cols)
+                                + nb_loc * 128 + nl * 32 + ep_q * 8);
                             *dst4 = ov;
                         }
                     }
@@ -2744,23 +2753,29 @@ __global__ void ntc_bf16_copy_v4_kernel(
     }
 }
 
-// Fused 1-pass 6-expert BF16 combine + optional Shared Expert BF16 add -> out_bf16 (16B vectorized!)
+// Fused 1-pass 6-expert BF16 combine + optional Shared Expert BF16 add -> out_bf16 (16B vectorized, L2-strip capable!)
 __global__ void ntc_moe_reduce6_plus_sh_bf16_kernel(
-    const __nv_bfloat16* __restrict__ pair_bf16, // [M * 6, 5120]
+    const __nv_bfloat16* __restrict__ pair_bf16, // [M * 6, strip_cols]
     const __nv_bfloat16* __restrict__ sh_bf16,   // [M, 5120] (nullable)
     __nv_bfloat16* __restrict__ out_bf16,        // [M, 5120]
     int M,
-    const int32_t* __restrict__ top6_ids = nullptr // optional mask: skip pruned slots (< 0) deterministically
+    const int32_t* __restrict__ top6_ids = nullptr, // optional mask: skip pruned slots (< 0) deterministically
+    int col_base = 0,
+    int strip_cols = 5120
 ) {
+    nr_pdl_wait();
     const int m  = static_cast<int>(blockIdx.y);
-    const int c8 = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x); // 0..639 (8 elems/thread!)
-    if (m >= M || c8 >= 640) return;
-    const size_t base = static_cast<size_t>(m) * 6ULL * 5120ULL + static_cast<size_t>(c8) * 8ULL;
+    const int c8 = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    const int strip_c8 = strip_cols >> 3;
+    if (m >= M || c8 >= strip_c8) { nr_pdl_launch_dependents(); return; }
+    const uint64_t evict_first = ntc_evict_first_pol();
+    const size_t base = static_cast<size_t>(m) * 6ULL * static_cast<size_t>(strip_cols) + static_cast<size_t>(c8) * 8ULL;
+    const size_t out_off = static_cast<size_t>(m) * 5120ULL + static_cast<size_t>(col_base) + static_cast<size_t>(c8) * 8ULL;
     float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
     for (int k = 0; k < 6; ++k) {
         if (top6_ids && top6_ids[m * 6 + k] < 0) continue;
-        const uint4 v = __ldg(reinterpret_cast<const uint4*>(pair_bf16 + base + static_cast<size_t>(k) * 5120ULL));
+        const uint4 v = ntc_ld_u4_pol(reinterpret_cast<const uint4*>(pair_bf16 + base + static_cast<size_t>(k) * static_cast<size_t>(strip_cols)), evict_first);
         const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -2770,7 +2785,7 @@ __global__ void ntc_moe_reduce6_plus_sh_bf16_kernel(
         }
     }
     if (sh_bf16) {
-        const uint4 sv = __ldg(reinterpret_cast<const uint4*>(sh_bf16 + static_cast<size_t>(m) * 5120ULL + static_cast<size_t>(c8) * 8ULL));
+        const uint4 sv = __ldg(reinterpret_cast<const uint4*>(sh_bf16 + out_off));
         const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&sv);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -2783,7 +2798,8 @@ __global__ void ntc_moe_reduce6_plus_sh_bf16_kernel(
     __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&out);
     #pragma unroll
     for (int j = 0; j < 4; ++j) po[j] = __floats2bfloat162_rn(s[j * 2 + 0], s[j * 2 + 1]);
-    *reinterpret_cast<uint4*>(out_bf16 + static_cast<size_t>(m) * 5120ULL + static_cast<size_t>(c8) * 8ULL) = out;
+    *reinterpret_cast<uint4*>(out_bf16 + out_off) = out;
+    nr_pdl_launch_dependents();
 }
 
 // Fused 1-pass 3-expert BF16 combine + optional Shared Expert BF16 add -> out_bf16 (for D-Spark multi-slot!)

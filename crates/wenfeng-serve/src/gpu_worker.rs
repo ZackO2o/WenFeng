@@ -154,7 +154,7 @@ impl SpecMem {
 
     fn load_from_file(&mut self, path: &str) -> Result<usize, String> {
         let data = std::fs::read(path).map_err(|e| format!("{e}"))?;
-        if data.len() < 12 || &data[0..8] != b"NZSPMEM2" {
+        if data.len() < 12 || &data[0..8] != b"WFSPMEM2" {
             return Err("invalid magic".into());
         }
         let n = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
@@ -240,7 +240,7 @@ impl SpecMem {
         let _ = thread::Builder::new().name("wenfeng-specmem-save".into()).spawn(move || {
             const REC: usize = 16 + SPECMEM_TOKS * 4;
             let mut buf = Vec::with_capacity(12 + entries.len() * REC);
-            buf.extend_from_slice(b"NZSPMEM2");
+            buf.extend_from_slice(b"WFSPMEM2");
             buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
             for (ord, e) in entries {
                 buf.push(ord);
@@ -493,184 +493,6 @@ impl SpecMem {
             }
         }
         (out, first_key)
-    }
-}
-
-/// Immutable Read-Only Corpus Suffix Tree (`DS41CSUF` v1, < 2 MiB RAM, < 1 us/query, 100% BINV=1).
-/// Never mutated after startup -> zero cross-request drift, strictly target-verified lossless!
-#[derive(Clone, Copy)]
-struct CorpusSuffixNode {
-    edge_tok: i32,
-    best_next_tok: i32,
-    first_child: u32,
-    total_count: u32,
-    best_count: u32,
-    num_children: u16,
-    #[allow(dead_code)]
-    doc_support: u16,
-}
-
-struct CorpusSuffixTree {
-    nodes: Vec<CorpusSuffixNode>,
-    max_depth: usize,
-}
-
-impl CorpusSuffixTree {
-    fn load_default(model_dir: &str) -> Self {
-        if std::env::var("WENFENG_CORPUS_SUFFIX").as_deref() == Ok("0") {
-            return Self { nodes: Vec::new(), max_depth: 0 };
-        }
-        let path = std::env::var("WENFENG_CORPUS_SUFFIX_PATH")
-            .unwrap_or_else(|_| format!("{}/ds41_corpus_suffix.bin", model_dir.trim_end_matches('/')));
-        match Self::load_from_file(&path) {
-            Ok(t) if !t.nodes.is_empty() => {
-                eprintln!(
-                    "[WenFeng Spec] Loaded ReadOnlyCorpusSuffixTree '{}' ({} nodes, max_depth={}, 100% BINV=1)",
-                    path, t.nodes.len(), t.max_depth
-                );
-                t
-            }
-            _ => Self { nodes: Vec::new(), max_depth: 0 },
-        }
-    }
-
-    fn load_from_file(path: &str) -> Result<Self, String> {
-        let data = std::fs::read(path).map_err(|e| format!("{e}"))?;
-        if data.len() < 96 || data.len() > 2 * 1024 * 1024 || &data[0..8] != b"DS41CSUF" {
-            return Err("invalid magic/size".into());
-        }
-        let ru32 = |o: usize| u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
-        let ri32 = |o: usize| i32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
-        let ru16 = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]);
-        let version = ru32(8);
-        let max_depth = ru32(20) as usize;
-        let num_nodes = ru32(24) as usize;
-        if version != 1 || num_nodes == 0 || num_nodes > 80_000 || max_depth == 0 || max_depth > 16 {
-            return Err("invalid header fields".into());
-        }
-        if 96 + num_nodes * 24 != data.len() {
-            return Err("payload length mismatch".into());
-        }
-        let mut nodes = Vec::with_capacity(num_nodes);
-        for i in 0..num_nodes {
-            let o = 96 + i * 24;
-            let fc = ru32(o + 8);
-            let nc = ru16(o + 20);
-            if nc > 0 && ((fc as usize) <= i || (fc as usize) + (nc as usize) > num_nodes) {
-                return Err("corrupt tree child range".into());
-            }
-            nodes.push(CorpusSuffixNode {
-                edge_tok: ri32(o),
-                best_next_tok: ri32(o + 4),
-                first_child: fc,
-                total_count: ru32(o + 12),
-                best_count: ru32(o + 16),
-                num_children: nc,
-                doc_support: ru16(o + 22),
-            });
-        }
-        Ok(Self { nodes, max_depth })
-    }
-
-    #[inline]
-    fn is_active(&self) -> bool {
-        !self.nodes.is_empty()
-    }
-
-    #[inline]
-    fn find_child(&self, node_idx: usize, tok: i32) -> Option<usize> {
-        let n = self.nodes[node_idx];
-        let deg = n.num_children as usize;
-        if deg == 0 {
-            return None;
-        }
-        let beg = n.first_child as usize;
-        let end = beg + deg;
-        if deg <= 8 {
-            for i in beg..end {
-                let et = self.nodes[i].edge_tok;
-                if et == tok {
-                    return Some(i);
-                }
-                if et > tok {
-                    return None;
-                }
-            }
-            None
-        } else {
-            self.nodes[beg..end]
-                .binary_search_by_key(&tok, |c| c.edge_tok)
-                .ok()
-                .map(|off| beg + off)
-        }
-    }
-
-    /// Reversed-context exact-edge lookup: returns best_next_tok for deepest qualifying suffix match.
-    #[inline]
-    fn lookup_next(&self, ctx: &[i32], min_len: usize, min_support: u32, min_prob: f32) -> Option<i32> {
-        if self.nodes.is_empty() || ctx.len() < min_len {
-            return None;
-        }
-        let max_d = self.max_depth.min(ctx.len());
-        let mut cur = 0usize;
-        let mut best_tok: Option<i32> = None;
-        for d in 1..=max_d {
-            let tok = ctx[ctx.len() - d];
-            match self.find_child(cur, tok) {
-                Some(next) => {
-                    cur = next;
-                    if d >= min_len {
-                        let nd = self.nodes[cur];
-                        if nd.best_next_tok >= 0
-                            && nd.total_count >= min_support
-                            && (nd.best_count as f32) >= min_prob * (nd.total_count as f32)
-                        {
-                            best_tok = Some(nd.best_next_tok);
-                        }
-                    }
-                }
-                None => break,
-            }
-        }
-        best_tok
-    }
-
-    fn propose_chain(
-        &self,
-        hist: &[i32],
-        tail: &[i32],
-        max_out: usize,
-        min_len: usize,
-        min_support: u32,
-        min_prob: f32,
-    ) -> Vec<i32> {
-        if self.nodes.is_empty() || max_out == 0 {
-            return Vec::new();
-        }
-        let mut work = [0i32; 32];
-        let mut wlen = 0usize;
-        let total_avail = hist.len() + tail.len();
-        let take = total_avail.min(self.max_depth);
-        let start = total_avail - take;
-        for i in start..total_avail {
-            work[wlen] = if i < hist.len() { hist[i] } else { tail[i - hist.len()] };
-            wlen += 1;
-        }
-        let mut out = Vec::with_capacity(max_out);
-        for _ in 0..max_out {
-            if wlen >= work.len() {
-                break;
-            }
-            match self.lookup_next(&work[..wlen], min_len, min_support, min_prob) {
-                Some(nt) => {
-                    out.push(nt);
-                    work[wlen] = nt;
-                    wlen += 1;
-                }
-                None => break,
-            }
-        }
-        out
     }
 }
 
@@ -1121,12 +943,11 @@ pub fn spawn_gpu_coordinator(
         let mut active: Vec<ActiveJob> = Vec::new();
         let mut spec_mem = SpecMem::load_default(&model_dir);
         let mut shared_pld = SharedBatchPld::new();
-        let corpus_suffix = CorpusSuffixTree::load_default(&model_dir);
         let max_verify_rows: usize = std::env::var("WENFENG_MAX_VERIFY_ROWS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| v.clamp(48, 384))
-            .unwrap_or(384);
+            .map(|v| v.clamp(48, 512))
+            .unwrap_or(512);
         let multi_max_k: usize = std::env::var("WENFENG_MULTI_MAX_K")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -1859,7 +1680,7 @@ pub fn spawn_gpu_coordinator(
                                 && active[idx].ngram_skip_cooldown == 0
                                 && active[idx].history.len() >= 10
                             {
-                                // 0-ms O(1) 20K Longest-Suffix PLD (n=8,6,4) + Two-Tier SpecMem {8,5} + CorpusSuffix!
+                                // 0-ms O(1) 20K Longest-Suffix PLD (n=8,6,4) + Two-Tier SpecMem {8,5}
                                 // Stays within slot_cap <= 11 (M <= 12 512B-burst GEMV -> 100% T=0 bit-exact!).
                                 let asalt = active[idx].alias_salt();
                                 let use_shared_pld = !active[idx].plugin.has_active();
@@ -1897,14 +1718,6 @@ pub fn spawn_gpu_coordinator(
                                             used_ngram_skip = true;
                                             sm_feedback = sm_lo_k;
                                             Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: sm_lo, branch_b: Vec::new(), branch_c: Vec::new() })
-                                        } else if corpus_suffix.is_active() {
-                                            let cc = corpus_suffix.propose_chain(h, &[], slot_cap, 4, 3, 0.85);
-                                            if cc.len() >= 5 {
-                                                used_ngram_skip = true;
-                                                Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: cc, branch_b: Vec::new(), branch_c: Vec::new() })
-                                            } else {
-                                                engine.dspark_draft_tree_head_sampled(slot_id, anchor_tok, anchor_pos, want_blk, draft_inv_temp, draft_base_seed)
-                                            }
                                         } else {
                                             engine.dspark_draft_tree_head_sampled(slot_id, anchor_tok, anchor_pos, want_blk, draft_inv_temp, draft_base_seed)
                                         }
@@ -2146,7 +1959,7 @@ pub fn spawn_gpu_coordinator(
                                     if drafts.len() > slot_cap {
                                         drafts.truncate(slot_cap);
                                     }
-                                    // 0-ms O(1) 20K PLD (n=8,6,4) + Two-Tier SpecMem {8,5} + CorpusSuffix tail extension!
+                                    // 0-ms O(1) 20K PLD (n=8,6,4) + Two-Tier SpecMem {8,5} tail extension
                                     if !used_ngram_skip && drafts.len() < slot_cap && drafts.len() >= 2 {
                                         let extra_cap = slot_cap - drafts.len();
                                         let asalt = active[idx].alias_salt();
@@ -2176,15 +1989,6 @@ pub fn spawn_gpu_coordinator(
                                                 if !lo.is_empty() {
                                                     drafts.extend_from_slice(&lo);
                                                 }
-                                            }
-                                        }
-                                        if drafts.len() < slot_cap && corpus_suffix.is_active() {
-                                            let rem = slot_cap - drafts.len();
-                                            let cext = corpus_suffix.propose_chain(
-                                                &active[idx].history, &drafts, rem, 4, 3, 0.85,
-                                            );
-                                            if !cext.is_empty() {
-                                                drafts.extend_from_slice(&cext);
                                             }
                                         }
                                     }
@@ -2362,7 +2166,11 @@ pub fn spawn_gpu_coordinator(
                             .map(|&idx| active[idx].acc_ema)
                             .sum::<f32>()
                             / (b_dec as f32);
-                        let high_acc_batch = if b_dec >= 16 { avg_acc_ema >= 3.2 } else { avg_acc_ema >= 3.0 };
+                        let max_acc_ema: f32 = dec_indices
+                            .iter()
+                            .map(|&idx| active[idx].acc_ema)
+                            .fold(0.0f32, f32::max);
+                        let high_acc_batch = if b_dec >= 16 { avg_acc_ema >= 2.8 || max_acc_ema >= 3.6 } else { avg_acc_ema >= 2.8 || max_acc_ema >= 3.4 };
                         let (eff_blk, eff_k) = if b_dec >= 16 {
                             let def = if high_acc_batch { 7usize } else { DSPARK_BLOCK_SIZE };
                             (c16_blk_env.unwrap_or(def), c16_neural_k_env.unwrap_or(def))
@@ -2450,13 +2258,6 @@ pub fn spawn_gpu_coordinator(
                                         continue;
                                     }
                                 }
-                                if corpus_suffix.is_active() {
-                                    let cc = corpus_suffix.propose_chain(h, &[], sc, 4, 3, 0.85);
-                                    if cc.len() >= 5 {
-                                        pre_drafts[bi] = Some(cc);
-                                        continue;
-                                    }
-                                }
                             }
                             neural_bi.push(bi);
                             n_slots.push(b_slots[bi]);
@@ -2491,10 +2292,18 @@ pub fn spawn_gpu_coordinator(
                                 for (ni, &bi) in neural_bi.iter().enumerate() {
                                     let mut d = base_drafts[ni].clone();
                                     let j_ref = &active[dec_indices[bi]];
-                                    // Adaptive Step-Cost Dynamic Draft Width K(B, acc_ema):
-                                    // Trim wasted draft rows on low-acceptance slots for B >= 4 to cut step latency & TPOT!
-                                    let dyn_k = if b_dec >= 4 && j_ref.decoded >= 12 && j_ref.acc_ema < 2.2 {
-                                        neural_k_cap.min(3)
+                                    // EqSpec Per-Slot Adaptive Draft Width K(B, acc_ema):
+                                    // High-acceptance slots keep full K=7 while low-acceptance slots trim to K=2..3!
+                                    let dyn_k = if b_dec >= 4 && j_ref.decoded >= 8 {
+                                        if j_ref.acc_ema < 1.4 {
+                                            neural_k_cap.min(2)
+                                        } else if j_ref.acc_ema < 2.3 {
+                                            neural_k_cap.min(3)
+                                        } else if j_ref.acc_ema < 3.1 {
+                                            neural_k_cap.min(5)
+                                        } else {
+                                            neural_k_cap
+                                        }
                                     } else {
                                         neural_k_cap
                                     };
@@ -2544,13 +2353,6 @@ pub fn spawn_gpu_coordinator(
                                                 );
                                                 if !lo.is_empty() {
                                                     drafts.extend_from_slice(&lo);
-                                                } else if corpus_suffix.is_active() {
-                                                    let cext = corpus_suffix.propose_chain(
-                                                        &active[idx].history, drafts, extra_cap.min(3), 3, 2, 0.70,
-                                                    );
-                                                    if !cext.is_empty() {
-                                                        drafts.extend_from_slice(&cext);
-                                                    }
                                                 }
                                             }
                                         }
@@ -2587,12 +2389,11 @@ pub fn spawn_gpu_coordinator(
                                         row_gal.push(egal);
                                     }
                                 }
-                                // Low-Waste Fine-Grained SEG_GRAPH Bucket Ladder (B>=6 only, 100% outside BINV=1!)
-                                // Cuts pad_slot wasted rows up to 50% on dynamic mid-range concurrencies while keeping 0 Graph thrash!
-                                if b_dec >= 2 && total_m >= 16 && total_m <= 384 {
-                                    const SEG_BUCKETS: [usize; 24] = [
+                                // Low-Waste Fine-Grained SEG_GRAPH Bucket Ladder up to M=512 (C=64 ready!)
+                                if b_dec >= 2 && total_m >= 16 && total_m <= 512 {
+                                    const SEG_BUCKETS: [usize; 28] = [
                                         16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 80, 96, 112,
-                                        128, 160, 192, 224, 256, 288, 320, 352, 384,
+                                        128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512,
                                     ];
                                     if let Some(&m_bkt) = SEG_BUCKETS.iter().find(|&&bk| bk >= total_m) {
                                         let pad_slot = engine.pad_slot_id();

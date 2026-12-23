@@ -6,7 +6,7 @@ set -euo pipefail
 source /etc/wenfeng/cluster.env
 
 BIN="${WENFENG_BIN:-/opt/wenfeng/bin/wenfeng}"
-MODEL_DIR="${WENFENG_MODEL_DIR:-/data/models/ds41-pack-tp4}"
+MODEL_DIR="${WENFENG_MODEL_DIR:-/data/models/DeepSeek-V4.1-Flash-1214}"
 BIND_ADDR="${WENFENG_BIND:-127.0.0.1:8199}"
 CTRL_PORT="${WENFENG_CTRL_PORT:-29799}"
 ROCE_GID="${WENFENG_ROCE_GID:-3}"

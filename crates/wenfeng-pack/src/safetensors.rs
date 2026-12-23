@@ -1,21 +1,15 @@
-//! Zero-Dependency Pure-Rust Hugging Face Safetensors Reader, `DS41PACK` Writer,
-//! `CertInt8Head` (`DS41CI8H`) Generator, and `NZVIS1` Vision Packer.
+//! Zero-Dependency Pure-Rust Hugging Face `*.safetensors` Direct Reader,
+//! On-the-Fly In-Memory 0-ULP `CertInt8Head` Builder, and Zero-Disk `WFVIS1` Vision Packager.
 //!
-//! Enables external developers to:
-//! 1. Boot `wenfeng serve` directly from unmodified Hugging Face `*.safetensors` (with 0-disk 200GbE
-//! streaming from Head rank 0 to Workers rank 1..3), OR
-//! 2. Run `wenfeng pack --hf-dir <hf> --out-dir <out>` to generate `.ds41` + `DS41CI8H` + `engram` + `vision_bf16.bin`.
+//! WenFeng boots directly from unmodified Hugging Face `*.safetensors` checkpoints with
+//! 200GbE zero-disk streaming from Head (rank 0) to Workers (ranks 1..3) — zero custom disk packs!
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::{
-    sha256_bytes, CertInt8Head, SectionKind, TensorDType, CERT_INT8_MAGIC, ENGRAM_PAGE_BYTES,
-    ENGRAM_ROWS_PER_PAGE, ENGRAM_ROW_BYTES, PACK_ALIGN, PACK_HEADER_BYTES, PACK_MAGIC, PACK_VERSION,
-    TENSOR_ENTRY_BYTES,
-};
+use crate::CertInt8Head;
 
 #[derive(Debug, Clone)]
 pub struct StTensorMeta {
@@ -565,8 +559,8 @@ impl SafetensorsIndex {
     }
 }
 
-/// Computes an exact 0-ULP `CertInt8Head` (`DS41CI8H`) directly from a rank's BF16 LM-head slice
-/// `[vocab_local, hidden_size]` — eliminates any dependency on external prebuilt `.bin` head files!
+/// Computes an exact 0-ULP in-memory `CertInt8Head` directly from a rank's BF16 LM-head slice
+/// `[vocab_local, hidden_size]` — zero external prebuilt files required!
 pub fn build_cert_int8_head_from_bf16(
     head_bf16: &[u8],
     rank: u32,
@@ -623,164 +617,8 @@ pub fn build_cert_int8_head_from_bf16(
     })
 }
 
-pub fn save_cert_int8_head<P: AsRef<Path>>(path: P, head: &CertInt8Head, vocab_start: u32) -> io::Result<()> {
-    let mut f = File::create(path)?;
-    let align64 = |v: u64| (v + 63) & !63;
-    let w_off = 256u64;
-    let sc_off = align64(w_off + head.w_int8.len() as u64);
-    let wn_off = align64(sc_off + (head.vocab_local as u64) * 4);
-    let bd_off = align64(wn_off + (head.vocab_local as u64) * 4);
-
-    let mut hdr = [0u8; 256];
-    hdr[0..8].copy_from_slice(CERT_INT8_MAGIC);
-    hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
-    hdr[12..16].copy_from_slice(&head.rank.to_le_bytes());
-    hdr[16..20].copy_from_slice(&head.world_size.to_le_bytes());
-    hdr[20..24].copy_from_slice(&head.vocab_total.to_le_bytes());
-    hdr[24..28].copy_from_slice(&(head.vocab_local as u32).to_le_bytes());
-    hdr[28..32].copy_from_slice(&vocab_start.to_le_bytes());
-    hdr[32..36].copy_from_slice(&(head.hidden_size as u32).to_le_bytes());
-    hdr[40..48].copy_from_slice(&w_off.to_le_bytes());
-    hdr[48..56].copy_from_slice(&sc_off.to_le_bytes());
-    hdr[56..64].copy_from_slice(&wn_off.to_le_bytes());
-    hdr[64..72].copy_from_slice(&bd_off.to_le_bytes());
-    f.write_all(&hdr)?;
-
-    let w_u8: Vec<u8> = head.w_int8.iter().map(|&x| x as u8).collect();
-    f.write_all(&w_u8)?;
-    let pad_to = |file: &mut File, target: u64| -> io::Result<()> {
-        let cur = file.stream_position()?;
-        if target > cur {
-            let z = vec![0u8; (target - cur) as usize];
-            file.write_all(&z)?;
-        }
-        Ok(())
-    };
-    pad_to(&mut f, sc_off)?;
-    for &v in &head.row_scale { f.write_all(&v.to_le_bytes())?; }
-    pad_to(&mut f, wn_off)?;
-    for &v in &head.row_wnorm { f.write_all(&v.to_le_bytes())?; }
-    pad_to(&mut f, bd_off)?;
-    for &v in &head.row_bound { f.write_all(&v.to_le_bytes())?; }
-    Ok(())
-}
-
-/// Encodes `[rows * cols]` raw UE8M0 bytes into `DTYPE_SCALE_HYB` (exact lossless row mode 0).
-pub fn encode_scale_hybrid_raw(raw: &[u8], rows: usize, cols: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rows * (cols + 1));
-    for r in 0..rows {
-        out.push(0u8); // mode 0: exact raw UE8M0 row
-        out.extend_from_slice(&raw[r * cols..(r + 1) * cols]);
-    }
-    out
-}
-
-/// Pure-Rust `DS41PACK` v1 writer (`rank{r}.ds41`) with 64 KiB alignment and exact SHA-256 digests.
-pub struct Ds41PackWriter {
-    rank: u32,
-    world_size: u32,
-    entries: Vec<(String, TensorDType, SectionKind, [u64; 4], u32, Vec<u8>, u64)>,
-}
-
-impl Ds41PackWriter {
-    pub fn new(rank: u32, world_size: u32) -> Self {
-        Self { rank, world_size, entries: Vec::new() }
-    }
-
-    pub fn push_tensor(
-        &mut self,
-        name: impl Into<String>,
-        dtype: TensorDType,
-        section: SectionKind,
-        shape: [u64; 4],
-        ndim: u32,
-        data: Vec<u8>,
-        logical_nbytes: u64,
-    ) {
-        self.entries.push((name.into(), dtype, section, shape, ndim, data, logical_nbytes));
-    }
-
-    pub fn finish<P: AsRef<Path>>(self, path: P) -> io::Result<u64> {
-        let mut f = File::create(path)?;
-        let n = self.entries.len() as u64;
-        let table_off = PACK_ALIGN;
-        let table_bytes = n * (TENSOR_ENTRY_BYTES as u64);
-        let align_up = |v: u64, a: u64| (v + a - 1) & !(a - 1);
-        let data_off = align_up(table_off + table_bytes, PACK_ALIGN);
-
-        let mut cur_off = data_off;
-        let mut table_buf = vec![0u8; table_bytes as usize];
-        let mut offsets = Vec::with_capacity(self.entries.len());
-
-        for (i, (name, dtype, sec, shape, ndim, data, logical)) in self.entries.iter().enumerate() {
-            let off = align_up(cur_off, 256);
-            offsets.push(off);
-            let sha = sha256_bytes(data);
-            let rec = &mut table_buf[i * TENSOR_ENTRY_BYTES..(i + 1) * TENSOR_ENTRY_BYTES];
-            let nb = name.as_bytes();
-            let copy_n = nb.len().min(127);
-            rec[0..copy_n].copy_from_slice(&nb[..copy_n]);
-            let dtype_u32: u32 = match dtype {
-                TensorDType::F32 => 0,
-                TensorDType::Bf16 => 1,
-                TensorDType::F8E4M3 => 2,
-                TensorDType::F8E8M0 => 3,
-                TensorDType::MxFp4I8 => 4,
-                TensorDType::ScaleHyb => 5,
-                TensorDType::Unknown(v) => *v,
-            };
-            let sec_u32: u32 = match sec {
-                SectionKind::EmbedHead => 0,
-                SectionKind::DenseAttn => 1,
-                SectionKind::SharedFfn => 2,
-                SectionKind::MoeExperts => 3,
-                SectionKind::MhcNorms => 4,
-                SectionKind::DsparkMtp => 5,
-                SectionKind::VisionVit => 6,
-                SectionKind::EngramProj => 7,
-                SectionKind::Unknown(v) => *v,
-            };
-            rec[128..132].copy_from_slice(&dtype_u32.to_le_bytes());
-            rec[132..136].copy_from_slice(&sec_u32.to_le_bytes());
-            rec[136..140].copy_from_slice(&ndim.to_le_bytes());
-            rec[144..152].copy_from_slice(&shape[0].to_le_bytes());
-            rec[152..160].copy_from_slice(&shape[1].to_le_bytes());
-            rec[160..168].copy_from_slice(&shape[2].to_le_bytes());
-            rec[168..176].copy_from_slice(&shape[3].to_le_bytes());
-            rec[176..184].copy_from_slice(&off.to_le_bytes());
-            rec[184..192].copy_from_slice(&(data.len() as u64).to_le_bytes());
-            rec[192..200].copy_from_slice(&logical.to_le_bytes());
-            rec[200..232].copy_from_slice(&sha);
-            cur_off = off + data.len() as u64;
-        }
-        let total_bytes = align_up(cur_off, PACK_ALIGN);
-        let ckpt_sha = sha256_bytes(&table_buf);
-
-        let mut hdr = [0u8; PACK_HEADER_BYTES];
-        hdr[0..8].copy_from_slice(PACK_MAGIC);
-        hdr[8..12].copy_from_slice(&PACK_VERSION.to_le_bytes());
-        hdr[12..16].copy_from_slice(&self.rank.to_le_bytes());
-        hdr[16..20].copy_from_slice(&self.world_size.to_le_bytes());
-        hdr[24..32].copy_from_slice(&n.to_le_bytes());
-        hdr[32..40].copy_from_slice(&table_off.to_le_bytes());
-        hdr[40..48].copy_from_slice(&data_off.to_le_bytes());
-        hdr[48..56].copy_from_slice(&total_bytes.to_le_bytes());
-        hdr[56..88].copy_from_slice(&ckpt_sha);
-
-        f.write_all(&hdr)?;
-        f.seek(SeekFrom::Start(table_off))?;
-        f.write_all(&table_buf)?;
-        for (idx, (_, _, _, _, _, data, _)) in self.entries.into_iter().enumerate() {
-            f.seek(SeekFrom::Start(offsets[idx]))?;
-            f.write_all(&data)?;
-        }
-        f.set_len(total_bytes)?;
-        Ok(total_bytes)
-    }
-}
-
 /// Packs the 266 BF16 vision tensors from Hugging Face Safetensors directly into an in-memory
-/// `NZVIS1` buffer (zero disk writes — feeds straight into `nr_vision_load_from_mem`!).
+/// `WFVIS1` buffer (zero disk writes — feeds straight into `nr_vision_load_from_mem`!).
 /// Matches official DeepSeek-V4.1-Flash-1214 naming (`vision.blocks.{l}.attn.wqkv/wo.*`, `aligner.w1/w2.*`)
 /// as well as fallback `vision_model.*` / `projector.layers.*` aliases.
 pub fn pack_vision_bf16_to_vec(st: &mut SafetensorsIndex) -> Result<Option<Vec<u8>>, String> {
@@ -860,7 +698,7 @@ pub fn pack_vision_bf16_to_vec(st: &mut SafetensorsIndex) -> Result<Option<Vec<u
     }
     let total_data = (cur + 255) & !255;
     let mut out = vec![0u8; 8192 + total_data as usize];
-    out[0..8].copy_from_slice(b"NZVIS1\0\0");
+    out[0..8].copy_from_slice(b"WFVIS1\0\0");
     out[8..16].copy_from_slice(&(266u64).to_le_bytes());
     out[16..24].copy_from_slice(&total_data.to_le_bytes());
     for i in 0..266 {
@@ -873,230 +711,12 @@ pub fn pack_vision_bf16_to_vec(st: &mut SafetensorsIndex) -> Result<Option<Vec<u
     Ok(Some(out))
 }
 
-/// Packs the 266 BF16 vision tensors from Hugging Face Safetensors directly into `NZVIS1` (`vision_bf16.bin`).
-pub fn pack_vision_bf16_from_safetensors(
-    st: &mut SafetensorsIndex,
-    out_path: &Path,
-) -> Result<bool, String> {
-    let Some(buf) = pack_vision_bf16_to_vec(st)? else {
-        return Ok(false);
-    };
-    fs::write(out_path, &buf).map_err(|e| format!("write {}: {e}", out_path.display()))?;
-    Ok(true)
-}
-
-/// Packs Hugging Face Engram embedding tables (`layers.{1,14}.engram.embed.weight` + `.scale`)
-/// into 4-rank 4 KiB-aligned `O_DIRECT` `engram_L{1,14}_rank{r}.bin` shards (15 rows/page x 264 B).
-pub fn pack_engram_shards_from_safetensors(
-    st: &mut SafetensorsIndex,
-    out_dir: &Path,
-    world_size: usize,
-) -> Result<usize, String> {
-    let mut packed_files = 0usize;
-    for &(lid, part_rows) in &[(1usize, 96_001_542u64), (14usize, 96_004_171u64)] {
-        let w_key = format!("layers.{lid}.engram.embed.weight");
-        let s_key = format!("layers.{lid}.engram.embed.scale");
-        if !st.has(&w_key) || !st.has(&s_key) {
-            continue;
-        }
-        let wm = st.meta(&w_key)?;
-        let total_rows = wm.shape.first().copied().unwrap_or(0);
-        for rank in 0..world_size {
-            let start_row = (rank as u64) * part_rows;
-            let end_row = if rank + 1 == world_size {
-                total_rows
-            } else {
-                (start_row + part_rows).min(total_rows)
-            };
-            if start_row >= end_row {
-                continue;
-            }
-            let local_rows = (end_row - start_row) as usize;
-            let out_p = out_dir.join(format!("engram_L{lid}_rank{rank}.bin"));
-            let mut f = File::create(&out_p).map_err(|e| format!("create {}: {e}", out_p.display()))?;
-            let chunk_rows = ENGRAM_ROWS_PER_PAGE * 1024; // 15,360 rows = 4 MiB output chunk
-            let mut page_buf = vec![0u8; ENGRAM_PAGE_BYTES * 1024];
-            let mut r_off = 0usize;
-            while r_off < local_rows {
-                let take = (local_rows - r_off).min(chunk_rows);
-                let g_start = start_row + r_off as u64;
-                let wb = st.read_slice(&w_key, g_start * 256, take * 256)?;
-                let sb = st.read_slice(&s_key, g_start * 8, take * 8)?;
-                let n_pages = (take + ENGRAM_ROWS_PER_PAGE - 1) / ENGRAM_ROWS_PER_PAGE;
-                let out_bytes = n_pages * ENGRAM_PAGE_BYTES;
-                page_buf[..out_bytes].fill(0);
-                for i in 0..take {
-                    let pg = i / ENGRAM_ROWS_PER_PAGE;
-                    let slot = i % ENGRAM_ROWS_PER_PAGE;
-                    let dst = pg * ENGRAM_PAGE_BYTES + slot * ENGRAM_ROW_BYTES;
-                    page_buf[dst..dst + 256].copy_from_slice(&wb[i * 256..(i + 1) * 256]);
-                    page_buf[dst + 256..dst + 264].copy_from_slice(&sb[i * 8..(i + 1) * 8]);
-                }
-                f.write_all(&page_buf[..out_bytes]).map_err(|e| format!("write engram: {e}"))?;
-                r_off += take;
-            }
-            packed_files += 1;
-        }
-        st.evict_open_shards();
-    }
-    Ok(packed_files)
-}
-
-/// Converts an unmodified Hugging Face DeepSeek-V4.1-Flash safetensors directory into
-/// WenFeng's 4-rank `.ds41` + `DS41CI8H` + `engram` + `vision_bf16.bin` + `dspark_confidence_head.bin`.
-pub fn pack_hf_dir_to_ds41<P: AsRef<Path>, Q: AsRef<Path>>(
-    hf_dir: P,
-    out_dir: Q,
-    world_size: usize,
-) -> Result<String, String> {
-    let hf_dir = hf_dir.as_ref();
-    let out_dir = out_dir.as_ref();
-    if world_size != 4 {
-        return Err("wenfeng pack currently targets TP4 (--world-size 4)".into());
-    }
-    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
-    let mut st = SafetensorsIndex::open(hf_dir)?;
-
-    // Copy tokenizer.json & config.json if present
-    for fname in ["tokenizer.json", "config.json"] {
-        let src = hf_dir.join(fname);
-        if src.exists() {
-            let _ = fs::copy(&src, out_dir.join(fname));
-        }
-    }
-
-    // Optional vision_bf16.bin
-    let vis_ok = pack_vision_bf16_from_safetensors(&mut st, &out_dir.join("vision_bf16.bin"))?;
-
-    // Optional D-Spark confidence head
-    if st.has("mtp.2.confidence_head.weight") {
-        let mut wf = st.read_f32("mtp.2.confidence_head.weight")?;
-        if st.has("mtp.2.confidence_head.bias") {
-            wf.extend_from_slice(&st.read_f32("mtp.2.confidence_head.bias")?);
-        }
-        if wf.len() == 5377 {
-            let mut raw = Vec::with_capacity(5377 * 4);
-            for v in wf { raw.extend_from_slice(&v.to_le_bytes()); }
-            fs::write(out_dir.join("dspark_confidence_head.bin"), raw)
-                .map_err(|e| format!("write dspark_confidence_head.bin: {e}"))?;
-        }
-    }
-
-    // Optional Engram shards
-    let eng_files = pack_engram_shards_from_safetensors(&mut st, out_dir, world_size)?;
-
-    // Copy all text / MTP tensors into rank{0..3}.ds41 (sharding head.weight by vocab/4 and
-    // slicing experts cleanly while generating DS41CI8H per rank).
-    let vocab_total = 129_280usize;
-    let vocab_local = vocab_total / world_size;
-    let hidden = 5120usize;
-
-    for rank in 0..world_size {
-        let mut pw = Ds41PackWriter::new(rank as u32, world_size as u32);
-        let embed_b = st.read_bf16("embed.weight")?;
-        let norm_b = st.read_bf16("norm.weight")?;
-        let head_row_bytes = hidden * 2;
-        let head_loc = st.read_slice(
-            "head.weight",
-            (rank * vocab_local * head_row_bytes) as u64,
-            vocab_local * head_row_bytes,
-        )?;
-        let cert = build_cert_int8_head_from_bf16(
-            &head_loc,
-            rank as u32,
-            world_size as u32,
-            vocab_total as u32,
-            vocab_local,
-            hidden,
-        )?;
-        save_cert_int8_head(
-            out_dir.join(format!("ds41_cert_int8_head_rank{rank}.bin")),
-            &cert,
-            (rank * vocab_local) as u32,
-        )
-        .map_err(|e| format!("save cert head rank{rank}: {e}"))?;
-
-        let elen = embed_b.len() as u64;
-        let nlen = norm_b.len() as u64;
-        let hlen = head_loc.len() as u64;
-        pw.push_tensor("embed.weight", TensorDType::Bf16, SectionKind::EmbedHead, [vocab_total as u64, hidden as u64, 0, 0], 2, embed_b, elen);
-        pw.push_tensor("norm.weight", TensorDType::Bf16, SectionKind::EmbedHead, [hidden as u64, 0, 0, 0], 1, norm_b, nlen);
-        pw.push_tensor("head.weight", TensorDType::Bf16, SectionKind::EmbedHead, [vocab_local as u64, hidden as u64, 0, 0], 2, head_loc, hlen);
-
-        // Pack all other non-engram, non-vision tensors from safetensors
-        let mut names: Vec<String> = st.tensors.keys().cloned().collect();
-        names.sort();
-        for tname in names {
-            if tname.starts_with("vision")
-                || tname.starts_with("aligner")
-                || tname.starts_with("projector")
-                || tname.contains(".engram.embed.")
-                || tname == "embed.weight"
-                || tname == "model.embed_tokens.weight"
-                || tname == "norm.weight"
-                || tname == "model.norm.weight"
-                || tname == "head.weight"
-                || tname == "lm_head.weight"
-            {
-                continue;
-            }
-            let (raw, meta) = st.read_raw(&tname)?;
-            let canon = tname.strip_prefix("model.").unwrap_or(&tname).replace(".weight_scale_inv", ".scale");
-            let mut shp = [0u64; 4];
-            for (i, &d) in meta.shape.iter().take(4).enumerate() {
-                shp[i] = d;
-            }
-            let is_scale = canon.ends_with(".scale");
-            let (dtype, data, logical) = if is_scale {
-                let rows = shp[0].max(1) as usize;
-                let cols = shp[1].max(1) as usize;
-                let ue8 = st.read_scale_ue8m0(&tname)?;
-                let enc = encode_scale_hybrid_raw(&ue8, rows, cols);
-                (TensorDType::ScaleHyb, enc, ue8.len() as u64)
-            } else {
-                let dt = match meta.dtype.as_str() {
-                    "F32" => TensorDType::F32,
-                    "BF16" | "F16" => TensorDType::Bf16,
-                    "F8_E4M3" => TensorDType::F8E4M3,
-                    "U8" => TensorDType::MxFp4I8,
-                    _ => TensorDType::F8E4M3,
-                };
-                let d_out = if meta.dtype == "F16" { st.read_bf16(&tname)? } else { raw };
-                let l = d_out.len() as u64;
-                (dt, d_out, l)
-            };
-            let sec = if canon.starts_with("mtp.") {
-                SectionKind::DsparkMtp
-            } else if canon.contains(".experts.") {
-                SectionKind::MoeExperts
-            } else if canon.contains("shared_experts") {
-                SectionKind::SharedFfn
-            } else if canon.contains(".engram.") {
-                SectionKind::EngramProj
-            } else if canon.contains("norm") || canon.contains("hc_") || canon.contains("attn_sink") {
-                SectionKind::MhcNorms
-            } else {
-                SectionKind::DenseAttn
-            };
-            pw.push_tensor(canon, dtype, sec, shp, meta.shape.len() as u32, data, logical);
-        }
-        let pack_p = out_dir.join(format!("rank{rank}.ds41"));
-        pw.finish(&pack_p).map_err(|e| format!("write {}: {e}", pack_p.display()))?;
-        st.evict_open_shards();
-    }
-    Ok(format!(
-        "Packed 4x .ds41 + 4x DS41CI8H + {eng_files} engram shards + vision={vis_ok} into {}",
-        out_dir.display()
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PackIndex;
 
     #[test]
-    fn test_safetensors_read_and_cert_int8_and_ds41_roundtrip() {
+    fn test_safetensors_read_and_in_memory_cert_int8() {
         let dir = std::env::temp_dir().join(format!("wenfeng_st_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1131,24 +751,10 @@ mod tests {
         let got_f32 = st.read_f32("norm.weight").unwrap();
         assert_eq!(got_f32, &w_vals[..4]);
 
-        // Cert-INT8 exact bound test
+        // Pure in-memory Cert-INT8 exact bound test (zero proprietary disk files)
         let cert = build_cert_int8_head_from_bf16(&got_bf16, 0, 4, 8, 2, 4).unwrap();
         assert_eq!(cert.w_int8.len(), 8);
         assert!(cert.row_scale[0] > 0.0 && cert.row_bound[0] >= 0.0);
-        let cert_p = dir.join("cert.bin");
-        save_cert_int8_head(&cert_p, &cert, 0).unwrap();
-        let loaded_cert = CertInt8Head::load(&cert_p).unwrap();
-        assert_eq!(loaded_cert.w_int8, cert.w_int8);
-
-        // DS41PACK write + PackIndex::open roundtrip
-        let ds41_p = dir.join("rank0.ds41");
-        let mut pw = Ds41PackWriter::new(0, 4);
-        pw.push_tensor("head.weight", TensorDType::Bf16, SectionKind::EmbedHead, [2, 4, 0, 0], 2, got_bf16.clone(), 16);
-        pw.finish(&ds41_p).unwrap();
-        let idx = PackIndex::open(&ds41_p).unwrap();
-        assert_eq!(idx.tensors.len(), 1);
-        let entry = idx.find_tensor("head.weight").unwrap();
-        assert_eq!(idx.read_tensor_raw(&ds41_p, entry).unwrap(), got_bf16);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1159,8 +765,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // Build a synthetic HF safetensors shard with ALL 266 official DeepSeek-V4.1-Flash-1214 vision tensors
-        // + official MTP/confidence/Engram/model.* aliases!
         let mut names: Vec<String> = vec![
             "vision.patch_embed.proj.weight".into(),
             "vision.patch_embed.proj.bias".into(),
@@ -1209,7 +813,6 @@ mod tests {
         fs::write(dir.join("model.safetensors"), &shard).unwrap();
 
         let mut st = SafetensorsIndex::open(&dir).expect("open vision safetensors");
-        // Verify official alias resolution
         assert!(st.has("mtp.2.markov_head.embed.weight"));
         assert!(st.has("mtp.2.markov_head.head.weight"));
         assert!(st.has("mtp.2.confidence_head.weight"));
@@ -1217,9 +820,9 @@ mod tests {
         assert!(st.has("layers.0.attn.wq_a.scale"));
         assert!(st.has("layers.1.engram.embed.weight"));
 
-        // Verify zero-disk in-memory NZVIS1 builder (exact 266 tensors + magic + 256B alignment)
+        // Verify zero-disk in-memory WFVIS1 builder (exact 266 tensors + magic + 256B alignment)
         let vis_buf = pack_vision_bf16_to_vec(&mut st).unwrap().expect("must detect 266 official vision tensors");
-        assert_eq!(&vis_buf[0..8], b"NZVIS1\0\0");
+        assert_eq!(&vis_buf[0..8], b"WFVIS1\0\0");
         let n_tensors = u64::from_le_bytes(vis_buf[8..16].try_into().unwrap());
         let total_data = u64::from_le_bytes(vis_buf[16..24].try_into().unwrap());
         assert_eq!(n_tensors, 266);

@@ -1379,7 +1379,7 @@ static int ring4_allgather_bidir_4hca(
 }
 
 static int tcp_barrier(int rank, int peer_fds[4]) {
-    uint32_t tok = 0x4E41495Au;
+    uint32_t tok = 0x5746454Eu;
     if (rank == 0) {
         for (int r = 1; r < 4; ++r) {
             uint32_t v = 0;
@@ -1931,13 +1931,13 @@ int wenfeng_ring4_allgather4_bf16(void* handle, size_t n_elems, int buf_idx) {
     const size_t nbytes = n_elems * 2ULL;
     /* Fixed 4 MiB per-rank slot stride (> max M_pad=384 * 10 KiB = 3.75 MiB):
      * mathematically guarantees cuBLASLt M_pad=(M+127)&~127 tail writes NEVER touch neighbor slots! */
-    const size_t stride = 4ULL * 1024ULL * 1024ULL;
+    const size_t stride = 8ULL * 1024ULL * 1024ULL; /* 8 MiB/rank -> supports M <= 512 (C=64!) */
     if (nbytes > stride) return -2;
 
     const int rank = h->rank;
     const int prev_rank = (rank + 3) & 3;
     const int next_rank = (rank + 1) & 3;
-    const size_t base     = LIVE_DATA_OFF + ((buf_idx & 1) ? (48ULL * 1024ULL * 1024ULL) : (32ULL * 1024ULL * 1024ULL));
+    const size_t base     = LIVE_DATA_OFF + ((buf_idx & 1) ? (64ULL * 1024ULL * 1024ULL) : (32ULL * 1024ULL * 1024ULL));
     const size_t my_off   = base + (size_t)rank * stride;
     const size_t prev_off = base + (size_t)prev_rank * stride;
     const size_t next_off = base + (size_t)next_rank * stride;
@@ -2167,7 +2167,7 @@ int wenfeng_ring4_bcast_cmd(void* handle, void* buf, size_t nbytes) {
 
 int wenfeng_ring4_bcast_bytes(void* handle, void* buf, size_t nbytes) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || !buf || nbytes == 0 || nbytes > 4ULL * 1024ULL * 1024ULL) return -1;
+    if (!h || !buf || nbytes == 0 || nbytes > 64ULL * 1024ULL * 1024ULL) return -1;
     const size_t pad_bytes = (nbytes + 127ULL) & ~127ULL;
     const size_t DATA_OFF  = LIVE_DATA_OFF;
     const size_t FLAG_OFF  = LIVE_FLAG_OFF;

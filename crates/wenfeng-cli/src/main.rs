@@ -1,12 +1,11 @@
 //! `wenfeng`: Ultra-Lightweight Unified CLI for WenFeng TP4 (4x DGX Spark GB10 sm_121a).
 //!
 //! Subcommands:
-//! wenfeng serve --cluster --model-dir <hf_or_ds41> [--bind 0.0.0.0:8199] [--mode lossless|turbo]
-//! wenfeng worker --rank <1..3> --head-ip <ip> [--model-dir <optional_ds41>]
-//! wenfeng pack --hf-dir <hf_safetensors> --out-dir <ds41_out> [--world-size 4]
-//! wenfeng inspect-pack <rank0.ds41> [--bench-mib 256]
-//! wenfeng plan-memory <rank0.ds41>
-//! wenfeng probe [gid|-1] | bench-ring4 ... | bench-engram <path>
+//! wenfeng serve --cluster --model-dir <hf_safetensors_dir> [--bind 0.0.0.0:8199] [--mode lossless|turbo]
+//! wenfeng worker --rank <1..3> --head-ip <ip>
+//! wenfeng inspect <hf_safetensors_dir>
+//! wenfeng plan-memory <hf_safetensors_dir>
+//! wenfeng probe [gid|-1] | bench-ring4 ... | bench-engram <safetensors_file>
 
 mod bench;
 
@@ -98,74 +97,41 @@ fn parse_hca_pair(s: &str) -> Result<(String, String), String> {
     Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
-fn cmd_pack(args: &[String]) -> ExitCode {
-    let mut hf_dir = String::new();
-    let mut out_dir = String::new();
-    let mut world_size = 4usize;
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--hf-dir" if i + 1 < args.len() => { hf_dir = args[i + 1].clone(); i += 2; }
-            "--out-dir" if i + 1 < args.len() => { out_dir = args[i + 1].clone(); i += 2; }
-            "--world-size" if i + 1 < args.len() => { world_size = args[i + 1].parse().unwrap_or(4); i += 2; }
-            _ => i += 1,
-        }
-    }
-    if hf_dir.is_empty() || out_dir.is_empty() {
-        eprintln!("Usage: wenfeng pack --hf-dir <hf_safetensors_dir> --out-dir <ds41_out_dir> [--world-size 4]");
-        return ExitCode::FAILURE;
-    }
-    match wenfeng_pack::safetensors::pack_hf_dir_to_ds41(&hf_dir, &out_dir, world_size) {
-        Ok(msg) => { println!("[WenFeng Pack] OK: {msg}"); ExitCode::SUCCESS }
-        Err(e) => { eprintln!("[WenFeng Pack] FAILED: {e}"); ExitCode::FAILURE }
-    }
-}
-
-fn cmd_inspect_pack(path: &str, bench_mib: usize) -> ExitCode {
-    match wenfeng_pack::PackIndex::open(path) {
-        Ok(idx) => {
-            let h = &idx.header;
-            println!("=== WenFeng .ds41 Zero-Copy Pack Inspector ===");
-            println!(
-                "File: {} | version={} rank={}/{} flags=0x{:x} tensors={} size={:.2} GiB",
-                path, h.version, h.rank, h.world_size, h.flags, h.num_tensors, gib(h.total_file_bytes)
-            );
-            for (sec, st) in idx.section_summary() {
-                println!(
-                    "  {:12}: {:4} tensors | stored={:6.2} GiB | logical={:6.2} GiB",
-                    sec.label(), st.count, gib(st.stored_bytes), gib(st.logical_bytes)
-                );
+fn cmd_inspect(hf_dir: &str) -> ExitCode {
+    match wenfeng_pack::safetensors::SafetensorsIndex::open(hf_dir) {
+        Ok(st) => {
+            let total_bytes: u64 = st.tensors.values().map(|m| m.data_len).sum();
+            let mut by_dtype: std::collections::BTreeMap<&str, (usize, u64)> = std::collections::BTreeMap::new();
+            for m in st.tensors.values() {
+                let e = by_dtype.entry(m.dtype.as_str()).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += m.data_len;
             }
-            let plan = idx.turbo_fp4_plan();
-            println!(
-                "  Turbo FP4 plan: {} tensors ({:.2} -> {:.2} GiB, save {:.2} GiB cluster)",
-                plan.eligible_tensors, gib(plan.fp8_bytes), gib(plan.mxfp4_bytes_est), gib(plan.saved_bytes_cluster_4x)
-            );
-            if bench_mib > 0 {
-                if let Ok((bytes, gbps)) = wenfeng_pack::bench_stream_read(path, bench_mib) {
-                    println!("  NVMe Stream Read: {:.0} MiB @ {:.2} GB/s", bytes as f64 / 1048576.0, gbps);
-                }
+            println!("=== WenFeng Direct Hugging Face Safetensors Inspector ===");
+            println!("Dir: {} | tensors={} | total={:.2} GiB", hf_dir, st.tensors.len(), gib(total_bytes));
+            for (dt, (cnt, bytes)) in by_dtype {
+                println!("  {:10}: {:6} tensors | {:7.2} GiB", dt, cnt, gib(bytes));
             }
             ExitCode::SUCCESS
         }
-        Err(e) => { eprintln!("Failed to open '{path}': {e}"); ExitCode::FAILURE }
+        Err(e) => { eprintln!("Failed to open HF safetensors dir '{hf_dir}': {e}"); ExitCode::FAILURE }
     }
 }
 
-fn cmd_plan_memory(pack_path: &str) -> ExitCode {
-    println!("=== WenFeng Resident Zero-Copy Memory Planner (4x NVIDIA GB10 · 123 GiB Usable/Node) ===");
-    let idx = match wenfeng_pack::PackIndex::open(pack_path) {
+fn cmd_plan_memory(hf_dir: &str) -> ExitCode {
+    println!("=== WenFeng Resident Memory Planner (4x NVIDIA GB10 · 123 GiB Usable/Node) ===");
+    let st = match wenfeng_pack::safetensors::SafetensorsIndex::open(hf_dir) {
         Ok(i) => i,
-        Err(e) => { eprintln!("open pack: {e}"); return ExitCode::FAILURE; }
+        Err(e) => { eprintln!("open HF safetensors dir: {e}"); return ExitCode::FAILURE; }
     };
     let usable_ram = 123u64 * 1024 * 1024 * 1024;
     for mode in [
         wenfeng_model::resident::PrecisionMode::Lossless,
         wenfeng_model::resident::PrecisionMode::Turbo,
     ] {
-        let p = wenfeng_model::resident::ResidentMemoryPlan::from_pack(&idx, mode, usable_ram);
+        let p = wenfeng_model::resident::ResidentMemoryPlan::from_safetensors(&st, mode, usable_ram);
         println!(
-            "  Mode --{:<8}: raw_pack={:.2} GiB | weights={:.2} GiB + ws={:.2} GiB + floor={:.2} GiB => KV={:.2} GiB/node ({:.2}M toks / {} pages)",
+            "  Mode --{:<8}: raw_rank={:.2} GiB | weights={:.2} GiB + ws={:.2} GiB + floor={:.2} GiB => KV={:.2} GiB/node ({:.2}M toks / {} pages)",
             mode.label(), gib(p.raw_pack_bytes), gib(p.resident_weights_bytes),
             gib(p.runtime_workspace_bytes), gib(p.free_ram_floor_bytes), gib(p.kv_pool_budget_bytes),
             p.max_kv_tokens_cluster as f64 / 1_000_000.0, p.max_kv_pages_per_rank
@@ -300,7 +266,7 @@ fn cmd_worker(args: &[String]) -> ExitCode {
     let mut gid = -1i32; // -1 = auto-detect RoCEv2 IPv4 GID!
     let mut next_s = "rocep1s0f1,roceP2p1s0f1".to_string();
     let mut prev_s = "rocep1s0f0,roceP2p1s0f0".to_string();
-    let mut model_dir = "/root/models/ds41-pack-tp4".to_string();
+    let mut model_dir = "/data/models/DeepSeek-V4.1-Flash-1214".to_string();
     let mut mode = wenfeng_model::resident::PrecisionMode::Lossless;
     let mut max_slots = 32usize;
     let mut max_kv_pages = 262_144usize;
@@ -350,18 +316,11 @@ fn main() -> ExitCode {
     match args.get(1).map(String::as_str) {
         Some("serve") => cmd_serve(&args[1..]),
         Some("worker") => cmd_worker(&args[1..]),
-        Some("pack") => cmd_pack(&args[1..]),
-        Some("inspect-pack") => {
-            let path = args.get(2).map(String::as_str).unwrap_or("/root/models/ds41-pack-tp4/rank0.ds41");
-            let bench_mib = args
-                .windows(2)
-                .find(|w| w[0] == "--bench-mib")
-                .and_then(|w| w[1].parse().ok())
-                .unwrap_or(0);
-            cmd_inspect_pack(path, bench_mib)
-        }
+        Some("inspect") => cmd_inspect(
+            args.get(2).map(String::as_str).unwrap_or("/data/models/DeepSeek-V4.1-Flash-1214"),
+        ),
         Some("plan-memory") => cmd_plan_memory(
-            args.get(2).map(String::as_str).unwrap_or("/root/models/ds41-pack-tp4/rank0.ds41"),
+            args.get(2).map(String::as_str).unwrap_or("/data/models/DeepSeek-V4.1-Flash-1214"),
         ),
         Some("probe") | Some("bench-fabric") => {
             cmd_probe(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(-1))
@@ -369,12 +328,16 @@ fn main() -> ExitCode {
         Some("bench") => bench::cmd_bench(&args[1..]),
         Some("audit-sass") => bench::cmd_audit_sass(&args[1..]),
         Some("bench-ring4") => cmd_bench_ring4(&args[1..]),
-        Some("bench-engram") => cmd_bench_engram(
-            args.get(2).map(String::as_str).unwrap_or("/root/models/ds41-pack-tp4/engram_L1_rank0.bin"),
-        ),
+        Some("bench-engram") => {
+            let Some(p) = args.get(2).map(String::as_str) else {
+                eprintln!("Usage: wenfeng bench-engram <path_to_engram_safetensors_shard>");
+                return ExitCode::FAILURE;
+            };
+            cmd_bench_engram(p)
+        }
         _ => {
-            println!("WenFeng v{} — Ultra-Lightweight Zero-Dependency Rust + CUDA (sm_121a) 4x GB10 Engine", env!("CARGO_PKG_VERSION"));
-            println!("Commands: serve | worker | pack | inspect-pack | plan-memory | probe | bench | audit-sass | bench-ring4 | bench-engram");
+            println!("WenFeng v{} — Pure Hugging Face Safetensors Zero-Dependency Rust + CUDA (sm_121a) 4x GB10 Engine", env!("CARGO_PKG_VERSION"));
+            println!("Commands: serve | worker | inspect | plan-memory | probe | bench | audit-sass | bench-ring4 | bench-engram");
             ExitCode::SUCCESS
         }
     }
@@ -385,8 +348,7 @@ mod tests {
     const KNOWN_SUBCOMMANDS: &[&str] = &[
         "serve",
         "worker",
-        "pack",
-        "inspect-pack",
+        "inspect",
         "plan-memory",
         "probe",
         "bench-ring4",
@@ -407,10 +369,10 @@ mod tests {
         assert!(!env!("CARGO_PKG_VERSION").is_empty());
         assert!(KNOWN_SUBCOMMANDS.contains(&"serve"));
         assert!(KNOWN_SUBCOMMANDS.contains(&"worker"));
-        assert!(KNOWN_SUBCOMMANDS.contains(&"pack"));
+        assert!(KNOWN_SUBCOMMANDS.contains(&"inspect"));
         let readme_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
         if let Ok(txt) = std::fs::read_to_string(&readme_path) {
-            for cmd in ["serve", "worker", "pack", "inspect-pack", "plan-memory"] {
+            for cmd in ["serve", "worker", "inspect", "plan-memory"] {
                 assert!(
                     txt.contains(cmd),
                     "README.md drifted: missing documented subcommand '{cmd}'"

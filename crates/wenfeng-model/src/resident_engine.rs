@@ -298,28 +298,41 @@ impl ResidentClusterEngine {
         {
             let t0 = Instant::now();
             let r = cfg.rank as usize;
-            let cert_path = format!("{}/ds41_cert_int8_head_rank{}.bin", cfg.model_dir, cfg.rank);
-            let engram_meta_path = format!("{}/engram_hash_meta_1214.bin", cfg.model_dir);
+            let tokenizer_path = format!("{}/tokenizer.json", cfg.model_dir);
 
             eprintln!(
                 "[WenFeng rank={}] Booting 40-layer Resident Engine (mode={}, slots={}, kv_pages={})...",
                 cfg.rank, cfg.mode.label(), cfg.max_slots, cfg.max_kv_pages
             );
-            let mut pack = WeightSource::open_for_cluster(&cfg.model_dir, cfg.rank, &cfg.head_ip, cfg.port)?;
-            let engram_hash = match EngramExactHash::load(&engram_meta_path) {
-                Ok(h) => h,
-                Err(_) => {
-                    eprintln!("[WenFeng rank={}] {engram_meta_path} absent — using built-in 1214 Engram hash table", cfg.rank);
-                    EngramExactHash::default_1214()
+            // Open 200GbE ConnectX-7 RoCEv2 Ring4 FIRST so HF Safetensors stream to Workers over 200GbE RDMA!
+            let mut ring = Ring4Session::open(
+                cfg.rank,
+                &cfg.head_ip,
+                cfg.port,
+                cfg.gid_index,
+                (&cfg.next.0, &cfg.next.1),
+                (&cfg.prev.0, &cfg.prev.1),
+            )
+            .map_err(|rc| format!("Ring4Session::open failed rc={rc}"))?;
+
+            let mut pack = WeightSource::open_for_cluster(&cfg.model_dir, cfg.rank)?;
+            let engram_hash = if cfg.rank == 0 {
+                match EngramExactHash::from_tokenizer_json(&tokenizer_path) {
+                    Ok(h) => {
+                        eprintln!(
+                            "[WenFeng rank=0] Reconstructed exact 129,280 -> 99,092 Engram CompressedTokenizer directly from {tokenizer_path}"
+                        );
+                        h
+                    }
+                    Err(e) => {
+                        eprintln!("[WenFeng rank=0] WARN: {tokenizer_path} ({e}) — using fallback 1214 Engram table");
+                        EngramExactHash::default_1214()
+                    }
                 }
+            } else {
+                EngramExactHash::default_1214()
             };
-            let engram_l1_bin = format!("{}/engram_L1_rank{r}.bin", cfg.model_dir);
-            let engram_l14_bin = format!("{}/engram_L14_rank{r}.bin", cfg.model_dir);
-            let engram_reader = if std::path::Path::new(&engram_l1_bin).exists()
-                && std::path::Path::new(&engram_l14_bin).exists()
-            {
-                EngramUringReader::open(&cfg.model_dir, r)?
-            } else if let Some((l1_spec, l14_spec)) = pack.engram_hf_specs()? {
+            let engram_reader = if let Some((l1_spec, l14_spec)) = pack.engram_hf_specs()? {
                 eprintln!(
                     "[WenFeng rank=0] Direct HF Safetensors Engram ON (O_DIRECT io_uring straight from raw *.safetensors, 0 conversion!)"
                 );
@@ -331,7 +344,7 @@ impl ResidentClusterEngine {
                 );
                 EngramUringReader::open_hf_worker(r)?
             } else {
-                EngramUringReader::open(&cfg.model_dir, r)?
+                return Err(format!("failed to initialize direct HF Safetensors Engram reader on rank={r}"));
             };
 
             let turbo_flag = if cfg.mode == PrecisionMode::Turbo { 1 } else { 0 };
@@ -347,10 +360,10 @@ impl ResidentClusterEngine {
                 return Err("nr_engine_create failed (out of GPU memory?)".into());
             }
 
-            // 1. Load Global Tensors (embed + norm + head + Cert-INT8 auto-computed if absent)
-            let embed_b = pack.read_replicated_bf16("embed.weight")?;
-            let norm_b = pack.read_replicated_bf16("norm.weight")?;
-            let (head_b, cert) = pack.read_head_and_cert(&cert_path)?;
+            // 1. Load Global Tensors (embed + norm + head + in-memory 0-ULP Cert-INT8)
+            let embed_b = pack.read_replicated_bf16(&mut ring, "embed.weight")?;
+            let norm_b = pack.read_replicated_bf16(&mut ring, "norm.weight")?;
+            let (head_b, cert) = pack.read_head_and_cert(&mut ring)?;
             let (cw, cs, cb) = match &cert {
                 Some(c) => (c.w_int8.as_ptr(), c.row_scale.as_ptr(), c.row_bound.as_ptr()),
                 None => (ptr::null(), ptr::null(), ptr::null()),
@@ -377,62 +390,50 @@ impl ResidentClusterEngine {
             let mut w2_all = Vec::with_capacity(384 * 5120 * 288);
             let mut s2_all = Vec::with_capacity(384 * 5120 * 18);
 
-            // 2. Load All 40 Real Layers (L0..L39) — supports BOTH `.ds41` AND direct HF Safetensors zero-disk streaming!
+            // 2. Load All 40 Real Layers (L0..L39) directly from HF Safetensors with 200GbE Ring4 RDMA streaming!
             for lid in 0..NUM_LAYERS {
                 let p = format!("layers.{lid}");
-                let attn_norm = pack.read_replicated_bf16(&format!("{p}.attn_norm.weight"))?;
-                let ffn_norm = pack.read_replicated_bf16(&format!("{p}.ffn_norm.weight"))?;
-                let q_norm = pack.read_replicated_bf16(&format!("{p}.attn.q_norm.weight"))?;
-                let kv_norm = pack.read_replicated_bf16(&format!("{p}.attn.kv_norm.weight"))?;
-                let hc_a_fn = pack.read_replicated_f32(&format!("{p}.hc_attn_fn"))?;
-                let hc_a_sc = pack.read_replicated_f32(&format!("{p}.hc_attn_scale"))?;
-                let hc_a_bs = pack.read_replicated_f32(&format!("{p}.hc_attn_base"))?;
-                let hc_f_fn = pack.read_replicated_f32(&format!("{p}.hc_ffn_fn"))?;
-                let hc_f_sc = pack.read_replicated_f32(&format!("{p}.hc_ffn_scale"))?;
-                let hc_f_bs = pack.read_replicated_f32(&format!("{p}.hc_ffn_base"))?;
-                let attn_sink = pack.read_replicated_f32(&format!("{p}.attn.attn_sink"))?;
+                let attn_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn_norm.weight"))?;
+                let ffn_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.ffn_norm.weight"))?;
+                let q_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.q_norm.weight"))?;
+                let kv_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.kv_norm.weight"))?;
+                let hc_a_fn = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_attn_fn"))?;
+                let hc_a_sc = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_attn_scale"))?;
+                let hc_a_bs = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_attn_base"))?;
+                let hc_f_fn = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_ffn_fn"))?;
+                let hc_f_sc = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_ffn_scale"))?;
+                let hc_f_bs = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_ffn_base"))?;
+                let attn_sink = pack.read_replicated_f32(&mut ring, &format!("{p}.attn.attn_sink"))?;
 
-                let wqa = pack.read_replicated_raw(&format!("{p}.attn.wq_a.weight"))?;
-                let wqa_s = pack.read_replicated_scale(&format!("{p}.attn.wq_a.scale"))?;
-                let wkv = pack.read_replicated_raw(&format!("{p}.attn.wkv.weight"))?;
-                let wkv_s = pack.read_replicated_scale(&format!("{p}.attn.wkv.scale"))?;
+                let wqa = pack.read_replicated_raw(&mut ring, &format!("{p}.attn.wq_a.weight"))?;
+                let wqa_s = pack.read_replicated_scale(&mut ring, &format!("{p}.attn.wq_a.scale"))?;
+                let wkv = pack.read_replicated_raw(&mut ring, &format!("{p}.attn.wkv.weight"))?;
+                let wkv_s = pack.read_replicated_scale(&mut ring, &format!("{p}.attn.wkv.scale"))?;
 
-                let wqb_loc = pack.read_rank_contig_slice(&format!("{p}.attn.wq_b.weight"), 8192 * 1280)?;
-                let wqb_s_all = pack.read_replicated_scale(&format!("{p}.attn.wq_b.scale"))?;
-                let wqb_loc_s = &wqb_s_all[r * 256 * 40..(r + 1) * 256 * 40];
+                let wqb_loc = pack.read_rank_contig_slice(&mut ring, &format!("{p}.attn.wq_b.weight"), 8192 * 1280)?;
+                let wqb_loc_s = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.attn.wq_b.scale"), 256 * 40)?;
 
-                let woa_loc = pack.read_rank_contig_slice(&format!("{p}.attn.wo_a.weight"), 2048 * 4096)?;
-                let woa_s_all = pack.read_replicated_scale(&format!("{p}.attn.wo_a.scale"))?;
-                let woa_loc_s = &woa_s_all[r * 64 * 128..(r + 1) * 64 * 128];
+                let woa_loc = pack.read_rank_contig_slice(&mut ring, &format!("{p}.attn.wo_a.weight"), 2048 * 4096)?;
+                let woa_loc_s = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.attn.wo_a.scale"), 64 * 128)?;
 
-                let wob_full = pack.read_replicated_raw(&format!("{p}.attn.wo_b.weight"))?;
-                let mut wob_loc = Vec::with_capacity(5120 * 2048);
-                for row in 0..5120 {
-                    let off = row * 8192 + r * 2048;
-                    wob_loc.extend_from_slice(&wob_full[off..off + 2048]);
-                }
-                let wob_s_all = pack.read_replicated_scale(&format!("{p}.attn.wo_b.scale"))?;
-                let mut wob_loc_s = Vec::with_capacity(160 * 64);
-                for sr in 0..160 {
-                    let off = sr * 256 + r * 64;
-                    wob_loc_s.extend_from_slice(&wob_s_all[off..off + 64]);
-                }
+                let wob_loc = pack.read_rank_col_shard_raw(&mut ring, &format!("{p}.attn.wo_b.weight"), 5120, 2048)?;
+                let wob_loc_s = pack.read_rank_col_shard_scale(&mut ring, &format!("{p}.attn.wo_b.scale"), 160, 64)?;
 
-                let gate_w = pack.read_replicated_bf16(&format!("{p}.ffn.gate.weight"))?;
-                let gate_b = pack.read_replicated_f32(&format!("{p}.ffn.gate.bias"))?;
-                let sh_w1 = pack.read_replicated_raw(&format!("{p}.ffn.shared_experts.w1.weight"))?;
-                let sh_s1 = pack.read_replicated_scale(&format!("{p}.ffn.shared_experts.w1.scale"))?;
-                let sh_w3 = pack.read_replicated_raw(&format!("{p}.ffn.shared_experts.w3.weight"))?;
-                let sh_s3 = pack.read_replicated_scale(&format!("{p}.ffn.shared_experts.w3.scale"))?;
-                let sh_w2 = pack.read_replicated_raw(&format!("{p}.ffn.shared_experts.w2.weight"))?;
-                let sh_s2 = pack.read_replicated_scale(&format!("{p}.ffn.shared_experts.w2.scale"))?;
+                let gate_w = pack.read_replicated_bf16(&mut ring, &format!("{p}.ffn.gate.weight"))?;
+                let gate_b = pack.read_replicated_f32(&mut ring, &format!("{p}.ffn.gate.bias"))?;
+                let sh_w1 = pack.read_rank_contig_slice(&mut ring, &format!("{p}.ffn.shared_experts.w1.weight"), 576 * 5120)?;
+                let sh_s1 = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.ffn.shared_experts.w1.scale"), 18 * 160)?;
+                let sh_w3 = pack.read_rank_contig_slice(&mut ring, &format!("{p}.ffn.shared_experts.w3.weight"), 576 * 5120)?;
+                let sh_s3 = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.ffn.shared_experts.w3.scale"), 18 * 160)?;
+                let sh_w2 = pack.read_rank_col_shard_raw(&mut ring, &format!("{p}.ffn.shared_experts.w2.weight"), 5120, 576)?;
+                let sh_s2 = pack.read_rank_col_shard_scale(&mut ring, &format!("{p}.ffn.shared_experts.w2.scale"), 160, 18)?;
 
                 // Optional Engram (L1, L14)
                 let eng_opt = if lid == 1 || lid == 14 {
-                    let ew = pack.read_replicated_raw(&format!("{p}.engram.wkv.weight"))?;
-                    let es = pack.read_replicated_scale(&format!("{p}.engram.wkv.scale"))?;
-                    let eq = pack.read_replicated_bf16(&format!("{p}.engram.q_weight"))?;
-                    let ek = pack.read_replicated_bf16(&format!("{p}.engram.k_weight"))?;
+                    let ew = pack.read_replicated_raw(&mut ring, &format!("{p}.engram.wkv.weight"))?;
+                    let es = pack.read_replicated_scale(&mut ring, &format!("{p}.engram.wkv.scale"))?;
+                    let eq = pack.read_replicated_bf16(&mut ring, &format!("{p}.engram.q_weight"))?;
+                    let ek = pack.read_replicated_bf16(&mut ring, &format!("{p}.engram.k_weight"))?;
                     Some((ew, es, eq, ek))
                 } else {
                     None
@@ -440,12 +441,12 @@ impl ResidentClusterEngine {
 
                 // Optional CSA2 Compressor (L2, L8, L14, L20)
                 let comp_opt = if matches!(lid, 2 | 8 | 14 | 20) {
-                    let cwkv = pack.read_replicated_bf16(&format!("{p}.attn.compressor.wkv.weight"))?;
-                    let cnorm = pack.read_replicated_bf16(&format!("{p}.attn.compressor.norm.weight"))?;
-                    let iwk = pack.read_replicated_bf16(&format!("{p}.attn.indexer.wk.weight"))?;
-                    let ikn = pack.read_replicated_bf16(&format!("{p}.attn.indexer.k_norm.weight"))?;
+                    let cwkv = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.compressor.wkv.weight"))?;
+                    let cnorm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.compressor.norm.weight"))?;
+                    let iwk = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.indexer.wk.weight"))?;
+                    let ikn = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.indexer.k_norm.weight"))?;
                     let cwgate = if lid < 20 {
-                        Some(pack.read_replicated_bf16(&format!("{p}.attn.compressor.wgate.weight"))?)
+                        Some(pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.compressor.wgate.weight"))?)
                     } else {
                         None
                     };
@@ -456,9 +457,9 @@ impl ResidentClusterEngine {
 
                 // Optional CSA2 Indexer Q (8 sparse layers)
                 let idx_opt = if matches!(lid, 2 | 8 | 14 | 20 | 24 | 28 | 32 | 36) {
-                    let iwqb = pack.read_replicated_raw(&format!("{p}.attn.indexer.wq_b.weight"))?;
-                    let iwqbs = pack.read_replicated_scale(&format!("{p}.attn.indexer.wq_b.scale"))?;
-                    let iwp = pack.read_replicated_bf16(&format!("{p}.attn.indexer.weights_proj.weight"))?;
+                    let iwqb = pack.read_replicated_raw(&mut ring, &format!("{p}.attn.indexer.wq_b.weight"))?;
+                    let iwqbs = pack.read_replicated_scale(&mut ring, &format!("{p}.attn.indexer.wq_b.scale"))?;
+                    let iwp = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.indexer.weights_proj.weight"))?;
                     Some((iwqb, iwqbs, iwp))
                 } else {
                     None
@@ -498,21 +499,13 @@ impl ResidentClusterEngine {
                     return Err(format!("load dense L{lid} failed rc={rc}"));
                 }
 
-                // Upload all 384 NVFP4 Routed Experts for layer `lid`
-                w1_all.clear(); s1_all.clear();
-                w3_all.clear(); s3_all.clear();
-                w2_all.clear(); s2_all.clear();
-                for eid in 0..384 {
-                    let wb1 = pack.read_replicated_raw(&format!("{p}.ffn.experts.{eid}.w1.weight"))?;
-                    let sb1 = pack.read_replicated_scale(&format!("{p}.ffn.experts.{eid}.w1.scale"))?;
-                    let wb3 = pack.read_replicated_raw(&format!("{p}.ffn.experts.{eid}.w3.weight"))?;
-                    let sb3 = pack.read_replicated_scale(&format!("{p}.ffn.experts.{eid}.w3.scale"))?;
-                    let wb2 = pack.read_replicated_raw(&format!("{p}.ffn.experts.{eid}.w2.weight"))?;
-                    let sb2 = pack.read_replicated_scale(&format!("{p}.ffn.experts.{eid}.w2.scale"))?;
-                    w1_all.extend_from_slice(&wb1); s1_all.extend_from_slice(&sb1);
-                    w3_all.extend_from_slice(&wb3); s3_all.extend_from_slice(&sb3);
-                    w2_all.extend_from_slice(&wb2); s2_all.extend_from_slice(&sb2);
-                }
+                // Upload all 384 TP4-sharded NVFP4 Routed Experts for layer `lid` over 200GbE Ring4 RDMA
+                pack.read_experts_tp4_bulk(
+                    &mut ring, &p, 384,
+                    &mut w1_all, &mut s1_all,
+                    &mut w3_all, &mut s3_all,
+                    &mut w2_all, &mut s2_all,
+                )?;
                 pack.evict_page_cache();
                 let rc = unsafe {
                     wenfeng_kernels::nr_engine_load_layer_experts(
@@ -535,18 +528,18 @@ impl ResidentClusterEngine {
             // 3. Load Built-in 3-Layer D-Spark MTP Speculative Decoder (`mtp.0/1/2` + Markov Head)
             let dspark_want = std::env::var("WENFENG_DSPARK").map(|v| v != "0").unwrap_or(true);
             let mut dspark_enabled = false;
-            if dspark_want && pack.has_optional("mtp.0.main_proj.weight")? {
-                let mp_w = pack.read_replicated_raw("mtp.0.main_proj.weight")?;
-                let mp_s = pack.read_replicated_scale("mtp.0.main_proj.scale")?;
-                let m_norm = pack.read_replicated_bf16("mtp.0.main_norm.weight")?;
-                let f_norm = pack.read_replicated_bf16("mtp.2.norm.weight")?;
-                let mk_emb = if pack.has_optional("mtp.2.markov_head.embed.weight")? {
-                    Some(pack.read_replicated_bf16("mtp.2.markov_head.embed.weight")?)
+            if dspark_want && pack.has_optional(&mut ring, "mtp.0.main_proj.weight")? {
+                let mp_w = pack.read_replicated_raw(&mut ring, "mtp.0.main_proj.weight")?;
+                let mp_s = pack.read_replicated_scale(&mut ring, "mtp.0.main_proj.scale")?;
+                let m_norm = pack.read_replicated_bf16(&mut ring, "mtp.0.main_norm.weight")?;
+                let f_norm = pack.read_replicated_bf16(&mut ring, "mtp.2.norm.weight")?;
+                let mk_emb = if pack.has_optional(&mut ring, "mtp.2.markov_head.embed.weight")? {
+                    Some(pack.read_replicated_bf16(&mut ring, "mtp.2.markov_head.embed.weight")?)
                 } else {
                     None
                 };
-                let mk_hd = if pack.has_optional("mtp.2.markov_head.head.weight")? {
-                    Some(pack.read_rank_contig_slice("mtp.2.markov_head.head.weight", VOCAB_LOCAL * 256 * 2)?)
+                let mk_hd = if pack.has_optional(&mut ring, "mtp.2.markov_head.head.weight")? {
+                    Some(pack.read_rank_contig_slice(&mut ring, "mtp.2.markov_head.head.weight", VOCAB_LOCAL * 256 * 2)?)
                 } else {
                     None
                 };
@@ -563,10 +556,8 @@ impl ResidentClusterEngine {
                     unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
                     return Err(format!("load D-Spark globals failed rc={rc}"));
                 }
-                // Load native DeepSeek-V4.1 `mtp.2.confidence_head` (`[5377] f32`, 21.5 KB)
-                // from `.bin` if present OR directly from Hugging Face `*.safetensors`!
-                let conf_path = format!("{}/dspark_confidence_head.bin", cfg.model_dir);
-                if let Some(wf) = pack.read_dspark_confidence_head(&conf_path)? {
+                // Load native DeepSeek-V4.1 `mtp.2.confidence_head` (`[5377] f32`, 21.5 KB) directly from HF Safetensors
+                if let Some(wf) = pack.read_dspark_confidence_head(&mut ring)? {
                     let crc = unsafe { wenfeng_kernels::nr_engine_load_dspark_confidence(gpu, wf.as_ptr(), 5377) };
                     if crc == 0 && cfg.rank == 0 {
                         eprintln!("[WenFeng rank=0] Loaded native D-Spark mtp.2.confidence_head (5376+1, EVICT/AMTP MTPVarlen ON)");
@@ -574,61 +565,41 @@ impl ResidentClusterEngine {
                 }
                 for mid in 0..3usize {
                     let p = format!("mtp.{mid}");
-                    let attn_norm = pack.read_replicated_bf16(&format!("{p}.attn_norm.weight"))?;
-                    let ffn_norm = pack.read_replicated_bf16(&format!("{p}.ffn_norm.weight"))?;
-                    let q_norm = pack.read_replicated_bf16(&format!("{p}.attn.q_norm.weight"))?;
-                    let kv_norm = pack.read_replicated_bf16(&format!("{p}.attn.kv_norm.weight"))?;
-                    let hc_a_fn = pack.read_replicated_f32(&format!("{p}.hc_attn_fn"))?;
-                    let hc_a_sc = pack.read_replicated_f32(&format!("{p}.hc_attn_scale"))?;
-                    let hc_a_bs = pack.read_replicated_f32(&format!("{p}.hc_attn_base"))?;
-                    let hc_f_fn = pack.read_replicated_f32(&format!("{p}.hc_ffn_fn"))?;
-                    let hc_f_sc = pack.read_replicated_f32(&format!("{p}.hc_ffn_scale"))?;
-                    let hc_f_bs = pack.read_replicated_f32(&format!("{p}.hc_ffn_base"))?;
-                    let attn_sink = pack.read_replicated_f32(&format!("{p}.attn.attn_sink"))?;
-                    let wqa = pack.read_replicated_raw(&format!("{p}.attn.wq_a.weight"))?;
-                    let wqa_s = pack.read_replicated_scale(&format!("{p}.attn.wq_a.scale"))?;
-                    let wkv = pack.read_replicated_raw(&format!("{p}.attn.wkv.weight"))?;
-                    let wkv_s = pack.read_replicated_scale(&format!("{p}.attn.wkv.scale"))?;
-                    let wqb_loc = pack.read_rank_contig_slice(&format!("{p}.attn.wq_b.weight"), 8192 * 1280)?;
-                    let wqb_s_all = pack.read_replicated_scale(&format!("{p}.attn.wq_b.scale"))?;
-                    let wqb_loc_s = &wqb_s_all[r * 256 * 40..(r + 1) * 256 * 40];
-                    let woa_loc = pack.read_rank_contig_slice(&format!("{p}.attn.wo_a.weight"), 2048 * 4096)?;
-                    let woa_s_all = pack.read_replicated_scale(&format!("{p}.attn.wo_a.scale"))?;
-                    let woa_loc_s = &woa_s_all[r * 64 * 128..(r + 1) * 64 * 128];
-                    let wob_full = pack.read_replicated_raw(&format!("{p}.attn.wo_b.weight"))?;
-                    let mut wob_loc = Vec::with_capacity(5120 * 2048);
-                    for row in 0..5120 {
-                        let off = row * 8192 + r * 2048;
-                        wob_loc.extend_from_slice(&wob_full[off..off + 2048]);
-                    }
-                    let wob_s_all = pack.read_replicated_scale(&format!("{p}.attn.wo_b.scale"))?;
-                    let mut wob_loc_s = Vec::with_capacity(160 * 64);
-                    for sr in 0..160 {
-                        let off = sr * 256 + r * 64;
-                        wob_loc_s.extend_from_slice(&wob_s_all[off..off + 64]);
-                    }
-                    let gate_w = pack.read_replicated_bf16(&format!("{p}.ffn.gate.weight"))?;
-                    let gate_b = pack.read_replicated_f32(&format!("{p}.ffn.gate.bias"))?;
-                    let sh_w1 = pack.read_replicated_raw(&format!("{p}.ffn.shared_experts.w1.weight"))?;
-                    let sh_s1 = pack.read_replicated_scale(&format!("{p}.ffn.shared_experts.w1.scale"))?;
-                    let sh_w3 = pack.read_replicated_raw(&format!("{p}.ffn.shared_experts.w3.weight"))?;
-                    let sh_s3 = pack.read_replicated_scale(&format!("{p}.ffn.shared_experts.w3.scale"))?;
-                    let sh_w2 = pack.read_replicated_raw(&format!("{p}.ffn.shared_experts.w2.weight"))?;
-                    let sh_s2 = pack.read_replicated_scale(&format!("{p}.ffn.shared_experts.w2.scale"))?;
-                    w1_all.clear(); s1_all.clear();
-                    w3_all.clear(); s3_all.clear();
-                    w2_all.clear(); s2_all.clear();
-                    for eid in 0..128 {
-                        let wb1 = pack.read_replicated_raw(&format!("{p}.ffn.experts.{eid}.w1.weight"))?;
-                        let sb1 = pack.read_replicated_scale(&format!("{p}.ffn.experts.{eid}.w1.scale"))?;
-                        let wb3 = pack.read_replicated_raw(&format!("{p}.ffn.experts.{eid}.w3.weight"))?;
-                        let sb3 = pack.read_replicated_scale(&format!("{p}.ffn.experts.{eid}.w3.scale"))?;
-                        let wb2 = pack.read_replicated_raw(&format!("{p}.ffn.experts.{eid}.w2.weight"))?;
-                        let sb2 = pack.read_replicated_scale(&format!("{p}.ffn.experts.{eid}.w2.scale"))?;
-                        w1_all.extend_from_slice(&wb1); s1_all.extend_from_slice(&sb1);
-                        w3_all.extend_from_slice(&wb3); s3_all.extend_from_slice(&sb3);
-                        w2_all.extend_from_slice(&wb2); s2_all.extend_from_slice(&sb2);
-                    }
+                    let attn_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn_norm.weight"))?;
+                    let ffn_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.ffn_norm.weight"))?;
+                    let q_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.q_norm.weight"))?;
+                    let kv_norm = pack.read_replicated_bf16(&mut ring, &format!("{p}.attn.kv_norm.weight"))?;
+                    let hc_a_fn = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_attn_fn"))?;
+                    let hc_a_sc = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_attn_scale"))?;
+                    let hc_a_bs = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_attn_base"))?;
+                    let hc_f_fn = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_ffn_fn"))?;
+                    let hc_f_sc = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_ffn_scale"))?;
+                    let hc_f_bs = pack.read_replicated_f32(&mut ring, &format!("{p}.hc_ffn_base"))?;
+                    let attn_sink = pack.read_replicated_f32(&mut ring, &format!("{p}.attn.attn_sink"))?;
+                    let wqa = pack.read_replicated_raw(&mut ring, &format!("{p}.attn.wq_a.weight"))?;
+                    let wqa_s = pack.read_replicated_scale(&mut ring, &format!("{p}.attn.wq_a.scale"))?;
+                    let wkv = pack.read_replicated_raw(&mut ring, &format!("{p}.attn.wkv.weight"))?;
+                    let wkv_s = pack.read_replicated_scale(&mut ring, &format!("{p}.attn.wkv.scale"))?;
+                    let wqb_loc = pack.read_rank_contig_slice(&mut ring, &format!("{p}.attn.wq_b.weight"), 8192 * 1280)?;
+                    let wqb_loc_s = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.attn.wq_b.scale"), 256 * 40)?;
+                    let woa_loc = pack.read_rank_contig_slice(&mut ring, &format!("{p}.attn.wo_a.weight"), 2048 * 4096)?;
+                    let woa_loc_s = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.attn.wo_a.scale"), 64 * 128)?;
+                    let wob_loc = pack.read_rank_col_shard_raw(&mut ring, &format!("{p}.attn.wo_b.weight"), 5120, 2048)?;
+                    let wob_loc_s = pack.read_rank_col_shard_scale(&mut ring, &format!("{p}.attn.wo_b.scale"), 160, 64)?;
+                    let gate_w = pack.read_replicated_bf16(&mut ring, &format!("{p}.ffn.gate.weight"))?;
+                    let gate_b = pack.read_replicated_f32(&mut ring, &format!("{p}.ffn.gate.bias"))?;
+                    let sh_w1 = pack.read_rank_contig_slice(&mut ring, &format!("{p}.ffn.shared_experts.w1.weight"), 576 * 5120)?;
+                    let sh_s1 = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.ffn.shared_experts.w1.scale"), 18 * 160)?;
+                    let sh_w3 = pack.read_rank_contig_slice(&mut ring, &format!("{p}.ffn.shared_experts.w3.weight"), 576 * 5120)?;
+                    let sh_s3 = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.ffn.shared_experts.w3.scale"), 18 * 160)?;
+                    let sh_w2 = pack.read_rank_col_shard_raw(&mut ring, &format!("{p}.ffn.shared_experts.w2.weight"), 5120, 576)?;
+                    let sh_s2 = pack.read_rank_col_shard_scale(&mut ring, &format!("{p}.ffn.shared_experts.w2.scale"), 160, 18)?;
+                    pack.read_experts_tp4_bulk(
+                        &mut ring, &p, 128,
+                        &mut w1_all, &mut s1_all,
+                        &mut w3_all, &mut s3_all,
+                        &mut w2_all, &mut s2_all,
+                    )?;
                     pack.evict_page_cache();
                     let rc = unsafe {
                         wenfeng_kernels::nr_engine_load_dspark_layer(
@@ -659,17 +630,6 @@ impl ResidentClusterEngine {
                 eprintln!("[WenFeng rank={}] Loaded 3-Layer D-Spark MTP + Markov Head (100% lossless speculative decode ON)", cfg.rank);
             }
 
-            let mut ring = Ring4Session::open(
-                cfg.rank,
-                &cfg.head_ip,
-                cfg.port,
-                cfg.gid_index,
-                (&cfg.next.0, &cfg.next.1),
-                (&cfg.prev.0, &cfg.prev.1),
-            ).map_err(|rc| {
-                unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
-                format!("Ring4Session::open failed rc={rc}")
-            })?;
             ring.barrier().map_err(|rc| format!("post-load barrier failed rc={rc}"))?;
             // Pin the full 512 MiB RDMA slab (256 MiB DATA + 256 MiB RX) for zero-copy GPU<->CX-7 DMA!
             unsafe {
@@ -755,43 +715,26 @@ impl ResidentClusterEngine {
                 );
             }
 
-            // Optional Native 32L BF16 Vision Engine (loaded on Rank 0 ONLY -> ~926 MiB GPU on head, 0 B on workers!)
-            // Supports BOTH pre-packed `vision_bf16.bin` AND zero-disk direct loading from HF `*.safetensors`!
+            // Optional Native 32L BF16 Vision Engine (loaded on Rank 0 ONLY directly from HF *.safetensors -> ~926 MiB GPU, 0 B disk, 0 B on workers!)
             let mut vision_ctx: *mut std::ffi::c_void = ptr::null_mut();
-            if cfg.rank == 0 && std::env::var("WENFENG_VISION").as_deref() != Ok("0") {
-                let vis_path = format!("{}/vision_bf16.bin", cfg.model_dir);
-                if std::path::Path::new(&vis_path).exists() {
-                    if let Ok(cpath) = std::ffi::CString::new(vis_path.as_str()) {
-                        let t_vis = Instant::now();
-                        vision_ctx = unsafe { wenfeng_kernels::nr_vision_load(cpath.as_ptr()) };
+            if cfg.rank == 0 && std::env::var("WENFENG_VISION").as_deref() != Ok("0") && pack.is_hf_head() {
+                let t_vis = Instant::now();
+                match pack.pack_vision_in_memory() {
+                    Ok(Some(vis_buf)) => {
+                        vision_ctx = unsafe {
+                            wenfeng_kernels::nr_vision_load_from_mem(vis_buf.as_ptr(), vis_buf.len())
+                        };
                         if !vision_ctx.is_null() {
                             eprintln!(
-                                "[WenFeng rank=0] Loaded 32L BF16 Vision Engine ({vis_path}) in {:.2}s (0 B on workers)",
+                                "[WenFeng rank=0] Loaded 32L BF16 Vision Engine directly from HF Safetensors in {:.2}s (0 B disk, 0 B on workers)",
                                 t_vis.elapsed().as_secs_f64()
                             );
                         } else {
-                            eprintln!("[WenFeng rank=0] WARN: nr_vision_load failed for {vis_path}; vision disabled");
+                            eprintln!("[WenFeng rank=0] WARN: nr_vision_load_from_mem failed; vision disabled");
                         }
                     }
-                } else if pack.is_hf_head() {
-                    let t_vis = Instant::now();
-                    match pack.pack_vision_in_memory() {
-                        Ok(Some(vis_buf)) => {
-                            vision_ctx = unsafe {
-                                wenfeng_kernels::nr_vision_load_from_mem(vis_buf.as_ptr(), vis_buf.len())
-                            };
-                            if !vision_ctx.is_null() {
-                                eprintln!(
-                                    "[WenFeng rank=0] Loaded 32L BF16 Vision Engine directly from HF Safetensors in {:.2}s (0 B disk, 0 B on workers)",
-                                    t_vis.elapsed().as_secs_f64()
-                                );
-                            } else {
-                                eprintln!("[WenFeng rank=0] WARN: nr_vision_load_from_mem failed; vision disabled");
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => eprintln!("[WenFeng rank=0] WARN: direct HF vision load skipped: {e}"),
-                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("[WenFeng rank=0] WARN: direct HF vision load skipped: {e}"),
                 }
             }
 
@@ -975,7 +918,7 @@ impl ResidentClusterEngine {
         #[cfg(target_os = "linux")]
         {
             if self.vision_ctx.is_null() {
-                return Err("vision engine not loaded (missing vision_bf16.bin)".into());
+                return Err("vision engine not loaded (vision tensors absent or WENFENG_VISION=0)".into());
             }
             let expected_patches = n_vit_h * n_vit_w * 3 * 14 * 14;
             if patches_bf16.len() != expected_patches {
@@ -1296,7 +1239,7 @@ impl ResidentClusterEngine {
             }
 
             let mut hdr = [0u8; 32];
-            hdr[0..8].copy_from_slice(b"NZKV0001");
+            hdr[0..8].copy_from_slice(b"WFKV0001");
             hdr[8..12].copy_from_slice(&self.rank.to_le_bytes());
             hdr[12..16].copy_from_slice(&has_dspark.to_le_bytes());
             for s in 0..NUM_KV_SOURCES {
@@ -1399,7 +1342,7 @@ impl ResidentClusterEngine {
             };
             let mut hdr = [0u8; 32];
             read_chk(&mut hdr)?;
-            if &hdr[0..8] != b"NZKV0001" {
+            if &hdr[0..8] != b"WFKV0001" {
                 return Err(format!("bad magic in {path}"));
             }
             let file_rank = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
@@ -3033,8 +2976,7 @@ impl ResidentClusterEngine {
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(if inv_temp > 0.0 { 0.46 } else { 0.38 });
-            // Laser-Precision Binary-Root Tree: trigger Branch B (<=2 tokens, keeps M<=7 & MoE DRAM minimal!)
-            // ONLY on genuine pos-0 coin-flip ties (delta0 < 0.65 -> p2/p1 >= 52%) without ever blocking CHAIN2!
+            // Laser-Precision Binary-Root Tree: trigger Branch B (<=2 tokens, keeps M<=8 & MoE DRAM minimal!)
             let tree_delta_tau: f32 = std::env::var("WENFENG_TREE_DELTA_TAU")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
@@ -4134,12 +4076,13 @@ impl ResidentClusterEngine {
         let w2_nb: i32 = if let Ok(v) = std::env::var("WENFENG_W2_NB").and_then(|s| s.parse::<i32>().map_err(|_| std::env::VarError::NotPresent)) {
             if v == 40 || v == 20 || v == 10 || v == 5 || v == 4 { v } else { 20 }
         } else if exact_f32_w2 {
-            // Exact FP32 dev_band (4 B/elem): keep <= 16 MiB inside GB10's 24 MiB L2 cache!
+            // P2-A: 2-Half L2-Hot 256n W2 keeps dev_band_f32 == 16 MiB (<= 24 MiB L2) even at M=32K with w2_nb=20!
+            let use_2half = std::env::var("WENFENG_W2_2HALF").as_deref() != Ok("0");
             if m <= 4096 {
                 5
             } else if m <= 8192 {
                 10
-            } else if m <= w2_nb10_max_m {
+            } else if m <= w2_nb10_max_m || (use_2half && (m & 7) == 0) {
                 20
             } else {
                 40
@@ -4462,9 +4405,12 @@ impl ResidentClusterEngine {
             let _ = tx_rids14.send(rids_l14);
 
             {
+                let sp4_prof = self.rank == 0 && std::env::var("WENFENG_SP4_PROF").as_deref() == Ok("1");
+                let mut prof_ms = [0.0f64; 9]; // eng, kv, kv_ag+wqb, attn2moe, moe_ag+sh, w1w3, w2_enq, w2_a2a, post
                 let mut prev_post_mode: i32 = 0; // 0=none, 1=sub_bf16, 2=fused 4-rank W2 MXFP8 reduce!
                 for lid in 0..NUM_LAYERS {
                     // 1. Compact Raw-FP8 Engram A2A
+                    let tp0 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
                     if lid == 1 || lid == 14 {
                         let (buf, cnts, src_alloc_stride, from_pre) = if lid == 1 {
                             if let Some(pre) = pre_l1_opt.take() {
@@ -4519,8 +4465,10 @@ impl ResidentClusterEngine {
                         };
                         if rc != 0 { return Err(format!("sp4 engram_from_a2a L{lid} rc={rc}")); }
                     }
+                    if let Some(t) = tp0 { prof_ms[0] += t.elapsed().as_secs_f64() * 1e3; }
 
                     // 2. SP=4 Attention Part 1
+                    let tp1 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
                     let mut kv_chunk_bytes: usize = 0;
                     let attn_kv_fuse_mode = if lid == 20 && ced_stop_l20 && prev_post_mode == 2 {
                         3
@@ -4534,6 +4482,7 @@ impl ResidentClusterEngine {
                         )
                     };
                     if rc != 0 { return Err(format!("sp4_attn_kv L{lid} rc={rc}")); }
+                    if let Some(t) = tp1 { prof_ms[1] += t.elapsed().as_secs_f64() * 1e3; }
 
                     if lid == 20 && (ced_stop_l20 || ced_tail_tp4) {
                         ring.allgather_inplace_bytes(0, kv_chunk_bytes).map_err(|e| format!("CED AG kv L20: {e}"))?;
@@ -4547,10 +4496,13 @@ impl ResidentClusterEngine {
                         if ced_stop_l20 { did_ced_stop = true; } else { did_ced_tail = true; }
                         break;
                     }
+                    let tp2 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
                     ring.async_allgather_inplace(0, kv_chunk_bytes).map_err(|e| format!("async AG kv L{lid}: {e}"))?;
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_wqb_rope(gpu, lid as i32, m as i32) };
                     if rc != 0 { return Err(format!("sp4_wqb_rope L{lid} rc={rc}")); }
                     ring.async_wait().map_err(|e| format!("wait AG kv L{lid}: {e}"))?;
+                    if let Some(t) = tp2 { prof_ms[2] += t.elapsed().as_secs_f64() * 1e3; }
+                    let tp3 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
                     let mut moe_chunk_bytes: usize = 0;
                     let rc = unsafe {
                         wenfeng_kernels::nr_engine_sp4_layer_attn_to_moe_in(
@@ -4559,16 +4511,23 @@ impl ResidentClusterEngine {
                         )
                     };
                     if rc != 0 { return Err(format!("sp4_attn_to_moe L{lid} rc={rc}")); }
+                    if let Some(t) = tp3 { prof_ms[3] += t.elapsed().as_secs_f64() * 1e3; }
+                    let tp4 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
                     ring.async_allgather_inplace(0, moe_chunk_bytes).map_err(|e| format!("async AG moe L{lid}: {e}"))?;
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_shared_expert(gpu, lid as i32, m as i32) };
                     if rc != 0 { return Err(format!("sp4_shared L{lid} rc={rc}")); }
                     ring.async_wait().map_err(|e| format!("wait AG moe L{lid}: {e}"))?;
+                    if let Some(t) = tp4 { prof_ms[4] += t.elapsed().as_secs_f64() * 1e3; }
+                    let tp5 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
                     let rc = unsafe {
                         wenfeng_kernels::nr_engine_sp4_layer_moe_w1w3(
                             gpu, lid as i32, m as i32, moe_chunk_bytes, rdma_ptr,
                         )
                     };
                     if rc != 0 { return Err(format!("sp4_moe_w1w3 L{lid} rc={rc}")); }
+                    if sp4_prof { let _ = unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu) }; }
+                    if let Some(t) = tp5 { prof_ms[5] += t.elapsed().as_secs_f64() * 1e3; }
+                    let tp6 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
                     // P17: Zero-Bubble Decoupled W2 Pipeline!
                     // Loop 1 enqueues ALL w2_nb bands (disjoint RDMA slots!) + sh_w2 upfront in 0.05 ms -> 0 GPU drain bubbles!
                     // Loop 2 drives CX-7 RDMA A2A band-by-band as each ev_w2_copy[sb] completes while GPU runs at 100%!
@@ -4583,6 +4542,8 @@ impl ResidentClusterEngine {
                     }
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_shared_expert_w2(gpu, lid as i32, m as i32) };
                     if rc != 0 { return Err(format!("sp4_shared_w2 L{lid} rc={rc}")); }
+                    if let Some(t) = tp6 { prof_ms[6] += t.elapsed().as_secs_f64() * 1e3; }
+                    let tp7 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
                     for sb in 0..w2_nb {
                         let rc = unsafe {
                             wenfeng_kernels::nr_engine_sp4_layer_w2_wait_copy(gpu, lid as i32, m as i32, sb)
@@ -4596,7 +4557,9 @@ impl ResidentClusterEngine {
                             .map_err(|e| format!("async A2A w2 L{lid} sb={sb}: {e}"))?;
                     }
                     ring.async_wait().map_err(|e| format!("wait A2A w2 L{lid} sb={}: {e}", w2_nb - 1))?;
+                    if let Some(t) = tp7 { prof_ms[7] += t.elapsed().as_secs_f64() * 1e3; }
 
+                    let tp8 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
                     let must_flush_post = lid == 0 || lid == 13 || lid >= 36;
                     if must_flush_post {
                         let rc = unsafe {
@@ -4612,6 +4575,15 @@ impl ResidentClusterEngine {
                         // Fuse 4-rank W2 MXFP8 reduce directly into next layer's mhc_1pass_post_tc_pre (deletes reduce4_all + 1.68 GB RMW!)
                         prev_post_mode = 2;
                     }
+                    if let Some(t) = tp8 { prof_ms[8] += t.elapsed().as_secs_f64() * 1e3; }
+                }
+                if sp4_prof {
+                    let tot: f64 = prof_ms.iter().sum();
+                    eprintln!(
+                        "[SP4_PROF M={} w2_nb={}] tot={:.1}ms ({:.0} tok/s) | eng={:.1} kv={:.1} kv_ag+wqb={:.1} attn2moe={:.1} moe_ag+sh={:.1} w1w3={:.1} w2_enq={:.1} w2+a2a={:.1} post={:.1}",
+                        m, w2_nb, tot, (m as f64) * 1000.0 / tot.max(1e-3),
+                        prof_ms[0], prof_ms[1], prof_ms[2], prof_ms[3], prof_ms[4], prof_ms[5], prof_ms[6], prof_ms[7], prof_ms[8]
+                    );
                 }
             }
             if let Ok((pre_opt, ret_buf)) = rx_next_l1.recv() {

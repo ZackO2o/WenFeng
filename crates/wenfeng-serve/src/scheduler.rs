@@ -396,8 +396,8 @@ impl Default for ServerConfig {
         Self {
             bind_addr: "127.0.0.1:8299".into(),
             model_name: "DeepSeek-V4.1-Flash".into(),
-            model_dir: "/data/models/ds41-pack-tp4".into(),
-            mode: PrecisionMode::Turbo,
+            model_dir: "/data/models/DeepSeek-V4.1-Flash-1214".into(),
+            mode: PrecisionMode::Lossless,
             max_concurrency: 16,
             max_kv_pages: 48_000,
             guard_cfg: ThinkingGuardConfig::default(),

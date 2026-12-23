@@ -1,6 +1,10 @@
-//! `wenfeng-engram`: Zero-dependency Linux `io_uring` `O_DIRECT` async Engram packed4k retriever
-//! (4 KiB aligned direct NVMe reads, zero page-cache pollution, mod-8 IRQ-coalescing aware).
+//! `wenfeng-engram`: Zero-dependency Linux `io_uring` `O_DIRECT` async Engram retriever
+//! reading directly from unmodified Hugging Face `*.safetensors` + pure-Rust DeepSeek
+//! `CompressedTokenizer` hash reconstruction directly from `tokenizer.json`.
 
+mod unicode_norm;
+
+use std::collections::HashMap;
 use std::ffi::CString;
 
 #[repr(C)]
@@ -21,11 +25,6 @@ extern "C" {
         path: *const std::os::raw::c_char,
         out: *mut WenfengEngramBenchResult,
     ) -> i32;
-    fn wenfeng_engram_reader_open(
-        path_l1: *const std::os::raw::c_char,
-        path_l14: *const std::os::raw::c_char,
-        rank: i32,
-    ) -> *mut std::ffi::c_void;
     fn wenfeng_engram_reader_open_hf_head(
         w_path_l1: *const std::os::raw::c_char,
         w_off_l1: u64,
@@ -66,11 +65,9 @@ extern "C" {
     fn wenfeng_f32_to_bf16_slice(src: *const f32, dst: *mut u16, n: usize);
 }
 
-/// Persistent zero-open `O_DIRECT` `io_uring` (QD=256/512, LBA-sorted, page-deduped) batched Engram reader.
-/// Supports:
-/// - Sharded `.bin` packed4k (`open`)
-/// - Direct unmodified Hugging Face `*.safetensors` on Rank 0 (`open_hf_head`, 0 conversion!)
-/// - Zero-disk Worker proxy on Ranks 1..3 (`open_hf_worker`, 0 B disk, 0 B RAM cache!)
+/// Persistent zero-open `O_DIRECT` `io_uring` (QD=512) batched Engram reader.
+/// Reads directly from unmodified Hugging Face `*.safetensors` on Rank 0 (`open_hf_head`),
+/// with zero-disk Worker proxy on Ranks 1..3 (`open_hf_worker`, 0 B disk, 0 B RAM cache).
 pub struct EngramUringReader {
     #[cfg(target_os = "linux")]
     handle: *mut std::ffi::c_void,
@@ -91,26 +88,6 @@ unsafe impl Send for EngramUringReader {}
 impl EngramUringReader {
     pub fn is_head_owned(&self) -> bool {
         self.head_owned
-    }
-
-    pub fn open(model_dir: &str, rank: usize) -> Result<Self, String> {
-        #[cfg(target_os = "linux")]
-        {
-            let p1 = CString::new(format!("{model_dir}/engram_L1_rank{rank}.bin"))
-                .map_err(|_| "invalid L1 path".to_string())?;
-            let p14 = CString::new(format!("{model_dir}/engram_L14_rank{rank}.bin"))
-                .map_err(|_| "invalid L14 path".to_string())?;
-            let handle = unsafe { wenfeng_engram_reader_open(p1.as_ptr(), p14.as_ptr(), rank as i32) };
-            if handle.is_null() {
-                return Err(format!("wenfeng_engram_reader_open failed for rank={rank}"));
-            }
-            Ok(Self { handle, head_owned: false })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (model_dir, rank);
-            Err("EngramUringReader requires Linux".into())
-        }
     }
 
     pub fn open_hf_head(l1: &HfEngramLayerSpec, l14: &HfEngramLayerSpec) -> Result<Self, String> {
@@ -301,8 +278,8 @@ pub fn bench_engram_uring(path: &str) -> Result<WenfengEngramBenchResult, i32> {
     }
 }
 
-/// Exact DeepSeek-V4.1-Flash-1214 Engram metadata (`engram_hash_meta_1214.bin`, 517,632 B)
-/// + bit-exact 24-head row hashing & packed4k BF16 dequant lookup.
+/// Official DeepSeek-V4.1-Flash-1214 Engram 24-head row hashing + pure-Rust `CompressedTokenizer`
+/// reconstruction directly from Hugging Face `tokenizer.json` (129,280 -> 99,092 exact canonical IDs).
 pub const ENGRAM_ROWS_PER_LAYER: usize = 24;
 pub const ENGRAM_PAD_TOKEN_ID: i32 = 2;
 pub const ENGRAM_VOCAB_SIZE: usize = 129_280;
@@ -314,7 +291,7 @@ pub struct EngramExactHash {
     pub token_map: Vec<u32>,
 }
 
-/// Exact frozen DeepSeek-V4.1-Flash-1214 Engram hash multipliers & primes.
+/// Official DeepSeek-V4.1-Flash-1214 Engram hash multipliers & primes.
 pub const ENGRAM_MULTIPLIERS_1214: [[u64; 4]; 2] = [
     [76_632_096_046_245, 4_839_876_093_313, 35_959_672_319_349, 73_987_337_458_391],
     [67_716_810_739_261, 51_510_806_800_915, 30_921_347_202_721, 82_619_226_485_591],
@@ -333,10 +310,273 @@ pub const ENGRAM_PRIMES_1214: [[u32; ENGRAM_ROWS_PER_LAYER]; 2] = [
     ],
 ];
 
+fn build_byte_level_char_to_byte() -> HashMap<char, u8> {
+    let mut bs: Vec<u32> = Vec::with_capacity(256);
+    bs.extend(33u32..=126);
+    bs.extend(161u32..=172);
+    bs.extend(174u32..=255);
+    let mut cs = bs.clone();
+    let mut n = 0u32;
+    for b in 0u32..256 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let mut map = HashMap::with_capacity(256);
+    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+        if let Some(ch) = char::from_u32(c) {
+            map.insert(ch, b as u8);
+        }
+    }
+    map
+}
+
+fn parse_json_string(b: &[u8], mut i: usize) -> Option<(String, usize)> {
+    if i >= b.len() || b[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let mut out = String::new();
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            return Some((out, i + 1));
+        }
+        if c == b'\\' {
+            i += 1;
+            if i >= b.len() {
+                return None;
+            }
+            match b[i] {
+                b'"' => { out.push('"'); i += 1; }
+                b'\\' => { out.push('\\'); i += 1; }
+                b'/' => { out.push('/'); i += 1; }
+                b'b' => { out.push('\x08'); i += 1; }
+                b'f' => { out.push('\x0c'); i += 1; }
+                b'n' => { out.push('\n'); i += 1; }
+                b'r' => { out.push('\r'); i += 1; }
+                b't' => { out.push('\t'); i += 1; }
+                b'u' if i + 5 <= b.len() => {
+                    let hex = std::str::from_utf8(&b[i + 1..i + 5]).ok()?;
+                    let code = u16::from_str_radix(hex, 16).ok()?;
+                    i += 5;
+                    if (0xD800..=0xDBFF).contains(&code)
+                        && i + 6 <= b.len()
+                        && b[i] == b'\\'
+                        && b[i + 1] == b'u'
+                    {
+                        let hex2 = std::str::from_utf8(&b[i + 2..i + 6]).ok()?;
+                        let low = u16::from_str_radix(hex2, 16).ok()?;
+                        if (0xDC00..=0xDFFF).contains(&low) {
+                            let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                            }
+                            i += 6;
+                            continue;
+                        }
+                    }
+                    if let Some(ch) = char::from_u32(code as u32) {
+                        out.push(ch);
+                    }
+                }
+                _ => return None,
+            }
+        } else {
+            let start = i;
+            while i < b.len() && b[i] != b'"' && b[i] != b'\\' {
+                i += 1;
+            }
+            out.push_str(std::str::from_utf8(&b[start..i]).ok()?);
+        }
+    }
+    None
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn parse_u32_lit(b: &[u8], mut i: usize) -> Option<(u32, usize)> {
+    i = skip_ws(b, i);
+    let start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    let v = std::str::from_utf8(&b[start..i]).ok()?.parse::<u32>().ok()?;
+    Some((v, i))
+}
+
+fn skip_json_value(b: &[u8], mut i: usize) -> Option<usize> {
+    i = skip_ws(b, i);
+    if i >= b.len() {
+        return None;
+    }
+    match b[i] {
+        b'"' => parse_json_string(b, i).map(|(_, next)| next),
+        b'{' | b'[' => {
+            let mut depth = 0i32;
+            let mut in_str = false;
+            while i < b.len() {
+                let c = b[i];
+                if in_str {
+                    if c == b'\\' {
+                        i += 2;
+                        continue;
+                    } else if c == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match c {
+                        b'"' => in_str = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            Some(i)
+        }
+    }
+}
+
+fn extract_tokenizer_vocab(raw: &[u8]) -> Result<(Vec<Option<String>>, Vec<bool>), String> {
+    let mut id2raw: Vec<Option<String>> = vec![None; ENGRAM_VOCAB_SIZE];
+    let mut is_added: Vec<bool> = vec![false; ENGRAM_VOCAB_SIZE];
+
+    // 1. Parse `"added_tokens": [ { "id": ..., "content": ... }, ... ]`
+    if let Some(pos) = raw.windows(14).position(|w| w == b"\"added_tokens\"") {
+        let mut i = skip_ws(raw, pos + 14);
+        if i < raw.len() && raw[i] == b':' {
+            i = skip_ws(raw, i + 1);
+            if i < raw.len() && raw[i] == b'[' {
+                i += 1;
+                while i < raw.len() {
+                    i = skip_ws(raw, i);
+                    if i >= raw.len() || raw[i] == b']' {
+                        break;
+                    }
+                    if raw[i] == b',' {
+                        i += 1;
+                        continue;
+                    }
+                    if raw[i] != b'{' {
+                        i = skip_json_value(raw, i).unwrap_or(raw.len());
+                        continue;
+                    }
+                    i += 1;
+                    let mut id_opt: Option<usize> = None;
+                    let mut content_opt: Option<String> = None;
+                    while i < raw.len() {
+                        i = skip_ws(raw, i);
+                        if i >= raw.len() || raw[i] == b'}' {
+                            i += 1;
+                            break;
+                        }
+                        if raw[i] == b',' {
+                            i += 1;
+                            continue;
+                        }
+                        let Some((k, next)) = parse_json_string(raw, i) else { break; };
+                        i = skip_ws(raw, next);
+                        if i >= raw.len() || raw[i] != b':' { break; }
+                        i = skip_ws(raw, i + 1);
+                        if k == "id" {
+                            if let Some((v, n2)) = parse_u32_lit(raw, i) {
+                                id_opt = Some(v as usize);
+                                i = n2;
+                            } else {
+                                i = skip_json_value(raw, i).unwrap_or(raw.len());
+                            }
+                        } else if k == "content" {
+                            if let Some((s, n2)) = parse_json_string(raw, i) {
+                                content_opt = Some(s);
+                                i = n2;
+                            } else {
+                                i = skip_json_value(raw, i).unwrap_or(raw.len());
+                            }
+                        } else {
+                            i = skip_json_value(raw, i).unwrap_or(raw.len());
+                        }
+                    }
+                    if let (Some(id), Some(content)) = (id_opt, content_opt) {
+                        if id < ENGRAM_VOCAB_SIZE {
+                            id2raw[id] = Some(content);
+                            is_added[id] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Parse `"vocab": { "<piece>": <id>, ... }` inside `"model"`
+    let model_pos = raw
+        .windows(7)
+        .position(|w| w == b"\"model\"")
+        .ok_or_else(|| "tokenizer.json missing \"model\"".to_string())?;
+    let vocab_rel = raw[model_pos..]
+        .windows(7)
+        .position(|w| w == b"\"vocab\"")
+        .ok_or_else(|| "tokenizer.json missing \"vocab\"".to_string())?;
+    let mut i = skip_ws(raw, model_pos + vocab_rel + 7);
+    if i >= raw.len() || raw[i] != b':' {
+        return Err("tokenizer.json malformed \"vocab\"".into());
+    }
+    i = skip_ws(raw, i + 1);
+    if i >= raw.len() || raw[i] != b'{' {
+        return Err("tokenizer.json malformed \"vocab\" object".into());
+    }
+    i += 1;
+    while i < raw.len() {
+        i = skip_ws(raw, i);
+        if i >= raw.len() || raw[i] == b'}' {
+            break;
+        }
+        if raw[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let Some((piece, next)) = parse_json_string(raw, i) else {
+            return Err("tokenizer.json failed parsing vocab key".into());
+        };
+        i = skip_ws(raw, next);
+        if i >= raw.len() || raw[i] != b':' {
+            return Err("tokenizer.json missing ':' in vocab".into());
+        }
+        let Some((id, next2)) = parse_u32_lit(raw, i + 1) else {
+            return Err("tokenizer.json invalid id in vocab".into());
+        };
+        if (id as usize) < ENGRAM_VOCAB_SIZE && !is_added[id as usize] {
+            id2raw[id as usize] = Some(piece);
+        }
+        i = next2;
+    }
+    Ok((id2raw, is_added))
+}
+
 impl EngramExactHash {
-    /// Builds `EngramExactHash` directly from frozen DeepSeek-V4.1-Flash-1214 constants (identity token map fallback
-    /// when `engram_hash_meta_1214.bin` is absent on fresh Hugging Face checkpoints).
-    pub fn default_1214() -> Self {
+    fn compute_offsets() -> [[u32; ENGRAM_ROWS_PER_LAYER]; 2] {
         let mut offsets = [[0u32; ENGRAM_ROWS_PER_LAYER]; 2];
         for li in 0..2 {
             let mut acc = 0u32;
@@ -345,42 +585,64 @@ impl EngramExactHash {
                 acc = acc.wrapping_add(ENGRAM_PRIMES_1214[li][r]);
             }
         }
-        let token_map: Vec<u32> = (0..ENGRAM_VOCAB_SIZE as u32).collect();
+        offsets
+    }
+
+    /// Reconstructs the exact 129,280 -> 99,092 DeepSeek-V4.1-Flash-1214 Engram `CompressedTokenizer`
+    /// table directly from Hugging Face `tokenizer.json` in pure Rust (zero external crates, zero binary metadata files).
+    pub fn from_tokenizer_json<P: AsRef<std::path::Path>>(path: P) -> Result<Self, String> {
+        let raw = std::fs::read(&path)
+            .map_err(|e| format!("read {}: {e}", path.as_ref().display()))?;
+        let (id2raw, is_added) = extract_tokenizer_vocab(&raw)?;
+        let c2b = build_byte_level_char_to_byte();
+        let mut key2cid: HashMap<String, u32> = HashMap::with_capacity(100_000);
+        let mut token_map = Vec::with_capacity(ENGRAM_VOCAB_SIZE);
+        let mut bytes_buf = Vec::with_capacity(64);
+
+        for tid in 0..ENGRAM_VOCAB_SIZE {
+            let raw_k = id2raw[tid].as_deref().unwrap_or("");
+            let canonical = if is_added[tid] {
+                let norm = unicode_norm::normalize_engram_piece(raw_k);
+                if norm.is_empty() { raw_k.to_string() } else { norm }
+            } else {
+                bytes_buf.clear();
+                for ch in raw_k.chars() {
+                    if let Some(&b) = c2b.get(&ch) {
+                        bytes_buf.push(b);
+                    } else {
+                        let mut tmp = [0u8; 4];
+                        bytes_buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                    }
+                }
+                match std::str::from_utf8(&bytes_buf) {
+                    Ok(decoded) if !decoded.contains('\u{FFFD}') => {
+                        let norm = unicode_norm::normalize_engram_piece(decoded);
+                        if norm.is_empty() { raw_k.to_string() } else { norm }
+                    }
+                    _ => raw_k.to_string(),
+                }
+            };
+            let next_id = key2cid.len() as u32;
+            let cid = *key2cid.entry(canonical).or_insert(next_id);
+            token_map.push(cid);
+        }
+
+        Ok(Self {
+            multipliers: ENGRAM_MULTIPLIERS_1214,
+            primes: ENGRAM_PRIMES_1214,
+            offsets: Self::compute_offsets(),
+            token_map,
+        })
+    }
+
+    /// Fallback identity token map when `tokenizer.json` is absent (e.g. synthetic unit tests).
+    pub fn default_1214() -> Self {
         Self {
             multipliers: ENGRAM_MULTIPLIERS_1214,
             primes: ENGRAM_PRIMES_1214,
-            offsets,
-            token_map,
+            offsets: Self::compute_offsets(),
+            token_map: (0..ENGRAM_VOCAB_SIZE as u32).collect(),
         }
-    }
-
-    pub fn load<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
-        use std::io::{Error, ErrorKind};
-        let raw = std::fs::read(path)?;
-        if raw.len() != 517_632 || &raw[0..8] != b"DS41EGH1" {
-            return Err(Error::new(ErrorKind::InvalidData, "invalid DS41EGH1 metadata"));
-        }
-        let r_u32 = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
-        let r_u64 = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
-        let mut multipliers = [[0u64; 4]; 2];
-        for li in 0..2 {
-            for k in 0..4 {
-                multipliers[li][k] = r_u64(32 + (li * 4 + k) * 8);
-            }
-        }
-        let mut primes = [[0u32; ENGRAM_ROWS_PER_LAYER]; 2];
-        let mut offsets = [[0u32; ENGRAM_ROWS_PER_LAYER]; 2];
-        for li in 0..2 {
-            for r in 0..ENGRAM_ROWS_PER_LAYER {
-                primes[li][r] = r_u32(96 + (li * ENGRAM_ROWS_PER_LAYER + r) * 4);
-                offsets[li][r] = r_u32(288 + (li * ENGRAM_ROWS_PER_LAYER + r) * 4);
-            }
-        }
-        let mut token_map = Vec::with_capacity(ENGRAM_VOCAB_SIZE);
-        for t in 0..ENGRAM_VOCAB_SIZE {
-            token_map.push(r_u32(480 + t * 4));
-        }
-        Ok(Self { multipliers, primes, offsets, token_map })
     }
 
     /// `li = 0` for L1, `li = 1` for L14. `toks4 = [cur, prev1, prev2, prev3]` (pad missing with 2).
@@ -407,6 +669,17 @@ impl EngramExactHash {
     }
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
+fn f32_to_bf16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((bits >> 16) | 0x0040) as u16;
+    }
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16
+}
+
+#[cfg(test)]
 fn fp8_e4m3_to_f32(code: u8) -> f32 {
     let sign = code >> 7;
     let exp = (code >> 3) & 0x0F;
@@ -420,89 +693,65 @@ fn fp8_e4m3_to_f32(code: u8) -> f32 {
     if sign != 0 { -val } else { val }
 }
 
+#[cfg(test)]
 fn ue8m0_to_f32(exp: u8) -> f32 {
     if exp == 255 { 0.0 } else { f32::from_bits((exp as u32) << 23) }
 }
 
-fn f32_to_bf16_bits(x: f32) -> u16 {
-    let bits = x.to_bits();
-    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
-        return ((bits >> 16) | 0x0040) as u16;
-    }
-    let lsb = (bits >> 16) & 1;
-    (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16
-}
-
-/// Reads ONLY the rows owned by `rank` from `engram_L{layer_id}_rank{rank}.bin` into a
-/// `[6144]` f32 buffer (zeros for rows owned by other ranks) so one CX-7 Ring4 AllReduce
-/// reconstructs the bit-exact 24-head Engram vector on all 4 ranks simultaneously!
-pub fn fetch_engram_local_shard_f32(
-    model_dir: &str,
-    layer_id: u32,
-    rank: usize,
-    row_ids: &[u64; ENGRAM_ROWS_PER_LAYER],
-) -> std::io::Result<Vec<f32>> {
-    use std::fs::File;
-    use std::io::{Read, Seek, SeekFrom};
-    let part_rows: u64 = if layer_id == 1 { 96_001_542 } else { 96_004_171 };
-    let mut f = File::open(format!("{model_dir}/engram_L{layer_id}_rank{rank}.bin"))?;
-    let mut out = vec![0.0f32; ENGRAM_ROWS_PER_LAYER * 256];
-    let mut row_buf = [0u8; 264];
-    for (i, &gid) in row_ids.iter().enumerate() {
-        let shard = ((gid / part_rows) as usize).min(3);
-        if shard != rank {
-            continue;
-        }
-        let local_row = gid - (shard as u64) * part_rows;
-        let page = local_row / 15;
-        let slot = local_row % 15;
-        let byte_off = page * 4096 + slot * 264;
-        f.seek(SeekFrom::Start(byte_off))?;
-        f.read_exact(&mut row_buf)?;
-        let dst = &mut out[i * 256..(i + 1) * 256];
-        for blk in 0..8 {
-            let sc = ue8m0_to_f32(row_buf[256 + blk]);
-            for j in 0..32 {
-                dst[blk * 32 + j] = fp8_e4m3_to_f32(row_buf[blk * 32 + j]) * sc;
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        extern "C" { fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32; }
-        unsafe { let _ = posix_fadvise(f.as_raw_fd(), 0, 0, 4); }
-    }
-    Ok(out)
-}
-
 pub fn f32_slice_to_bf16_u16(src: &[f32]) -> Vec<u16> {
-    src.iter().map(|&v| f32_to_bf16_bits(v)).collect()
+    let mut dst = vec![0u16; src.len()];
+    f32_slice_to_bf16_into(src, &mut dst);
+    dst
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn test_engram_compressed_tokenizer_from_json() {
+        let dir = std::env::temp_dir().join(format!("wenfeng_eng_tok_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("tokenizer.json");
+        // Verify case folding ('A' == 'a'), whitespace sentinel ('Ġ' == 'Ċ'), and NFKC+StripAccents ('É' == 'e')
+        let json = r#"{
+            "added_tokens": [{"id": 0, "content": "<bos>"}],
+            "model": {
+                "vocab": {
+                    "A": 1,
+                    "a": 2,
+                    "Ġ": 3,
+                    "Ċ": 4,
+                    "Ãī": 5,
+                    "e": 6
+                }
+            }
+        }"#;
+        std::fs::write(&tok_path, json).unwrap();
+        let h = EngramExactHash::from_tokenizer_json(&tok_path).unwrap();
+        assert_eq!(h.token_map[1], h.token_map[2], "A and a must share compressed id");
+        assert_eq!(h.token_map[3], h.token_map[4], "space and newline must share sentinel id");
+        assert_ne!(h.token_map[3], h.token_map[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn test_hf_safetensors_engram_direct_uring_and_worker_proxy() {
-        // Keep cache tiny in unit test (2^16 * 264 * 2 ≈ 34 MiB)
         std::env::set_var("WENFENG_ENGRAM_BITS", "16");
         let dir = std::env::temp_dir().join(format!("wenfeng_eng_hf_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Intentionally unaligned safetensors offsets (3973 straddles a 4096B page boundary on row 0;
-        // 64 rows * 256 B = 16384 B -> ends at 20357, so place scales cleanly after at 24576 + 4093!)
         let w_off_l1: u64 = 3973;
-        let s_off_l1: u64 = 24576 + 4093; // scale row 0 straddles 4096B boundary too!
+        let s_off_l1: u64 = 24576 + 4093;
         let n_rows = 64usize;
         let mut blob = vec![0u8; 65536];
         for r in 0..n_rows {
             let w_start = w_off_l1 as usize + r * 256;
             let s_start = s_off_l1 as usize + r * 8;
             for j in 0..256 {
-                // FP8 E4M3 0x38 = +1.0, 0x40 = +2.0, 0xB8 = -1.0
                 blob[w_start + j] = match (r + j) % 3 {
                     0 => 0x38,
                     1 => 0x40,
@@ -510,7 +759,6 @@ mod tests {
                 };
             }
             for blk in 0..8 {
-                // UE8M0 127 = 1.0, 128 = 2.0
                 blob[s_start + blk] = if (r + blk) % 2 == 0 { 127 } else { 128 };
             }
         }
@@ -530,7 +778,6 @@ mod tests {
         let mut worker = EngramUringReader::open_hf_worker(1).expect("open_hf_worker");
         assert!(worker.is_head_owned());
 
-        // 1. Exact fetch_batch_f32 + fetch_batch_bf16 (cold io_uring read -> hot RAM cache hit!)
         let mut rids = [0u64; ENGRAM_ROWS_PER_LAYER];
         for i in 0..ENGRAM_ROWS_PER_LAYER {
             rids[i] = (i * 2) as u64;
@@ -542,7 +789,6 @@ mod tests {
         head.fetch_batch_f32(1, &rids, 1, &mut out_f32_hot).unwrap();
         head.fetch_batch_bf16(1, &rids, 1, &mut out_bf16).unwrap();
         assert_eq!(out_f32_cold, out_f32_hot, "cold io_uring and hot RAM cache must match bit-for-bit");
-        // Verify row 0 (straddling 4 KiB boundary!) exact FP8 * UE8M0 math
         for blk in 0..8 {
             let sc = ue8m0_to_f32(if blk % 2 == 0 { 127 } else { 128 });
             for j in 0..32 {
@@ -554,12 +800,10 @@ mod tests {
             }
         }
 
-        // 2. Worker zero-disk proxy returns all zeros (0 B disk, 0 B cache RAM)
         let mut w_f32 = vec![99.0f32; ENGRAM_ROWS_PER_LAYER * 256];
         worker.fetch_batch_f32(1, &rids, 1, &mut w_f32).unwrap();
         assert!(w_f32.iter().all(|&x| x == 0.0));
 
-        // 3. SP4 packed A2A buckets: M_full=4 -> M_sp=1 -> Head fills 24 rows/bucket x 4 buckets, Worker fills 0!
         let m_full = 4usize;
         let rids_sp4: Vec<u64> = (0..m_full * ENGRAM_ROWS_PER_LAYER).map(|i| (i % n_rows) as u64).collect();
         let stride = ((16 + ENGRAM_ROWS_PER_LAYER * 272) + 255) & !255;

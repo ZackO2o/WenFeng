@@ -2,7 +2,7 @@
 //! with hard 8 GiB OS free-RAM safety floor (zero Swap, zero Watchdog/OOM risk).
 
 use std::collections::HashMap;
-use wenfeng_pack::{PackIndex, SectionKind};
+use wenfeng_pack::safetensors::SafetensorsIndex;
 
 pub const HARD_MIN_FREE_RAM_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB hard OS safety floor
 pub const KV_BYTES_PER_TOK_RANK: u64 = 890; // 4-source CSA2 FP4 KV + index keys (ratios 2,2,2,1)
@@ -60,12 +60,21 @@ pub struct ResidentMemoryPlan {
 
 impl ResidentMemoryPlan {
     /// Computes an exact resident unified-memory budget for one GB10 rank (`total_ram_bytes`,
-    /// typically 123 GiB usable out of 128 GiB LPDDR5X) from a live `.ds41` pack index.
-    pub fn from_pack(idx: &PackIndex, mode: PrecisionMode, total_ram_bytes: u64) -> Self {
-        let mut non_vision_logical = 0u64;
-        for t in &idx.tensors {
-            if t.section != SectionKind::VisionVit {
-                non_vision_logical += t.logical_nbytes;
+    /// typically 123 GiB usable out of 128 GiB LPDDR5X) directly from a Hugging Face `SafetensorsIndex`.
+    pub fn from_safetensors(st: &SafetensorsIndex, mode: PrecisionMode, total_ram_bytes: u64) -> Self {
+        let mut non_vision_per_rank = 0u64;
+        for (name, meta) in &st.tensors {
+            if name.starts_with("vision")
+                || name.starts_with("aligner")
+                || name.starts_with("projector")
+                || name.contains(".engram.embed.")
+            {
+                continue;
+            }
+            if name.contains(".experts.") || name == "head.weight" || name == "lm_head.weight" {
+                non_vision_per_rank += meta.data_len / 4;
+            } else {
+                non_vision_per_rank += meta.data_len;
             }
         }
 
@@ -76,19 +85,17 @@ impl ResidentMemoryPlan {
         let tp4_sliced_mtp_saved_bytes: u64 = 3 * (56_250 * 1024);
 
         // Online L2..L38 (37 layers) MXFP4v2 repacking of TP4-sliced dense attention:
-        // wq_a (6.25 MiB) + wq_b_loc (10 MiB) + wo_a_loc (8 MiB) + wo_b_loc (10 MiB) = 34.25 MiB/layer
-        // MXFP4 = 17/32 = 53.125% -> saves 15/32 = 16.05 MiB/layer * 37 = ~594 MiB/rank (2.38 GiB cluster!)
         let turbo_mxfp4_saved_bytes: u64 = match mode {
             PrecisionMode::Lossless => 0,
             PrecisionMode::Turbo => 37 * ((34_250 * 1024 * 15) / 32),
         };
 
-        let resident_weights_bytes = non_vision_logical
+        let resident_weights_bytes = non_vision_per_rank
             .saturating_sub(tp4_sliced_attn_saved_bytes)
             .saturating_sub(tp4_sliced_mtp_saved_bytes)
             .saturating_sub(turbo_mxfp4_saved_bytes);
 
-        let cert_int8_head_bytes: u64 = 165_871_616; // ds41_cert_int8_head_rank{r}.bin (~158.2 MiB)
+        let cert_int8_head_bytes: u64 = 165_871_616; // in-memory Cert-INT8 LM head (~158.2 MiB/rank)
         let runtime_workspace_bytes: u64 = 1_536 * 1024 * 1024; // 1.5 GiB activations + CUDA Graphs + RDMA slab + SWA rings
 
         let fixed_used = resident_weights_bytes + cert_int8_head_bytes + runtime_workspace_bytes + HARD_MIN_FREE_RAM_BYTES;
@@ -99,7 +106,7 @@ impl ResidentMemoryPlan {
         Self {
             mode,
             total_ram_bytes,
-            raw_pack_bytes: non_vision_logical,
+            raw_pack_bytes: non_vision_per_rank,
             tp4_sliced_attn_saved_bytes,
             tp4_sliced_mtp_saved_bytes,
             turbo_mxfp4_saved_bytes,

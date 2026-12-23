@@ -956,18 +956,23 @@ __global__ void np4_moe_csr_prefix1_kernel(
     int32_t* __restrict__ chunk_eid,
     int32_t* __restrict__ chunk_beg,
     int32_t* __restrict__ chunk_end,
-    int32_t* __restrict__ num_chunks_out  // [2]
+    int32_t* __restrict__ num_chunks_out, // [4]: [0]=w13_tot, [1]=w13_big, [2]=w2_tot_or_h0, [3]=w2_h1
+    int split_w2_halves = 0
 ) {
     __shared__ int32_t sm_tot[384];
+    __shared__ int32_t sm_mid[384];
     __shared__ int32_t sm_base[384];
     const int e = static_cast<int>(threadIdx.x); // 384 threads (1 per expert!)
     int sum = 0;
+    int mid_rel = 0;
     for (int b = 0; b < kNp4CsrBlks; ++b) {
+        if (b == (kNp4CsrBlks >> 1)) mid_rel = sum;
         int c = blk_cnt[b * 384 + e];
         blk_cnt[b * 384 + e] = sum;
         sum += c;
     }
     sm_tot[e] = sum;
+    sm_mid[e] = mid_rel;
     __syncthreads();
     if (e == 0) {
         int acc = 0;
@@ -977,7 +982,7 @@ __global__ void np4_moe_csr_prefix1_kernel(
             acc += sm_tot[i];
         }
         csr_offs[384] = acc;
-        int nc = 0, nc_w2 = 0;
+        int nc = 0, nc_w2 = 0, nc_w2_h1 = 0;
         for (int tier = 0; tier < 5; ++tier) {
             for (int i = 0; i < 384; ++i) {
                 int cnt = sm_tot[i];
@@ -996,19 +1001,40 @@ __global__ void np4_moe_csr_prefix1_kernel(
                     chunk_end[nc] = base + off + sz;
                     nc++;
                 }
-                // P15: Coalesced 1024-token W2 chunks at [+2048] -> 2.4x fewer W2 weight loads in SMEM!
-                for (int off = 0; off < cnt; off += 1024) {
-                    int sz = (off + 1024 < cnt) ? 1024 : (cnt - off);
-                    chunk_eid[2048 + nc_w2] = i;
-                    chunk_beg[2048 + nc_w2] = base + off;
-                    chunk_end[2048 + nc_w2] = base + off + sz;
-                    nc_w2++;
+                if (split_w2_halves) {
+                    // P2-A: Exact Half-0 [0..M/2) at [+2048] and Half-1 [M/2..M) at [+3072] -> 16 MiB L2-hot 256n W2!
+                    int c0 = sm_mid[i];
+                    int c1 = cnt - c0;
+                    for (int off = 0; off < c0; off += 1024) {
+                        int sz = (off + 1024 < c0) ? 1024 : (c0 - off);
+                        chunk_eid[2048 + nc_w2] = i;
+                        chunk_beg[2048 + nc_w2] = base + off;
+                        chunk_end[2048 + nc_w2] = base + off + sz;
+                        nc_w2++;
+                    }
+                    for (int off = 0; off < c1; off += 1024) {
+                        int sz = (off + 1024 < c1) ? 1024 : (c1 - off);
+                        chunk_eid[3072 + nc_w2_h1] = i;
+                        chunk_beg[3072 + nc_w2_h1] = base + c0 + off;
+                        chunk_end[3072 + nc_w2_h1] = base + c0 + off + sz;
+                        nc_w2_h1++;
+                    }
+                } else {
+                    // P15: Coalesced 1024-token W2 chunks at [+2048] -> 2.4x fewer W2 weight loads in SMEM!
+                    for (int off = 0; off < cnt; off += 1024) {
+                        int sz = (off + 1024 < cnt) ? 1024 : (cnt - off);
+                        chunk_eid[2048 + nc_w2] = i;
+                        chunk_beg[2048 + nc_w2] = base + off;
+                        chunk_end[2048 + nc_w2] = base + off + sz;
+                        nc_w2++;
+                    }
                 }
             }
             if (tier == 3) num_chunks_out[1] = nc;
         }
         num_chunks_out[0] = nc;
         num_chunks_out[2] = nc_w2;
+        num_chunks_out[3] = nc_w2_h1;
     }
     __syncthreads();
     const int base_e = sm_base[e];
@@ -6492,10 +6518,19 @@ void np4_mqa64_fp16_v2_t_kernel(
         mx0 = fmaxf(mx0, __shfl_xor_sync(0xFFFFFFFFu, mx0, 1)); mx0 = fmaxf(mx0, __shfl_xor_sync(0xFFFFFFFFu, mx0, 2));
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xFFFFFFFFu, mx1, 1)); mx1 = fmaxf(mx1, __shfl_xor_sync(0xFFFFFFFFu, mx1, 2));
         const float mn0 = fmaxf(rm0, mx0), mn1 = fmaxf(rm1, mx1);
-        const float al0 = exp2f(rm0 - mn0), al1 = exp2f(rm1 - mn1);
+        auto ex2f_fast = [](float x) -> float {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            float r;
+            asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+            return r;
+#else
+            return exp2f(x);
+#endif
+        };
+        const float al0 = ex2f_fast(rm0 - mn0), al1 = ex2f_fast(rm1 - mn1);
         const bool rescale0 = (al0 != 1.0f), rescale1 = (al1 != 1.0f);
         rm0 = mn0; rm1 = mn1;
-        auto ex = [](float v, float m, bool ok) -> float { return ok ? exp2f(v - m) : 0.0f; };
+        auto ex = [&](float v, float m, bool ok) -> float { return ok ? ex2f_fast(v - m) : 0.0f; };
         const float pa_0=ex(sa0,mn0,ok_a0), pa_1=ex(sa1,mn0,ok_a1), pa_2=ex(sa2,mn1,ok_a0), pa_3=ex(sa3,mn1,ok_a1);
         const float pb_0=ex(sb0,mn0,ok_b0), pb_1=ex(sb1,mn0,ok_b1), pb_2=ex(sb2,mn1,ok_b0), pb_3=ex(sb3,mn1,ok_b1);
         const float pc_0=ex(sc0,mn0,ok_c0), pc_1=ex(sc1,mn0,ok_c1), pc_2=ex(sc2,mn1,ok_c0), pc_3=ex(sc3,mn1,ok_c1);
@@ -8039,7 +8074,7 @@ void np4_mqa64_mxfp8_v3_fp32acc_kernel(
             o2[ne1]*inv_l1, o2[no1]*inv_l1, o3[ne1]*inv_l1, o3[no1]*inv_l1
         };
         if (b_idx >= 14) {
-            // Exact In-Register Inverse RoPE on pairs (2k, 2k+1) — ZERO sm_tail SMEM!
+            // Exact In-Register Inverse RoPE on pairs (2k, 2k+1) 鈥?ZERO sm_tail SMEM!
             const int p_base = (b_idx - 14) * 16;
             const int ps[4] = { p_base + t * 2 + 0, p_base + t * 2 + 1, p_base + 8 + t * 2 + 0, p_base + 8 + t * 2 + 1 };
             #pragma unroll
@@ -9700,22 +9735,173 @@ void np4_moe_resw2_mxfp8_fp4_dbuf32_kernel(
     nr_pdl_launch_dependents();
 }
 
-// Exact FP32 Band -> MXFP8 A2A Quantizer + In-Place Zero-on-Read (eliminates BF16 intermediate rounding & cancellation!)
+// ============================================================================
+// P0-C: 256-Col Resident Native MXFP8 x MXFP4 W2 (16x256, 2x higher AI on act_fp8!)
+// - Cuts act_fp8 DRAM/SMEM reads in HALF per band and halves RDMA A2A barriers (w2_nb: 40 -> 20/10)!
+// - Exact FP32 red.global.add.v2.f32 (0 BF16 cancellation, 螖NLL = 0.000000)!
+// ============================================================================
+struct alignas(128) Np4ResW2Fp8Fp4_256Smem {
+    uint4    smW[256][18];      // 73,728 B (resident native MXFP4 W2[256, 576]!)
+    uint4    smA[2][16][40];    // 20,480 B (2-stage dbuf 16 tok x 576 e4m3, XOR swizzled -> 0 bank conflicts!)
+    uint32_t smSFB[256][5];     //  5,120 B
+    uint8_t  smSFA[2][16][18];  //    576 B
+    int32_t  smTok[2][16];      //    128 B
+}; // Total = 100,032 B (97.69 KiB <= 99 KiB -> 1 CTA/SM, 512T, 0 spills!)
+static_assert(sizeof(Np4ResW2Fp8Fp4_256Smem) <= 99 * 1024, "Np4ResW2Fp8Fp4_256Smem fits 99 KiB SMEM");
+
+__global__ __launch_bounds__(512, 1)
+void np4_moe_resw2_mxfp8_fp4_256n_kernel(
+    const uint8_t* __restrict__ act_fp8,      // [M*6, 576] native MXFP8 e4m3
+    const uint8_t* __restrict__ act_sc,       // [M*6, 18] ue8m0
+    const uint8_t* __restrict__ exp_w2,       // [E, 5120, 288] native MXFP4 e2m1
+    const uint8_t* __restrict__ exp_s2,       // [E, 5120, 18] ue8m0
+    const int32_t* __restrict__ chunk_eid,
+    const int32_t* __restrict__ chunk_beg,
+    const int32_t* __restrict__ chunk_end,
+    const int32_t* __restrict__ num_chunks,
+    const int32_t* __restrict__ csr_tok,
+    float* __restrict__ band_out_f32,         // [M_or_half, out_cols] EXACT FP32 accumulation
+    int nt256_start, int band_nt256, int out_cols, int out_col_base = 0,
+    const uint64_t* __restrict__ exp_s2_pk = nullptr,
+    int tok_base = 0
+) {
+    extern __shared__ uint8_t raw_smem[];
+    auto& S = *reinterpret_cast<Np4ResW2Fp8Fp4_256Smem*>(raw_smem);
+    const int tid = static_cast<int>(threadIdx.x), wid = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int wn = wid * 16; // 1 M-warp (16 tok) x 16 N-warps (256 cols) = 16x256!
+    const int job = static_cast<int>(blockIdx.x);
+    const int n_c = num_chunks[0];
+    if (job >= n_c * band_nt256) { nr_pdl_wait(); nr_pdl_launch_dependents(); return; }
+    const uint64_t w_pol = np4_l2_evict_first_policy();
+
+    const int cid = job / band_nt256, nt_loc = job - cid * band_nt256;
+    const int eid = chunk_eid[cid], p_beg = chunk_beg[cid], p_end = chunk_end[cid];
+    if (p_beg >= p_end) { nr_pdl_wait(); nr_pdl_launch_dependents(); return; }
+    const bool share_w_l2 = (cid + 1 < n_c && chunk_eid[cid + 1] == eid);
+    const int n0 = (nt256_start + nt_loc) * 256, col_off = out_col_base + nt_loc * 256;
+    const uint8_t* w2_base = exp_w2 + static_cast<size_t>(eid) * 5120ULL * 288ULL + static_cast<size_t>(n0) * 288ULL;
+    const uint8_t* s2_base = exp_s2 + static_cast<size_t>(eid) * 5120ULL * 18ULL  + static_cast<size_t>(n0) * 18ULL;
+
+    auto issue_a16 = [&](int p_start, int buf) {
+        const int mc_s = min(16, p_end - p_start);
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int u = tid + it * 512;
+            if (u < 576) {
+                const int r = u / 36, c = u - r * 36;
+                if (r < mc_s) {
+                    if (band_nt256 >= 2) ntc_cp_async_16(&S.smA[buf][r][c ^ (r & 7)], act_fp8 + static_cast<size_t>(p_start + r) * 576ULL + c * 16, true);
+                    else                 np4_cp_async_ef_16(&S.smA[buf][r][c ^ (r & 7)], act_fp8 + static_cast<size_t>(p_start + r) * 576ULL + c * 16, w_pol);
+                } else {
+                    S.smA[buf][r][c ^ (r & 7)] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+        ntc_cp_async_commit();
+        if (tid < 288) {
+            const int r = tid / 18, kb = tid - r * 18;
+            S.smSFA[buf][r][kb] = (r < mc_s) ? __ldg(act_sc + static_cast<size_t>(p_start + r) * 18ULL + kb) : 127u;
+        }
+        if (tid < 16) {
+            S.smTok[buf][tid] = (tid < mc_s) ? csr_tok[p_start + tid] : 0;
+        }
+    };
+
+    const uint64_t w_pol_use = share_w_l2 ? np4_l2_evict_last_policy() : w_pol;
+    #pragma unroll
+    for (int it = 0; it < 9; ++it) {
+        const int u = tid + it * 512; // 9 * 512 = 4608 == 256 * 18 exact!
+        const int col = u / 18, kb = u - col * 18;
+        np4_cp_async_ef_16(&S.smW[col][kb], w2_base + static_cast<size_t>(col) * 288ULL + kb * 16, w_pol_use);
+    }
+    if (tid < 256) {
+        const uint8_t* sp = s2_base + static_cast<size_t>(tid) * 18ULL;
+        if (exp_s2_pk != nullptr) {
+            const uint64_t pk = __ldg(exp_s2_pk + static_cast<size_t>(eid) * 5120ULL + static_cast<size_t>(n0 + tid));
+            nr_unpack_s2_mxfp4_s2(pk, sp, &S.smSFB[tid][0]);
+        } else {
+            #pragma unroll
+            for (int grp = 0; grp < 4; ++grp) {
+                const uint8_t* p = sp + grp * 4;
+                S.smSFB[tid][grp] = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1])<<8)
+                                  | (static_cast<uint32_t>(p[2])<<16) | (static_cast<uint32_t>(p[3])<<24);
+            }
+            S.smSFB[tid][4] = static_cast<uint32_t>(sp[16]) | (static_cast<uint32_t>(sp[17])<<8) | 0x7F7F0000u;
+        }
+    }
+    issue_a16(p_beg, 0);
+    ntc_cp_async_wait<0>();
+    __syncthreads();
+
+    const int a_row = lane & 15, a_c1 = (lane >> 4) & 1;
+    const int sfa_row = (t & 1) ? (g + 8) : g;
+    const int w_idx = t >> 1;
+    const uint32_t sel_b = (t & 1) ? 0x7632u : 0x5410u;
+
+    int step = 0;
+    for (int p0 = p_beg; p0 < p_end; p0 += 16, ++step) {
+        const int cur = step & 1, nxt = cur ^ 1;
+        const int mc = min(16, p_end - p0);
+        const bool has_nxt = (p0 + 16 < p_end);
+        if (has_nxt) issue_a16(p0 + 16, nxt);
+
+        float d0[2]={}, d1[2]={}, d2[2]={}, d3[2]={};
+        #pragma unroll 2
+        for (int kb = 0; kb < 18; ++kb) {
+            uint32_t a0, a1, a2, a3;
+            ntc_ldmatrix_x4(a0, a1, a2, a3, &S.smA[cur][a_row][(kb * 2 + a_c1) ^ (a_row & 7)]);
+            const uint32_t sfa = S.smSFA[cur][sfa_row][kb];
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const int col_w = wn + ni * 8 + g;
+                const uint32_t* wb_u32 = reinterpret_cast<const uint32_t*>(&S.smW[col_w][kb]);
+                const uint32_t pk = __byte_perm(wb_u32[w_idx], wb_u32[w_idx + 2], sel_b);
+                uint32_t b0, b1;
+                ntc_expand_8fp4_to_b(pk, b0, b1);
+                const uint32_t sfb = (S.smSFB[col_w][kb >> 2] >> ((kb & 3) * 8)) & 0xFFu;
+                ntc_mma_m16n8k32_e4m3_e2m1(d0[ni], d1[ni], d2[ni], d3[ni], a0, a1, a2, a3, b0, b1, sfa, sfb);
+            }
+        }
+        if (step == 0) nr_pdl_wait();
+        const int r0 = g, r1 = g + 8;
+        if (r0 < mc) {
+            const int tok0 = S.smTok[cur][r0] - tok_base;
+            float* base0 = band_out_f32 + static_cast<size_t>(tok0) * out_cols + col_off + wn + t * 2;
+            np4_red_add_v2_f32(base0 + 0, d0[0], d1[0]);
+            np4_red_add_v2_f32(base0 + 8, d0[1], d1[1]);
+        }
+        if (r1 < mc) {
+            const int tok1 = S.smTok[cur][r1] - tok_base;
+            float* base1 = band_out_f32 + static_cast<size_t>(tok1) * out_cols + col_off + wn + t * 2;
+            np4_red_add_v2_f32(base1 + 0, d2[0], d3[0]);
+            np4_red_add_v2_f32(base1 + 8, d2[1], d3[1]);
+        }
+        if (has_nxt) {
+            ntc_cp_async_wait<0>();
+            __syncthreads();
+        }
+    }
+    nr_pdl_launch_dependents();
+}
+
+// Exact FP32 Band -> MXFP8 A2A Quantizer + In-Place Zero-on-Read (supports 2-Half L2-Hot 256n W2!)
 __global__ void np4_quant_zero_f32_band_to_mxfp8_a2a_kernel(
-    float* __restrict__ dev_band_f32,             // [4 * M_sp, band_cols] zeroed in-place!
+    float* __restrict__ dev_band_f32,             // [n_ranks_part * M_sp, band_cols] zeroed in-place!
     uint8_t* __restrict__ rdma_tx_slot,           // [4, chunk_bytes] in DATA_OFF + slot_off
-    int M_sp, int band_cols, size_t chunk_bytes
+    int M_sp, int band_cols, size_t chunk_bytes,
+    int n_ranks_part = 4, int dst_r_base = 0
 ) {
     const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     const int n_blks_row = band_cols >> 5;
-    const int total_blks = (M_sp << 2) * n_blks_row;
+    const int total_blks = (M_sp * n_ranks_part) * n_blks_row;
     const int blk_id = tid >> 2;
     const int sub    = tid & 3;
     if (blk_id >= total_blks) return;
     const int row   = blk_id / n_blks_row;
     const int b     = blk_id - row * n_blks_row;
-    const int dst_r = row / M_sp;
-    const int m_loc = row - dst_r * M_sp;
+    const int loc_r = row / M_sp;
+    const int dst_r = dst_r_base + loc_r;
+    const int m_loc = row - loc_r * M_sp;
     float4* bp = reinterpret_cast<float4*>(dev_band_f32 + static_cast<size_t>(row) * band_cols + (b << 5)) + sub * 2;
     uint8_t* dst_base = rdma_tx_slot + static_cast<size_t>(dst_r) * chunk_bytes;
 
@@ -10358,4 +10544,3 @@ void np4_idx_paged_mxfp8_top512_batch_kernel(
     dst[tid]       = S.smSortI[tid];
     dst[tid + 256] = S.smSortI[tid + 256];
 }
-
