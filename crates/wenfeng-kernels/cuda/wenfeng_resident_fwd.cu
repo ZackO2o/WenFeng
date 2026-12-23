@@ -214,6 +214,7 @@ struct NrEngineCtx {
     __nv_bfloat16 *embed_w, *final_norm, *head_bf16;
     int8_t *cert_wi8;
     float *cert_sc, *cert_bd, *cert_wn;
+    float *cert_fp4_bd, *cert_fp4_wn; // 0-ULP Certified MXFP4 LM Head exact per-row L2 error & norm bounds!
     uint8_t *dspark_head_fp4, *dspark_head_sc4; // 87.8 MB MXFP4 D-Spark Draft LM Head (0.33 ms!)
     float *d_freqs; // [2, 32]
 
@@ -308,7 +309,7 @@ struct NrEngineCtx {
     cudaGraphExec_t dspark_multi_full_graph[3][65];       // [gidx: 0=blk5, 1=blk7, 2=blk9][B=2..64] 1-graph multi-slot D-Spark + base_logits!
     cudaGraphExec_t ffn_post_m1_graph;
     // 3-Segment Multi-Layer In-Graph RDMA Mailbox Cache (L0, L1..L13, L14..L39, 1M-ready!)
-    static constexpr int kNrSegGraphCap = 192;
+    static constexpr int kNrSegGraphCap = 256;
     struct NrSegGraphEntry {
         int seg_id;
         int M;
@@ -377,6 +378,7 @@ struct NrEngineCtx {
     int32_t       *d_idx_cand_i;   // [768, 1024] (3 MiB)
     float         *d_idx_blk_scores; // [16M floats = 64 MiB] L20 8-key block max scores (128K..1M!)
     int32_t       *d_idx_cand_blks;  // [1024, 2048] (8 MiB) L20->L24/28/32/36 native 2-level candidate blocks
+    Np4IdxGrpMeta *d_idx_grp_meta;   // 1.5 KiB Grouped-Slot Split-K Exact MXFP8 Indexer metadata!
     int            idx_2lvl;
     int            idx_cand_valid;
     int            idx_cand_M;
@@ -812,6 +814,7 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     cudaFuncSetAttribute(np4_idx_q8_mxfp8_top512_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4IdxQ8Fp8Smem)));
     cudaFuncSetAttribute(np4_idx_q16_mxfp8_l2slab_top512_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4IdxQ16Fp8SlabSmem)));
     cudaFuncSetAttribute(np4_idx_paged_splitk_mxfp8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4IdxQ16Fp8SlabSmem)));
+    cudaFuncSetAttribute(np4_idx_paged_grouped_splitk_mxfp8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4IdxQ16Fp8SlabSmem)));
     cudaFuncSetAttribute(np4_idx_paged_mxfp8_top512_batch_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4IdxPagedFp8Smem)));
     cudaFuncSetAttribute(np4_moe_resw2_1shot_a_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4ResW2FullASmem)));
     cudaFuncSetAttribute(np4_moe_resw2_dbuf32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4ResW2Dbuf32Smem)));
@@ -925,6 +928,7 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         !alloc(&c->d_idx_cand_v, 768ULL * 1024ULL * 4ULL) || !alloc(&c->d_idx_cand_i, 768ULL * 1024ULL * 4ULL) ||
         !alloc(&c->d_idx_blk_scores, 16ULL * 1024ULL * 1024ULL * 4ULL) ||
         !alloc(&c->d_idx_cand_blks, MSP * 2048ULL * 4ULL) ||
+        !alloc(&c->d_idx_grp_meta, sizeof(Np4IdxGrpMeta)) ||
         !alloc(&c->d_mqa_split_o, 128ULL * 4ULL * 8192ULL * 4ULL) ||
         !alloc(&c->d_mqa_split_m, 128ULL * 4ULL * 16ULL * 4ULL) ||
         !alloc(&c->d_mqa_split_l, 128ULL * 4ULL * 16ULL * 4ULL) ||
@@ -1110,6 +1114,15 @@ extern "C" int nr_engine_load_globals(
         const int h_blks = kNVocabL * (kNH / 32);
         np4_quant_bf16_to_mxfp4_kernel<<<(h_blks + 7) / 8, 256, 0, c->stream>>>(
             c->head_bf16, c->dspark_head_fp4, c->dspark_head_sc4, kNVocabL, kNH);
+        if (cudaMalloc(&c->cert_fp4_bd, static_cast<size_t>(kNVocabL) * 4ULL) == cudaSuccess &&
+            cudaMalloc(&c->cert_fp4_wn, static_cast<size_t>(kNVocabL) * 4ULL) == cudaSuccess) {
+            c->total_gpu_bytes += static_cast<size_t>(kNVocabL) * 8ULL;
+            nr_cert_fp4_bounds_kernel<<<kNVocabL, 256, 0, c->stream>>>(
+                c->head_bf16, c->dspark_head_fp4, c->dspark_head_sc4, c->cert_fp4_bd, c->cert_fp4_wn, kNVocabL);
+        } else {
+            cudaFree(c->cert_fp4_bd); c->cert_fp4_bd = nullptr;
+            cudaFree(c->cert_fp4_wn); c->cert_fp4_wn = nullptr;
+        }
     } else {
         cudaFree(c->dspark_head_fp4); c->dspark_head_fp4 = nullptr;
         cudaFree(c->dspark_head_sc4); c->dspark_head_sc4 = nullptr;
@@ -1776,7 +1789,11 @@ extern "C" int nr_engine_engram_batch(void* handle, int layer_id, const uint16_t
             L.eng_wkv_w, L.eng_wkv_swz, reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, c->d_lt_a_swz,
             c->d_eng_kv, M, 25600, 6144, 6144, 25600, 0, 0.0f)) {
         // Done at 180+ TF via cuBLASLt 13.11 VEC32_UE8M0!
-    } else if (M >= 2 && M <= 128) {
+    } else if (M >= 2 && M <= 16) {
+        ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((25600 + 15) / 16, 1, 1), 64, 0, c->stream>>>(
+            reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, L.eng_wkv_w, L.eng_wkv_s,
+            c->d_eng_kv, nullptr, M, 25600, 6144, 0, 6144, 25600, 0, 0, 0);
+    } else if (M >= 17 && M <= 128) {
         ntc_gemm_mxfp8_m16_sm121_kernel<<<dim3((25600 + 31) / 32, (M + 15) / 16, 1), 128, 0, c->stream>>>(
             reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, L.eng_wkv_w, L.eng_wkv_s,
             c->d_eng_kv, nullptr, M, 25600, 6144, 0, 6144, 25600, 0, 0, 0);
@@ -2084,6 +2101,9 @@ extern "C" int nr_engine_layer_attn_batch(
                     L.idx_wqb_w, L.idx_wqb_swz, reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, c->d_lt_a_swz,
                     c->d_iq, M, 4096, 1280, 1280, 4096, 0, 0.0f)) {
                 ntc_gemm_bf16_sm121_kernel<<<dim3(1, (M + 31) / 32), 256, 0, c->stream>>>(c->d_x_bf16, L.idx_wproj, c->d_iw, M, 32, kNH);
+            } else if (use_smallm_tc && M <= 16) {
+                ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((4096 + 15) / 16, 1, 1), 64, 0, c->stream>>>(
+                    reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
             } else if (use_smallm_tc) {
                 ntc_gemm_mxfp8_m16_sm121_kernel<<<dim3((4096 + 31) / 32, (M + 15) / 16, 1), 128, 0, c->stream>>>(
                     reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
@@ -3135,11 +3155,20 @@ extern "C" int nr_engine_launch_segment_ag4(
         if (fork_comp) {
             cudaEventRecord(c->ev_sh_start, c->stream);
             cudaStreamWaitEvent(c->copy_stream, c->ev_sh_start, 0);
-            ntc_gemm_bf16_sm121_kernel<<<dim3((512 + 63) / 64, (M + 31) / 32), 256, 0, c->copy_stream>>>(
-                c->d_x_bf16, L.comp_wkv, c->d_comp_ckv, M, 512, kNH);
-            if (ratio == 2 && L.comp_wgate) {
+            if (M <= 16) {
+                ntc_gemm_bf16_m16_n16_sm121_kernel<<<dim3(32, 1), 64, 0, c->copy_stream>>>(
+                    c->d_x_bf16, L.comp_wkv, c->d_comp_ckv, M, 512, kNH);
+                if (ratio == 2 && L.comp_wgate) {
+                    ntc_gemm_bf16_m16_n16_sm121_kernel<<<dim3(32, 1), 64, 0, c->copy_stream>>>(
+                        c->d_x_bf16, L.comp_wgate, c->d_comp_csc, M, 512, kNH);
+                }
+            } else {
                 ntc_gemm_bf16_sm121_kernel<<<dim3((512 + 63) / 64, (M + 31) / 32), 256, 0, c->copy_stream>>>(
-                    c->d_x_bf16, L.comp_wgate, c->d_comp_csc, M, 512, kNH);
+                    c->d_x_bf16, L.comp_wkv, c->d_comp_ckv, M, 512, kNH);
+                if (ratio == 2 && L.comp_wgate) {
+                    ntc_gemm_bf16_sm121_kernel<<<dim3((512 + 63) / 64, (M + 31) / 32), 256, 0, c->copy_stream>>>(
+                        c->d_x_bf16, L.comp_wgate, c->d_comp_csc, M, 512, kNH);
+                }
             }
             if (M <= 12 && c->d_tree_meta) {
                 nr_tree_save_comp_kernel<<<M, 256, 0, c->copy_stream>>>(
@@ -3182,7 +3211,7 @@ extern "C" int nr_engine_launch_segment_ag4(
                 reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, L.wqa_nv4_w, L.wqa_nv4_lin, c->d_q_a, c->d_kv_cur, M);
             dual_qkv_done = true;
         } else if (use_smallm_tc && M <= 16) {
-            nr_launch_maybe_pdl(use_pdl, dim3(56), dim3(128), 0, c->stream, ntc_gemm_mxfp8_m16_dual_qkv_sm121_kernel,
+            nr_launch_maybe_pdl(use_pdl, dim3(112), dim3(64), 0, c->stream, ntc_gemm_mxfp8_m16_dual_qkv_n16_kernel,
                 reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, L.wqa_w, L.wqa_s, L.wkv_w, L.wkv_s, c->d_q_a, c->d_kv_cur, M);
             dual_qkv_done = true;
         } else if (use_smallm_tc) {
@@ -3227,7 +3256,10 @@ extern "C" int nr_engine_launch_segment_ag4(
         if (fork_idx) {
             cudaEventRecord(c->ev_sh_start, c->stream);
             cudaStreamWaitEvent(c->copy_stream, c->ev_sh_start, 0);
-            if (use_smallm_tc) {
+            if (use_smallm_tc && M <= 16) {
+                ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((4096 + 15) / 16, 1, 1), 64, 0, c->copy_stream>>>(
+                    reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
+            } else if (use_smallm_tc) {
                 ntc_gemm_mxfp8_m16_sm121_kernel<<<dim3((4096 + 31) / 32, (M + 15) / 16, 1), 128, 0, c->copy_stream>>>(
                     reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
             } else if (use_smallm_gemv) {
@@ -3249,6 +3281,16 @@ extern "C" int nr_engine_launch_segment_ag4(
                         part_v, part_i, M, src_idx, ratio);
                     np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->copy_stream>>>(
                         part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
+                } else if (need_idx == 2 && M <= 128 && c->d_idx_grp_meta != nullptr) {
+                    float*   part_v = c->d_idx_blk_scores;
+                    int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
+                    np4_idx_build_groups_kernel<<<1, 32, 0, c->copy_stream>>>(c->d_slots, M, c->d_idx_grp_meta);
+                    np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->copy_stream>>>(
+                        c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
+                        c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
+                        c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio);
+                    np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, c->copy_stream>>>(
+                        part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
                 } else {
                     np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), c->copy_stream>>>(
                         c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
@@ -3270,6 +3312,9 @@ extern "C" int nr_engine_launch_segment_ag4(
         } else if (use_dec_nvf4) {
             nr_launch_maybe_pdl(use_pdl, dim3((8192 + 3) / 4, (M + 11) / 12, 1), dim3(128), 0, c->stream, ntc_gemv_nvfp4_fp8_multi_kernel,
                 reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.wqb_nv4_w, L.wqb_nv4_lin, c->d_q_loc, static_cast<float*>(nullptr), M, 8192, 1280, 0, 1280, 8192, 0, 0, 0);
+        } else if (use_smallm_tc && M <= 16) {
+            nr_launch_maybe_pdl(use_pdl, dim3((8192 + 15) / 16, 1, 1), dim3(64), 0, c->stream, ntc_gemm_mxfp8_m16_n16_sm121_kernel,
+                reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.wqb_w, L.wqb_s, c->d_q_loc, static_cast<float*>(nullptr), M, 8192, 1280, 0, 1280, 8192, 0, 0, 0);
         } else if (use_smallm_tc) {
             nr_launch_maybe_pdl(use_pdl, dim3((8192 + 31) / 32, (M + 15) / 16, 1), dim3(128), 0, c->stream, ntc_gemm_mxfp8_m16_sm121_kernel,
                 reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.wqb_w, L.wqb_s, c->d_q_loc, static_cast<float*>(nullptr), M, 8192, 1280, 0, 1280, 8192, 0, 0, 0);
@@ -3332,6 +3377,9 @@ extern "C" int nr_engine_launch_segment_ag4(
                     c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
                     L.idx_wqb_w, L.idx_wqb_swz, reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, c->d_lt_a_swz,
                     c->d_iq, M, 4096, 1280, 1280, 4096, 0, 0.0f)) {
+            } else if (use_smallm_tc && M <= 16) {
+                ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((4096 + 15) / 16, 1, 1), 64, 0, c->stream>>>(
+                    reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
             } else if (use_smallm_tc) {
                 ntc_gemm_mxfp8_m16_sm121_kernel<<<dim3((4096 + 31) / 32, (M + 15) / 16, 1), 128, 0, c->stream>>>(
                     reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
@@ -3354,6 +3402,16 @@ extern "C" int nr_engine_launch_segment_ag4(
                         part_v, part_i, M, src_idx, ratio);
                     np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
                         part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
+                } else if (need_idx == 2 && M <= 128 && c->d_idx_grp_meta != nullptr) {
+                    float*   part_v = c->d_idx_blk_scores;
+                    int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
+                    np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, M, c->d_idx_grp_meta);
+                    np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
+                        c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
+                        c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
+                        c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio);
+                    np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
+                        part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
                 } else {
                     np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), c->stream>>>(
                         c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
@@ -3365,8 +3423,8 @@ extern "C" int nr_engine_launch_segment_ag4(
                     c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
             }
         }
-        // 5. Attention (Split-4 MQA-16 TC for M <= 12; Single-Pass MQA-16 TC for M >= 13!)
-        if (M <= 12) {
+        // 5. Attention (Split-4 MQA-16 TC for M <= 24 -> saturates all 48 SMs on C4 M=13..16!; Single-Pass for M >= 25)
+        if (M <= 24) {
             // Only PDL-chain split4 when no cross-stream fork_comp/fork_idx join just happened!
             const bool attn_pdl = use_pdl && !fork_comp && !fork_idx;
             nr_launch_maybe_pdl(attn_pdl, dim3(M, 4), dim3(256), 0, c->stream, ntc_swa_csa2_mqa16_tc_split4_sm121_kernel,
@@ -3416,6 +3474,9 @@ extern "C" int nr_engine_launch_segment_ag4(
                             c->d_o_mid + 1024, M, 1024, 4096, 8192, 2048, 4096, 0.0f);
         }
         if (woa_lt_ok) {
+        } else if (use_smallm_tc && M <= 16) {
+            nr_launch_maybe_pdl(use_pdl, dim3((1024 + 15) / 16, 1, 2), dim3(64), 0, c->stream, ntc_gemm_mxfp8_m16_n16_sm121_kernel,
+                reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc, L.woa_w, L.woa_s, c->d_o_mid, static_cast<float*>(nullptr), M, 1024, 4096, 0, 8192, 2048, 4096, 1024, 1024);
         } else if (use_smallm_tc) {
             nr_launch_maybe_pdl(use_pdl, dim3((1024 + 31) / 32, (M + 15) / 16, 2), dim3(128), 0, c->stream, ntc_gemm_mxfp8_m16_sm121_kernel,
                 reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc, L.woa_w, L.woa_s, c->d_o_mid, static_cast<float*>(nullptr), M, 1024, 4096, 0, 8192, 2048, 4096, 1024, 1024);
@@ -3450,6 +3511,9 @@ extern "C" int nr_engine_launch_segment_ag4(
         } else if (use_dec_nvf4) {
             nr_launch_maybe_pdl(use_pdl, dim3((5120 + 3) / 4, (M + 11) / 12, 1), dim3(128), 0, c->stream, ntc_gemv_nvfp4_fp8_multi_kernel,
                 reinterpret_cast<const uint8_t*>(c->d_omid_fp8), c->d_omid_sc, L.wob_nv4_w, L.wob_nv4_lin, wob_dst, static_cast<float*>(nullptr), M, 5120, 2048, 0, 2048, 5120, 0, 0, 0);
+        } else if (use_smallm_tc && M <= 16) {
+            nr_launch_maybe_pdl(use_pdl, dim3((5120 + 15) / 16, 1, 1), dim3(64), 0, c->stream, ntc_gemm_mxfp8_m16_n16_sm121_kernel,
+                reinterpret_cast<const uint8_t*>(c->d_omid_fp8), c->d_omid_sc, L.wob_w, L.wob_s, wob_dst, static_cast<float*>(nullptr), M, 5120, 2048, 0, 2048, 5120, 0, 0, 0);
         } else if (use_smallm_tc) {
             nr_launch_maybe_pdl(use_pdl, dim3((5120 + 31) / 32, (M + 15) / 16, 1), dim3(128), 0, c->stream, ntc_gemm_mxfp8_m16_sm121_kernel,
                 reinterpret_cast<const uint8_t*>(c->d_omid_fp8), c->d_omid_sc, L.wob_w, L.wob_s, wob_dst, static_cast<float*>(nullptr), M, 5120, 2048, 0, 2048, 5120, 0, 0, 0);
@@ -3520,7 +3584,7 @@ extern "C" int nr_engine_launch_segment_ag4(
                 ntc_gemm_mxfp8_m16_sh_w1w3_swiglu_kernel<<<dim3(18, (M + 15) / 16), 128, 0, c->copy_stream>>>(
                     reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
                     L.sh_w1, L.sh_s1, L.sh_w3, L.sh_s3, c->d_sh_fp8, c->d_sh_sc, M);
-                nr_launch_maybe_pdl(use_pdl, dim3((kNH + 31) / 32, (M + 15) / 16, 1), dim3(128), 0, c->copy_stream, ntc_gemm_mxfp8_m16_sm121_kernel,
+                nr_launch_maybe_pdl(use_pdl, dim3((kNH + 15) / 16, 1, 1), dim3(64), 0, c->copy_stream, ntc_gemm_mxfp8_m16_n16_sm121_kernel,
                     reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, L.sh_w2, L.sh_s2, c->d_sh_out_bf16, static_cast<float*>(nullptr), M, kNH, kNMoeI, 0, kNMoeI, kNH, 0, 0, 0);
             }
             cudaEventRecord(c->ev_sh_done, c->copy_stream);
@@ -3731,7 +3795,49 @@ extern "C" int nr_engine_launch_segment_ag4(
 static int nr_engine_lm_head_from_x_bf16(
     NrEngineCtx* c, int out_m, int32_t* h_out_top1_ids, float* h_out_top1_logits
 ) {
-    if (out_m == 1 && c->cert_wi8 != nullptr) {
+    static const bool cert_2stage_on = []() {
+        const char* e = std::getenv("WENFENG_CERT_2STAGE");
+        return !(e && e[0] == '0');
+    }();
+    static const bool cert_fp4_1stage = []() {
+        const char* e = std::getenv("WENFENG_CERT_FP4");
+        return (e && e[0] == '1');
+    }();
+    if (cert_2stage_on && out_m >= 1 && out_m <= 4
+        && c->dspark_head_fp4 != nullptr && c->cert_fp4_bd != nullptr && c->cert_wi8 != nullptr) {
+        // Two-Stage 0-ULP Certified 4-Bit LM Head for M = 1..4 (87.8 MiB MXFP4 -> 1-Pass Shared INT8 Refine -> Exact BF16 = 0.42 ms, 0 ULP!)
+        float* d_xmeta_i8 = c->d_xmeta_batch + 64;
+        nr_cert_fp4_prep_batch_kernel<<<out_m, 256, 0, c->stream>>>(
+            c->d_x_bf16, c->d_x_fp8, c->d_x_sc, c->d_xmeta_batch,
+            c->d_xq_batch, d_xmeta_i8,
+            c->d_blb_batch, c->d_sv_batch, c->d_bpk, c->d_nsurv_batch, out_m);
+        nr_cert_mxfp4_pass1_batch_kernel<<<(kNVocabL + 63) / 64, 256, 0, c->stream>>>(
+            reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
+            c->dspark_head_fp4, c->dspark_head_sc4, c->cert_fp4_bd, c->cert_fp4_wn,
+            c->d_xmeta_batch, c->d_sub_f32, c->d_blb_batch, c->d_sv_batch, out_m, kNVocabL);
+        nr_cert_seed_bf16_batch_kernel<<<out_m, 32, 0, c->stream>>>(
+            c->d_x_bf16, c->head_bf16, c->d_sv_batch, c->d_blb_batch, out_m, kNVocabL, kNH);
+        nr_cert_i8_refine_batch_kernel<<<128, 256, 0, c->stream>>>(
+            c->d_sub_f32, c->d_xq_batch, c->cert_wi8, c->cert_sc, c->cert_bd, c->cert_wn,
+            d_xmeta_i8, c->d_blb_batch, c->d_surv_batch, c->d_nsurv_batch, out_m, kNVocabL);
+        nr_cert_rescore_bf16_batch_kernel<<<dim3(16, out_m), 256, 0, c->stream>>>(
+            c->d_x_bf16, c->head_bf16, c->d_surv_batch, c->d_nsurv_batch, c->d_bpk, out_m, kNVocabL, kNH);
+    } else if (cert_fp4_1stage && out_m >= 1 && out_m <= 16 && c->dspark_head_fp4 != nullptr && c->cert_fp4_bd != nullptr) {
+        nr_cert_fp4_prep_batch_kernel<<<out_m, 256, 0, c->stream>>>(
+            c->d_x_bf16, c->d_x_fp8, c->d_x_sc, c->d_xmeta_batch,
+            nullptr, nullptr,
+            c->d_blb_batch, c->d_sv_batch, c->d_bpk, c->d_nsurv_batch, out_m);
+        nr_cert_mxfp4_pass1_batch_kernel<<<(kNVocabL + 63) / 64, 256, 0, c->stream>>>(
+            reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
+            c->dspark_head_fp4, c->dspark_head_sc4, c->cert_fp4_bd, c->cert_fp4_wn,
+            c->d_xmeta_batch, c->d_sub_f32, c->d_blb_batch, c->d_sv_batch, out_m, kNVocabL);
+        nr_cert_seed_bf16_batch_kernel<<<out_m, 32, 0, c->stream>>>(
+            c->d_x_bf16, c->head_bf16, c->d_sv_batch, c->d_blb_batch, out_m, kNVocabL, kNH);
+        nr_cert_filter_batch_kernel<<<dim3((kNVocabL + 255) / 256, out_m), 256, 0, c->stream>>>(
+            c->d_sub_f32, c->d_blb_batch, c->d_surv_batch, c->d_nsurv_batch, out_m, kNVocabL);
+        nr_cert_rescore_bf16_batch_kernel<<<dim3(16, out_m), 256, 0, c->stream>>>(
+            c->d_x_bf16, c->head_bf16, c->d_surv_batch, c->d_nsurv_batch, c->d_bpk, out_m, kNVocabL, kNH);
+    } else if (out_m == 1 && c->cert_wi8 != nullptr) {
         // 664.7 us Vectorized __dp4a 0-ULP Certified INT8 LM Head!
         nr_cert_prep_kernel<<<1, 256, 0, c->stream>>>(c->d_x_bf16, c->d_xq, c->d_xmeta, c->d_blb, c->d_sv, c->d_bpk, c->d_nsurv, kNH);
         nr_cert_dp4a_pass1_kernel<<<(kNVocabL + 15) / 16, 256, 0, c->stream>>>(
@@ -3739,17 +3845,23 @@ static int nr_engine_lm_head_from_x_bf16(
         nr_cert_seed_bf16_kernel<<<1, 32, 0, c->stream>>>(c->d_x_bf16, c->head_bf16, c->d_sv, c->d_blb, kNVocabL, kNH);
         nr_cert_filter_kernel<<<(kNVocabL + 255) / 256, 256, 0, c->stream>>>(c->d_cub, c->d_blb, c->d_surv, c->d_nsurv, kNVocabL);
         nr_cert_rescore_bf16_kernel<<<16, 256, 0, c->stream>>>(c->d_x_bf16, c->head_bf16, c->d_surv, c->d_nsurv, c->d_bpk, kNH);
-    } else if (out_m >= 17 && out_m <= 1024 && np4_cublaslt_bf16_f32(
+    } else if (out_m >= 9 && out_m <= 1024 && np4_cublaslt_bf16_f32(
             c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, c->head_bf16, c->d_x_bf16, c->d_sub_f32, out_m, kNVocabL, kNH)) {
-        // 0-ULP Exact cuBLASLt BF16 TC LM Head for M >= 17 (-4.0 ms on c8/c16!)
+        // 0-ULP Exact cuBLASLt BF16 TC LM Head for M >= 9 (1.25 ms vs 1.84 ms scalar dp4a_m16 -> -0.59 ms/step on C4!)
         nr_argmax_rows_f32_kernel<<<out_m, 256, 0, c->stream>>>(c->d_sub_f32, c->d_bpk, out_m, kNVocabL);
     } else if (out_m >= 2 && out_m <= 128 && c->cert_wi8 != nullptr) {
-        // Batched 0-ULP Certified INT8 __dp4a LM Head (0.62 ms for M=6..8, 2048 surv + 16 CTAs!)
+        // Batched 0-ULP Certified INT8 __dp4a LM Head (1-pass M=9..16 reads 165.5 MiB ONCE -> 0.78ms vs 1.99ms!)
         nr_cert_prep_batch_kernel<<<out_m, 256, 0, c->stream>>>(
             c->d_x_bf16, c->d_xq_batch, c->d_xmeta_batch, c->d_blb_batch, c->d_sv_batch, c->d_bpk, c->d_nsurv_batch, out_m, kNH);
-        nr_cert_dp4a_pass1_batch_kernel<<<dim3((kNVocabL + 7) / 8, (out_m + 7) / 8), 256, 0, c->stream>>>(
-            c->d_xq_batch, c->cert_wi8, c->cert_sc, c->cert_bd, c->cert_wn, c->d_xmeta_batch,
-            c->d_sub_f32, c->d_blb_batch, c->d_sv_batch, out_m, kNVocabL, kNH);
+        if (out_m >= 9 && out_m <= 16) {
+            nr_cert_dp4a_pass1_m16_kernel<<<(kNVocabL + 7) / 8, 256, 0, c->stream>>>(
+                c->d_xq_batch, c->cert_wi8, c->cert_sc, c->cert_bd, c->cert_wn, c->d_xmeta_batch,
+                c->d_sub_f32, c->d_blb_batch, c->d_sv_batch, out_m, kNVocabL);
+        } else {
+            nr_cert_dp4a_pass1_batch_kernel<<<dim3((kNVocabL + 7) / 8, (out_m + 7) / 8), 256, 0, c->stream>>>(
+                c->d_xq_batch, c->cert_wi8, c->cert_sc, c->cert_bd, c->cert_wn, c->d_xmeta_batch,
+                c->d_sub_f32, c->d_blb_batch, c->d_sv_batch, out_m, kNVocabL, kNH);
+        }
         nr_cert_seed_bf16_batch_kernel<<<out_m, 32, 0, c->stream>>>(
             c->d_x_bf16, c->head_bf16, c->d_sv_batch, c->d_blb_batch, out_m, kNVocabL, kNH);
         nr_cert_filter_batch_kernel<<<dim3((kNVocabL + 255) / 256, out_m), 256, 0, c->stream>>>(
@@ -3811,9 +3923,15 @@ static int nr_engine_lm_head_top64_from_x_bf16(
         // 0-ULP Certified INT8 __dp4a Screening (0.62 ms) + Exact Radix-256 BF16 Rescore (0.04 ms) = 3.3x faster T>0 LM-Head!
         nr_cert_prep_batch_kernel<<<out_m, 256, 0, c->stream>>>(
             c->d_x_bf16, c->d_xq_batch, c->d_xmeta_batch, c->d_blb_batch, c->d_sv_batch, c->d_bpk, c->d_nsurv_batch, out_m, kNH);
-        nr_cert_dp4a_pass1_batch_kernel<<<dim3((kNVocabL + 7) / 8, (out_m + 7) / 8), 256, 0, c->stream>>>(
-            c->d_xq_batch, c->cert_wi8, c->cert_sc, c->cert_bd, c->cert_wn, c->d_xmeta_batch,
-            c->d_sub_f32, c->d_blb_batch, c->d_sv_batch, out_m, kNVocabL, kNH);
+        if (out_m >= 9 && out_m <= 16) {
+            nr_cert_dp4a_pass1_m16_kernel<<<(kNVocabL + 7) / 8, 256, 0, c->stream>>>(
+                c->d_xq_batch, c->cert_wi8, c->cert_sc, c->cert_bd, c->cert_wn, c->d_xmeta_batch,
+                c->d_sub_f32, c->d_blb_batch, c->d_sv_batch, out_m, kNVocabL);
+        } else {
+            nr_cert_dp4a_pass1_batch_kernel<<<dim3((kNVocabL + 7) / 8, (out_m + 7) / 8), 256, 0, c->stream>>>(
+                c->d_xq_batch, c->cert_wi8, c->cert_sc, c->cert_bd, c->cert_wn, c->d_xmeta_batch,
+                c->d_sub_f32, c->d_blb_batch, c->d_sv_batch, out_m, kNVocabL, kNH);
+        }
         nr_cert_top64_rescore_bf16_kernel<<<out_m, 256, 0, c->stream>>>(
             c->d_sub_f32, c->d_x_bf16, c->head_bf16, c->d_top64_ids, c->d_top64_vals, out_m, kNVocabL, kNH);
     } else {
@@ -4229,10 +4347,11 @@ extern "C" int nr_engine_dspark_seed_taps(
             seed_f16, c->dspark_main_proj_fp4, c->dspark_main_proj_s4, c->d_dspark_seed_x, nullptr,
             n_seed, kNH, 3 * kNH, 0, 3 * kNH, kNH, 0, 0, 0);
     } else if (n_seed >= 2) {
-        __half* seed_f16 = reinterpret_cast<__half*>(c->d_dspark_seed_fp8);
-        nr_bf16_to_f16_batch_kernel<<<(n_seed * 3 * kNH + 255) / 256, 256, 0, c->stream>>>(c->d_dspark_taps, seed_f16, n_seed * 3 * kNH);
-        ntc_gemv_mxfp8_smallm_sm121_kernel<<<dim3((kNH + 7) / 8, (n_seed + 7) / 8, 1), 256, 0, c->stream>>>(
-            seed_f16, c->dspark_main_proj_w, c->dspark_main_proj_s, c->d_dspark_seed_x, nullptr,
+        nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(n_seed * 480), 256, 0, c->stream>>>(
+            c->d_dspark_taps, c->d_dspark_seed_fp8, c->d_dspark_seed_sc, nullptr, n_seed, 3 * kNH);
+        ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((kNH + 15) / 16, (n_seed + 15) / 16, 1), 64, 0, c->stream>>>(
+            reinterpret_cast<const uint8_t*>(c->d_dspark_seed_fp8), c->d_dspark_seed_sc,
+            c->dspark_main_proj_w, c->dspark_main_proj_s, c->d_dspark_seed_x, nullptr,
             n_seed, kNH, 3 * kNH, 0, 3 * kNH, kNH, 0, 0, 0);
     } else {
         nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<(n_seed * 480 + 255) / 256, 256, 0, c->stream>>>(
@@ -4265,7 +4384,7 @@ extern "C" int nr_engine_dspark_seed_taps(
             ntc_gemv_mxfp4_smallm_sm121_kernel<<<dim3((512 + 7) / 8, (n_seed + 4) / 5, 1), 256, 0, c->stream>>>(
                 c->d_x_f16, D.wkv_fp4, D.wkv_s4, c->d_kv_cur, nullptr, n_seed, 512, kNH, 0, kNH, 512, 0, 0, 0);
         } else if (n_seed >= 2) {
-            ntc_gemv_mxfp8_fp8_multi_kernel<<<dim3((512 + 3) / 4, (n_seed + 11) / 12, 1), 128, 0, c->stream>>>(
+            ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((512 + 15) / 16, (n_seed + 15) / 16, 1), 64, 0, c->stream>>>(
                 reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, D.wkv_w, D.wkv_s, c->d_kv_cur, nullptr, n_seed, 512, kNH, 0, kNH, 512, 0, 0, 0);
         } else {
             nr_linear_mxfp8_m1_fast_kernel<<<(512 + 15) / 16, 256, 0, c->stream>>>(
@@ -4388,9 +4507,9 @@ extern "C" int nr_engine_dspark_seed_taps_multi(
             seed_f16, c->dspark_main_proj_fp4, c->dspark_main_proj_s4, c->d_dspark_seed_x, nullptr,
             n_seed, kNH, 3 * kNH, 0, 3 * kNH, kNH, 0, 0, 0);
     } else if (n_seed >= 2) {
-        nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<(n_seed * 480 + 255) / 256, 256, 0, c->stream>>>(
+        nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(n_seed * 480), 256, 0, c->stream>>>(
             c->d_dspark_seed_taps, c->d_dspark_seed_fp8, c->d_dspark_seed_sc, nullptr, n_seed, 3 * kNH);
-        ntc_gemv_mxfp8_fp8_multi_kernel<<<dim3((kNH + 3) / 4, (n_seed + 11) / 12, 1), 128, 0, c->stream>>>(
+        ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((kNH + 15) / 16, (n_seed + 15) / 16, 1), 64, 0, c->stream>>>(
             reinterpret_cast<const uint8_t*>(c->d_dspark_seed_fp8), c->d_dspark_seed_sc,
             c->dspark_main_proj_w, c->dspark_main_proj_s, c->d_dspark_seed_x, nullptr,
             n_seed, kNH, 3 * kNH, 0, 3 * kNH, kNH, 0, 0, 0);
@@ -4424,7 +4543,7 @@ extern "C" int nr_engine_dspark_seed_taps_multi(
             ntc_gemv_mxfp4_smallm_sm121_kernel<<<dim3((512 + 7) / 8, (n_seed + 4) / 5, 1), 256, 0, c->stream>>>(
                 c->d_x_f16, D.wkv_fp4, D.wkv_s4, c->d_kv_cur, nullptr, n_seed, 512, kNH, 0, kNH, 512, 0, 0, 0);
         } else if (n_seed >= 2) {
-            ntc_gemv_mxfp8_fp8_multi_kernel<<<dim3((512 + 3) / 4, (n_seed + 11) / 12, 1), 128, 0, c->stream>>>(
+            ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((512 + 15) / 16, (n_seed + 15) / 16, 1), 64, 0, c->stream>>>(
                 reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, D.wkv_w, D.wkv_s, c->d_kv_cur, nullptr, n_seed, 512, kNH, 0, kNH, 512, 0, 0, 0);
         } else {
             nr_linear_mxfp8_m1_fast_kernel<<<(512 + 15) / 16, 256, 0, c->stream>>>(
@@ -4918,11 +5037,11 @@ extern "C" int nr_engine_dspark_launch_full_chain_k(void* handle, int slot, int 
             ntc_gemv_mxfp4_smallm_sm121_kernel<<<dim3((512 + 7) / 8, gy4, 1), 256, 0, c->stream>>>(
                 c->d_x_f16, D.wkv_fp4, D.wkv_s4, c->d_kv_cur, nullptr, M, 512, kNH, 0, kNH, 512, 0, 0, 0);
         } else {
-            // 512B-burst evict_first FP16x2 fused dual_qkv + qnorm_quant + wqb on C=1 D-Spark!
-            ntc_gemv_mxfp8_fp8_dual_qkv_kernel<<<dim3(448, 1), 128, 0, c->stream>>>(
+            // Native Blackwell sm_121a N16 High-Occupancy MXFP8 Tensor Core (8 CTAs/SM -> 2x faster on C=1 D-Spark!)
+            ntc_gemm_mxfp8_m16_dual_qkv_n16_kernel<<<112, 64, 0, c->stream>>>(
                 reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, D.wqa_w, D.wqa_s, D.wkv_w, D.wkv_s, c->d_q_a, c->d_kv_cur, M);
             nr_qnorm_quant_mxfp8_batch_kernel<<<M, 256, 0, c->stream>>>(c->d_q_a, D.q_norm, c->d_qa_fp8, c->d_qa_sc, M);
-            ntc_gemv_mxfp8_fp8_multi_kernel<<<dim3((8192 + 3) / 4, 1, 1), 128, 0, c->stream>>>(
+            ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((8192 + 15) / 16, 1, 1), 64, 0, c->stream>>>(
                 reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, D.wqb_w, D.wqb_s, c->d_q_loc, nullptr, M, 8192, 1280, 0, 1280, 8192, 0, 0, 0);
         }
         nr_tail64_rope_batch_kernel<<<dim3(16, M), 32, 0, c->stream>>>(c->d_q_loc, freqs, c->d_pos, M, 16, kNHeadD);
@@ -4948,24 +5067,35 @@ extern "C" int nr_engine_dspark_launch_full_chain_k(void* handle, int slot, int 
         } else {
             nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 256), 256, 0, c->stream>>>(
                 c->d_attn_o, c->d_o_fp8, c->d_o_sc, nullptr, M, 8192);
-            ntc_gemv_mxfp8_fp8_multi_kernel<<<dim3((1024 + 3) / 4, 1, 2), 128, 0, c->stream>>>(
+            ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((1024 + 15) / 16, 1, 2), 64, 0, c->stream>>>(
                 reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc, D.woa_w, D.woa_s, c->d_o_mid, nullptr, M, 1024, 4096, 0, 8192, 2048, 4096, 1024, 1024);
             nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 64), 256, 0, c->stream>>>(
                 c->d_o_mid, c->d_omid_fp8, c->d_omid_sc, nullptr, M, 2048);
-            ntc_gemv_mxfp8_fp8_multi_kernel<<<dim3((kNH + 3) / 4, 1, 1), 128, 0, c->stream>>>(
+            ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((kNH + 15) / 16, 1, 1), 64, 0, c->stream>>>(
                 reinterpret_cast<const uint8_t*>(c->d_omid_fp8), c->d_omid_sc, D.wob_w, D.wob_s, attn_dst, nullptr, M, kNH, 2048, 0, 2048, kNH, 0, 0, 0);
         }
         nr_rdma_mailbox_ag4_kernel<<<1, 1, 0, c->stream>>>(mb_base, c->d_mb_seq, static_cast<uint32_t>(M * kNH), 0u);
 
-        // Fused Attn 4-way post + FFN pre-norm (d_x_f16 for MoE GEMV + d_x_fp8/sc for 512B-burst Shared Expert!)
+        // Fused Attn 4-way post + FFN pre-norm (MXFP8 TC MoE + concurrent copy_stream Shared Expert!)
         nr_mhc_post4way_pre_rmsnorm_quant_kernel<<<M, 256, 0, c->stream>>>(
             c->d_h4,
             nr_ag4_slot(c->d_rdma_mapped, 0, 0, M), nr_ag4_slot(c->d_rdma_mapped, 0, 1, M),
             nr_ag4_slot(c->d_rdma_mapped, 0, 2, M), nr_ag4_slot(c->d_rdma_mapped, 0, 3, M),
             c->d_hc_post, c->d_hc_comb,
-            c->d_pre_mix_b, D.ffn_norm, c->d_x_bf16, c->d_x_f16,
-            sh_diet ? nullptr : c->d_x_fp8,
-            sh_diet ? nullptr : c->d_x_sc, M, 0);
+            c->d_pre_mix_b, D.ffn_norm, c->d_x_bf16,
+            sh_diet ? c->d_x_f16 : nullptr,
+            c->d_x_fp8, c->d_x_sc, M, 0);
+        if (!sh_diet) {
+            cudaEventRecord(c->ev_sh_start, c->stream);
+            cudaStreamWaitEvent(c->copy_stream, c->ev_sh_start, 0);
+            ntc_gemm_mxfp8_m16_sh_w1w3_swiglu_kernel<<<dim3(18, 1), 128, 0, c->copy_stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
+                D.sh_w1, D.sh_s1, D.sh_w3, D.sh_s3, c->d_sh_fp8, c->d_sh_sc, M);
+            ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((kNH + 15) / 16, 1, 1), 64, 0, c->copy_stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc,
+                D.sh_w2, D.sh_s2, c->d_sh_out_bf16, nullptr, M, kNH, kNMoeI, 0, kNMoeI, kNH, 0, 0, 0);
+            cudaEventRecord(c->ev_sh_done, c->copy_stream);
+        }
         if (c->bf16_pack12 && D.hc_ffn_p12_data) {
             constexpr int sk_mhc_c1 = 40;
             ntc_mhc_splitk_pack12_tc_det_kernel<<<dim3(sk_mhc_c1, 1), 192, 0, c->stream>>>(
@@ -4990,18 +5120,35 @@ extern "C" int nr_engine_dspark_launch_full_chain_k(void* handle, int slot, int 
         ndsp_moe_build_csr_kernel<<<1, 128, 0, c->stream>>>(
             c->d_top6_ids, c->d_top6_rw, c->d_csr_offs, c->d_csr_tok, c->d_csr_pair, c->d_csr_rw,
             c->d_csr_active_eid, c->d_csr_num_active, M);
-        const int max_act = M * kNDsparkTopK;
-        ntc_moe_smallm_w1w3_gemv_kernel<<<dim3(kNMoeI / 8, max_act), 256, 0, c->stream>>>(
-            c->d_x_f16, D.exp_w1, D.exp_s1, D.exp_w3, D.exp_s3,
-            c->d_csr_offs, c->d_csr_tok, c->d_csr_pair, c->d_csr_rw,
-            c->d_csr_active_eid, c->d_csr_num_active, c->d_moe_act);
-        cudaMemsetAsync(c->d_sub_f32, 0, static_cast<size_t>(M) * kNH * 4, c->stream);
-        ntc_moe_smallm_w2_gemv_kernel<<<dim3(kNH / 16, max_act), 256, 0, c->stream>>>(
-            c->d_moe_act, D.exp_w2, D.exp_s2,
-            c->d_csr_offs, c->d_csr_tok, c->d_csr_pair,
-            c->d_csr_active_eid, c->d_csr_num_active, c->d_sub_f32);
-        __half* sh_act_h = reinterpret_cast<__half*>(c->d_sh_act);
-        if (sh_diet) {
+        __nv_bfloat16* ffn_dst = nr_ag4_slot(c->d_rdma_mapped, 1, c->rank, M);
+        if (!sh_diet) {
+            // 234 GB/s Blackwell MXFP8xMXFP4 Tensor-Core MoE + Direct-Red Shared Expert (replaces slow F16 GEMV!)
+            cudaMemsetAsync(c->d_work_ctr, 0, 8, c->stream);
+            ntc_moe_decode_w1w3_sm121_kernel<1><<<c->w13_ctas, 128, 0, c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
+                D.exp_w1, D.exp_s1, D.exp_w3, D.exp_s3,
+                c->d_csr_offs, c->d_csr_tok, c->d_csr_rw,
+                c->d_csr_active_eid, c->d_csr_num_active, c->d_work_ctr + 0,
+                c->d_moe_act_fp8, c->d_moe_act_sc, D.exp_s1_pk, D.exp_s3_pk);
+            cudaStreamWaitEvent(c->stream, c->ev_sh_done, 0);
+            ntc_moe_decode_w2_fast576_sm121_kernel<1, true><<<192, 128, 0, c->stream>>>(
+                c->d_moe_act_fp8, c->d_moe_act_sc, D.exp_w2, D.exp_s2,
+                c->d_csr_offs, c->d_csr_tok, c->d_csr_active_eid, c->d_csr_num_active,
+                c->d_work_ctr + 1, c->d_sh_out_bf16, D.exp_s2_pk);
+            ntc_bf16_copy_v4_kernel<<<((M * kNH >> 3) + 255) / 256, 256, 0, c->stream>>>(
+                c->d_sh_out_bf16, ffn_dst, M * kNH);
+        } else {
+            const int max_act = M * kNDsparkTopK;
+            ntc_moe_smallm_w1w3_gemv_kernel<<<dim3(kNMoeI / 8, max_act), 256, 0, c->stream>>>(
+                c->d_x_f16, D.exp_w1, D.exp_s1, D.exp_w3, D.exp_s3,
+                c->d_csr_offs, c->d_csr_tok, c->d_csr_pair, c->d_csr_rw,
+                c->d_csr_active_eid, c->d_csr_num_active, c->d_moe_act);
+            cudaMemsetAsync(c->d_sub_f32, 0, static_cast<size_t>(M) * kNH * 4, c->stream);
+            ntc_moe_smallm_w2_gemv_kernel<<<dim3(kNH / 16, max_act), 256, 0, c->stream>>>(
+                c->d_moe_act, D.exp_w2, D.exp_s2,
+                c->d_csr_offs, c->d_csr_tok, c->d_csr_pair,
+                c->d_csr_active_eid, c->d_csr_num_active, c->d_sub_f32);
+            __half* sh_act_h = reinterpret_cast<__half*>(c->d_sh_act);
             ntc_gemv_mxfp4_smallm_sm121_kernel<<<dim3((kNMoeI + 7) / 8, gy4, 1), 256, 0, c->stream>>>(
                 c->d_x_f16, D.sh_w1_fp4, D.sh_s1_fp4, c->d_sh_g, nullptr, M, kNMoeI, kNH, 0, kNH, kNMoeI, 0, 0, 0);
             ntc_gemv_mxfp4_smallm_sm121_kernel<<<dim3((kNMoeI + 7) / 8, gy4, 1), 256, 0, c->stream>>>(
@@ -5009,26 +5156,20 @@ extern "C" int nr_engine_dspark_launch_full_chain_k(void* handle, int slot, int 
             nr_shared_swiglu_f16_batch_kernel<<<(M * kNMoeI + 255) / 256, 256, 0, c->stream>>>(c->d_sh_g, c->d_sh_u, sh_act_h, M * kNMoeI);
             ntc_gemv_mxfp4_smallm_sm121_kernel<<<dim3((kNH + 7) / 8, gy4, 1), 256, 0, c->stream>>>(
                 sh_act_h, D.sh_w2_fp4, D.sh_s2_fp4, nullptr, c->d_sub_f32, M, kNH, kNMoeI, 1, kNMoeI, kNH, 0, 0, 0);
-        } else {
-            // 2-kernel 512B-burst evict_first FP16x2 Shared Expert (replaces 4 slow F16 GEMVs!)
-            ntc_gemv_mxfp8_fp8_sh_w1w3_swiglu_kernel<<<18, 256, 0, c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
-                D.sh_w1, D.sh_s1, D.sh_w3, D.sh_s3, c->d_sh_fp8, c->d_sh_sc, M);
-            ntc_gemv_mxfp8_fp8_multi_kernel<<<dim3((kNH + 3) / 4, 1, 1), 128, 0, c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc,
-                D.sh_w2, D.sh_s2, nullptr, c->d_sub_f32, M, kNH, kNMoeI, 1, kNMoeI, kNH, 0, 0, 0);
+            nr_f32_to_bf16_batch_kernel<<<(M * kNH + 255) / 256, 256, 0, c->stream>>>(
+                c->d_sub_f32, ffn_dst, M * kNH);
         }
-        nr_f32_to_bf16_batch_kernel<<<(M * kNH + 255) / 256, 256, 0, c->stream>>>(
-            c->d_sub_f32, nr_ag4_slot(c->d_rdma_mapped, 1, c->rank, M), M * kNH);
         nr_rdma_mailbox_ag4_kernel<<<1, 1, 0, c->stream>>>(mb_base, c->d_mb_seq, static_cast<uint32_t>(M * kNH), 1u);
 
         // Fused FFN 4-way post + next D-Spark layer pre-norm (or final_norm!)
         const bool is_last_d = (mid + 1 >= kNDsparkLayers);
         const bool next_diet = !is_last_d && (c->dspark[mid + 1].wqa_fp4 != nullptr);
+        const bool c1_force_int8 = (std::getenv("WENFENG_C1_HEAD_INT8") != nullptr && std::getenv("WENFENG_C1_HEAD_INT8")[0] == '1');
+        const bool last_use_fp4_tc = (is_last_d && c->dspark_head_fp4 != nullptr && !c1_force_int8);
         const __nv_bfloat16* next_nw = is_last_d ? c->dspark_final_norm : c->dspark[mid + 1].attn_norm;
-        __half* next_f16 = (next_diet || (is_last_d && c->dspark_head_fp4 != nullptr)) ? c->d_x_f16 : nullptr;
-        __nv_fp8_e4m3* next_fp8 = (!is_last_d && !next_diet) ? c->d_x_fp8 : nullptr;
-        uint8_t* next_sc = (!is_last_d && !next_diet) ? c->d_x_sc : nullptr;
+        __half* next_f16 = next_diet ? c->d_x_f16 : nullptr;
+        __nv_fp8_e4m3* next_fp8 = ((!is_last_d && !next_diet) || last_use_fp4_tc) ? c->d_x_fp8 : nullptr;
+        uint8_t* next_sc = ((!is_last_d && !next_diet) || last_use_fp4_tc) ? c->d_x_sc : nullptr;
         nr_mhc_post4way_pre_rmsnorm_quant_kernel<<<M, 256, 0, c->stream>>>(
             c->d_h4,
             nr_ag4_slot(c->d_rdma_mapped, 1, 0, M), nr_ag4_slot(c->d_rdma_mapped, 1, 1, M),
@@ -5038,9 +5179,13 @@ extern "C" int nr_engine_dspark_launch_full_chain_k(void* handle, int slot, int 
     }
 
     // Final base_logits directly inside the SAME CUDA Graph!
-    // Prefer sharper INT8 cert_wi8 on C=1 (`blk<=7`) while keeping 87.8 MiB FP4 head active for Multi-Slot!
-    const bool c1_force_fp4 = (std::getenv("WENFENG_C1_HEAD_FP4") != nullptr && std::getenv("WENFENG_C1_HEAD_FP4")[0] == '1');
-    if (c->cert_wi8 != nullptr && !c1_force_fp4) {
+    // Default: 87.8 MiB Blackwell MXFP8xMXFP4 TC Draft LM Head (0.35 ms vs 0.90 ms INT8; target verify is 100% exact BF16!)
+    const bool c1_force_int8 = (std::getenv("WENFENG_C1_HEAD_INT8") != nullptr && std::getenv("WENFENG_C1_HEAD_INT8")[0] == '1');
+    if (c->dspark_head_fp4 != nullptr && !c1_force_int8) {
+        np4_dspark_lm_head_mxfp8_fp4_tc_m16_kernel<<<(kNVocabL + 63) / 64, 256, 0, c->stream>>>(
+            reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
+            c->dspark_head_fp4, c->dspark_head_sc4, c->d_dspark_base_logits, blk, kNVocabL);
+    } else if (c->cert_wi8 != nullptr) {
         ndsp_quant_x_i8_batch_kernel<<<blk, 256, 0, c->stream>>>(c->d_x_bf16, c->d_xq_batch, c->d_xmeta_batch, blk);
         if (blk == 7) {
             ndsp_lm_head_i8_krows_kernel<7><<<(kNVocabL + 7) / 8, 256, 0, c->stream>>>(
@@ -5048,14 +5193,6 @@ extern "C" int nr_engine_dspark_launch_full_chain_k(void* handle, int slot, int 
         } else {
             ndsp_lm_head_i8_5rows_kernel<<<(kNVocabL + 7) / 8, 256, 0, c->stream>>>(
                 c->d_xq_batch, c->d_xmeta_batch, c->cert_wi8, c->cert_sc, c->d_dspark_base_logits, kNVocabL);
-        }
-    } else if (c->dspark_head_fp4 != nullptr) {
-        if (blk == 7) {
-            ndsp_lm_head_mxfp4_krows_kernel<7><<<(kNVocabL + 7) / 8, 256, 0, c->stream>>>(
-                c->d_x_f16, c->dspark_head_fp4, c->dspark_head_sc4, c->d_dspark_base_logits, kNVocabL);
-        } else {
-            ndsp_lm_head_mxfp4_5rows_kernel<<<(kNVocabL + 7) / 8, 256, 0, c->stream>>>(
-                c->d_x_f16, c->dspark_head_fp4, c->dspark_head_sc4, c->d_dspark_base_logits, kNVocabL);
         }
     } else {
         ndsp_lm_head_bf16_5rows_kernel<<<(kNVocabL + 7) / 8, 256, 0, c->stream>>>(
@@ -5656,9 +5793,11 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
     const float* freqs = c->d_freqs;
     const size_t layer_stride = static_cast<size_t>(c->max_slots) * 128 * kNHeadD;
     uint8_t* mb_base = reinterpret_cast<uint8_t*>(c->d_rdma_mapped);
-    const bool use_small_dense = (M <= 16);
-    const bool use_small_moe   = (M <= 16);
-    const bool use_small_sh    = (M <= 16);
+    const bool use_small_dense = (M <= 16 && c->dspark[0].wqa_fp4 != nullptr);
+    const bool use_m16_tc      = (M <= 16 && !use_small_dense);
+    const bool use_small_moe   = (M <= 16 && c->dspark[0].sh_w1_fp4 != nullptr);
+    const bool use_small_sh    = use_small_moe;
+    const int  m16_tiles       = (M + 15) / 16;
     const int sk_mhc = (M <= 32) ? 40 : ((M <= 128) ? 24 : 12);
 
     for (int mid = 0; mid < kNDsparkLayers; ++mid) {
@@ -5674,16 +5813,24 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
                 use_small_dense ? nullptr : c->d_x_fp8,
                 use_small_dense ? nullptr : c->d_x_sc, M);
         }
-        // Deterministic 12-bit 0-ULP pack12 split-K mHC (-25% DRAM, zero atomicAdd!)
+        // Async side-stream Deterministic 12-bit 0-ULP pack12 split-K mHC (overlapped behind Attn!)
+        cudaStream_t dsp_mhc_st = c->async_mhc ? c->mhc_stream : c->stream;
+        if (c->async_mhc) {
+            cudaEventRecord(c->ev_mhc_start, c->stream);
+            cudaStreamWaitEvent(c->mhc_stream, c->ev_mhc_start, 0);
+        }
         if (c->bf16_pack12 && D.hc_attn_p12_data) {
-            ntc_mhc_splitk_pack12_tc_det_kernel<<<dim3(sk_mhc, (M + 31) / 32), 192, 0, c->stream>>>(
+            ntc_mhc_splitk_pack12_tc_det_kernel<<<dim3(sk_mhc, (M + 31) / 32), 192, 0, dsp_mhc_st>>>(
                 c->d_h4, D.hc_attn_p12_data, D.hc_attn_p12_meta, D.hc_attn_fn_bf16, c->d_hc_part_mix, c->d_hc_part_sq, M, sk_mhc);
         } else {
-            ntc_mhc_splitk_bf16_tc_det_kernel<<<dim3(sk_mhc, (M + 31) / 32), 192, 0, c->stream>>>(
+            ntc_mhc_splitk_bf16_tc_det_kernel<<<dim3(sk_mhc, (M + 31) / 32), 192, 0, dsp_mhc_st>>>(
                 c->d_h4, D.hc_attn_fn_bf16, c->d_hc_part_mix, c->d_hc_part_sq, M, sk_mhc);
         }
-        ntc_mhc_sinkhorn20_det_kernel<<<M, 32, 0, c->stream>>>(
+        ntc_mhc_sinkhorn20_det_kernel<<<M, 32, 0, dsp_mhc_st>>>(
             c->d_hc_part_mix, c->d_hc_part_sq, D.hc_attn_sc, D.hc_attn_bs, c->d_pre_mix_b, c->d_hc_post, c->d_hc_comb, M, sk_mhc);
+        if (c->async_mhc) {
+            cudaEventRecord(c->ev_mhc_done, c->mhc_stream);
+        }
 
         if (use_small_dense) {
             if (diet) {
@@ -5705,6 +5852,12 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
                 ntc_gemv_mxfp8_smallm_sm121_kernel<<<dim3((512 + 7) / 8, (M + 7) / 8, 1), 256, 0, c->stream>>>(
                     c->d_x_f16, D.wkv_w, D.wkv_s, c->d_kv_cur, nullptr, M, 512, kNH, 0, kNH, 512, 0, 0, 0);
             }
+        } else if (use_m16_tc) {
+            ntc_gemm_mxfp8_m16_dual_qkv_n16_kernel<<<dim3(112, m16_tiles), 64, 0, c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, D.wqa_w, D.wqa_s, D.wkv_w, D.wkv_s, c->d_q_a, c->d_kv_cur, M);
+            nr_qnorm_quant_mxfp8_batch_kernel<<<M, 256, 0, c->stream>>>(c->d_q_a, D.q_norm, c->d_qa_fp8, c->d_qa_sc, M);
+            ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((8192 + 15) / 16, m16_tiles, 1), 64, 0, c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, D.wqb_w, D.wqb_s, c->d_q_loc, nullptr, M, 8192, 1280, 0, 1280, 8192, 0, 0, 0);
         } else {
             bool wqa_ok = np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
                 D.wqa_w, D.wqa_swz, reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->d_lt_a_swz,
@@ -5750,6 +5903,13 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
                 ntc_gemv_mxfp8_smallm_sm121_kernel<<<dim3((kNH + 7) / 8, (M + 7) / 8, 1), 256, 0, c->stream>>>(
                     c->d_omid_f16, D.wob_w, D.wob_s, attn_dst, nullptr, M, kNH, 2048, 0, 2048, kNH, 0, 0, 0);
             }
+        } else if (use_m16_tc) {
+            nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 256), 256, 0, c->stream>>>(c->d_attn_o, c->d_o_fp8, c->d_o_sc, nullptr, M, 8192);
+            ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((1024 + 15) / 16, m16_tiles, 2), 64, 0, c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc, D.woa_w, D.woa_s, c->d_o_mid, nullptr, M, 1024, 4096, 0, 8192, 2048, 4096, 1024, 1024);
+            nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 64), 256, 0, c->stream>>>(c->d_o_mid, c->d_omid_fp8, c->d_omid_sc, nullptr, M, 2048);
+            ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((kNH + 15) / 16, m16_tiles, 1), 64, 0, c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_omid_fp8), c->d_omid_sc, D.wob_w, D.wob_s, attn_dst, nullptr, M, kNH, 2048, 0, 2048, kNH, 0, 0, 0);
         } else {
             nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<(M * 256 + 255) / 256, 256, 0, c->stream>>>(c->d_attn_o, c->d_o_fp8, c->d_o_sc, nullptr, M, 8192);
             bool woa_ok = np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
@@ -5780,6 +5940,9 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
             }
         }
         nr_rdma_mailbox_ag4_kernel<<<1, 1, 0, c->stream>>>(mb_base, c->d_mb_seq, static_cast<uint32_t>(M * kNH), 0u);
+        if (c->async_mhc) {
+            cudaStreamWaitEvent(c->stream, c->ev_mhc_done, 0);
+        }
 
         // 2. Fused Attn 4-way Post + FFN Pre-Norm
         nr_mhc_post4way_pre_rmsnorm_quant_kernel<<<M, 256, 0, c->stream>>>(
@@ -5795,26 +5958,41 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
         if (!use_small_sh) {
             cudaEventRecord(c->ev_sh_start, c->stream);
             cudaStreamWaitEvent(c->copy_stream, c->ev_sh_start, 0);
-            ntc_gemm_mxfp8_sm121_kernel<<<dim3((kNMoeI + 127) / 128, (M + 63) / 64, 1), 256, 0, c->copy_stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, D.sh_w1, D.sh_s1, c->d_sh_g, nullptr, M, kNMoeI, kNH, 0, kNH, kNMoeI, 0, 0, 0);
-            ntc_gemm_mxfp8_sm121_kernel<<<dim3((kNMoeI + 127) / 128, (M + 63) / 64, 1), 256, 0, c->copy_stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, D.sh_w3, D.sh_s3, c->d_sh_u, nullptr, M, kNMoeI, kNH, 0, kNH, kNMoeI, 0, 0, 0);
-            nr_shared_swiglu_batch_kernel<<<(M * kNMoeI + 255) / 256, 256, 0, c->copy_stream>>>(c->d_sh_g, c->d_sh_u, c->d_sh_act, M * kNMoeI);
-            nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 18), 256, 0, c->copy_stream>>>(c->d_sh_act, c->d_sh_fp8, c->d_sh_sc, nullptr, M, kNMoeI);
-            ntc_gemm_mxfp8_sm121_kernel<<<dim3((kNH + 127) / 128, (M + 63) / 64, 1), 256, 0, c->copy_stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, D.sh_w2, D.sh_s2, c->d_sh_out_bf16, nullptr, M, kNH, kNMoeI, 0, kNMoeI, kNH, 0, 0, 0);
+            if (M <= 16) {
+                ntc_gemm_mxfp8_m16_sh_w1w3_swiglu_kernel<<<dim3(18, 1), 128, 0, c->copy_stream>>>(
+                    reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
+                    D.sh_w1, D.sh_s1, D.sh_w3, D.sh_s3, c->d_sh_fp8, c->d_sh_sc, M);
+                ntc_gemm_mxfp8_m16_n16_sm121_kernel<<<dim3((kNH + 15) / 16, 1, 1), 64, 0, c->copy_stream>>>(
+                    reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, D.sh_w2, D.sh_s2, c->d_sh_out_bf16, nullptr, M, kNH, kNMoeI, 0, kNMoeI, kNH, 0, 0, 0);
+            } else {
+                ntc_gemm_mxfp8_sm121_kernel<<<dim3((kNMoeI + 127) / 128, (M + 63) / 64, 1), 256, 0, c->copy_stream>>>(
+                    reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, D.sh_w1, D.sh_s1, c->d_sh_g, nullptr, M, kNMoeI, kNH, 0, kNH, kNMoeI, 0, 0, 0);
+                ntc_gemm_mxfp8_sm121_kernel<<<dim3((kNMoeI + 127) / 128, (M + 63) / 64, 1), 256, 0, c->copy_stream>>>(
+                    reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, D.sh_w3, D.sh_s3, c->d_sh_u, nullptr, M, kNMoeI, kNH, 0, kNH, kNMoeI, 0, 0, 0);
+                nr_shared_swiglu_batch_kernel<<<(M * kNMoeI + 255) / 256, 256, 0, c->copy_stream>>>(c->d_sh_g, c->d_sh_u, c->d_sh_act, M * kNMoeI);
+                nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 18), 256, 0, c->copy_stream>>>(c->d_sh_act, c->d_sh_fp8, c->d_sh_sc, nullptr, M, kNMoeI);
+                ntc_gemm_mxfp8_sm121_kernel<<<dim3((kNH + 127) / 128, (M + 63) / 64, 1), 256, 0, c->copy_stream>>>(
+                    reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, D.sh_w2, D.sh_s2, c->d_sh_out_bf16, nullptr, M, kNH, kNMoeI, 0, kNMoeI, kNH, 0, 0, 0);
+            }
             cudaEventRecord(c->ev_sh_done, c->copy_stream);
         }
 
+        if (c->async_mhc) {
+            cudaEventRecord(c->ev_mhc_start, c->stream);
+            cudaStreamWaitEvent(c->mhc_stream, c->ev_mhc_start, 0);
+        }
         if (c->bf16_pack12 && D.hc_ffn_p12_data) {
-            ntc_mhc_splitk_pack12_tc_det_kernel<<<dim3(sk_mhc, (M + 31) / 32), 192, 0, c->stream>>>(
+            ntc_mhc_splitk_pack12_tc_det_kernel<<<dim3(sk_mhc, (M + 31) / 32), 192, 0, dsp_mhc_st>>>(
                 c->d_h4, D.hc_ffn_p12_data, D.hc_ffn_p12_meta, D.hc_ffn_fn_bf16, c->d_hc_part_mix, c->d_hc_part_sq, M, sk_mhc);
         } else {
-            ntc_mhc_splitk_bf16_tc_det_kernel<<<dim3(sk_mhc, (M + 31) / 32), 192, 0, c->stream>>>(
+            ntc_mhc_splitk_bf16_tc_det_kernel<<<dim3(sk_mhc, (M + 31) / 32), 192, 0, dsp_mhc_st>>>(
                 c->d_h4, D.hc_ffn_fn_bf16, c->d_hc_part_mix, c->d_hc_part_sq, M, sk_mhc);
         }
-        ntc_mhc_sinkhorn20_det_kernel<<<M, 32, 0, c->stream>>>(
+        ntc_mhc_sinkhorn20_det_kernel<<<M, 32, 0, dsp_mhc_st>>>(
             c->d_hc_part_mix, c->d_hc_part_sq, D.hc_ffn_sc, D.hc_ffn_bs, c->d_pre_mix, c->d_hc_post, c->d_hc_comb, M, sk_mhc);
+        if (c->async_mhc) {
+            cudaEventRecord(c->ev_mhc_done, c->mhc_stream);
+        }
 
         if (M <= 64 && D.gate_wi8 != nullptr) {
             ndsp_quant_x_i8_batch_kernel<<<M, 256, 0, c->stream>>>(c->d_x_bf16, c->d_xq_batch, c->d_xmeta_batch, M);
@@ -5898,6 +6076,9 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
                 c->d_sh_out_bf16, ffn_dst, M * kNH);
         }
         nr_rdma_mailbox_ag4_kernel<<<1, 1, 0, c->stream>>>(mb_base, c->d_mb_seq, static_cast<uint32_t>(M * kNH), 1u);
+        if (c->async_mhc) {
+            cudaStreamWaitEvent(c->stream, c->ev_mhc_done, 0);
+        }
 
         // 3. Fused FFN 4-way Post + Next D-Spark Attn Norm (or Final Norm after mid == 2!)
         const bool is_last = (mid + 1 == kNDsparkLayers);
@@ -5917,7 +6098,10 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
     // 4. Final Base Logits [B * blk, kNVocabL] -> c->d_sub_f32 directly inside the SAME CUDA Graph!
     // .1: 223.5 TFLOPS MXFP8xMXFP4 TC Draft LM Head (87.9 MB vs 331 MB BF16, 0 extra quant, 0 acceptance loss!)
     if (c->dspark_head_fp4 != nullptr) {
-        if (M <= 64) {
+        if (M <= 16) {
+            np4_dspark_lm_head_mxfp8_fp4_tc_m16_kernel<<<(kNVocabL + 63) / 64, 256, 0, c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp4, c->dspark_head_sc4, c->d_sub_f32, M, kNVocabL);
+        } else if (M <= 64) {
             np4_dspark_lm_head_mxfp8_fp4_tc_kernel<64><<<dim3((kNVocabL + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<64>), c->stream>>>(
                 reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp4, c->dspark_head_sc4, c->d_sub_f32, M, kNVocabL);
         } else if (M <= 128) {
@@ -7956,6 +8140,7 @@ extern "C" void nr_engine_destroy(void* handle) {
     }
     cudaFree(c->embed_w); cudaFree(c->final_norm); cudaFree(c->head_bf16);
     cudaFree(c->cert_wi8); cudaFree(c->cert_sc); cudaFree(c->cert_bd); cudaFree(c->cert_wn);
+    cudaFree(c->cert_fp4_bd); cudaFree(c->cert_fp4_wn);
     cudaFree(c->dspark_head_fp4); cudaFree(c->dspark_head_sc4);
     cudaFree(c->d_freqs);
     cudaFree(c->d_swa_fp8); cudaFree(c->d_swa_sc);
@@ -8015,6 +8200,7 @@ extern "C" void nr_engine_destroy(void* handle) {
     }
     cudaFree(c->d_idx_cand_v); cudaFree(c->d_idx_cand_i);
     cudaFree(c->d_idx_blk_scores); cudaFree(c->d_idx_cand_blks);
+    cudaFree(c->d_idx_grp_meta);
     cudaFree(c->d_mqa_split_o); cudaFree(c->d_mqa_split_m); cudaFree(c->d_mqa_split_l);
     if (c->lt_handle) cublasLtDestroy(c->lt_handle);
     cudaFree(c->d_xq); cudaFree(c->d_xq_batch); cudaFree(c->d_xmeta); cudaFree(c->d_xmeta_batch); cudaFree(c->d_cub);

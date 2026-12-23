@@ -84,8 +84,8 @@ impl GlpShieldVocab {
 
 const ENGRAM_PAD_TOK: i32 = 2;
 const DEFAULT_PREFILL_CHUNK: usize = 32768;
-const INTERACTIVE_PREFILL_CHUNK: usize = 4096;
-const INTERACTIVE_DECODE_BURST: usize = 4;
+const INTERACTIVE_PREFILL_CHUNK: usize = 16384;
+const INTERACTIVE_DECODE_BURST: usize = 1;
 const MAX_SPEC_EXTEND_K: usize = 15; // C=1: D-Spark blk=5 (3.08ms) + SpecMem/SelfHist/Corpus up to K=15 (M<=16: 1-pass m16 TC + CUDA Graph!)
 const MAX_SPEC_MULTI_K: usize = 15; // C>=2: D-Spark (blk=5/7) + 4-Way LFU SpecMem/Corpus -> verify_len <= 16 (B<=5 capped at 7 -> M<=40 BINV=1!)
 const SPECMEM_SETS: usize = 1 << 15; // 32,768 sets x 4 ways x 4 orders {3,5,8,12} = 524,288 entries (~32 MiB RAM, zero C=8/C=32 collision!)
@@ -121,7 +121,7 @@ struct SpecMem {
 impl SpecMem {
     fn load_default(model_dir: &str) -> Self {
         let enabled = std::env::var("WENFENG_SPEC_MEM").as_deref() != Ok("0");
-        let persist_path = if enabled && std::env::var("WENFENG_SPEC_MEM_PERSIST").as_deref() != Ok("0") {
+        let persist_path = if enabled && std::env::var("WENFENG_SPEC_MEM_PERSIST").as_deref() == Ok("1") {
             Some(
                 std::env::var("WENFENG_SPEC_MEM_PATH")
                     .unwrap_or_else(|_| format!("{}/wenfeng_spec_mem.bin", model_dir.trim_end_matches('/'))),
@@ -997,6 +997,11 @@ pub fn spawn_gpu_coordinator(
         let interactive_chunk = interactive_prefill_chunk_size();
         let interactive_burst = interactive_decode_burst_size();
         let sp4_interleave_on: bool = std::env::var("WENFENG_SP4_INTERLEAVE").as_deref() != Ok("0");
+        let sp4_interleave_min_rem: usize = std::env::var("WENFENG_INTERLEAVE_MIN_REM")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.clamp(4096, 65536))
+            .unwrap_or(18432);
         let sp4_interleave_chunk: usize = std::env::var("WENFENG_INTERLEAVE_CHUNK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -1242,7 +1247,7 @@ pub fn spawn_gpu_coordinator(
                     .iter()
                     .enumerate()
                     .filter(|(_, j)| !j.ready_to_decode)
-                    .min_by_key(|(_, j)| j.prompt_len.saturating_sub(j.prefill_cursor))
+                    .min_by_key(|(idx, j)| (j.prompt_len.saturating_sub(j.prefill_cursor) / 512, *idx))
                     .map(|(idx, _)| idx)
             }) {
                 let base_chunk = prefill_chunk_size();
@@ -1285,7 +1290,7 @@ pub fn spawn_gpu_coordinator(
                     && (has_ready_decode || has_other_active)
                     && !in_swa_bridge
                     && !job_has_plugins
-                    && rem_total >= 8192;
+                    && rem_total >= sp4_interleave_min_rem;
                 let pchunk = if job_has_plugins {
                     // Active LoRA/GLP prefill runs exact non-SP4 path (`M <= kNMaxSmallBatch = 1024`).
                     base_chunk.min(1024)
@@ -1494,7 +1499,8 @@ pub fn spawn_gpu_coordinator(
                                 job.vision_spans.clear();
                                 job.vision_spans.shrink_to_fit();
                             } else if job.lease.image_spans().is_empty() {
-                                spec_mem.record_slice(asalt, &job.history);
+                                let rec_start = job.history.len().saturating_sub(1024);
+                                spec_mem.record_slice(asalt, &job.history[rec_start..]);
                             }
                             if job.prefill_only_state {
                                 let hashes = job.lease.slot_prefix_hashes();
@@ -1734,7 +1740,10 @@ pub fn spawn_gpu_coordinator(
                             };
                             match draft_res {
                                 Ok(mut tree) => {
-                                    let use_tree = !used_ngram_skip && slot_cap >= 2 && (!tree.branch_b.is_empty() || !tree.branch_c.is_empty());
+                                    let use_tree = !used_ngram_skip
+                                        && slot_cap >= 2
+                                        && (!tree.branch_b.is_empty() || !tree.branch_c.is_empty())
+                                        && (active[idx].decoded < 6 || active[idx].acc_ema < 3.2);
                                     if use_tree {
                                         // 100% Lossless 3-Branch Static-Mask Tree Verify (`A:1..a_end-1`, `B@pos0`, `C@pos1`, M <= 12)!
                                         tree.branch_a.truncate(slot_cap.min(5));
@@ -2167,7 +2176,6 @@ pub fn spawn_gpu_coordinator(
                             b_anchor_pos.push((bp as i32) - 1);
                             b_base_pos.push(bp as i32);
                         }
-                        let slot_k_cap = (max_verify_rows / b_dec).saturating_sub(1).clamp(2, multi_max_k);
                         let avg_acc_ema: f32 = dec_indices
                             .iter()
                             .map(|&idx| active[idx].acc_ema)
@@ -2177,7 +2185,33 @@ pub fn spawn_gpu_coordinator(
                             .iter()
                             .map(|&idx| active[idx].acc_ema)
                             .fold(0.0f32, f32::max);
-                        let high_acc_batch = if b_dec >= 16 { avg_acc_ema >= 2.8 || max_acc_ema >= 3.6 } else { avg_acc_ema >= 2.8 || max_acc_ema >= 3.4 };
+                        let min_decoded: u32 = dec_indices
+                            .iter()
+                            .map(|&idx| active[idx].decoded)
+                            .min()
+                            .unwrap_or(0);
+                        // Stay strictly inside M <= 16 (K=3 on B=4 prose -> 1-pass m16_n16 + 0.42ms certified head!)
+                        // while keeping full K=7 on high-acc code!
+                        let c4_prose_k: usize = std::env::var("WENFENG_C4_PROSE_K")
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(3)
+                            .clamp(1, 7);
+                        let c4_m16_cap = b_dec <= 4 && (min_decoded < 6 || avg_acc_ema < 3.4);
+                        let slot_k_cap = if c4_m16_cap && b_dec == 4 && avg_acc_ema < 2.9 {
+                            c4_prose_k.min(multi_max_k)
+                        } else if c4_m16_cap {
+                            (16 / b_dec).saturating_sub(1).clamp(2, multi_max_k)
+                        } else {
+                            (max_verify_rows / b_dec).saturating_sub(1).clamp(2, multi_max_k)
+                        };
+                        let high_acc_batch = if b_dec >= 16 {
+                            avg_acc_ema >= 2.8 || max_acc_ema >= 3.6
+                        } else if b_dec <= 4 {
+                            avg_acc_ema >= 3.4
+                        } else {
+                            avg_acc_ema >= 2.8 || max_acc_ema >= 3.4
+                        };
                         let (eff_blk, eff_k) = if b_dec >= 16 {
                             let def = if high_acc_batch { 7usize } else { DSPARK_BLOCK_SIZE };
                             (c16_blk_env.unwrap_or(def), c16_neural_k_env.unwrap_or(def))

@@ -3036,20 +3036,24 @@ impl ResidentClusterEngine {
                 return Ok(TreeDraft { branch_a, branch_b: Vec::new(), branch_c: Vec::new() });
             }
 
+            let surv_min_j_c1: usize = std::env::var("WENFENG_SURV_MIN_J_C1")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(2);
             let surv_tau_c1: f32 = std::env::var("WENFENG_SURV_TAU_C1")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(if inv_temp > 0.0 { 0.20 } else { 0.22 });
+                .unwrap_or(if inv_temp > 0.0 { 0.18 } else { 0.18 });
             let chain2_on = std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0");
             let chain2_tau: f32 = std::env::var("WENFENG_CHAIN2_TAU")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(if inv_temp > 0.0 { 0.46 } else { 0.38 });
+                .unwrap_or(if inv_temp > 0.0 { 0.52 } else { 0.48 });
             // Laser-Precision Binary-Root Tree: trigger Branch B (<=2 tokens, keeps M<=8 & MoE DRAM minimal!)
             let tree_delta_tau: f32 = std::env::var("WENFENG_TREE_DELTA_TAU")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(if inv_temp > 0.0 { 0.70 } else { 0.65 });
+                .unwrap_or(if inv_temp > 0.0 { 0.90 } else { 0.95 });
             let tree_c_on = std::env::var("WENFENG_TREE_C").as_deref() == Ok("1");
 
             let mut branch_a = Vec::with_capacity(10);
@@ -3142,7 +3146,7 @@ impl ResidentClusterEngine {
                     }
                     let r0_conf = f32::from_le_bytes(recv48[8..12].try_into().unwrap()).clamp(0.0, 1.0);
                     last_conf = r0_conf;
-                    if j >= 3 && surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1 {
+                    if j >= surv_min_j_c1 && surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1 {
                         break;
                     }
                     branch_a.push(best_id);
@@ -3403,7 +3407,7 @@ impl ResidentClusterEngine {
                 std::env::var("WENFENG_SURV_TAU_C2")
                     .ok()
                     .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(if is_sampled { 0.20 } else { 0.08 })
+                    .unwrap_or(if is_sampled { 0.20 } else { 0.16 })
             };
             let mut drafts: Vec<Vec<i32>> = vec![Vec::with_capacity(steps_eff); b];
             let mut slot_pruned = vec![false; b];
@@ -3682,8 +3686,27 @@ impl ResidentClusterEngine {
                     let is_same_slot_dec = m > 1
                         && slots.iter().all(|&s| s == slots[0])
                         && (self.tree_active || positions.windows(2).all(|w| w[1] == w[0] + 1));
-                    let need_idx = if max_pos >= 32_768 && m <= 16 && is_same_slot_dec {
-                        2i32 // 48-SM Split-K Exact MXFP8 Indexer inside SEG_GRAPH (32K..1M!)
+                    let n_slot_grps = if is_same_slot_dec {
+                        1usize
+                    } else {
+                        let mut g = 0usize;
+                        let mut i = 0usize;
+                        while i < m {
+                            let s0 = slots[i];
+                            let mut j = i + 1;
+                            while j < m && slots[j] == s0 && (j - i) < 16 {
+                                j += 1;
+                            }
+                            g += 1;
+                            i = j;
+                        }
+                        g
+                    };
+                    let need_idx = if ((!is_same_slot_dec && max_pos >= 1_024) || (is_same_slot_dec && max_pos >= 8_192))
+                        && m <= 128
+                        && n_slot_grps <= 48
+                    {
+                        2i32 // Unified 48-SM Grouped-Slot Split-K Exact MXFP8 Indexer inside SEG_GRAPH!
                     } else if max_pos + 1 >= 512 {
                         1i32
                     } else {
