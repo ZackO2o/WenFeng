@@ -1618,7 +1618,7 @@ pub fn spawn_gpu_coordinator(
                 let all_greedy = dec_indices.iter().all(|&idx| active[idx].sample_cfg.temperature <= 0.0);
                 let can_spec = engine.dspark_enabled()
                     && !any_json_active
-                    && b_dec <= 32
+                    && b_dec <= 64
                     && if b_dec == 1 {
                         let j = &active[dec_indices[0]];
                         j.history.len() >= 2 && (j.decoded + 1 < j.max_tokens)
@@ -1658,6 +1658,7 @@ pub fn spawn_gpu_coordinator(
                                 .clamp(1, 15);
                             let rem_toks = (active[idx].max_tokens.saturating_sub(active[idx].decoded)) as usize;
                             let slot_cap = c1_max_k.min(MAX_SPEC_EXTEND_K).min(rem_toks.saturating_sub(1));
+                            let ngram_cap = MAX_SPEC_EXTEND_K.min(rem_toks.saturating_sub(1));
                             let mut used_ngram_skip = false;
                             let mut sm_feedback: Option<(u8, u64)> = None;
                             let chain2_enabled = std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0");
@@ -1686,10 +1687,10 @@ pub fn spawn_gpu_coordinator(
                                 let use_shared_pld = !active[idx].plugin.has_active();
                                 let pld_hit = {
                                     let job_ref = &mut active[idx];
-                                    job_ref.pld.match_longest(&job_ref.history, &[], 4, slot_cap)
+                                    job_ref.pld.match_longest(&job_ref.history, &[], 4, ngram_cap)
                                 }.or_else(|| {
                                     if use_shared_pld {
-                                        shared_pld.match_longest(&active[idx].history, &[], 6, slot_cap)
+                                        shared_pld.match_longest(&active[idx].history, &[], 6, ngram_cap)
                                     } else {
                                         None
                                     }
@@ -1700,7 +1701,7 @@ pub fn spawn_gpu_coordinator(
                                 } else {
                                     let h = &active[idx].history;
                                     let (sm_hi, sm_hi_k) = if allow_sm {
-                                        spec_mem.propose_chain_tracked_cfg(asalt, h, &[], slot_cap, 8, sm_hits8, sm_hits5)
+                                        spec_mem.propose_chain_tracked_cfg(asalt, h, &[], ngram_cap, 8, sm_hits8, sm_hits5)
                                     } else {
                                         (Vec::new(), None)
                                     };
@@ -1710,7 +1711,7 @@ pub fn spawn_gpu_coordinator(
                                         Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: sm_hi, branch_b: Vec::new(), branch_c: Vec::new() })
                                     } else {
                                         let (sm_lo, sm_lo_k) = if allow_sm {
-                                            spec_mem.propose_chain_tracked_cfg(asalt, h, &[], slot_cap.min(8), 5, sm_hits8, sm_hits5)
+                                            spec_mem.propose_chain_tracked_cfg(asalt, h, &[], ngram_cap.min(11), 5, sm_hits8, sm_hits5)
                                         } else {
                                             (Vec::new(), None)
                                         };
@@ -1956,12 +1957,13 @@ pub fn spawn_gpu_coordinator(
                                         continue;
                                     }
                                     let mut drafts = tree.branch_a;
-                                    if drafts.len() > slot_cap {
-                                        drafts.truncate(slot_cap);
+                                    let eff_cap = if used_ngram_skip { ngram_cap } else { slot_cap };
+                                    if drafts.len() > eff_cap {
+                                        drafts.truncate(eff_cap);
                                     }
                                     // 0-ms O(1) 20K PLD (n=8,6,4) + Two-Tier SpecMem {8,5} tail extension
-                                    if !used_ngram_skip && drafts.len() < slot_cap && drafts.len() >= 2 {
-                                        let extra_cap = slot_cap - drafts.len();
+                                    if !used_ngram_skip && drafts.len() < ngram_cap && drafts.len() >= 2 {
+                                        let extra_cap = ngram_cap - drafts.len();
                                         let asalt = active[idx].alias_salt();
                                         let use_shared_pld = !active[idx].plugin.has_active();
                                         let pld_ext = {
@@ -2861,7 +2863,7 @@ fn run_interleave_boundary_step(
     let all_greedy = dec_indices.iter().all(|&idx| active[idx].sample_cfg.temperature <= 0.0);
     let can_spec = engine.dspark_enabled()
         && !any_json
-        && b_dec <= 32
+        && b_dec <= 64
         && dec_indices.iter().all(|&idx| active[idx].history.len() >= 2 && active[idx].decoded + 1 < active[idx].max_tokens);
 
     if can_spec {

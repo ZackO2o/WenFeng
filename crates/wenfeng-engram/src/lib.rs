@@ -31,11 +31,13 @@ extern "C" {
         s_path_l1: *const std::os::raw::c_char,
         s_off_l1: u64,
         s_elem_l1: u32,
+        s_rows_l1: u64,
         w_path_l14: *const std::os::raw::c_char,
         w_off_l14: u64,
         s_path_l14: *const std::os::raw::c_char,
         s_off_l14: u64,
         s_elem_l14: u32,
+        s_rows_l14: u64,
     ) -> *mut std::ffi::c_void;
     fn wenfeng_engram_reader_open_hf_worker(rank: i32) -> *mut std::ffi::c_void;
     fn wenfeng_engram_reader_close(handle: *mut std::ffi::c_void);
@@ -81,6 +83,7 @@ pub struct HfEngramLayerSpec {
     pub scale_path: String,
     pub scale_offset: u64,
     pub scale_elem_bytes: u32,
+    pub scale_num_rows: u64,
 }
 
 unsafe impl Send for EngramUringReader {}
@@ -99,8 +102,8 @@ impl EngramUringReader {
             let s14 = CString::new(l14.scale_path.as_str()).map_err(|_| "invalid HF L14 scale path".to_string())?;
             let handle = unsafe {
                 wenfeng_engram_reader_open_hf_head(
-                    w1.as_ptr(), l1.weight_offset, s1.as_ptr(), l1.scale_offset, l1.scale_elem_bytes,
-                    w14.as_ptr(), l14.weight_offset, s14.as_ptr(), l14.scale_offset, l14.scale_elem_bytes,
+                    w1.as_ptr(), l1.weight_offset, s1.as_ptr(), l1.scale_offset, l1.scale_elem_bytes, l1.scale_num_rows,
+                    w14.as_ptr(), l14.weight_offset, s14.as_ptr(), l14.scale_offset, l14.scale_elem_bytes, l14.scale_num_rows,
                 )
             };
             if handle.is_null() {
@@ -771,6 +774,7 @@ mod tests {
             scale_path: fstr,
             scale_offset: s_off_l1,
             scale_elem_bytes: 1,
+            scale_num_rows: n_rows as u64,
         };
 
         let mut head = EngramUringReader::open_hf_head(&spec, &spec).expect("open_hf_head");

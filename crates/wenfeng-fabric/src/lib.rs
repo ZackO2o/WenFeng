@@ -88,6 +88,12 @@ extern "C" {
     fn wenfeng_ring4_allreduce_f32(handle: *mut std::ffi::c_void, buf: *mut f32, n_floats: usize) -> i32;
     fn wenfeng_ring4_bcast_cmd(handle: *mut std::ffi::c_void, buf: *mut u8, nbytes: usize) -> i32;
     fn wenfeng_ring4_bcast_bytes(handle: *mut std::ffi::c_void, buf: *mut u8, nbytes: usize) -> i32;
+    fn wenfeng_ring4_scatter_bytes(
+        handle: *mut std::ffi::c_void,
+        send_4x: *const u8,
+        recv_buf: *mut u8,
+        per_rank_bytes: usize,
+    ) -> i32;
     fn wenfeng_ring4_allgather_bytes(
         handle: *mut std::ffi::c_void,
         send_ptr: *const u8,
@@ -350,6 +356,26 @@ impl Ring4Session {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = buf;
+            Err(-99)
+        }
+    }
+
+    /// Native 200GbE 4-rail 2-hop RDMA scatter (Rank 0 sends only each worker's 1/4 shard, <= 64 MiB/rank).
+    pub fn scatter_bytes(&mut self, send_4x: Option<&[u8]>, recv: &mut [u8]) -> Result<(), i32> {
+        #[cfg(target_os = "linux")]
+        {
+            let sp = send_4x.map_or(std::ptr::null(), |s| s.as_ptr());
+            if let Some(s) = send_4x {
+                if s.len() < recv.len() * 4 {
+                    return Err(-2);
+                }
+            }
+            let rc = unsafe { wenfeng_ring4_scatter_bytes(self.handle, sp, recv.as_mut_ptr(), recv.len()) };
+            if rc == 0 { Ok(()) } else { Err(rc) }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (send_4x, recv);
             Err(-99)
         }
     }

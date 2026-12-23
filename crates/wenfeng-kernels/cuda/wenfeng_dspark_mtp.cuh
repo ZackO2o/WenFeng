@@ -19,6 +19,8 @@ static constexpr int kNDsparkTapCap  = 2048; // supports single-pass C=32 batche
 struct NrDsparkLayerGpu {
     __nv_bfloat16 *attn_norm, *ffn_norm, *q_norm, *kv_norm;
     __nv_bfloat16 *hc_attn_fn_bf16, *hc_ffn_fn_bf16;
+    uint8_t *hc_attn_p12_data, *hc_attn_p12_meta;
+    uint8_t *hc_ffn_p12_data,  *hc_ffn_p12_meta;
     float *hc_attn_sc, *hc_attn_bs, *hc_ffn_sc, *hc_ffn_bs, *attn_sink;
     uint8_t *wqa_w, *wqa_s, *wkv_w, *wkv_s;
     uint8_t *wqb_w, *wqb_s, *woa_w, *woa_s, *wob_w, *wob_s;

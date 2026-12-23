@@ -488,6 +488,73 @@ impl SafetensorsIndex {
         Ok((buf, m))
     }
 
+    /// Pre-opens the shard files referenced by `tensor_names` so multi-threaded `pread` can run lock-free.
+    pub fn ensure_shards_open(&mut self, tensor_names: &[String]) -> Result<(), String> {
+        for name in tensor_names {
+            let m = self.meta(name)?;
+            if !self.open_files.contains_key(&m.shard_file) {
+                let f = File::open(self.dir.join(&m.shard_file))
+                    .map_err(|e| format!("open shard {}: {e}", m.shard_file))?;
+                self.open_files.insert(m.shard_file, f);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lock-free thread-safe `pread` (`FileExt::read_at`) of a tensor from an already-opened shard.
+    pub fn read_raw_pread(&self, name: &str) -> Result<(Vec<u8>, StTensorMeta), String> {
+        let m = self.meta(name)?;
+        let f = self
+            .open_files
+            .get(&m.shard_file)
+            .ok_or_else(|| format!("shard {} not pre-opened for pread", m.shard_file))?;
+        let len = m.data_len as usize;
+        let mut buf = vec![0u8; len];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let mut got = 0usize;
+            while got < len {
+                let n = f
+                    .read_at(&mut buf[got..], m.data_start + got as u64)
+                    .map_err(|e| format!("pread {}: {e}", m.shard_file))?;
+                if n == 0 {
+                    return Err(format!("unexpected EOF preading {} ({got}/{len})", m.shard_file));
+                }
+                got += n;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = f;
+            return Err("read_raw_pread requires Unix pread".into());
+        }
+        Ok((buf, m))
+    }
+
+    /// Lock-free thread-safe `pread` of a UE8M0 scale tensor.
+    pub fn read_scale_ue8m0_pread(&self, name: &str) -> Result<Vec<u8>, String> {
+        let (raw, m) = self.read_raw_pread(name)?;
+        match m.dtype.as_str() {
+            "U8" | "F8_E8M0" | "I8" => Ok(raw),
+            "F32" => Ok(raw
+                .chunks_exact(4)
+                .map(|c| {
+                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs();
+                    if v == 0.0 || !v.is_finite() { 127u8 } else { ((v.to_bits() >> 23) & 0xFF) as u8 }
+                })
+                .collect()),
+            "BF16" => Ok(raw
+                .chunks_exact(2)
+                .map(|c| {
+                    let v = bf16_to_f32(u16::from_le_bytes([c[0], c[1]])).abs();
+                    if v == 0.0 || !v.is_finite() { 127u8 } else { ((v.to_bits() >> 23) & 0xFF) as u8 }
+                })
+                .collect()),
+            other => Err(format!("unsupported scale dtype {other} for {name}")),
+        }
+    }
+
     pub fn read_slice(&mut self, name: &str, off: u64, len: usize) -> Result<Vec<u8>, String> {
         let m = self.meta(name)?;
         if off.saturating_add(len as u64) > m.data_len {

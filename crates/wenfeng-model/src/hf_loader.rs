@@ -18,12 +18,11 @@ use wenfeng_pack::CertInt8Head;
 
 use crate::{HIDDEN_SIZE, VOCAB_LOCAL};
 
-const RDMA_BCAST_CHUNK: usize = 64 * 1024 * 1024; // 64 MiB (well within 256 MiB LIVE_DATA_BYTES)
+const RDMA_BCAST_CHUNK: usize = 60 * 1024 * 1024; // 60 MiB (stays 4 MiB below LIVE_MAILBOX_OFF at 256 MiB - 4 KiB!)
 
 /// Synchronizes via RDMA control plane (`bcast_cmd`, zero RDMA poll timeout while Rank 0
-/// reads NVMe), then streams `data` over 200GbE ConnectX-7 Ring4 RDMA in 64 MiB chunks with
-/// a strict per-chunk `barrier()` so Rank 0 never overwrites `slab + DATA_OFF` before Ranks 1..3
-/// finish forwarding and copying out.
+/// reads NVMe), then streams `data` over 200GbE ConnectX-7 Ring4 RDMA in 64 MiB chunks
+/// (natively synced via 3-us RDMA ring-credit ACK inside `wenfeng_ring4_bcast_bytes`).
 fn ring4_bcast_blob(ring: &mut Ring4Session, rank: usize, src: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut lb = [0u8; 8];
     if rank == 0 {
@@ -43,11 +42,52 @@ fn ring4_bcast_blob(ring: &mut Ring4Session, rank: usize, src: Option<&[u8]>) ->
         let take = (total_len - off).min(RDMA_BCAST_CHUNK);
         ring.bcast_bytes(&mut buf[off..off + take])
             .map_err(|rc| format!("Ring4 bcast_bytes ({take} B @ {off}/{total_len}) failed rc={rc}"))?;
-        ring.barrier()
-            .map_err(|rc| format!("Ring4 bcast barrier (@ {off}/{total_len}) failed rc={rc}"))?;
         off += take;
     }
     Ok(buf)
+}
+
+/// P0-2: Native 4-rail 200GbE RDMA Scatter (`send_4x` on Rank 0 laid out as `[rk0 | rk1 | rk2 | rk3]`,
+/// each `per_rank_len` bytes). Sends ONLY each worker's 1/4 shard (4x less RDMA traffic, 0 TCP barriers!).
+fn ring4_scatter_blob(
+    ring: &mut Ring4Session,
+    rank: usize,
+    send_4x: Option<&[u8]>,
+    per_rank_len: usize,
+) -> Result<Vec<u8>, String> {
+    let mut lb = [0u8; 8];
+    if rank == 0 {
+        lb.copy_from_slice(&(per_rank_len as u64).to_le_bytes());
+    }
+    ring.bcast_cmd(&mut lb)
+        .map_err(|rc| format!("Ring4 scatter bcast_cmd len failed rc={rc}"))?;
+    let total_rk = u64::from_le_bytes(lb) as usize;
+    let mut out = vec![0u8; total_rk];
+    let mut off = 0usize;
+    let mut tmp_chunk = Vec::new();
+    while off < total_rk {
+        let take = (total_rk - off).min(RDMA_BCAST_CHUNK);
+        let send_slice = if rank == 0 {
+            let full = send_4x.ok_or("scatter_blob rank 0 missing send_4x")?;
+            if off == 0 && take == total_rk {
+                Some(full)
+            } else {
+                tmp_chunk.clear();
+                tmp_chunk.reserve(4 * take);
+                for rk in 0..4usize {
+                    let s = rk * total_rk + off;
+                    tmp_chunk.extend_from_slice(&full[s..s + take]);
+                }
+                Some(tmp_chunk.as_slice())
+            }
+        } else {
+            None
+        };
+        ring.scatter_bytes(send_slice, &mut out[off..off + take])
+            .map_err(|rc| format!("Ring4 scatter_bytes ({take} B @ {off}/{total_rk}) failed rc={rc}"))?;
+        off += take;
+    }
+    Ok(out)
 }
 
 pub(crate) enum WeightSource {
@@ -221,7 +261,7 @@ impl WeightSource {
     }
 
     /// Reads a rank-contiguous row-sharded slice `[rank * per_rank_bytes .. (rank + 1) * per_rank_bytes]`
-    /// (e.g., `head.weight`, `wq_b`, `wo_a`, `shared_experts.w1/w3`, `markov_head.head`).
+    /// via 4x-reduced-traffic 200GbE RDMA scatter (e.g., `head.weight`, `wq_b`, `wo_a`, `shared_experts.w1/w3`).
     pub fn read_rank_contig_slice(
         &mut self,
         ring: &mut Ring4Session,
@@ -229,20 +269,27 @@ impl WeightSource {
         per_rank_bytes: usize,
     ) -> Result<Vec<u8>, String> {
         let r = self.rank();
-        let full = self.read_replicated_raw(ring, name)?;
         let need = per_rank_bytes * 4;
-        if full.len() != need {
-            return Err(format!(
-                "tensor {name} exact size mismatch: got {} B, expected 4 x {} = {} B (must be unmodified unsharded HF checkpoint)",
-                full.len(),
-                per_rank_bytes,
-                need
-            ));
-        }
-        Ok(full[r * per_rank_bytes..(r + 1) * per_rank_bytes].to_vec())
+        let full_opt = match self {
+            Self::HfHead { st } => {
+                let (raw, meta) = st.read_raw(name)?;
+                let data = if meta.dtype == "F16" { st.read_bf16(name)? } else { raw };
+                if data.len() != need {
+                    return Err(format!(
+                        "tensor {name} exact size mismatch: got {} B, expected 4 x {} = {} B (must be unmodified unsharded HF checkpoint)",
+                        data.len(),
+                        per_rank_bytes,
+                        need
+                    ));
+                }
+                Some(data)
+            }
+            Self::HfWorker { .. } => None,
+        };
+        ring4_scatter_blob(ring, r, full_opt.as_deref(), per_rank_bytes)
     }
 
-    /// Reads a rank-contiguous row-sharded UE8M0 scale tensor (`[4*R, C]` -> `[R, C]`).
+    /// Reads a rank-contiguous row-sharded UE8M0 scale tensor (`[4*R, C]` -> `[R, C]`) via RDMA scatter.
     pub fn read_rank_row_shard_scale(
         &mut self,
         ring: &mut Ring4Session,
@@ -250,21 +297,27 @@ impl WeightSource {
         per_rank_bytes: usize,
     ) -> Result<Vec<u8>, String> {
         let r = self.rank();
-        let full = self.read_replicated_scale(ring, name)?;
         let need = per_rank_bytes * 4;
-        if full.len() != need {
-            return Err(format!(
-                "scale {name} exact size mismatch: got {} B, expected 4 x {} = {} B",
-                full.len(),
-                per_rank_bytes,
-                need
-            ));
-        }
-        Ok(full[r * per_rank_bytes..(r + 1) * per_rank_bytes].to_vec())
+        let full_opt = match self {
+            Self::HfHead { st } => {
+                let data = st.read_scale_ue8m0(name)?;
+                if data.len() != need {
+                    return Err(format!(
+                        "scale {name} exact size mismatch: got {} B, expected 4 x {} = {} B",
+                        data.len(),
+                        per_rank_bytes,
+                        need
+                    ));
+                }
+                Some(data)
+            }
+            Self::HfWorker { .. } => None,
+        };
+        ring4_scatter_blob(ring, r, full_opt.as_deref(), per_rank_bytes)
     }
 
     /// Reads a column-sharded 2D tensor `[rows, 4 * col_loc_bytes]` -> `[rows, col_loc_bytes]`
-    /// (e.g., `wo_b`, `shared_experts.w2`).
+    /// via RDMA scatter (e.g., `wo_b`, `shared_experts.w2`).
     pub fn read_rank_col_shard_raw(
         &mut self,
         ring: &mut Ring4Session,
@@ -273,24 +326,37 @@ impl WeightSource {
         col_loc_bytes: usize,
     ) -> Result<Vec<u8>, String> {
         let r = self.rank();
-        let full = self.read_replicated_raw(ring, name)?;
         let full_stride = col_loc_bytes * 4;
         let need = rows * full_stride;
-        if full.len() != need {
-            return Err(format!(
-                "tensor {name} exact size mismatch: got {} B, expected {rows}x{full_stride}={need} B",
-                full.len()
-            ));
-        }
-        let mut out = Vec::with_capacity(rows * col_loc_bytes);
-        for row in 0..rows {
-            let off = row * full_stride + r * col_loc_bytes;
-            out.extend_from_slice(&full[off..off + col_loc_bytes]);
-        }
-        Ok(out)
+        let per_rk = rows * col_loc_bytes;
+        let packed_opt = match self {
+            Self::HfHead { st } => {
+                let (raw, meta) = st.read_raw(name)?;
+                let full = if meta.dtype == "F16" { st.read_bf16(name)? } else { raw };
+                if full.len() != need {
+                    return Err(format!(
+                        "tensor {name} exact size mismatch: got {} B, expected {rows}x{full_stride}={need} B",
+                        full.len()
+                    ));
+                }
+                let mut packed = vec![0u8; 4 * per_rk];
+                for rk in 0..4usize {
+                    let base = rk * per_rk;
+                    for row in 0..rows {
+                        let s = row * full_stride + rk * col_loc_bytes;
+                        let d = base + row * col_loc_bytes;
+                        packed[d..d + col_loc_bytes].copy_from_slice(&full[s..s + col_loc_bytes]);
+                    }
+                }
+                Some(packed)
+            }
+            Self::HfWorker { .. } => None,
+        };
+        ring4_scatter_blob(ring, r, packed_opt.as_deref(), per_rk)
     }
 
-    /// Reads a column-sharded 2D UE8M0 scale tensor `[rows, 4 * col_loc_bytes]` -> `[rows, col_loc_bytes]`.
+    /// Reads a column-sharded 2D UE8M0 scale tensor `[rows, 4 * col_loc_bytes]` -> `[rows, col_loc_bytes]`
+    /// via RDMA scatter.
     pub fn read_rank_col_shard_scale(
         &mut self,
         ring: &mut Ring4Session,
@@ -299,25 +365,36 @@ impl WeightSource {
         col_loc_bytes: usize,
     ) -> Result<Vec<u8>, String> {
         let r = self.rank();
-        let full = self.read_replicated_scale(ring, name)?;
         let full_stride = col_loc_bytes * 4;
         let need = rows * full_stride;
-        if full.len() != need {
-            return Err(format!(
-                "scale {name} exact size mismatch: got {} B, expected {rows}x{full_stride}={need} B",
-                full.len()
-            ));
-        }
-        let mut out = Vec::with_capacity(rows * col_loc_bytes);
-        for row in 0..rows {
-            let off = row * full_stride + r * col_loc_bytes;
-            out.extend_from_slice(&full[off..off + col_loc_bytes]);
-        }
-        Ok(out)
+        let per_rk = rows * col_loc_bytes;
+        let packed_opt = match self {
+            Self::HfHead { st } => {
+                let full = st.read_scale_ue8m0(name)?;
+                if full.len() != need {
+                    return Err(format!(
+                        "scale {name} exact size mismatch: got {} B, expected {rows}x{full_stride}={need} B",
+                        full.len()
+                    ));
+                }
+                let mut packed = vec![0u8; 4 * per_rk];
+                for rk in 0..4usize {
+                    let base = rk * per_rk;
+                    for row in 0..rows {
+                        let s = row * full_stride + rk * col_loc_bytes;
+                        let d = base + row * col_loc_bytes;
+                        packed[d..d + col_loc_bytes].copy_from_slice(&full[s..s + col_loc_bytes]);
+                    }
+                }
+                Some(packed)
+            }
+            Self::HfWorker { .. } => None,
+        };
+        ring4_scatter_blob(ring, r, packed_opt.as_deref(), per_rk)
     }
 
     /// Bulk-loads & TP4-shards `n_experts` MXFP4 routed experts (`384` for text, `128` for D-Spark MTP)
-    /// in 64-expert streaming batches over 200GbE Ring4 RDMA:
+    /// using 8-thread parallel lock-free NVMe `pread` + 200GbE 4-rail RDMA Scatter (`4x` less wire traffic!):
     /// - `w1`/`w3`: HF `[2304, 2560]` -> rank-local `[576, 2560]` (row-sharded)
     /// - `s1`/`s3`: HF `[2304, 160]`  -> rank-local `[576, 160]`  (row-sharded)
     /// - `w2`:      HF `[5120, 1152]` -> rank-local `[5120, 288]` (col-sharded)
@@ -339,7 +416,8 @@ impl WeightSource {
         const S1_EXP_LOC: usize = 576 * 160;
         const W2_EXP_LOC: usize = 5120 * 288;
         const S2_EXP_LOC: usize = 5120 * 18;
-        const BATCH: usize = 32; // 32 experts x 4 ranks x ~6 MB = ~750 MB peak, 12 RDMA batches/layer
+        const BATCH: usize = 32; // 32 experts x 1.47 MiB = 47.2 MiB/rank (<= 64 MiB single RDMA scatter!)
+        const N_READ_THREADS: usize = 8;
 
         let r = self.rank();
         w1_all.clear();
@@ -349,10 +427,23 @@ impl WeightSource {
         w2_all.clear();
         s2_all.clear();
 
+        // Pre-open all shard files referenced by this layer so 8 threads can call lock-free pread!
+        if let Self::HfHead { st } = self {
+            let mut sample_keys = Vec::with_capacity(n_experts * 6);
+            for eid in 0..n_experts {
+                for tag in ["w1.weight", "w1.scale", "w3.weight", "w3.scale", "w2.weight", "w2.scale"] {
+                    sample_keys.push(format!("{prefix}.ffn.experts.{eid}.{tag}"));
+                }
+            }
+            st.ensure_shards_open(&sample_keys)?;
+        }
+
         let mut b_start = 0usize;
         while b_start < n_experts {
             let cnt = (n_experts - b_start).min(BATCH);
-            // Helper closure for row-sharded w1/w3 (weights) and s1/s3 (scales)
+            let n_thr = N_READ_THREADS.min(cnt);
+
+            // Row-sharded w1/w3 (weights) and s1/s3 (scales): 8-thread parallel pread + shard -> single RDMA scatter!
             for (tag, is_scale, exp_loc, dst) in [
                 ("w1.weight", false, W1_EXP_LOC, &mut *w1_all),
                 ("w1.scale", true, S1_EXP_LOC, &mut *s1_all),
@@ -361,27 +452,57 @@ impl WeightSource {
             ] {
                 let packed = match self {
                     Self::HfHead { st } => {
+                        let st_ref: &SafetensorsIndex = st;
                         let mut buf = vec![0u8; 4 * cnt * exp_loc];
-                        for i in 0..cnt {
-                            let eid = b_start + i;
-                            let k = format!("{prefix}.ffn.experts.{eid}.{tag}");
-                            let raw = if is_scale { st.read_scale_ue8m0(&k)? } else { st.read_raw(&k)?.0 };
-                            if raw.len() != 4 * exp_loc {
-                                return Err(format!("expert tensor {k} exact size mismatch: got {} B, expected {} B", raw.len(), 4 * exp_loc));
+                        let buf_addr = buf.as_mut_ptr() as usize;
+                        let err: Result<(), String> = std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(n_thr);
+                            for t in 0..n_thr {
+                                handles.push(s.spawn(move || -> Result<(), String> {
+                                    let mut i = t;
+                                    while i < cnt {
+                                        let eid = b_start + i;
+                                        let k = format!("{prefix}.ffn.experts.{eid}.{tag}");
+                                        let raw = if is_scale {
+                                            st_ref.read_scale_ue8m0_pread(&k)?
+                                        } else {
+                                            st_ref.read_raw_pread(&k)?.0
+                                        };
+                                        if raw.len() != 4 * exp_loc {
+                                            return Err(format!(
+                                                "expert tensor {k} exact size mismatch: got {} B, expected {} B",
+                                                raw.len(),
+                                                4 * exp_loc
+                                            ));
+                                        }
+                                        for rk in 0..4usize {
+                                            let dst_off = (rk * cnt + i) * exp_loc;
+                                            unsafe {
+                                                std::ptr::copy_nonoverlapping(
+                                                    raw.as_ptr().add(rk * exp_loc),
+                                                    (buf_addr + dst_off) as *mut u8,
+                                                    exp_loc,
+                                                );
+                                            }
+                                        }
+                                        i += n_thr;
+                                    }
+                                    Ok(())
+                                }));
                             }
-                            for rk in 0..4 {
-                                let dst_off = (rk * cnt + i) * exp_loc;
-                                buf[dst_off..dst_off + exp_loc]
-                                    .copy_from_slice(&raw[rk * exp_loc..(rk + 1) * exp_loc]);
+                            for h in handles {
+                                h.join().map_err(|_| "expert reader thread panicked".to_string())??;
                             }
-                        }
+                            Ok(())
+                        });
+                        err?;
                         Some(buf)
                     }
                     Self::HfWorker { .. } => None,
                 };
-                let all_rk = ring4_bcast_blob(ring, r, packed.as_deref())?;
                 let rk_bytes = cnt * exp_loc;
-                dst.extend_from_slice(&all_rk[r * rk_bytes..(r + 1) * rk_bytes]);
+                let loc = ring4_scatter_blob(ring, r, packed.as_deref(), rk_bytes)?;
+                dst.extend_from_slice(&loc);
             }
 
             // Column-sharded w2.weight ([5120, 1152] -> 4x [5120, 288]) & w2.scale ([5120, 72] -> 4x [5120, 18])
@@ -392,30 +513,61 @@ impl WeightSource {
                 let full_stride = col_loc * 4;
                 let packed = match self {
                     Self::HfHead { st } => {
+                        let st_ref: &SafetensorsIndex = st;
                         let mut buf = vec![0u8; 4 * cnt * exp_loc];
-                        for i in 0..cnt {
-                            let eid = b_start + i;
-                            let k = format!("{prefix}.ffn.experts.{eid}.{tag}");
-                            let raw = if is_scale { st.read_scale_ue8m0(&k)? } else { st.read_raw(&k)?.0 };
-                            if raw.len() != 5120 * full_stride {
-                                return Err(format!("expert tensor {k} exact size mismatch: got {} B, expected {} B", raw.len(), 5120 * full_stride));
+                        let buf_addr = buf.as_mut_ptr() as usize;
+                        let err: Result<(), String> = std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(n_thr);
+                            for t in 0..n_thr {
+                                handles.push(s.spawn(move || -> Result<(), String> {
+                                    let mut i = t;
+                                    while i < cnt {
+                                        let eid = b_start + i;
+                                        let k = format!("{prefix}.ffn.experts.{eid}.{tag}");
+                                        let raw = if is_scale {
+                                            st_ref.read_scale_ue8m0_pread(&k)?
+                                        } else {
+                                            st_ref.read_raw_pread(&k)?.0
+                                        };
+                                        if raw.len() != 5120 * full_stride {
+                                            return Err(format!(
+                                                "expert tensor {k} exact size mismatch: got {} B, expected {} B",
+                                                raw.len(),
+                                                5120 * full_stride
+                                            ));
+                                        }
+                                        for rk in 0..4usize {
+                                            let base = (rk * cnt + i) * exp_loc;
+                                            for row in 0..5120usize {
+                                                let s_off = row * full_stride + rk * col_loc;
+                                                let d_off = base + row * col_loc;
+                                                unsafe {
+                                                    std::ptr::copy_nonoverlapping(
+                                                        raw.as_ptr().add(s_off),
+                                                        (buf_addr + d_off) as *mut u8,
+                                                        col_loc,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        i += n_thr;
+                                    }
+                                    Ok(())
+                                }));
                             }
-                            for rk in 0..4 {
-                                let base = (rk * cnt + i) * exp_loc;
-                                for row in 0..5120 {
-                                    let s_off = row * full_stride + rk * col_loc;
-                                    let d_off = base + row * col_loc;
-                                    buf[d_off..d_off + col_loc].copy_from_slice(&raw[s_off..s_off + col_loc]);
-                                }
+                            for h in handles {
+                                h.join().map_err(|_| "expert w2 reader thread panicked".to_string())??;
                             }
-                        }
+                            Ok(())
+                        });
+                        err?;
                         Some(buf)
                     }
                     Self::HfWorker { .. } => None,
                 };
-                let all_rk = ring4_bcast_blob(ring, r, packed.as_deref())?;
                 let rk_bytes = cnt * exp_loc;
-                dst.extend_from_slice(&all_rk[r * rk_bytes..(r + 1) * rk_bytes]);
+                let loc = ring4_scatter_blob(ring, r, packed.as_deref(), rk_bytes)?;
+                dst.extend_from_slice(&loc);
             }
 
             b_start += cnt;
@@ -474,12 +626,15 @@ impl WeightSource {
                 "BF16" | "F16" => 2,
                 _ => 1,
             };
+            let scale_row_bytes = (scale_elem_bytes as u64) * 8;
+            let scale_num_rows = if scale_row_bytes > 0 { sm.data_len / scale_row_bytes } else { 0 };
             Ok(HfEngramLayerSpec {
                 weight_path: st.dir.join(&wm.shard_file).to_string_lossy().into_owned(),
                 weight_offset: wm.data_start,
                 scale_path: st.dir.join(&sm.shard_file).to_string_lossy().into_owned(),
                 scale_offset: sm.data_start,
                 scale_elem_bytes,
+                scale_num_rows,
             })
         };
         Ok(Some((layer_spec(1)?, layer_spec(14)?)))

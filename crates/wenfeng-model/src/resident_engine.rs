@@ -3544,7 +3544,7 @@ impl ResidentClusterEngine {
             let ag4_max_m: usize = std::env::var("WENFENG_AG4_MAX_M")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(384);
+                .unwrap_or(512);
             let use_bf16 = if ag4_on && m >= 2 && m <= ag4_max_m { 2 } else if m >= 2 { 1 } else { 0 };
             let rdma_ptr = self.ring.data_ptr();
             let n_eng = m * 6144;
@@ -3576,6 +3576,7 @@ impl ResidentClusterEngine {
                 let engram_reader = &mut self.engram_reader;
                 let ring = &mut self.ring;
                 let gpu = self.gpu;
+                let my_rank = self.rank;
                 let vis_rows_ref = &vis_rows;
                 let vis_bf16_ref = &vis_bf16;
                 let mut ret_l1: Option<Vec<u16>> = None;
@@ -3618,7 +3619,7 @@ impl ResidentClusterEngine {
                     let seg_graph_on = use_bf16 == 2
                         && !self.active_batch_has_plugins
                         && m >= 2
-                        && m <= 384
+                        && m <= 512
                         && (max_pos <= 65_536 || m > 16)
                         && max_pos <= 1_048_576
                         && std::env::var("WENFENG_SEG_GRAPH").as_deref() != Ok("0");
@@ -3681,8 +3682,12 @@ impl ResidentClusterEngine {
                         Ok(())
                     };
 
+                    static DEC_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let dec_prof = *DEC_PROF.get_or_init(|| std::env::var("WENFENG_DEC_PROF").as_deref() == Ok("1"));
+                    let t_s0 = if dec_prof { Some(Instant::now()) } else { None };
                     // Segment A: L0 (2 RDMA ops)
                     run_seg(0, 0, 1, ring)?;
+                    let t_e1_beg = if dec_prof { Some(Instant::now()) } else { None };
 
                     // L1 Engram (sync GPU first so L0 ffn_post finishes reading rdma_ptr before CPU overwrites it!)
                     {
@@ -3694,9 +3699,11 @@ impl ResidentClusterEngine {
                         let rc = unsafe { wenfeng_kernels::nr_engine_engram_batch(gpu, 1, rdma_ptr as *const u16, m as i32) };
                         if rc != 0 { return Err(format!("engram_batch L1 rc={rc}")); }
                     }
+                    let t_s1_beg = if dec_prof { Some(Instant::now()) } else { None };
 
                     // Segment B: L1..L13 (26 RDMA ops in 1 single CUDA Graph!)
                     run_seg(1, 1, 14, ring)?;
+                    let t_e14_beg = if dec_prof { Some(Instant::now()) } else { None };
 
                     // L14 Engram (sync GPU first so L13 ffn_post finishes reading rdma_ptr before CPU overwrites it!)
                     {
@@ -3708,9 +3715,27 @@ impl ResidentClusterEngine {
                         let rc = unsafe { wenfeng_kernels::nr_engine_engram_batch(gpu, 14, rdma_ptr as *const u16, m as i32) };
                         if rc != 0 { return Err(format!("engram_batch L14 rc={rc}")); }
                     }
+                    let t_s2_beg = if dec_prof { Some(Instant::now()) } else { None };
 
                     // Segment C: L14..L39 (52 RDMA ops in 1 single CUDA Graph!)
                     run_seg(2, 14, NUM_LAYERS, ring)?;
+                    if let (Some(a), Some(b), Some(c), Some(d), Some(e)) = (t_s0, t_e1_beg, t_s1_beg, t_e14_beg, t_s2_beg) {
+                        static STEP_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let sn = STEP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if my_rank == 0 && (sn & 7) == 0 {
+                            let now = Instant::now();
+                            eprintln!(
+                                "[DEC_PROF] step={} M={} segG={} s0={:.2}ms eng1={:.2}ms s1={:.2}ms eng14={:.2}ms s2={:.2}ms tot={:.2}ms",
+                                sn, m, seg_graph_on as u8,
+                                b.duration_since(a).as_secs_f64() * 1e3,
+                                c.duration_since(b).as_secs_f64() * 1e3,
+                                d.duration_since(c).as_secs_f64() * 1e3,
+                                e.duration_since(d).as_secs_f64() * 1e3,
+                                now.duration_since(e).as_secs_f64() * 1e3,
+                                now.duration_since(a).as_secs_f64() * 1e3,
+                            );
+                        }
+                    }
                     Ok(())
                 });
                 if let Some(b) = ret_l1 { self.eng_bf16_buf = b; }
@@ -4812,7 +4837,7 @@ impl ResidentClusterEngine {
                         cur_m = want_m;
                     }
                 }
-                let use_bf16 = if cur_m >= 4 && cur_m <= 384 { 2 } else if cur_m >= 4 { 1 } else { 0 };
+                let use_bf16 = if cur_m >= 4 && cur_m <= 512 { 2 } else if cur_m >= 4 { 1 } else { 0 };
                 let n_floats = cur_m * HIDDEN_SIZE;
                 let rc = unsafe {
                     wenfeng_kernels::nr_engine_layer_attn_batch(

@@ -6,17 +6,18 @@
 
 <p align="center">
   <strong>Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Direct Hugging Face Safetensors Inference Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% True Native <code>--mode lossless</code> (<code>15,041 tok/s</code> 32K Chunk Peak &middot; <code>14,289 tok/s</code> Cold 128K &middot; <code>11,758 tok/s</code> True 1M 3-NIAH &middot; <code>196.2 / 198.2 tok/s</code> C=1 &middot; <code>961.1 tok/s</code> C=32 &middot; <code>1,188.1 tok/s</code> C=64 &middot; Exact <code>/v1/nll</code> FP64 Audited) &middot; Opt-In <code>--mode turbo</code> (<code>20,736 tok/s</code> 1M)</em>
+  <em>100% True Native <code>--mode lossless</code> (<code>16,604 tok/s</code> 32K Chunk Peak &middot; <code>15,747 tok/s</code> Cold 128K &middot; <code>13,444 tok/s</code> True 1M 3-NIAH &middot; <code>226.4 / 196.2 tok/s</code> C=1 &middot; <code>1,373.1 tok/s</code> C=32 &middot; <code>1,856.2 tok/s</code> C=64 &middot; <code>0.00000000</code> Bit-Exact Deterministic &middot; <code>81.6 s</code> Cold HF Boot) &middot; Opt-In <code>--mode turbo</code> (<code>20,736 tok/s</code> 1M)</em>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/release-v1.0.0-0ea5e9?style=flat-square" alt="Release v1.0.0" />
-  <img src="https://img.shields.io/badge/weights-Pure_HF_Safetensors_(0_GiB_Worker_Disk)-10b981?style=flat-square" alt="Pure HF Safetensors" />
-  <img src="https://img.shields.io/badge/Native_128K_%2F_1M-14%2C289_%2F_11%2C758_tok%2Fs-0ea5e9?style=flat-square" alt="14,289 / 11,758 tok/s Native Prefill" />
-  <img src="https://img.shields.io/badge/Native_C%3D32_%2F_C%3D64-961_%2F_1%2C188_tok%2Fs-3b82f6?style=flat-square" alt="961 / 1,188 tok/s Native Decode" />
+  <img src="https://img.shields.io/badge/weights-Pure_HF_Safetensors_(81.6s_Boot_%C2%B7_0_GiB_Worker)-10b981?style=flat-square" alt="Pure HF Safetensors" />
+  <img src="https://img.shields.io/badge/Native_128K_%2F_1M-15%2C747_%2F_13%2C444_tok%2Fs-0ea5e9?style=flat-square" alt="15,747 / 13,444 tok/s Native Prefill" />
+  <img src="https://img.shields.io/badge/Native_C%3D32_%2F_C%3D64-1%2C373_%2F_1%2C856_tok%2Fs-3b82f6?style=flat-square" alt="1,373 / 1,856 tok/s Native Decode" />
+  <img src="https://img.shields.io/badge/Determinism-0.00000000_Bit--Exact-10b981?style=flat-square" alt="0.00000000 Bit-Exact Determinism" />
   <img src="https://img.shields.io/badge/Turbo_1M_(opt--in)-20%2C736_tok%2Fs-f59e0b?style=flat-square" alt="20,736 tok/s Turbo 1M" />
   <img src="https://img.shields.io/badge/LoRA_1M_Fork-99.7%25_0--Copy-ec4899?style=flat-square" alt="99.7% 0-Copy 1M LoRA Fork" />
-  <img src="https://img.shields.io/badge/SASS-239%2F239_0--Spill-a855f7?style=flat-square" alt="239/239 0-Spill SASS" />
+  <img src="https://img.shields.io/badge/SASS-243%2F243_0--Spill-a855f7?style=flat-square" alt="243/243 0-Spill SASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python-6366f1?style=flat-square" alt="0 Crates 0 Python" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0 License" />
 </p>
@@ -29,11 +30,11 @@
 
 Most local deployments of 552B MoE models force a painful trade-off: either crush weights down to lossy 2–3 bit EXL3/GGUF quantizations (which silently trigger math errors, XML corruption, and catastrophic repetition loops), or burn hundreds of gigabytes of redundant RAM to run uncensored/specialized variants.
 
-**WenFeng v1.0.0 breaks that trade-off with full scientific transparency.** Written in **Pure Rust (`0` crates.io dependencies, `0` Python files)** and **Blackwell `sm_121a` CUDA** (`239/239` kernels verified `0 LOCAL / 0 STACK` spill), WenFeng serves the **unmodified, unquantized official [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) FP8 + MXFP4 weights directly from standard Hugging Face `*.safetensors` + `tokenizer.json`** (zero custom disk weight formats, zero offline conversion, `0 GiB` local disk on Worker nodes) across **4&times; NVIDIA DGX Spark (GB10)** over switchless 16&times; 200GbE ConnectX-7 RoCEv2:
+**WenFeng v1.0.0 breaks that trade-off with full scientific transparency.** Written in **Pure Rust (`0` crates.io dependencies, `0` Python files)** and **Blackwell `sm_121a` CUDA** (`243/243` kernels verified `0 LOCAL / 0 STACK` spill, `47/47` Rust unit tests PASS), WenFeng serves the **unmodified, unquantized official [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) FP8 + MXFP4 weights directly from standard Hugging Face `*.safetensors` + `tokenizer.json`** (zero custom disk weight formats, zero offline conversion, `81.6 s` 4-node cold boot, `0 GiB` local disk on Worker nodes) across **4&times; NVIDIA DGX Spark (GB10)** over switchless 16&times; 200GbE ConnectX-7 RoCEv2:
 
-- **🔬 100% True Native `--mode lossless` Default (Zero Hidden Approximations)**: Strictly disables every approximate shortcut (`prefill_mxfp4=0`, `prefill_quest=0`, `idx_2lvl=0`, `attn64_fp8=0`, `sp4_nvfp4=0`, `dec_nvfp4=0`, `turbo_oea=0`, `quest_pages=0`). Uses native **8-bit `MXFP8 × MXFP4` MoE** with **2-Half L2-Hot `256n` exact 24-bit FP32 W2** (`16 MiB` resident in GB10 L2), **L2-Resident 2-Strip exact FP32 Decode W2**, **100% full-scan `MXFP8 × MXFP8` Top-512 Sparse Indexer**, **FP16/FP32 MQA-64** with hardware `ex2.approx.ftz.f32` (`ΔNLL = 0.0000`), and ships a built-in **`POST /v1/nll`** endpoint for exact 129,280-vocab FP64 LogSumExp self-verification against pure `M=1` sequential decode.
-- **🚀 Verified Native Long-Context &amp; Clearly Separated Opt-In Turbo**: In true native `--mode lossless`, hits **`15,041 tok/s`** 32K chunk peak, **`14,289 tok/s`** cold 128K, **`14,015 tok/s`** cold 256K, and **`11,758 tok/s`** (`85.03 s`) on **TRUE 1M (`999,797` tok)** 3-Needle NIAH (`3/3` exact). Users who explicitly opt into `--mode turbo` unlock `20,736 tok/s` 1M prefill with its measured approximate NLL delta transparently separated below.
-- **⚡ High-Concurrency &amp; Single-Stream Native Decode (`196.2–198.2 tok/s` C=1 · `961.1 tok/s` C=32 · `1,188.1 tok/s` C=64)**: 3-layer D-Spark MTP + EqSpec per-slot adaptive draft width (`K=2..7`) + Per-Alias lossless `SpecMem` + `< 128` token 0-ULP short-prefix caching (`33.3 ms` C=1 / `67.7 ms` C=32 warm TTFT) + 3-segment in-graph RDMA mailbox CUDA Graphs (`9.29 µs` Ring4 AllReduce, `M <= 512`), running under a strict **`<= 2,200 MHz` ClockGuard** (`0 MiB` Swap, `0` new Xids).
+- **🔬 100% True Native `--mode lossless` Default &amp; `0.00000000` Bit-Exact Determinism**: Strictly disables every approximate shortcut (`prefill_mxfp4=0`, `prefill_quest=0`, `idx_2lvl=0`, `attn64_fp8=0`, `sp4_nvfp4=0`, `dec_nvfp4=0`, `turbo_oea=0`, `quest_pages=0`). Uses native **8-bit `MXFP8 × MXFP4` MoE** with **2-Half L2-Hot `256n` Associative SWAR 2&times;28-bit `red.global.add.u64` W2** (`scale=8192`, `bias=2^28`, zero cross-lane carry), **`.sys`-coherent RDMA staging**, **2-neighbor Ring4 RTR credit handshakes**, **131K L2-Resident K-Slab Full-Scan `MXFP8 × MXFP8` Top-512 Sparse Indexer** (`325.6 TFLOP/s` = `86%` of GB10 FP8 peak), exact **FP16/FP32 MQA-64** (`50.4 TFLOP/s` = `93.2%` of FP16&rarr;FP32 peak), and a built-in **`POST /v1/nll`** FP64 auditor verified at **`0.00000000` spread** across all prompt lengths (`387..32K`).
+- **🚀 Verified Native Long-Context &amp; Clearly Separated Opt-In Turbo**: In true native `--mode lossless`, hits **`16,604 tok/s`** 32K chunk peak (`1.97 s`), **`15,747.0 tok/s`** cold 128K (`8.32 s`), **`15,304.6 tok/s`** cold 256K (`17.13 s`), and **`13,444.0 tok/s`** (`71.75 s`, **`-13.3 s`** vs prior native) on **TRUE 1M (`964,615` tok)** 3-Needle NIAH (`3/3` exact). Users who explicitly opt into `--mode turbo` unlock `20,736 tok/s` 1M prefill with its measured approximate NLL delta transparently separated below.
+- **⚡ High-Concurrency &amp; Single-Stream Native Decode (`226.4 / 196.2 tok/s` C=1 · `1,373.1 tok/s` C=32 · `1,856.2 tok/s` C=64)**: **128B-coalesced `L2::evict_first` `m16` MXFP8 Tensor Core** decode kernels + **48-SM exact BF16 warp-GEMV router** + 3-layer D-Spark MTP + EqSpec per-slot adaptive draft width (`K=2..7`) + Per-Alias lossless `SpecMem` + `< 128` token 0-ULP short-prefix caching + 3-segment in-graph RDMA mailbox CUDA Graphs (`9.29 µs` Ring4 AllReduce, `M <= 512`), running under a strict **`<= 2,200 MHz` ClockGuard** (`0 MiB` Head Swap, `0` new Xids).
 - **🧠 Official-API-Grade Quality (`18/18` Golden v2.0 Intel · `dup9 = 0` · `16/16` Native DSML Tools · `9/9` Vision)**: Exact official `DeepSeek-V4.1-Flash-1214` `chat_template.jinja` (`## Tools`, `<｜DSML｜ calls>` token `128825`, `Reasoning Effort: 1–100`, `<tool_result>`) + direct pure-Rust `CompressedTokenizer` Engram reconstruction (`129,280 → 99,092` exact canonical IDs straight from `tokenizer.json`).
 - **🎭 One 552B Base → Infinite Live LoRA &amp; GLP Personalities (`99.7%` 0-Copy 1M SWA-Fork)**: Hot-load up to 7 HF PEFT / MLX LoRAs + 7 GLP v1–v4 / WARMIND steering sidecars simultaneously in milliseconds with **zero downtime**, **zero extra CSA2 KV memory** for late-layer LoRAs (`TinyERC3`, `DERISKED-Penance`), live **LoRA + GLP stacking** (`+lora:tiny-erc3+glp:warmind`), **O(1) DSML/JSON Auto-Shield**, and **100% GPU memory reclaim (`0.5–3.1 ms`)** on unload.
 
@@ -49,7 +50,7 @@ Every precision claim in WenFeng is **scientifically auditable on live silicon**
 |---|---:|---:|---:|---:|---|
 | **`GOLD M=1` Decode Ref (`decode_ref=true`)** | **`1.3648`** (`70.05%`) | — | — | `0.0000` (Ref) | Pure `M=1` sequential FP8/FP32 native decode (`spread=0.000000`) |
 | **`TP4 BF16 AR` (`--mode lossless`, `SP4=0`)** | **`1.3604`** (`70.36%`) | **`0.3174`** (`92.21%`) | **`0.3976`** (`91.51%`) | **`-0.0044`** (2K vs M=1) | 100% native `MXFP8×MXFP4` MoE + full BF16 TP4 AllReduce |
-| **`--mode lossless` (Default · 100% Native)** | **`1.3578`** (`70.52%`) | **`0.3172–0.3221`** (`92.21%`) | **`0.3935`** (`91.51%`) | **`ΔNLL = 0.0000`** | `prefill_mxfp4=0 quest=0 idx_2lvl=0 attn64_fp8=0` + 2-Half L2-hot `256n` FP32 W2 + exact FP16/FP32 MQA-64 |
+| **`--mode lossless` (Default · 100% Native · `0.00000000` Det)** | **`1.3578`** (`70.52%`) | **`0.3172`** (`92.21%`) | **`0.3935`** (`91.51%`) | **`-0.0094` (643t) / `-0.0059` (1.8K)** | `prefill_mxfp4=0 quest=0 idx_2lvl=0 attn64_fp8=0` + SWAR 2&times;28-bit `u64` W2 + `.sys` + Ring4 RTR (`spread=0.00000000` across `387..32K`) |
 | **`--mode turbo` (Opt-In Fast Approximate)** | — | **`0.3361`** | **`0.4084`** (`91.23%`) | **`+0.0188` (8K) / `+0.0107` (32K)** | `prefill_mxfp4=1 prefill_quest=1 attn64_fp8=3 sp4_nvfp4=1` (`-0.82%` Top-1 at 32K) |
 
 ```bash
@@ -65,15 +66,16 @@ curl -s http://127.0.0.1:8199/v1/nll -H "Content-Type: application/json" \
 
 | Benchmark (Locked `<= 2,200 MHz` ClockGuard) | `--mode lossless` *(Default · 100% Native)* | `--mode turbo` *(Opt-In Approximate)* | Latency / Stability |
 |---|---:|---:|---|
-| **32K Chunk Peak (`SP4` 40-Layer Compute)** | **`15,041 tok/s`** (`2.18 s`) | **`22,242 tok/s`** | 2-Half L2-Hot `256n` FP32 W2 (`w2+a2a` `470.1 ms`, `-23.5%`) |
-| **Cold `pp32K` Prefill (`32,803` tok, `cached=0`)** | **`13,780.4 tok/s`** (`2.38 s`) | **`17,668 tok/s`** | **`2/2` strict `OK`** (`start_only` &amp; `end_only`) |
-| **Cold `pp128K` Prefill (`131,101` tok, `cached=0`)** | **`14,288.8 tok/s`** (`9.18 s`) | **`20,451 tok/s`** | **`2/2` strict `OK`** · Short-query Prefill Bypass `1.435 s` |
-| **Cold `pp256K` Prefill (`262,177` tok, `cached=0`)** | **`14,014.6 tok/s`** (`18.71 s`) | **`20,625 tok/s`** | **`2/2` strict `OK`** · **`3/3`** ordered 3-NIAH |
+| **4-Node Cold Pure-HF Boot (`552B` + `189 GiB` Engram + ViT)** | **`81.6 s`** (`92.80 GiB` GPU/node) | **`81.6 s`** | Direct HF `*.safetensors` + 200GbE zero-disk streaming (`0 GiB` Worker disk) |
+| **32K Chunk Peak (`SP4` 40-Layer Compute)** | **`16,604 tok/s`** (`1.97 s`) | **`22,242 tok/s`** | Associative SWAR 2&times;28-bit `u64` W2 (`w2+a2a` `431 ms`, **`+10.4%`**) |
+| **Cold `pp32K` Prefill (`32,765` tok, `cached=0`)** | **`13,503.6–13,780.4 tok/s`** (`2.38–2.43 s`) | **`17,668 tok/s`** | **`0.00000000`** determinism (`31K` &amp; `32K`) · Exact `Blackwell-9000` |
+| **Cold `pp128K` Prefill (`131,073` tok, `cached=0`)** | **`15,747.0 tok/s`** (`8.32 s`) | **`20,451 tok/s`** | **`+10.2%`** native gain · `131K` L2-resident K-slab (`86%` FP8 peak) |
+| **Cold `pp256K` Prefill (`262,113` tok, `cached=0`)** | **`15,304.6 tok/s`** (`17.13 s`) | **`20,625 tok/s`** | **`+9.2%`** native gain · **`3/3`** ordered 3-NIAH · Exact needle |
 | **Cold `pp512K` Prefill (`524,329` tok, `cached=0`)** | **`12,428.1 tok/s`** (`42.19 s`) | — | **`2/2` strict `OK`** · `0` new Xids |
-| **TRUE 1M Cold 3-NIAH (`999,797` tok, `cached=0`)** | **`11,758.1 tok/s`** (`85.03 s`) | **`20,736.5 tok/s`** (`47.26 s`) | **`3/3` exact 1M NIAH** (`ALPHA / BRAVO / CHARLIE`) |
+| **TRUE 1M Cold 3-NIAH (`964,615` tok, `cached=0`)** | **`13,444.0 tok/s`** (`71.75 s`) | **`20,736.5 tok/s`** (`47.26 s`) | **`+14.3%` (`-13.3 s`)** · **`3/3` exact 1M NIAH** (`SOLAR / COBALT / ZENITH`) |
 | **Short-Prompt `zh324` (`C=1 / C=8 / C=16 / C=32 / C=64`)** | **`136.5 / 434.2 / 606.3 / 661.6 / 750.5 tok/s`** dec | `3,199–3,586 tok/s` burst | **`C=64` (`mc=64`) TTFT P95 `6.86 s` (`-56.2%`)** · 2-Strip L2-Resident FP32 W2 |
-| **Single-Stream `C=1` Code / Prose (`<128` warm cache)** | **`196.2`** (Code) · **`198.2 tok/s`** (Prose) | — | Warm TTFT **`37.2 ms`** (Code) / **`33.3 ms`** (Prose) · `100%` hit |
-| **Code Concurrency `C=8 / C=16 / C=32 / C=64`** | **`408.7 / 679.2 / 961.1 / 1,188.1 tok/s`** dec | **`435.7 / 1,002.3 / 1,381.3 tok/s`** (`C=32`) | **`C=32` TTFT P95 `72.9 ms`** · **`C=64` (`mc=64`) `wall=1,181.0` / P95 `162.8 ms`** |
+| **Single-Stream `C=1` Chinese / Code / Prose** | **`226.4`** (ZH) · **`185.5–196.2`** (Code) · **`198.2 tok/s`** (Prose) | — | **128B-coalesced `evict_first` `m16` TC** + **48-SM BF16 warp-GEMV router** |
+| **Code Swarm `C=32 / C=64` (`mc=64`)** | **`1,373.1`** (`C=32`, `+42.9%`) · **`1,856.2 tok/s`** (`C=64`, `+56.2%`) | **`1,381.3 tok/s`** (`C=32`) | Steady **`1,150.8`** (`C=32`) / **`1,687.2`** (`C=64`) · Cold `919.6` / `1,112.2` |
 | **Prose Concurrency `C=16`** | **`615.8`** wall / **`620.6 tok/s`** dec | — | TTFT p50 **`51.7 ms`** · p95 **`53.4 ms`** · `16/16` PASS |
 | **5-Way Mixed-Adapter Concurrency** | **`460.6 tok/s`** aggregate | — | `stock` + `tiny-erc3` + `near-cyber` + `penance` + `tiny-erc3+warmind` |
 | **Ramp `C*` &amp; Poisson Goodput SLA** | **`C* = 16 (PASS)`** · **`120 req/min (PASS)`** | — | `C=16` p99 `4.985 s` · TPOT `60.56 ms` · Poisson `92.9%` good |
@@ -162,8 +164,8 @@ curl -X POST http://127.0.0.1:8199/v1/plugins/glp/unload  -d '{"name":"warmind"}
 | `crates/wenfeng-cli` | Unified `wenfeng` binary (`serve`, `worker`, `inspect`, `plan-memory`, `probe`, `bench`, `audit-sass`, `bench-ring4`, `bench-engram`) |
 | `crates/wenfeng-serve` | Zero-crate HTTP/1.1 Keep-Alive SSE server (OpenAI + Anthropic + `/v1/responses` + `/v1/nll` exact FP64 NLL + `/v1/plugins` + `/v1/state/*`), official `chat_template.jinja` (`## Tools` / `<｜DSML｜ calls>` token `128825` / `Reasoning Effort: 1–100`), 16-core parallel BPE tokenizer, 0-delay `StreamToolParser`, `GlpShieldVocab` DSML/JSON Auto-Shield, pure-Rust PNG/JPEG/GIF/BMP/PPM decoder + SSRF filter, EqSpec per-slot adaptive draft width, Per-Alias `SpecMem`, Prefill Bypass |
 | `crates/wenfeng-model` | 40-layer GPU-resident TP4/SP4 engine, direct HF Safetensors + 200GbE zero-disk Worker streaming (`hf_loader.rs`), universal HF PEFT / rsLoRA / MLX LoRA &amp; GLP v1–v4 / WARMIND loader + TP4 sharder (`plugins.rs`), 1M Radix-Superblock `PagedKvPool` with **Late-Layer SWA-Fork**, 3L D-Spark MTP + `ForeSpark` |
-| `crates/wenfeng-kernels` | Modular Blackwell `sm_121a` CUDA engine (`239/239` `0 LOCAL / 0 STACK`): true native 8-bit `MXFP8×MXFP4` MoE + 2-Half L2-Hot `256n` FP32 W2 + L2-Resident 2-Strip Decode W2, 100% full-scan `MXFP8×MXFP8` Top-512 Sparse Indexer (prefill &amp; decode), hardware `ex2.approx.ftz.f32` FP16/FP32 MQA-64, 129,280-vocab FP64 LogSumExp NLL, 12-bit 0-ULP BF16 Block-32 mHC packing, multi-adapter LoRA + GLP v4 (`wenfeng_lora_glp.cuh`), 3L D-Spark MTP, 32L BF16 ViT FlashAttn-2 |
-| `crates/wenfeng-fabric` | Lock-free ConnectX-7 RoCEv2 Thread-Domain Ring4 (`9.29 µs` AllReduce, auto-GID `--gid -1`, `8 MiB` `C=64`-ready AG4 slab, in-graph RDMA mailbox `SEG_GRAPH`) |
+| `crates/wenfeng-kernels` | Modular Blackwell `sm_121a` CUDA engine (`243/243` `0 LOCAL / 0 STACK`): true native 8-bit `MXFP8×MXFP4` MoE + SWAR 2&times;28-bit associative `red.global.add.u64` W2 + 128B-coalesced `evict_first` `m16` MXFP8 TC decode + 48-SM exact BF16 warp-GEMV router, 131K L2-resident K-slab full-scan `MXFP8×MXFP8` Top-512 Sparse Indexer, hardware `ex2.approx.ftz.f32` FP16/FP32 MQA-64, 129,280-vocab FP64 LogSumExp NLL, 12-bit 0-ULP BF16 Block-32 mHC packing, multi-adapter LoRA + GLP v4 (`wenfeng_lora_glp.cuh`), 3L D-Spark MTP, 32L BF16 ViT FlashAttn-2 |
+| `crates/wenfeng-fabric` | Lock-free ConnectX-7 RoCEv2 Thread-Domain Ring4 (`9.29 µs` AllReduce, 2-neighbor 8-byte inline RTR credit handshake for `0.00000000` SP4 determinism, auto-GID `--gid -1`, `8 MiB` `C=64`-ready AG4 slab, in-graph RDMA mailbox `SEG_GRAPH`) |
 | `crates/wenfeng-engram` | `O_DIRECT` `io_uring` async 189 GiB Block-32 FP8 conditional Engram reader reading directly from unmodified HF `*.safetensors` (`0 B` Worker disk) + pure-Rust DeepSeek `CompressedTokenizer` reconstruction directly from `tokenizer.json` |
 | `crates/wenfeng-pack` | Zero-dependency Hugging Face `.safetensors` direct shard reader, on-the-fly in-memory 0-ULP `CertInt8Head` builder, and zero-disk in-memory `WFVIS1` vision packager (zero proprietary disk weight formats) |
 | `crates/wenfeng-guard` | `ThinkingGuard` tiered `reasoning_effort` budgeter, `<30%` unique 3-gram spiral detector &amp; zero-false-positive answer-phase loop breaker |
@@ -185,7 +187,7 @@ RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 # 2. Run all workspace unit tests
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 
-# 3. Enforce strict 0 LOCAL / 0 STACK SASS spill gate (239/239 production kernels)
+# 3. Enforce strict 0 LOCAL / 0 STACK SASS spill gate (243/243 production kernels)
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
 
 # 4. 1-command 4-node cluster build, firmware parity check, hardware tune & launch (pure HF *.safetensors, 0 GiB Worker disk)

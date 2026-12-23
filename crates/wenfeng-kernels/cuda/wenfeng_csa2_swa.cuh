@@ -651,6 +651,7 @@ void nr_top512_radix_exact_kernel(
     __shared__ uint32_t sm_piv1, sm_piv2, sm_piv3;
     __shared__ uint32_t sm_gt_cnt, sm_out_cnt, sm_eq_cnt;
     __shared__ int32_t  sm_tie_idx[1024];
+    __shared__ int32_t  sm_out_idx[512];
 
     // Pass 1: 11-bit MSB histogram (bits 31..21)
     for (int i = tid; i < 2048; i += 256) sm_hist[i] = 0u;
@@ -722,12 +723,12 @@ void nr_top512_radix_exact_kernel(
     const uint32_t thresh = (piv22 << 10) | sm_piv3;
     const uint32_t need_eq = 512u - sm_gt_cnt;
 
-    // Pass 4: Exact gather (`k > thresh` directly to out_idx; `k == thresh` tie-broken by smallest index!)
+    // Pass 4: Exact gather (`k > thresh` directly to sm_out_idx; `k == thresh` tie-broken by smallest index!)
     for (int i = tid; i < S; i += 256) {
         uint32_t k = nr_f32_to_radix_key(__ldg(sc + i));
         if (k > thresh) {
             uint32_t pos = atomicAdd(&sm_out_cnt, 1u);
-            if (pos < 512u) out_idx[pos] = i;
+            if (pos < 512u) sm_out_idx[pos] = i;
         } else if (k == thresh && need_eq > 0u) {
             uint32_t pos = atomicAdd(&sm_eq_cnt, 1u);
             if (pos < 1024u) sm_tie_idx[pos] = i;
@@ -736,28 +737,51 @@ void nr_top512_radix_exact_kernel(
     __syncthreads();
 
     // Fill remaining `need_eq` tie slots deterministically in ascending index order!
-    if (tid == 0 && need_eq > 0u) {
+    if (tid == 0) {
         uint32_t out_n = sm_out_cnt;
-        uint32_t eq_n = sm_eq_cnt;
-        if (eq_n <= 1024u) {
-            // Simple selection of `need_eq` smallest indices (typical eq_n = 1..8 -> < 0.5 us!)
-            for (uint32_t r = 0u; r < need_eq && out_n < 512u && r < eq_n; ++r) {
-                uint32_t best = r;
-                int32_t bv = sm_tie_idx[r];
-                for (uint32_t j = r + 1u; j < eq_n; ++j) {
-                    if (sm_tie_idx[j] < bv) { bv = sm_tie_idx[j]; best = j; }
+        if (need_eq > 0u) {
+            uint32_t eq_n = sm_eq_cnt;
+            if (eq_n <= 1024u) {
+                for (uint32_t r = 0u; r < need_eq && out_n < 512u && r < eq_n; ++r) {
+                    uint32_t best = r;
+                    int32_t bv = sm_tie_idx[r];
+                    for (uint32_t j = r + 1u; j < eq_n; ++j) {
+                        if (sm_tie_idx[j] < bv) { bv = sm_tie_idx[j]; best = j; }
+                    }
+                    if (best != r) { sm_tie_idx[best] = sm_tie_idx[r]; sm_tie_idx[r] = bv; }
+                    sm_out_idx[out_n++] = bv;
                 }
-                if (best != r) { sm_tie_idx[best] = sm_tie_idx[r]; sm_tie_idx[r] = bv; }
-                out_idx[out_n++] = bv;
-            }
-        } else {
-            // Pathological >1024 exact-tie fallback: linear scan in ascending index order
-            for (int i = 0; i < S && out_n < 512u; ++i) {
-                if (nr_f32_to_radix_key(sc[i]) == thresh) out_idx[out_n++] = i;
+            } else {
+                for (int i = 0; i < S && out_n < 512u; ++i) {
+                    if (nr_f32_to_radix_key(sc[i]) == thresh) sm_out_idx[out_n++] = i;
+                }
             }
         }
-        while (out_n < 512u) out_idx[out_n++] = -1;
+        while (out_n < 512u) sm_out_idx[out_n++] = -1;
     }
+    __syncthreads();
+
+    // Canonical ascending sort of sm_out_idx[0..511] (unsigned order puts -1 sentinels last):
+    // Eliminates atomicAdd gather order dependence in downstream online-softmax attention!
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int mask = j - 1;
+            const int i0 = ((tid & ~mask) << 1) | (tid & mask);
+            const int i1 = i0 + j;
+            const int32_t a = sm_out_idx[i0];
+            const int32_t b = sm_out_idx[i1];
+            const uint32_t ua = static_cast<uint32_t>(a);
+            const uint32_t ub = static_cast<uint32_t>(b);
+            const bool asc = ((i0 & k) == 0);
+            if (asc ? (ua > ub) : (ua < ub)) {
+                sm_out_idx[i0] = b;
+                sm_out_idx[i1] = a;
+            }
+            __syncthreads();
+        }
+    }
+    out_idx[tid]       = sm_out_idx[tid];
+    out_idx[tid + 256] = sm_out_idx[tid + 256];
 }
 
 // ============================================================================
