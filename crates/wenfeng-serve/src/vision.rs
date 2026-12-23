@@ -53,6 +53,64 @@ impl PreparedImage {
     pub fn total_llm_tokens(&self) -> usize {
         num_image_tokens(self.n_llm_h, self.n_llm_w)
     }
+
+    /// Deterministic 128-bit content hash `[h0, h1]` over ViT grid geometry and all preprocessed BF16 patches.
+    /// Zero external crates; powers collision-free content-addressed vision prefix caching.
+    pub fn content_hash(&self) -> [u64; 2] {
+        let mut h0: u64 = 0x243F_6A88_85A3_08D3u64;
+        let mut h1: u64 = 0xCBF2_9CE4_8422_2325u64;
+        let mix = |a: &mut u64, b: &mut u64, x: u64| {
+            *a ^= x.wrapping_add(0x9E37_79B9_7F4A_7C15u64);
+            *a = (*a ^ (*a >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+            *b ^= x.rotate_left(17);
+            *b = b.wrapping_mul(0x0000_0100_0000_01B3u64);
+            *b ^= *b >> 29;
+        };
+        mix(&mut h0, &mut h1, self.n_vit_h as u64);
+        mix(&mut h0, &mut h1, self.n_vit_w as u64);
+        mix(&mut h0, &mut h1, self.n_llm_h as u64);
+        mix(&mut h0, &mut h1, self.n_llm_w as u64);
+        mix(&mut h0, &mut h1, self.total_llm_tokens() as u64);
+        mix(&mut h0, &mut h1, self.patches_bf16.len() as u64);
+
+        let mut chunks = self.patches_bf16.chunks_exact(4);
+        for c in &mut chunks {
+            let word = (c[0] as u64)
+                | ((c[1] as u64) << 16)
+                | ((c[2] as u64) << 32)
+                | ((c[3] as u64) << 48);
+            mix(&mut h0, &mut h1, word);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut word = 0u64;
+            for (i, &v) in rem.iter().enumerate() {
+                word |= (v as u64) << (i * 16);
+            }
+            mix(&mut h0, &mut h1, word ^ ((rem.len() as u64) << 56));
+        }
+        h0 = (h0 ^ (h0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+        h0 = (h0 ^ (h0 >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBu64);
+        h0 ^= h0 >> 31;
+        h1 = (h1 ^ (h1 >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCDu64);
+        h1 = (h1 ^ (h1 >> 33)).wrapping_mul(0xC4CE_B9FE_1A85_EC53u64);
+        h1 ^= h1 >> 33;
+        [h0, h1]
+    }
+}
+
+/// Converts `(start_tok_pos, PreparedImage)` spans into content-addressed `ImageSpanHash` entries.
+pub fn image_span_hashes(
+    vision_images: &[(usize, PreparedImage)],
+) -> Vec<wenfeng_model::resident::ImageSpanHash> {
+    vision_images
+        .iter()
+        .map(|(start_tok, img)| wenfeng_model::resident::ImageSpanHash {
+            start_tok: *start_tok,
+            n_tok: img.total_llm_tokens(),
+            content_hash: img.content_hash(),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -617,5 +675,45 @@ mod tests {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(validate_public_ip(ip).is_ok(), "expected {allowed} to be allowed");
         }
+    }
+
+    #[test]
+    fn test_prepared_image_content_hash_sensitivity() {
+        let img_a = PreparedImage {
+            patches_bf16: vec![0x3F80u16; 3 * 14 * 14],
+            n_vit_h: 3,
+            n_vit_w: 3,
+            n_llm_h: 1,
+            n_llm_w: 1,
+        };
+        let img_a_dup = img_a.clone();
+        assert_eq!(img_a.content_hash(), img_a_dup.content_hash());
+
+        // Single 1-bit pixel flip must avalanche across both 64-bit lanes
+        let mut img_b = img_a.clone();
+        img_b.patches_bf16[17] ^= 1;
+        let ha = img_a.content_hash();
+        let hb = img_b.content_hash();
+        assert_ne!(ha[0], hb[0]);
+        assert_ne!(ha[1], hb[1]);
+
+        // Grid geometry change with identical pixel payload must also produce a distinct hash
+        let mut img_c = img_a.clone();
+        img_c.n_vit_h = 6;
+        img_c.n_llm_h = 2;
+        assert_ne!(img_a.content_hash(), img_c.content_hash());
+
+        // Exercise non-multiple-of-4 remainder tail path
+        let rem_a = PreparedImage { patches_bf16: vec![1, 2, 3, 4, 5, 6, 7], n_vit_h: 1, n_vit_w: 1, n_llm_h: 1, n_llm_w: 1 };
+        let rem_b = PreparedImage { patches_bf16: vec![1, 2, 3, 4, 5, 6, 8], n_vit_h: 1, n_vit_w: 1, n_llm_h: 1, n_llm_w: 1 };
+        assert_ne!(rem_a.content_hash(), rem_b.content_hash());
+
+        let spans = image_span_hashes(&[(128, img_a), (512, img_b)]);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].start_tok, 128);
+        assert_eq!(spans[0].n_tok, num_image_tokens(1, 1));
+        assert_eq!(spans[0].content_hash, ha);
+        assert_eq!(spans[1].start_tok, 512);
+        assert_eq!(spans[1].content_hash, hb);
     }
 }

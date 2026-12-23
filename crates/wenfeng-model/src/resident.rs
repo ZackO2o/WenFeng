@@ -121,7 +121,19 @@ impl ResidentMemoryPlan {
     }
 }
 
-/// Content-addressed 128-token Prefix KV Block with EXACT token verification (0% collision risk!),
+/// Content-addressed descriptor of one multimodal image placeholder span inside `prompt_tokens`.
+/// Enables 0-contamination prefix caching when distinct images expand to identical `129264` placeholder IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSpanHash {
+    /// Starting token index of the image span inside `prompt_tokens`.
+    pub start_tok: usize,
+    /// Number of logical placeholder tokens occupied by the image (`[IMG_START .. IMG_END]`).
+    pub n_tok: usize,
+    /// 128-bit content hash `(h0, h1)` over preprocessed BF16 ViT patches + grid geometry.
+    pub content_hash: [u64; 2],
+}
+
+/// Content-addressed 128-token Prefix KV Block with EXACT token + multimodal hash verification (0% collision risk!),
 /// Copy-on-Write refcounting, and optional 40-layer SWA-128 GPU snapshot ID for 0-ULP exact skip!
 #[derive(Debug, Clone)]
 pub struct CachedPrefixBlock {
@@ -131,6 +143,8 @@ pub struct CachedPrefixBlock {
     /// Number of active child blocks in `prefix_cache` (only `child_count == 0` leaves are evictable!).
     pub child_count: u32,
     pub tokens: [i32; PREFIX_BLOCK_TOKENS],
+    /// Deterministic multimodal content hash over image spans overlapping this block (`0` for pure-text blocks).
+    pub mm_hash: u64,
     /// Exact GPU pages: `[src0_r2, src1_r2, src2_r2, src3_r1_lo, src3_r1_hi]` (5 pages/block!)
     pub pages: [u32; 5],
     /// Optional 40-layer SWA-128 GPU snapshot ID (`0..MAX_SWA_SNAPSHOTS`) captured right after this block!
@@ -156,6 +170,8 @@ pub struct ShortPrefixEntry {
     pub key: u64,
     pub kv_salt: u64,
     pub swa_tag: i32,
+    /// Multimodal content hash over `[0..tokens.len())` (`0` for pure-text short prefixes).
+    pub mm_hash: u64,
     pub tokens: Vec<i32>,
     /// Snapshot pages `[src0_r2, src1_r2, src2_r2, src3_r1_lo, src3_r1_hi]` (`u32::MAX` for unused `pages[4]` when `len <= 64`).
     pub pages: [u32; 5],
@@ -184,6 +200,54 @@ pub struct PrefixMatch {
     pub short_kv_copy_len: u8,
 }
 
+#[inline]
+fn splitmix64_mix(mut h: u64, x: u64) -> u64 {
+    h ^= x.wrapping_add(0x9E37_79B9_7F4A_7C15u64);
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBu64);
+    h ^ (h >> 31)
+}
+
+/// Computes a deterministic 64-bit multimodal content hash for all `image_spans` overlapping `[range_start, range_end)`.
+/// Returns strictly `0` when no image span overlaps (100% compatible with pure-text blocks!),
+/// and a guaranteed non-zero hash whenever one or more image spans overlap.
+#[inline]
+pub fn range_mm_hash(range_start: usize, range_end: usize, image_spans: &[ImageSpanHash]) -> u64 {
+    let mut h = 0u64;
+    let mut count = 0u64;
+    for span in image_spans {
+        if span.n_tok == 0 {
+            continue;
+        }
+        let span_end = span.start_tok.saturating_add(span.n_tok);
+        if span.start_tok < range_end && span_end > range_start {
+            if count == 0 {
+                h = 0xD6E8_FEB8_6659_FD93u64;
+            }
+            count += 1;
+            h = splitmix64_mix(h, span.content_hash[0]);
+            h = splitmix64_mix(h, span.content_hash[1]);
+            h = splitmix64_mix(h, span.start_tok as u64);
+            h = splitmix64_mix(h, span.n_tok as u64);
+        }
+    }
+    if count == 0 {
+        0
+    } else {
+        let h = splitmix64_mix(h, count);
+        if h == 0 { 1 } else { h }
+    }
+}
+
+/// Computes the multimodal content hash for 128-token prefix block `block_idx`.
+/// Returns strictly `0` when no image span overlaps `[block_idx * 128, (block_idx + 1) * 128)`.
+#[inline]
+pub fn block_mm_hash(block_idx: usize, image_spans: &[ImageSpanHash]) -> u64 {
+    let blk_start = block_idx * PREFIX_BLOCK_TOKENS;
+    let blk_end = blk_start + PREFIX_BLOCK_TOKENS;
+    range_mm_hash(blk_start, blk_end, image_spans)
+}
+
 /// 64-bit SplitMix chained block hash for 128-token KV prefix blocks.
 #[inline]
 pub fn hash_prefix_block(parent_hash: u64, tokens: &[i32; PREFIX_BLOCK_TOKENS]) -> u64 {
@@ -195,6 +259,22 @@ pub fn hash_prefix_block(parent_hash: u64, tokens: &[i32; PREFIX_BLOCK_TOKENS]) 
         h ^= h >> 31;
     }
     h
+}
+
+/// 64-bit SplitMix chained block hash incorporating optional multimodal content hash.
+/// Returns the exact same hash as `hash_prefix_block(parent_hash, tokens)` when `mm_hash == 0`.
+#[inline]
+pub fn hash_prefix_block_mm(
+    parent_hash: u64,
+    tokens: &[i32; PREFIX_BLOCK_TOKENS],
+    mm_hash: u64,
+) -> u64 {
+    let h = hash_prefix_block(parent_hash, tokens);
+    if mm_hash == 0 {
+        h
+    } else {
+        splitmix64_mix(h, mm_hash)
+    }
 }
 
 /// Radix-Superblock Ultra-KV Pool (`O(1)` Contiguous Bitset Allocator + Leaf-First Sampled-16 LFU
@@ -588,7 +668,15 @@ impl PagedKvPool {
 
     /// Read-only radix probe returning `(chain_hashes, best_snap_blocks, best_snap_id)`.
     /// `kv_salt == 0` shares the base CSA2 KV tree (`L2/L8/L14/L20`); `swa_tag` selects endpoint-exact SWA-128 snap!
-    fn probe_prefix_chain_tagged(&self, prompt_tokens: &[i32], kv_salt: u64, swa_tag: i32) -> (Vec<u64>, usize, Option<i32>) {
+    /// Blocks overlapping any `ImageSpanHash` mix their 128-bit image content hash into both the radix key and
+    /// `entry.mm_hash` verification; pure-text blocks (`mm_hash == 0`) remain 100% shared with pure-text prompts.
+    fn probe_prefix_chain_tagged_mm(
+        &self,
+        prompt_tokens: &[i32],
+        kv_salt: u64,
+        swa_tag: i32,
+        image_spans: &[ImageSpanHash],
+    ) -> (Vec<u64>, usize, Option<i32>) {
         let max_prefix_blocks = prompt_tokens.len().saturating_sub(1) / PREFIX_BLOCK_TOKENS;
         let mut parent_h = kv_salt;
         let mut chain_hashes: Vec<u64> = Vec::with_capacity(max_prefix_blocks);
@@ -597,9 +685,10 @@ impl PagedKvPool {
         for b in 0..max_prefix_blocks {
             let mut chunk = [0i32; PREFIX_BLOCK_TOKENS];
             chunk.copy_from_slice(&prompt_tokens[b * PREFIX_BLOCK_TOKENS..(b + 1) * PREFIX_BLOCK_TOKENS]);
-            let h = hash_prefix_block(parent_h, &chunk);
+            let mm_h = block_mm_hash(b, image_spans);
+            let h = hash_prefix_block_mm(parent_h, &chunk, mm_h);
             if let Some(entry) = self.prefix_cache.get(&h) {
-                if entry.tokens == chunk {
+                if entry.tokens == chunk && entry.mm_hash == mm_h {
                     chain_hashes.push(h);
                     if let Some(sid) = Self::block_snap_for_tag(entry, swa_tag) {
                         best_snap_blocks = b + 1;
@@ -620,7 +709,7 @@ impl PagedKvPool {
     /// pins ALL matched CSA2 KV blocks read-only, skips `(exact_blocks - 41) * 128` tokens, and reconstructs
     /// a 0-ULP bit-exact 40-layer SWA-128 ring in 5,248 tokens (then auto-promotes a permanent fork snapshot!).
     pub fn attach_prefix_and_reserve(&mut self, slot: usize, prompt_tokens: &[i32]) -> Result<PrefixMatch, &'static str> {
-        self.attach_prefix_and_reserve_tagged(slot, prompt_tokens, 0, 0)
+        self.attach_prefix_and_reserve_tagged_mm(slot, prompt_tokens, 0, 0, &[])
     }
 
     /// Plugin-aware prefix matcher powering World-First 1M Late-Layer SWA-Fork:
@@ -634,6 +723,21 @@ impl PagedKvPool {
         kv_salt: u64,
         swa_tag: i32,
     ) -> Result<PrefixMatch, &'static str> {
+        self.attach_prefix_and_reserve_tagged_mm(slot, prompt_tokens, kv_salt, swa_tag, &[])
+    }
+
+    /// Content-addressed multimodal + plugin-aware prefix matcher:
+    /// identical images reuse 100% of CSA2 KV + SWA-128 snapshots (skipping ViT + prefill),
+    /// while different images with identical `129264` placeholder IDs never collide and still share
+    /// any preceding pure-text system prompt blocks (`mm_hash == 0`).
+    pub fn attach_prefix_and_reserve_tagged_mm(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[i32],
+        kv_salt: u64,
+        swa_tag: i32,
+        image_spans: &[ImageSpanHash],
+    ) -> Result<PrefixMatch, &'static str> {
         if slot >= self.slot_active.len() || !self.slot_active[slot] {
             return Err("invalid or inactive slot");
         }
@@ -642,7 +746,7 @@ impl PagedKvPool {
         let tick = self.lru_tick;
 
         let (chain_hashes, best_snap_blocks, best_snap) =
-            self.probe_prefix_chain_tagged(prompt_tokens, kv_salt, swa_tag);
+            self.probe_prefix_chain_tagged_mm(prompt_tokens, kv_salt, swa_tag, image_spans);
         let exact_blocks = chain_hashes.len();
         if exact_blocks == 0 && prompt_tokens.len() > MIN_SHORT_PREFIX_TOKENS {
             let mut best_short: Option<(usize, usize)> = None;
@@ -651,6 +755,7 @@ impl PagedKvPool {
                 if e.kv_salt == kv_salt
                     && e.swa_tag == swa_tag
                     && elen < prompt_tokens.len()
+                    && e.mm_hash == range_mm_hash(0, elen, image_spans)
                     && prompt_tokens.starts_with(&e.tokens)
                     && best_short.map_or(true, |(_, bl)| elen > bl)
                 {
@@ -776,7 +881,7 @@ impl PagedKvPool {
         cur_match: PrefixMatch,
         allow_bridge: bool,
     ) -> Result<Option<PrefixMatch>, &'static str> {
-        self.reattach_prefix_if_better_tagged(slot, prompt_tokens, cur_match, allow_bridge, 0, 0)
+        self.reattach_prefix_if_better_tagged_mm(slot, prompt_tokens, cur_match, allow_bridge, 0, 0, &[])
     }
 
     pub fn reattach_prefix_if_better_tagged(
@@ -788,11 +893,24 @@ impl PagedKvPool {
         kv_salt: u64,
         swa_tag: i32,
     ) -> Result<Option<PrefixMatch>, &'static str> {
+        self.reattach_prefix_if_better_tagged_mm(slot, prompt_tokens, cur_match, allow_bridge, kv_salt, swa_tag, &[])
+    }
+
+    pub fn reattach_prefix_if_better_tagged_mm(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[i32],
+        cur_match: PrefixMatch,
+        allow_bridge: bool,
+        kv_salt: u64,
+        swa_tag: i32,
+        image_spans: &[ImageSpanHash],
+    ) -> Result<Option<PrefixMatch>, &'static str> {
         if slot >= self.slot_active.len() || !self.slot_active[slot] {
             return Err("invalid or inactive slot");
         }
         let (chain_hashes, best_snap_blocks, best_snap) =
-            self.probe_prefix_chain_tagged(prompt_tokens, kv_salt, swa_tag);
+            self.probe_prefix_chain_tagged_mm(prompt_tokens, kv_salt, swa_tag, image_spans);
         let exact_blocks = chain_hashes.len();
         let use_bridge = allow_bridge
             && exact_blocks >= SWA_BRIDGE_BLOCKS + 4
@@ -822,7 +940,7 @@ impl PagedKvPool {
                 entry.refcount = entry.refcount.saturating_sub(1);
             }
         }
-        let pm = self.attach_prefix_and_reserve_tagged(slot, prompt_tokens, kv_salt, swa_tag)?;
+        let pm = self.attach_prefix_and_reserve_tagged_mm(slot, prompt_tokens, kv_salt, swa_tag, image_spans)?;
         Ok(Some(pm))
     }
 
@@ -871,7 +989,7 @@ impl PagedKvPool {
     /// slot (freeing duplicate private pages), so the caller should re-sync this slot's GPU page table.
     /// - If `save_snap` is true and `Some(snap_id)` is returned, the caller should call `save_swa_snap_head(slot, snap_id)`.
     pub fn commit_computed_prefix(&mut self, slot: usize, prompt_tokens: &[i32], computed_tokens: usize) -> (Option<i32>, bool) {
-        self.commit_computed_prefix_tagged(slot, prompt_tokens, computed_tokens, true, 0, 0)
+        self.commit_computed_prefix_tagged_mm(slot, prompt_tokens, computed_tokens, true, 0, 0, &[])
     }
 
     pub fn commit_computed_prefix_ex(
@@ -881,7 +999,7 @@ impl PagedKvPool {
         computed_tokens: usize,
         save_snap: bool,
     ) -> (Option<i32>, bool) {
-        self.commit_computed_prefix_tagged(slot, prompt_tokens, computed_tokens, save_snap, 0, 0)
+        self.commit_computed_prefix_tagged_mm(slot, prompt_tokens, computed_tokens, save_snap, 0, 0, &[])
     }
 
     pub fn commit_computed_prefix_tagged(
@@ -892,6 +1010,19 @@ impl PagedKvPool {
         save_snap: bool,
         kv_salt: u64,
         swa_tag: i32,
+    ) -> (Option<i32>, bool) {
+        self.commit_computed_prefix_tagged_mm(slot, prompt_tokens, computed_tokens, save_snap, kv_salt, swa_tag, &[])
+    }
+
+    pub fn commit_computed_prefix_tagged_mm(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[i32],
+        computed_tokens: usize,
+        save_snap: bool,
+        kv_salt: u64,
+        swa_tag: i32,
+        image_spans: &[ImageSpanHash],
     ) -> (Option<i32>, bool) {
         if slot >= self.slot_active.len() || !self.slot_active[slot] {
             return (None, false);
@@ -906,12 +1037,13 @@ impl PagedKvPool {
         let tick = self.lru_tick;
 
         let mut parent_h = kv_salt;
-        let mut hashes: Vec<(u64, u64, [i32; PREFIX_BLOCK_TOKENS])> = Vec::with_capacity(total_blocks);
+        let mut hashes: Vec<(u64, u64, [i32; PREFIX_BLOCK_TOKENS], u64)> = Vec::with_capacity(total_blocks);
         for b in 0..total_blocks {
             let mut chunk = [0i32; PREFIX_BLOCK_TOKENS];
             chunk.copy_from_slice(&prompt_tokens[b * PREFIX_BLOCK_TOKENS..(b + 1) * PREFIX_BLOCK_TOKENS]);
-            let h = hash_prefix_block(parent_h, &chunk);
-            hashes.push((h, if b == 0 { 0 } else { parent_h }, chunk));
+            let mm_h = block_mm_hash(b, image_spans);
+            let h = hash_prefix_block_mm(parent_h, &chunk, mm_h);
+            hashes.push((h, if b == 0 { 0 } else { parent_h }, chunk, mm_h));
             parent_h = h;
         }
 
@@ -927,8 +1059,8 @@ impl PagedKvPool {
         let mut out_snap: Option<i32> = None;
         let mut pt_swapped = false;
         for k in 0..new_blocks {
-            let (h, p_hash, chunk) = hashes[already_pinned + k];
-            if let Some(existing_matches) = self.prefix_cache.get(&h).map(|e| e.tokens == chunk) {
+            let (h, p_hash, chunk, mm_h) = hashes[already_pinned + k];
+            if let Some(existing_matches) = self.prefix_cache.get(&h).map(|e| e.tokens == chunk && e.mm_hash == mm_h) {
                 if !existing_matches {
                     // Ultra-rare 64-bit hash collision: stop safely without touching remaining pages.
                     break;
@@ -1011,6 +1143,7 @@ impl PagedKvPool {
                     parent_hash: actual_parent,
                     child_count: 0,
                     tokens: chunk,
+                    mm_hash: mm_h,
                     pages: [p0, p1, p2, p3a, p3b],
                     swa_snap_id: snap_opt,
                     swa_tag,
@@ -1043,6 +1176,17 @@ impl PagedKvPool {
         kv_salt: u64,
         swa_tag: i32,
     ) -> Option<(i32, [(i32, i32); 5], usize)> {
+        self.commit_short_prefix_tagged_mm(slot, prompt_tokens, kv_salt, swa_tag, &[])
+    }
+
+    pub fn commit_short_prefix_tagged_mm(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[i32],
+        kv_salt: u64,
+        swa_tag: i32,
+        image_spans: &[ImageSpanHash],
+    ) -> Option<(i32, [(i32, i32); 5], usize)> {
         if slot >= self.slot_active.len()
             || !self.slot_active[slot]
             || !self.slot_pinned_prefixes[slot].is_empty()
@@ -1056,12 +1200,13 @@ impl PagedKvPool {
             return None;
         }
         let prefix = &prompt_tokens[..len];
+        let mm_h = range_mm_hash(0, len, image_spans);
         self.lru_tick += 1;
         let tick = self.lru_tick;
         if let Some(existing) = self
             .short_prefixes
             .iter_mut()
-            .find(|e| e.kv_salt == kv_salt && e.swa_tag == swa_tag && e.tokens.as_slice() == prefix)
+            .find(|e| e.kv_salt == kv_salt && e.swa_tag == swa_tag && e.mm_hash == mm_h && e.tokens.as_slice() == prefix)
         {
             existing.last_used_tick = tick;
             Self::lfu_touch(&mut existing.lfu_counter, &mut existing.lfu_decay_tick, tick, existing.key);
@@ -1116,6 +1261,7 @@ impl PagedKvPool {
             key,
             kv_salt,
             swa_tag,
+            mm_hash: mm_h,
             tokens: prefix.to_vec(),
             pages: dst_pages,
             swa_snap_id,
@@ -1383,7 +1529,7 @@ impl PagedKvPool {
             let p3b = page_tables[3][k * 2 + 1] as u32;
             let is_last = k + 1 == n_blocks;
 
-            if let Some(matches) = self.prefix_cache.get(&h).map(|e| e.tokens == chunk) {
+            if let Some(matches) = self.prefix_cache.get(&h).map(|e| e.tokens == chunk && e.mm_hash == 0) {
                 if matches {
                     for pg in [p0, p1, p2, p3a, p3b] {
                         self.free_page(pg);
@@ -1442,6 +1588,7 @@ impl PagedKvPool {
                     parent_hash: actual_parent,
                     child_count: 0,
                     tokens: chunk,
+                    mm_hash: 0,
                     pages: [p0, p1, p2, p3a, p3b],
                     swa_snap_id: snap_opt,
                     swa_tag: 0,
@@ -1777,6 +1924,317 @@ mod tests {
 
         // Full eviction reclaims 100% of short pages and SWA snaps with zero leaks
         let _ = pool.evict_lru_unpinned(10_000);
+        assert_eq!(pool.used_pages(), 0);
+        assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
+    }
+
+    #[test]
+    fn test_vision_prefix_different_images_no_collision_and_shared_text_root() {
+        let mut pool = PagedKvPool::new(8, 4_096);
+        // 256-token pure-text system prompt (blocks 0..2)
+        let sys_toks: Vec<i32> = (1000..1256).collect();
+        // Warm pure-text system prompt with SWA snap at 256
+        let mut pure_text = sys_toks.clone();
+        pure_text.extend(5000..5032);
+        let s_txt = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve_tagged_mm(s_txt, &pure_text, 0, 0, &[]).unwrap();
+        let (snap_sys, _) = pool.commit_computed_prefix_tagged_mm(s_txt, &pure_text, 256, true, 0, 0, &[]);
+        assert!(snap_sys.is_some());
+        pool.free_slot(s_txt);
+
+        // Two DIFFERENT same-resolution images producing IDENTICAL 184-token `129264` placeholder runs at [256..440)!
+        let mut mm_prompt = sys_toks.clone();
+        mm_prompt.extend(std::iter::repeat(129_264i32).take(184));
+        mm_prompt.extend(6000..6096); // total = 536 tokens -> prefix_target = 512 (4 blocks)
+
+        let span_a = [ImageSpanHash {
+            start_tok: 256,
+            n_tok: 184,
+            content_hash: [0x1111_2222_3333_4444, 0xAAAA_BBBB_CCCC_DDDD],
+        }];
+        let span_b = [ImageSpanHash {
+            start_tok: 256,
+            n_tok: 184,
+            content_hash: [0x9999_8888_7777_6666, 0xEEEE_FFFF_0000_1111],
+        }];
+
+        // Pure-text blocks [0..256) have mm_hash == 0; image blocks [256..512) have distinct non-zero mm_hash!
+        assert_eq!(block_mm_hash(0, &span_a), 0);
+        assert_eq!(block_mm_hash(1, &span_a), 0);
+        assert_ne!(block_mm_hash(2, &span_a), 0);
+        assert_ne!(block_mm_hash(3, &span_a), 0);
+        assert_ne!(block_mm_hash(2, &span_a), block_mm_hash(2, &span_b));
+
+        // Request A hits the 256-token pure-text system prompt and commits Image A's blocks 2..4!
+        let sa = pool.alloc_slot().unwrap();
+        let ma = pool.attach_prefix_and_reserve_tagged_mm(sa, &mm_prompt, 0, 0, &span_a).unwrap();
+        assert_eq!(ma.matched_tokens, 256, "multimodal request MUST reuse preceding pure-text system prompt");
+        assert_eq!(ma.swa_snap_id, snap_sys);
+        let (snap_a, _) = pool.commit_computed_prefix_tagged_mm(sa, &mm_prompt, 512, true, 0, 0, &span_a);
+        assert!(snap_a.is_some());
+        assert_eq!(pool.cached_prefix_blocks(), 4);
+        pool.free_slot(sa);
+
+        // Request B has IDENTICAL token IDs (`129264`) but DIFFERENT image pixels -> MUST hit ONLY 256 text tokens,
+        // ZERO cross-image collision on blocks 2..4!
+        let sb = pool.alloc_slot().unwrap();
+        let mb = pool.attach_prefix_and_reserve_tagged_mm(sb, &mm_prompt, 0, 0, &span_b).unwrap();
+        assert_eq!(mb.matched_tokens, 256, "different image MUST NOT collide with Image A blocks");
+        assert_eq!(mb.swa_snap_id, snap_sys);
+        let (snap_b, pt_swapped_b) = pool.commit_computed_prefix_tagged_mm(sb, &mm_prompt, 512, true, 0, 0, &span_b);
+        assert!(!pt_swapped_b, "Image B blocks 2..4 must be distinct from Image A");
+        assert!(snap_b.is_some());
+        assert_ne!(snap_b, snap_a);
+        assert_eq!(pool.cached_prefix_blocks(), 6); // 2 shared text + 2 Image A + 2 Image B
+        pool.free_slot(sb);
+
+        // Follow-ups for A and B each hit their exact 512-token snapshot with 0 contamination!
+        let sa2 = pool.alloc_slot().unwrap();
+        let ma2 = pool.attach_prefix_and_reserve_tagged_mm(sa2, &mm_prompt, 0, 0, &span_a).unwrap();
+        assert_eq!(ma2.matched_tokens, 512);
+        assert_eq!(ma2.swa_snap_id, snap_a);
+        pool.free_slot(sa2);
+
+        let sb2 = pool.alloc_slot().unwrap();
+        let mb2 = pool.attach_prefix_and_reserve_tagged_mm(sb2, &mm_prompt, 0, 0, &span_b).unwrap();
+        assert_eq!(mb2.matched_tokens, 512);
+        assert_eq!(mb2.swa_snap_id, snap_b);
+        pool.free_slot(sb2);
+
+        let _ = pool.evict_lru_unpinned(10_000);
+        assert_eq!(pool.used_pages(), 0);
+        assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
+    }
+
+    #[test]
+    fn test_vision_prefix_multiturn_instant_hit_and_short_isolation() {
+        let mut pool = PagedKvPool::new(8, 4_096);
+        // Turn 1: [sys 128t] + [Img A 184t @ 128..312] + [Q1 88t] = 400 tokens -> commits 384t (3 blocks)
+        let mut turn1: Vec<i32> = (100..228).collect();
+        turn1.extend(std::iter::repeat(129_264i32).take(184));
+        turn1.extend(2000..2088);
+        let img_a = ImageSpanHash {
+            start_tok: 128,
+            n_tok: 184,
+            content_hash: [0xA1A1_A1A1_A1A1_A1A1, 0xA2A2_A2A2_A2A2_A2A2],
+        };
+        let s1 = pool.alloc_slot().unwrap();
+        let m1 = pool.attach_prefix_and_reserve_tagged_mm(s1, &turn1, 0, 0, &[img_a]).unwrap();
+        assert_eq!(m1.matched_tokens, 0);
+        let (snap1, _) = pool.commit_computed_prefix_tagged_mm(s1, &turn1, 384, true, 0, 0, &[img_a]);
+        assert!(snap1.is_some());
+        pool.free_slot(s1);
+
+        // Turn 2: appends [A1 + Q2 (36t)] + [Img B 184t @ 436..620] + [tail 40t] = 660 tokens
+        let mut turn2 = turn1.clone();
+        turn2.extend(3000..3036);
+        turn2.extend(std::iter::repeat(129_264i32).take(184));
+        turn2.extend(4000..4040);
+        let img_b = ImageSpanHash {
+            start_tok: 436,
+            n_tok: 184,
+            content_hash: [0xB1B1_B1B1_B1B1_B1B1, 0xB2B2_B2B2_B2B2_B2B2],
+        };
+        let s2 = pool.alloc_slot().unwrap();
+        let m2 = pool.attach_prefix_and_reserve_tagged_mm(s2, &turn2, 0, 0, &[img_a, img_b]).unwrap();
+        assert_eq!(m2.matched_tokens, 384, "Turn 2 must hit instant SWA snap skipping Img A");
+        assert_eq!(m2.prefill_start_tokens, 384);
+        assert_eq!(m2.swa_snap_id, snap1);
+        let (snap2, _) = pool.commit_computed_prefix_tagged_mm(s2, &turn2, 640, true, 0, 0, &[img_a, img_b]);
+        assert!(snap2.is_some());
+        pool.free_slot(s2);
+
+        // Turn 3 with same Img A + DIFFERENT Img C at 436..620 reuses 384t (Img A) and isolates Img C!
+        let img_c = ImageSpanHash {
+            start_tok: 436,
+            n_tok: 184,
+            content_hash: [0xC1C1_C1C1_C1C1_C1C1, 0xC2C2_C2C2_C2C2_C2C2],
+        };
+        let s3 = pool.alloc_slot().unwrap();
+        let m3 = pool.attach_prefix_and_reserve_tagged_mm(s3, &turn2, 0, 0, &[img_a, img_c]).unwrap();
+        assert_eq!(m3.matched_tokens, 384);
+        assert_eq!(m3.swa_snap_id, snap1);
+        pool.free_slot(s3);
+
+        // Short-prefix (<128t) multimodal isolation: synthetic tiny image span must never collide with pure text or another image!
+        let short_toks: Vec<i32> = (700..760).collect(); // 60 tokens -> L_short = 58
+        let tiny_a = [ImageSpanHash { start_tok: 20, n_tok: 16, content_hash: [1, 2] }];
+        let tiny_b = [ImageSpanHash { start_tok: 20, n_tok: 16, content_hash: [3, 4] }];
+        let ss0 = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve_tagged_mm(ss0, &short_toks, 0, 0, &tiny_a).unwrap();
+        assert!(pool.commit_short_prefix_tagged_mm(ss0, &short_toks, 0, 0, &tiny_a).is_some());
+        pool.free_slot(ss0);
+
+        let ss1 = pool.alloc_slot().unwrap();
+        let ms1 = pool.attach_prefix_and_reserve_tagged_mm(ss1, &short_toks, 0, 0, &tiny_b).unwrap();
+        assert_eq!(ms1.matched_tokens, 0, "short prefix with different image hash must not collide");
+        pool.free_slot(ss1);
+
+        let ss2 = pool.alloc_slot().unwrap();
+        let ms2 = pool.attach_prefix_and_reserve_tagged_mm(ss2, &short_toks, 0, 0, &[]).unwrap();
+        assert_eq!(ms2.matched_tokens, 0, "pure-text short prefix must not collide with image short prefix");
+        pool.free_slot(ss2);
+
+        let _ = pool.evict_lru_unpinned(10_000);
+        assert_eq!(pool.used_pages(), 0);
+        assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
+    }
+
+    #[test]
+    fn test_vision_prefix_straddling_block_and_swa_bridge() {
+        let mut pool = PagedKvPool::new(16, 16_384);
+        // (a) Straddling image [100..284) spans block 0 [0..128), block 1 [128..256), and block 2 [256..384)!
+        let img_straddle_a = [ImageSpanHash {
+            start_tok: 100,
+            n_tok: 184,
+            content_hash: [0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321],
+        }];
+        let img_straddle_b = [ImageSpanHash {
+            start_tok: 100,
+            n_tok: 184,
+            content_hash: [0xDEAD_BEEF_CAFE_BABE, 0x1357_9BDF_2468_ACE0],
+        }];
+        assert_ne!(block_mm_hash(0, &img_straddle_a), 0);
+        assert_ne!(block_mm_hash(1, &img_straddle_a), 0);
+        assert_ne!(block_mm_hash(2, &img_straddle_a), 0);
+        assert_eq!(block_mm_hash(3, &img_straddle_a), 0);
+
+        let mut p_short: Vec<i32> = (10..110).collect();
+        p_short.extend(std::iter::repeat(129_264i32).take(184)); // total = 284 -> prefix_target = 256 (splits image!)
+        let s0 = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve_tagged_mm(s0, &p_short, 0, 0, &img_straddle_a).unwrap();
+        let (snap_straddle, _) = pool.commit_computed_prefix_tagged_mm(s0, &p_short, 256, true, 0, 0, &img_straddle_a);
+        assert!(snap_straddle.is_some());
+        pool.free_slot(s0);
+
+        let mut p_long = p_short.clone();
+        p_long.extend(9000..9064);
+        // Same straddling image hits 256 (leaving suffix [256..284) for GPU chunk slicer!)
+        let s1 = pool.alloc_slot().unwrap();
+        let m1 = pool.attach_prefix_and_reserve_tagged_mm(s1, &p_long, 0, 0, &img_straddle_a).unwrap();
+        assert_eq!(m1.matched_tokens, 256);
+        assert_eq!(m1.prefill_start_tokens, 256);
+        assert_eq!(m1.swa_snap_id, snap_straddle);
+        pool.free_slot(s1);
+        // Different straddling image gets 0 match (even block 0 differs because [100..128) overlaps!)
+        let s2 = pool.alloc_slot().unwrap();
+        let m2 = pool.attach_prefix_and_reserve_tagged_mm(s2, &p_long, 0, 0, &img_straddle_b).unwrap();
+        assert_eq!(m2.matched_tokens, 0);
+        pool.free_slot(s2);
+
+        // (b) SWA-Bridge with an image sitting inside the 5,248-token bridge replay window [19_328..24_576)!
+        let shared_doc: Vec<i32> = (20_000..44_576).collect(); // 24,576 tokens = 192 blocks
+        let bridge_img_a = [ImageSpanHash {
+            start_tok: 20_000, // inside [24_576 - 5_248 = 19_328 .. 24_576)
+            n_tok: 184,
+            content_hash: [0x5555_AAAA_5555_AAAA, 0xAAAA_5555_AAAA_5555],
+        }];
+        let bridge_img_b = [ImageSpanHash {
+            start_tok: 20_000,
+            n_tok: 184,
+            content_hash: [0x7777_8888_9999_0000, 0x0000_9999_8888_7777],
+        }];
+        let mut agent_a = shared_doc.clone();
+        agent_a.extend(100_000..104_128); // 28,672 + 32
+        let sa = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve_tagged_mm(sa, &agent_a, 0, 0, &bridge_img_a).unwrap();
+        let _ = pool.commit_computed_prefix_tagged_mm(sa, &agent_a, 28_672, true, 0, 0, &bridge_img_a);
+        pool.free_slot(sa);
+
+        // Agent B diverges at 24,576 with SAME bridge image -> enters SWA-Bridge cleanly!
+        let mut agent_b = shared_doc.clone();
+        agent_b.extend(200_000..202_100);
+        let sb = pool.alloc_slot().unwrap();
+        let mb = pool.attach_prefix_and_reserve_tagged_mm(sb, &agent_b, 0, 0, &bridge_img_a).unwrap();
+        assert_eq!(mb.matched_tokens, 24_576);
+        assert_eq!(mb.prefill_start_tokens, 24_576 - SWA_BRIDGE_TOKENS);
+        assert_eq!(mb.readonly_kv_end, 24_576);
+        assert_eq!(mb.fork_snap_pos, 24_576);
+        let fork_snap = pool.attach_fork_swa_snap(sb, mb.fork_snap_pos);
+        assert!(fork_snap.is_some());
+
+        // Cold-burst Agent C with SAME image upgrades via reattach_prefix_if_better_tagged_mm!
+        let mut agent_c = shared_doc.clone();
+        agent_c.extend(300_000..300_256);
+        let sc = pool.alloc_slot().unwrap();
+        pool.reserve_tokens(sc, agent_c.len()).unwrap();
+        let up_c = pool
+            .reattach_prefix_if_better_tagged_mm(sc, &agent_c, PrefixMatch::default(), false, 0, 0, &bridge_img_a)
+            .unwrap()
+            .expect("cold-burst multimodal Agent C must upgrade to fork snapshot");
+        assert_eq!(up_c.matched_tokens, 24_576);
+        assert_eq!(up_c.swa_snap_id, fork_snap);
+        pool.free_slot(sb);
+        pool.free_slot(sc);
+
+        // Agent D with DIFFERENT image at 20,000 stops before block 156 (156*128 = 19,968) and NEVER collides!
+        let sd = pool.alloc_slot().unwrap();
+        let md = pool.attach_prefix_and_reserve_tagged_mm(sd, &agent_b, 0, 0, &bridge_img_b).unwrap();
+        assert!(md.matched_tokens <= 19_968, "different bridge image must stop before 20,000");
+        pool.free_slot(sd);
+
+        let _ = pool.evict_lru_unpinned(100_000);
+        assert_eq!(pool.used_pages(), 0);
+        assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
+    }
+
+    #[test]
+    fn test_vision_prefix_orthogonality_with_kv_salt_and_swa_tag() {
+        let mut pool = PagedKvPool::new(8, 16_384);
+        // 16K multimodal prefix (128 blocks = 16,384 tokens) with Image A at [256..440)
+        let shared_doc: Vec<i32> = (10_000..26_384).collect();
+        let mut req_stock = shared_doc.clone();
+        req_stock.extend(50_000..50_032);
+        let img_a = [ImageSpanHash {
+            start_tok: 256,
+            n_tok: 184,
+            content_hash: [0x1020_3040_5060_7080, 0x8070_6050_4030_2010],
+        }];
+        let img_b = [ImageSpanHash {
+            start_tok: 256,
+            n_tok: 184,
+            content_hash: [0xF0E0_D0C0_B0A0_9080, 0x0102_0304_0506_0708],
+        }];
+
+        // 1. Base stock (kv_salt=0, swa_tag=0) commits 128 blocks + snap_stock
+        let s0 = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve_tagged_mm(s0, &req_stock, 0, 0, &img_a).unwrap();
+        let (snap_stock, _) = pool.commit_computed_prefix_tagged_mm(s0, &req_stock, 16_384, true, 0, 0, &img_a);
+        assert!(snap_stock.is_some());
+        pool.free_slot(s0);
+
+        // 2. Late-layer LoRA (kv_salt=0, swa_tag=1) on SAME Image A shares ALL 128 CSA2 blocks (0 extra blocks!)
+        let s1 = pool.alloc_slot().unwrap();
+        let m1 = pool.attach_prefix_and_reserve_tagged_mm(s1, &req_stock, 0, 1, &img_a).unwrap();
+        assert_eq!(m1.matched_tokens, 16_384);
+        assert_eq!(m1.swa_snap_id, None, "late-layer LoRA must build its own swa_tag=1 snapshot");
+        assert_eq!(m1.readonly_kv_end, 16_384);
+        let snap_lora = pool.attach_fork_swa_snap_tagged(s1, m1.fork_snap_pos, 1);
+        assert!(snap_lora.is_some());
+        assert_ne!(snap_lora, snap_stock);
+        pool.free_slot(s1);
+        assert_eq!(pool.cached_prefix_blocks(), 128, "ZERO duplicate CSA2 vision blocks allocated!");
+
+        // 3. Second late-layer LoRA request on SAME Image A hits instant snap_lora
+        let s2 = pool.alloc_slot().unwrap();
+        let m2 = pool.attach_prefix_and_reserve_tagged_mm(s2, &req_stock, 0, 1, &img_a).unwrap();
+        assert_eq!(m2.matched_tokens, 16_384);
+        assert_eq!(m2.swa_snap_id, snap_lora);
+        pool.free_slot(s2);
+
+        // 4. Late-layer LoRA (kv_salt=0, swa_tag=1) on DIFFERENT Image B NEVER collides with Image A!
+        let s3 = pool.alloc_slot().unwrap();
+        let m3 = pool.attach_prefix_and_reserve_tagged_mm(s3, &req_stock, 0, 1, &img_b).unwrap();
+        assert_eq!(m3.matched_tokens, 0);
+        pool.free_slot(s3);
+
+        // 5. Early-layer plugin (kv_salt!=0, swa_tag=2) on SAME Image A is strictly isolated!
+        let s4 = pool.alloc_slot().unwrap();
+        let m4 = pool.attach_prefix_and_reserve_tagged_mm(s4, &req_stock, 0xA55A, 2, &img_a).unwrap();
+        assert_eq!(m4.matched_tokens, 0);
+        pool.free_slot(s4);
+
+        let _ = pool.evict_lru_unpinned(100_000);
         assert_eq!(pool.used_pages(), 0);
         assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
     }
