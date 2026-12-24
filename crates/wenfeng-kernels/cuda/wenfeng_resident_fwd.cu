@@ -4216,7 +4216,7 @@ static int nr_engine_lm_head_from_x_bf16(
             c->d_xq, c->cert_wi8, c->cert_sc, c->cert_bd, c->cert_wn, c->d_xmeta, c->d_cub, c->d_blb, c->d_sv, kNVocabL, kNH);
         nr_cert_seed_bf16_kernel<<<1, 32, 0, c->stream>>>(c->d_x_bf16, c->head_bf16, c->d_sv, c->d_blb, kNVocabL, kNH);
         nr_cert_filter_kernel<<<(kNVocabL + 255) / 256, 256, 0, c->stream>>>(c->d_cub, c->d_blb, c->d_surv, c->d_nsurv, kNVocabL);
-        nr_cert_rescore_bf16_kernel<<<16, 256, 0, c->stream>>>(c->d_x_bf16, c->head_bf16, c->d_surv, c->d_nsurv, c->d_bpk, kNH);
+        nr_cert_rescore_bf16_kernel<<<16, 256, 0, c->stream>>>(c->d_x_bf16, c->head_bf16, c->d_surv, c->d_nsurv, c->d_bpk, kNVocabL, kNH);
     } else if (out_m >= 9 && out_m <= 1024 && np4_cublaslt_bf16_f32(
             c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, c->head_bf16, c->d_x_bf16, c->d_sub_f32, out_m, kNVocabL, kNH)) {
         // 0-ULP Exact cuBLASLt BF16 TC LM Head for M >= 9 (1.25 ms vs 1.84 ms scalar dp4a_m16 -> -0.59 ms/step on C4!)
@@ -7029,7 +7029,7 @@ extern "C" int nr_engine_sp4_layer_attn_kv(
     const bool has_comp = (nr_is_kv_source_layer(layer_id) && L.comp_wkv != nullptr && !c->skip_next_comp_write);
     const bool has_gate = (has_comp && ratio == 2 && L.comp_wgate != nullptr);
     const bool use_local_comp = has_comp && c->sp4_contig && (ratio == 1 || ((c->sp4_pos0 & 1) == 0 && (M_sp & 1) == 0));
-    const bool ced_comp_only = (fuse_prev_ffn_post == 3 && layer_id == 20 && use_local_comp);
+    const bool ced_comp_only = (fuse_prev_ffn_post == 3 && layer_id == 20 && use_local_comp && c->inline_snap_id < 0);
     const bool use_kv_nvf4 = (fuse_prev_ffn_post != 0 && !ced_comp_only && L.sp4_nvfp4 != 0 && L.wqakv_nvf4_w != nullptr && L.wqakv_nvf4_swz != nullptr);
     c->sp4_local_comp = use_local_comp ? 1 : 0;
     c->sp4_l20_comp_only = ced_comp_only ? 1 : 0;
@@ -7207,7 +7207,10 @@ extern "C" int nr_engine_sp4_l20_kv_commit_only(
     const bool has_comp = (L.comp_wkv != nullptr);
     const bool has_gate = (has_comp && ratio == 2 && L.comp_wgate != nullptr);
     const bool use_local_comp = (c->sp4_local_comp != 0);
-    const bool comp_only = (c->sp4_l20_comp_only != 0 && use_local_comp);
+    // `comp_only` is strictly used on non-snapshot CED_STOP chunks >=128 tokens before prompt end
+    // (where L20's SWA-128 ring will be 100% overwritten by the trailing chunk); if an inline SWA
+    // snapshot is scheduled (`inline_snap_id >= 0`), `ced_comp_only` is disabled above so L20 SWA commits cleanly.
+    const bool comp_only = (c->sp4_l20_comp_only != 0 && use_local_comp && c->inline_snap_id < 0);
     c->sp4_l20_comp_only = 0;
     if (comp_only) {
         const int n_out = M_sp / ratio;

@@ -142,15 +142,25 @@ static double bench_batch(UringCtx* u, int file_fd, uint8_t* slab, uint64_t tota
         uint32_t chead = *u->cq_head;
         uint32_t cmask = *u->cq_mask;
         int done = 0;
+        int bad_res = 0;
         while (done < batch) {
             uint32_t ctail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
+            if (chead == ctail) {
+                int rc2 = sys_io_uring_enter(u->fd, 0, (unsigned)(batch - done), IORING_ENTER_GETEVENTS);
+                if (rc2 < 0 && errno != EINTR) {
+                    __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
+                    return -2.0;
+                }
+                continue;
+            }
             while (chead != ctail && done < batch) {
-                if (u->cqes[chead & cmask].res != 4096) return -2.0;
+                if (u->cqes[chead & cmask].res != 4096) bad_res = 1;
                 chead++;
                 done++;
             }
         }
         __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
+        if (bad_res) return -2.0;
     }
     return (now_us() - t0) / (double)iters;
 }
@@ -957,11 +967,13 @@ void wenfeng_engram_reader_close(void* handle) {
     free(r);
 }
 
-/* Helper: submit n_sqes already filled into u->sqes[tail0..tail0+n_sqes) and reap all n_sqes CQEs,
- * verifying each CQE res >= min_res[cqe->user_data]. */
+/* Helper: submit n_sqes already filled into u->sqes[tail0..tail0+n_sqes) and reap ALL n_sqes CQEs,
+ * verifying each CQE res >= min_res[cqe->user_data]. Always drains every submitted CQE before returning
+ * so short reads / EIO NEVER leave stale CQEs behind to corrupt subsequent fetches! */
 static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_res) {
     if (n_sqes == 0) return 0;
     size_t done = 0;
+    int err = 0;
     int enter_rc = sys_io_uring_enter(u->fd, (unsigned)n_sqes, (unsigned)n_sqes, IORING_ENTER_GETEVENTS);
     if (enter_rc < 0 && errno != EINTR) return -3;
 
@@ -971,7 +983,10 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
         uint32_t ctail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
         if (chead == ctail) {
             int rc2 = sys_io_uring_enter(u->fd, 0, (unsigned)(n_sqes - done), IORING_ENTER_GETEVENTS);
-            if (rc2 < 0 && errno != EINTR) return -4;
+            if (rc2 < 0 && errno != EINTR) {
+                __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
+                return -4;
+            }
             continue;
         }
         while (chead != ctail && done < n_sqes) {
@@ -980,14 +995,13 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
             size_t tag = (size_t)cqe->user_data;
             chead++;
             done++;
-            if (res < min_res[tag]) {
-                __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
-                return -5;
+            if (tag >= n_sqes || res < min_res[tag]) {
+                err = -5;
             }
         }
     }
     __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
-    return 0;
+    return err;
 }
 
 /* Batch 4-Queue Multi-Thread LBA-sorted + deduplicated + physical-page-coalesced O_DIRECT io_uring

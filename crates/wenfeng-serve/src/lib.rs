@@ -12,7 +12,7 @@ pub mod tokenizer;
 pub mod tool_stream;
 pub mod vision;
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -28,7 +28,7 @@ use wenfeng_model::resident_engine::{
 };
 use gpu_worker::{spawn_gpu_coordinator, GlpShieldVocab, GpuCommand, GpuJob, GpuTokenEvent};
 use grammar::{JsonGrammarFsm, JsonVocabTable};
-use json::{json_escape, parse_json, JsonVal};
+use json::{json_escape, parse_json, JsonObj, JsonVal};
 use scheduler::{
     probe_gpu_telemetry_once, AcquireError, BatchScheduler, GpuTelemetry, PluginBinding, PluginRegistry,
     SamplingParams, ServerConfig, SlotLease, MAX_MODEL_CONTEXT,
@@ -38,6 +38,10 @@ use tool_stream::{strip_leading_dsml_closing_wrappers, StreamToolParser};
 use vision::{prepare_image, ImageSource, PreparedImage, VisionConfig};
 
 const MAX_HTTP_BODY: usize = 64 * 1024 * 1024; // 64 MiB hard guard (covers 1M+ prompts & multi-image payloads safely)
+const MAX_HTTP_LINE_BYTES: usize = 8192;
+const MAX_HTTP_HEADERS: usize = 128;
+const MAX_HTTP_HEADER_BYTES: usize = 65536;
+const HTTP_HEADER_TIMEOUT_SECS: u64 = 15;
 const KEEP_ALIVE_MAX_REQS: usize = 128;
 const KEEP_ALIVE_IDLE_SECS: u64 = 15;
 
@@ -134,6 +138,70 @@ struct AppState {
     has_vision: bool,
     gpu_telemetry: Arc<std::sync::Mutex<GpuTelemetry>>,
     plugins: Arc<std::sync::Mutex<PluginRegistry>>,
+    plugin_op_lock: Arc<std::sync::Mutex<()>>,
+}
+
+fn cors_headers() -> String {
+    match std::env::var("WENFENG_CORS_ORIGIN") {
+        Ok(origin) if !origin.trim().is_empty() => format!(
+            "Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key\r\n",
+            origin.trim().replace(['\r', '\n'], "")
+        ),
+        _ => String::new(),
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_request_auth(path: &str, method: &str, presented: Option<&str>) -> bool {
+    if method == "OPTIONS" || path == "/health" {
+        return true;
+    }
+    let is_admin = path.starts_with("/v1/plugins") || path.starts_with("/v1/state");
+    let required = if is_admin {
+        std::env::var("WENFENG_ADMIN_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("WENFENG_API_KEY").ok().filter(|s| !s.trim().is_empty()))
+    } else {
+        std::env::var("WENFENG_API_KEY").ok().filter(|s| !s.trim().is_empty())
+    };
+    let Some(expected) = required else {
+        return true;
+    };
+    let Some(tok) = presented else {
+        return false;
+    };
+    constant_time_eq(tok.trim().as_bytes(), expected.trim().as_bytes())
+}
+
+fn validate_plugin_path_allowed(raw_path: &str) -> Result<String, String> {
+    if raw_path.trim().is_empty() || raw_path.contains('\0') {
+        return Err("invalid plugin path".into());
+    }
+    if let Ok(root) = std::env::var("WENFENG_PLUGIN_ROOT") {
+        let root_trim = root.trim();
+        if !root_trim.is_empty() {
+            let root_canon = std::fs::canonicalize(root_trim)
+                .map_err(|_| "configured WENFENG_PLUGIN_ROOT is not accessible".to_string())?;
+            let path_canon = std::fs::canonicalize(raw_path)
+                .map_err(|_| "plugin path not found or not accessible".to_string())?;
+            if !path_canon.starts_with(&root_canon) {
+                return Err("plugin path is outside WENFENG_PLUGIN_ROOT".into());
+            }
+            return Ok(path_canon.to_string_lossy().into_owned());
+        }
+    }
+    Ok(raw_path.to_string())
 }
 
 fn default_chat_thinking() -> bool {
@@ -163,8 +231,9 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &st
     } else {
         "Connection: close".to_string()
     };
+    let cors = cors_headers();
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{conn_hdr}\r\nAccess-Control-Allow-Origin: *\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{conn_hdr}\r\n{cors}\r\n{body}",
         body.len()
     );
     stream.write_all(resp.as_bytes())?;
@@ -173,7 +242,10 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &st
 
 fn start_sse(stream: &mut TcpStream) -> std::io::Result<()> {
     CONN_KEEP_ALIVE.with(|c| c.set(false));
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    let cors = cors_headers();
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n"
+    );
     stream.write_all(hdr.as_bytes())?;
     stream.flush()
 }
@@ -328,17 +400,35 @@ fn parse_tool_choice(val: &JsonVal) -> ToolChoiceMode {
     ToolChoiceMode::Auto
 }
 
+fn qualified_tool_name(name: &str, ns_val: Option<&JsonVal>) -> String {
+    let ns_str = ns_val.and_then(|v| {
+        v.as_str()
+            .or_else(|| v.get("name").and_then(|n| n.as_str()))
+    });
+    if name.contains("::") {
+        return name.to_string();
+    }
+    match ns_str {
+        Some(ns) if !ns.is_empty() => format!("{ns}::{name}"),
+        _ => name.to_string(),
+    }
+}
+
 fn extract_tool_names(tools_arr: &[JsonVal]) -> Vec<String> {
     let mut names = Vec::new();
     for item in tools_arr {
-        if let Some(n) = item
-            .get("function")
-            .and_then(|f| f.get("name"))
+        let fn_obj = item.get("function").unwrap_or(item);
+        let ns_val = item.get("namespace").or_else(|| fn_obj.get("namespace"));
+        if let Some(raw_n) = fn_obj
+            .get("name")
             .and_then(|v| v.as_str())
             .or_else(|| item.get("name").and_then(|v| v.as_str()))
         {
-            if !n.is_empty() {
-                names.push(n.to_string());
+            if !raw_n.is_empty() {
+                let qn = qualified_tool_name(raw_n, ns_val);
+                if !names.contains(&qn) {
+                    names.push(qn);
+                }
             }
         }
     }
@@ -903,38 +993,65 @@ fn format_openai_tool_calls(calls: &[ParsedToolCall], call_prefix: &str, include
     out
 }
 
-fn inject_system_note(messages: &mut Vec<ChatMessage>, note: &str) {
+fn inject_system_note_ex(messages: &mut Vec<ChatMessage>, note: &str, has_template_specials: bool) {
     if let Some(sys_msg) = messages.iter_mut().find(|m| m.role == "system" || m.role == "developer") {
         if !sys_msg.content.is_empty() {
             sys_msg.content.push_str("\n\n");
         }
         sys_msg.content.push_str(note);
+        if has_template_specials {
+            sys_msg.has_template_specials = true;
+        }
     } else {
-        messages.insert(
-            0,
-            ChatMessage::text("system", note),
-        );
+        let mut msg = ChatMessage::text("system", note);
+        msg.has_template_specials = has_template_specials;
+        messages.insert(0, msg);
     }
 }
 
-fn prepend_system_note(messages: &mut Vec<ChatMessage>, note: &str) {
+fn inject_system_note(messages: &mut Vec<ChatMessage>, note: &str) {
+    inject_system_note_ex(messages, note, false);
+}
+
+fn prepend_system_note(messages: &mut Vec<ChatMessage>, note: &str, trailing_blank_if_solo: bool) {
     if let Some(sys_msg) = messages.iter_mut().find(|m| m.role == "system" || m.role == "developer") {
         if sys_msg.content.is_empty() {
-            sys_msg.content = note.to_string();
+            sys_msg.content = if trailing_blank_if_solo {
+                format!("{note}\n\n")
+            } else {
+                note.to_string()
+            };
         } else {
             sys_msg.content = format!("{note}\n\n{}", sys_msg.content);
         }
     } else {
-        messages.insert(0, ChatMessage::text("system", note));
+        let content = if trailing_blank_if_solo {
+            format!("{note}\n\n")
+        } else {
+            note.to_string()
+        };
+        messages.insert(0, ChatMessage::text("system", content));
     }
 }
 
-/// Renders assistant `tool_calls` history in official DeepSeek-V4.1 `<｜DSML｜ calls>` format.
-fn format_dsml_assistant_calls(tc_arr: &[JsonVal]) -> String {
+/// Renders assistant `tool_calls` history in official DeepSeek-V4.1 `<｜DSML｜ calls>` format,
+/// preserving exact JSON key insertion order, Python `json.dumps` spacing, and `namespace::name`.
+/// Also returns the ordered list of `tool_call` IDs so following `tool` results can be sorted to match.
+fn format_dsml_assistant_calls(tc_arr: &[JsonVal]) -> (String, Vec<String>) {
     let mut blocks = Vec::new();
+    let mut ids = Vec::new();
     for tc in tc_arr {
         let fn_obj = tc.get("function").unwrap_or(tc);
-        let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) else { continue; };
+        let id_str = tc
+            .get("id")
+            .and_then(|v| v.as_str())
+            .or_else(|| fn_obj.get("id").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        ids.push(id_str);
+        let Some(raw_name) = fn_obj.get("name").and_then(|v| v.as_str()) else { continue; };
+        let ns_val = tc.get("namespace").or_else(|| fn_obj.get("namespace"));
+        let name = qualified_tool_name(raw_name, ns_val);
         let args_parsed = match fn_obj.get("arguments") {
             Some(JsonVal::Str(s)) => parse_json(s).ok(),
             Some(other) => Some(other.clone()),
@@ -942,13 +1059,10 @@ fn format_dsml_assistant_calls(tc_arr: &[JsonVal]) -> String {
         };
         let mut params = Vec::new();
         if let Some(JsonVal::Obj(map)) = args_parsed {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            for k in keys {
-                let v = &map[k];
+            for (k, v) in map.iter() {
                 let (is_str, rendered) = match v {
                     JsonVal::Str(s) => ("true", s.clone()),
-                    other => ("false", other.to_json_string()),
+                    other => ("false", other.to_python_json_string()),
                 };
                 params.push(format!(
                     "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
@@ -961,9 +1075,9 @@ fn format_dsml_assistant_calls(tc_arr: &[JsonVal]) -> String {
         ));
     }
     if blocks.is_empty() {
-        String::new()
+        (String::new(), ids)
     } else {
-        format!("<｜DSML｜ calls>\n{}\n</｜DSML｜ calls>", blocks.join("\n"))
+        (format!("<｜DSML｜ calls>\n{}\n</｜DSML｜ calls>", blocks.join("\n")), ids)
     }
 }
 
@@ -989,11 +1103,35 @@ fn configure_tools_for_request(
         return (false, Vec::new());
     }
     let valid_names = extract_tool_names(arr);
-    // Exact Official DeepSeek-V4.1-Flash-1214 `chat_template.jinja` `## Tools` + `<｜DSML｜ calls>` schema format:
+    // Exact Official DeepSeek-V4.1-Flash-1214 `chat_template.jinja` `## Tools` + `<｜DSML｜ calls>` schema format,
+    // supporting tool/function `namespace` (string or `{name, description}` dict) and Python `json.dumps` formatting:
     let mut flat_schemas = Vec::with_capacity(arr.len());
     for item in arr {
         let fn_val = item.get("function").unwrap_or(item);
-        flat_schemas.push(fn_val.to_json_string());
+        let ns_val = item.get("namespace").or_else(|| fn_val.get("namespace"));
+        if let Some(fn_obj) = fn_val.as_obj() {
+            let mut schema = JsonObj::new();
+            for (k, v) in fn_obj.iter() {
+                if k == "namespace" {
+                    continue;
+                }
+                schema.insert(k.clone(), v.clone());
+            }
+            if let Some(raw_name) = fn_obj.get("name").and_then(|v| v.as_str()) {
+                schema.insert("name".into(), JsonVal::Str(qualified_tool_name(raw_name, ns_val)));
+            }
+            if let Some(ns_desc) = ns_val
+                .and_then(|n| n.get("description"))
+                .and_then(|d| d.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                let orig_desc = fn_obj.get("description").and_then(|d| d.as_str()).unwrap_or("");
+                schema.insert("description".into(), JsonVal::Str(format!("{ns_desc}\n{orig_desc}")));
+            }
+            flat_schemas.push(JsonVal::Obj(schema).to_python_json_string());
+        } else {
+            flat_schemas.push(fn_val.to_python_json_string());
+        }
     }
     let directive = match &tc_mode {
         ToolChoiceMode::Required => {
@@ -1009,96 +1147,220 @@ fn configure_tools_for_request(
             .to_string(),
     };
     let tool_sys = format!(
-        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\n{directive}",
+        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\n{directive}\n",
         flat_schemas.join("\n")
     );
-    inject_system_note(messages, &tool_sys);
+    inject_system_note_ex(messages, &tool_sys, true);
     (true, valid_names)
 }
 
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    body: String,
+    keep_alive: bool,
+    auth_token: Option<String>,
+}
+
 enum HttpReadResult {
-    Ok(String, String, String, bool), // (method, path, body, keep_alive)
+    Ok(ParsedHttpRequest),
+    BadRequest(&'static str),
     TooLarge,
     Closed,
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, bool> {
-    let mut out = Vec::new();
+fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>, &'static str> {
+    let mut buf = Vec::new();
     loop {
-        let mut sz_line = String::new();
-        if reader.read_line(&mut sz_line).map_err(|_| false)? == 0 {
-            return Err(false);
+        let avail = reader.fill_buf().map_err(|_| "io")?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(buf).map(Some).map_err(|_| "invalid utf-8 in HTTP header");
         }
-        let hex = sz_line.trim().split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| false)?;
-        if chunk_len == 0 {
-            let mut trail = String::new();
-            let _ = reader.read_line(&mut trail);
-            return Ok(out);
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len() + take > max_bytes {
+                return Err("HTTP header line exceeds 8 KiB limit");
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return String::from_utf8(buf).map(Some).map_err(|_| "invalid utf-8 in HTTP header");
         }
-        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY {
-            return Err(true);
+        let len = avail.len();
+        if buf.len() + len > max_bytes {
+            return Err("HTTP header line exceeds 8 KiB limit");
         }
-        let start = out.len();
-        out.resize(start + chunk_len, 0);
-        reader.read_exact(&mut out[start..]).map_err(|_| false)?;
-        let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf);
+        buf.extend_from_slice(avail);
+        reader.consume(len);
     }
 }
 
-fn read_http_request(reader: &mut BufReader<TcpStream>) -> HttpReadResult {
-    let mut req_line = String::new();
-    let Ok(n) = reader.read_line(&mut req_line) else { return HttpReadResult::Closed; };
-    if n == 0 { return HttpReadResult::Closed; }
-    let mut parts = req_line.split_whitespace();
-    let Some(method) = parts.next().map(str::to_string) else { return HttpReadResult::Closed; };
-    let Some(path) = parts.next().and_then(|p| p.split('?').next()).map(str::to_string) else {
-        return HttpReadResult::Closed;
-    };
-    let version = parts.next().unwrap_or("HTTP/1.1");
-    let mut keep_alive = version.eq_ignore_ascii_case("HTTP/1.1");
-
-    let mut content_len = 0usize;
-    let mut is_chunked = false;
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, Result<&'static str, bool>> {
+    let mut out = Vec::new();
     loop {
-        let mut line = String::new();
-        let Ok(rn) = reader.read_line(&mut line) else { return HttpReadResult::Closed; };
-        if rn == 0 { break; }
-        let trimmed = line.trim();
-        if trimmed.is_empty() { break; }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
-            } else if k.eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            } else if k.eq_ignore_ascii_case("connection") {
-                let vl = v.to_ascii_lowercase();
-                if vl.contains("close") {
-                    keep_alive = false;
-                } else if vl.contains("keep-alive") {
-                    keep_alive = true;
+        let sz_line = match read_line_bounded(reader, MAX_HTTP_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => return Err(Err(false)),
+            Err("io") => return Err(Err(false)),
+            Err(msg) => return Err(Ok(msg)),
+        };
+        let hex = sz_line.trim().split(';').next().unwrap_or("").trim();
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Ok("invalid chunked transfer size"));
+        }
+        let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| Ok("chunk size overflow"))?;
+        if chunk_len == 0 {
+            // Drain all optional chunk trailers until empty CRLF line (bounded).
+            let mut trailer_bytes = 0usize;
+            for _ in 0..MAX_HTTP_HEADERS {
+                let trail = match read_line_bounded(reader, MAX_HTTP_LINE_BYTES) {
+                    Ok(Some(l)) => l,
+                    Ok(None) => return Err(Err(false)),
+                    Err("io") => return Err(Err(false)),
+                    Err(msg) => return Err(Ok(msg)),
+                };
+                trailer_bytes += trail.len();
+                if trailer_bytes > MAX_HTTP_HEADER_BYTES {
+                    return Err(Ok("chunked trailers exceed limit"));
+                }
+                if trail.trim().is_empty() {
+                    return Ok(out);
                 }
             }
+            return Err(Ok("too many chunked trailer lines"));
         }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY {
+            return Err(Err(true));
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        reader.read_exact(&mut out[start..]).map_err(|_| Err(false))?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).map_err(|_| Err(false))?;
+        if crlf != [b'\r', b'\n'] {
+            return Err(Ok("malformed chunked terminator"));
+        }
+    }
+}
+
+fn read_http_request<R: BufRead>(reader: &mut R) -> HttpReadResult {
+    let req_line = match read_line_bounded(reader, MAX_HTTP_LINE_BYTES) {
+        Ok(Some(l)) => l,
+        Ok(None) => return HttpReadResult::Closed,
+        Err("io") => return HttpReadResult::Closed,
+        Err(msg) => return HttpReadResult::BadRequest(msg),
+    };
+    let mut parts = req_line.split_whitespace();
+    let Some(method) = parts.next().map(str::to_string) else { return HttpReadResult::BadRequest("missing HTTP method"); };
+    let Some(path) = parts.next().and_then(|p| p.split('?').next()).map(str::to_string) else {
+        return HttpReadResult::BadRequest("missing HTTP path");
+    };
+    let version = parts.next().unwrap_or("HTTP/1.1");
+    if parts.next().is_some() || (!version.eq_ignore_ascii_case("HTTP/1.1") && !version.eq_ignore_ascii_case("HTTP/1.0")) {
+        return HttpReadResult::BadRequest("malformed HTTP request line");
+    }
+    let mut keep_alive = version.eq_ignore_ascii_case("HTTP/1.1");
+
+    let mut content_len: Option<usize> = None;
+    let mut has_te = false;
+    let mut is_chunked = false;
+    let mut auth_token: Option<String> = None;
+    let mut total_hdr_bytes = req_line.len();
+    let mut hdr_count = 0usize;
+    loop {
+        let line = match read_line_bounded(reader, MAX_HTTP_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => return HttpReadResult::Closed,
+            Err("io") => return HttpReadResult::Closed,
+            Err(msg) => return HttpReadResult::BadRequest(msg),
+        };
+        total_hdr_bytes += line.len();
+        if total_hdr_bytes > MAX_HTTP_HEADER_BYTES {
+            return HttpReadResult::BadRequest("HTTP headers exceed 64 KiB limit");
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() { break; }
+        hdr_count += 1;
+        if hdr_count > MAX_HTTP_HEADERS {
+            return HttpReadResult::BadRequest("too many HTTP headers");
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            return HttpReadResult::BadRequest("malformed HTTP header");
+        };
+        let v_trim = v.trim();
+        if k.eq_ignore_ascii_case("content-length") {
+            if content_len.is_some() {
+                return HttpReadResult::BadRequest("duplicate Content-Length header");
+            }
+            if v_trim.is_empty() || !v_trim.bytes().all(|b| b.is_ascii_digit()) {
+                return HttpReadResult::BadRequest("invalid Content-Length header");
+            }
+            let Ok(parsed) = v_trim.parse::<usize>() else {
+                return HttpReadResult::BadRequest("Content-Length overflow");
+            };
+            content_len = Some(parsed);
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+            if has_te {
+                return HttpReadResult::BadRequest("duplicate Transfer-Encoding header");
+            }
+            has_te = true;
+            if v_trim.eq_ignore_ascii_case("chunked") {
+                is_chunked = true;
+            } else {
+                return HttpReadResult::BadRequest("unsupported Transfer-Encoding");
+            }
+        } else if k.eq_ignore_ascii_case("connection") {
+            let vl = v_trim.to_ascii_lowercase();
+            if vl.contains("close") {
+                keep_alive = false;
+            } else if vl.contains("keep-alive") {
+                keep_alive = true;
+            }
+        } else if k.eq_ignore_ascii_case("authorization") {
+            if let Some(rest) = v_trim.strip_prefix("Bearer ").or_else(|| v_trim.strip_prefix("bearer ")) {
+                auth_token = Some(rest.trim().to_string());
+            } else {
+                auth_token = Some(v_trim.to_string());
+            }
+        } else if k.eq_ignore_ascii_case("x-api-key") && auth_token.is_none() {
+            auth_token = Some(v_trim.to_string());
+        }
+    }
+    // RFC 9112 §6.3: strictly reject Content-Length + Transfer-Encoding coexistence (prevents CL.TE / TE.CL smuggling).
+    if has_te && content_len.is_some() {
+        return HttpReadResult::BadRequest("Content-Length and Transfer-Encoding cannot coexist");
     }
     if is_chunked {
         return match read_chunked_body(reader) {
-            Ok(body) => HttpReadResult::Ok(method, path, String::from_utf8_lossy(&body).into_owned(), keep_alive),
-            Err(true) => HttpReadResult::TooLarge,
-            Err(false) => HttpReadResult::Closed,
+            Ok(body) => HttpReadResult::Ok(ParsedHttpRequest {
+                method,
+                path,
+                body: String::from_utf8_lossy(&body).into_owned(),
+                keep_alive,
+                auth_token,
+            }),
+            Err(Ok(msg)) => HttpReadResult::BadRequest(msg),
+            Err(Err(true)) => HttpReadResult::TooLarge,
+            Err(Err(false)) => HttpReadResult::Closed,
         };
     }
-    if content_len > MAX_HTTP_BODY {
+    let cl = content_len.unwrap_or(0);
+    if cl > MAX_HTTP_BODY {
         return HttpReadResult::TooLarge;
     }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+    let mut body = vec![0u8; cl];
+    if cl > 0 && reader.read_exact(&mut body).is_err() {
         return HttpReadResult::Closed;
     }
-    HttpReadResult::Ok(method, path, String::from_utf8_lossy(&body).into_owned(), keep_alive)
+    HttpReadResult::Ok(ParsedHttpRequest {
+        method,
+        path,
+        body: String::from_utf8_lossy(&body).into_owned(),
+        keep_alive,
+        auth_token,
+    })
 }
 
 fn resolve_thinking_flag(
@@ -1142,8 +1404,12 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
         .max(1) as u32;
     let effort_str = val
         .get("reasoning_effort")
-        .and_then(|v| v.as_str())
-        .or_else(|| val.get("reasoning").and_then(|r| r.get("effort")).and_then(|v| v.as_str()))
+        .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+        .or_else(|| {
+            val.get("reasoning")
+                .and_then(|r| r.get("effort"))
+                .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+        })
         .map(|s| s.to_ascii_lowercase());
     let explicit_thinking = val
         .get("chat_template_kwargs")
@@ -1193,17 +1459,18 @@ fn apply_explicit_effort_hint(effort_str: Option<&str>, thinking: bool, messages
     if !thinking {
         return;
     }
-    // Exact Official DeepSeek-V4.1-Flash-1214 native `Reasoning Effort:` header (chat_template.jinja)
-    let budget = match effort_str {
-        Some("minimal") => 25,
-        Some("low") => 50,
+    // Exact Official DeepSeek-V4.1-Flash-1214 native `Reasoning Effort:` header (`chat_template.jinja`)
+    let budget: u32 = match effort_str {
+        Some("minimal") | Some("low") => 50,
         Some("medium") | Some("high") | Some("xhigh") => 75,
         Some("max") => 100,
-        _ => 75,
+        Some(s) => s.parse::<u32>().ok().filter(|&n| (1..=100).contains(&n)).unwrap_or(75),
+        None => 75,
     };
     prepend_system_note(
         messages,
         &format!("Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)"),
+        true,
     );
 }
 
@@ -1322,8 +1589,9 @@ fn extract_multimodal_content(
 }
 
 fn send_http_retry(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
+    let cors = cors_headers();
     let resp = format!(
-        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n{body}",
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{body}",
         body.len()
     );
     stream.write_all(resp.as_bytes())?;
@@ -1617,7 +1885,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
         for m in arr {
             let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
-            let (mut content, images) = match extract_multimodal_content(m.get("content"), state.has_vision) {
+            let (content, images) = match extract_multimodal_content(m.get("content"), state.has_vision) {
                 Ok(x) => x,
                 Err(e) => {
                     let err_body = format!(
@@ -1627,22 +1895,46 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     return send_http(stream, "400 Bad Request", "application/json", &err_body);
                 }
             };
+            let reasoning_content = if role == "assistant" {
+                m.get("reasoning_content")
+                    .or_else(|| m.get("thinking"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            let tool_call_id = if role == "tool" {
+                m.get("tool_call_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            let mut dsml_calls = None;
+            let mut tool_call_ids = Vec::new();
             // Preserve multi-turn `assistant.tool_calls` in native `<｜DSML｜ calls>` format!
             if role == "assistant" {
                 if let Some(tc_val) = m.get("tool_calls") {
                     if let Some(tc_arr) = tc_val.as_arr() {
-                        let dsml_calls = format_dsml_assistant_calls(tc_arr);
-                        if !dsml_calls.is_empty() {
-                            if !content.is_empty() {
-                                content.push_str("\n\n");
-                            }
-                            content.push_str(&dsml_calls);
+                        let (dsml, ids) = format_dsml_assistant_calls(tc_arr);
+                        tool_call_ids = ids;
+                        if !dsml.is_empty() {
+                            dsml_calls = Some(dsml);
                         }
                     }
                 }
             }
             if content.contains("__LOOP_TEST__") { loop_test = true; }
-            messages.push(ChatMessage { role, content, images });
+            messages.push(ChatMessage {
+                role,
+                content,
+                images,
+                reasoning_content,
+                tool_call_id,
+                tool_call_ids,
+                dsml_calls,
+                has_template_specials: false,
+            });
         }
     } else if let Some(prompt_s) = val.get("prompt").and_then(|v| v.as_str()) {
         messages.push(ChatMessage::text("user", prompt_s));
@@ -1657,23 +1949,16 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         .unwrap_or(false);
     let (mut params, effort_str) = extract_sampling(&val, state, default_chat_thinking());
     params.has_tools = has_tools;
-    // Parse OpenAI `response_format` (`json_object` / `json_schema`) and enable zero-crate GPU JSON bitmask!
+    // Parse OpenAI `response_format` (`json_object` / `json_schema`) and align to official `## Response Format:` section!
     if let Some(rf) = val.get("response_format") {
         if let Some(rft) = rf.get("type").and_then(|v| v.as_str()) {
             if rft == "json_object" || rft == "json_schema" {
                 params.json_strict = true;
-                if let Some(schema_val) = rf.get("json_schema") {
-                    let note = format!(
-                        "Respond ONLY with a single valid JSON object matching this schema (no markdown fences, no prose): {}",
-                        schema_val.to_json_string()
-                    );
-                    inject_system_note(&mut messages, &note);
-                } else {
-                    inject_system_note(
-                        &mut messages,
-                        "Respond ONLY with a single valid JSON object (no markdown fences, no extra prose).",
-                    );
-                }
+                let note = format!(
+                    "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
+                    rf.to_python_json_string()
+                );
+                inject_system_note(&mut messages, &note);
             }
         }
     }
@@ -2423,7 +2708,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             } else {
                 content = extract_content_text(m.get("content"));
             }
-            messages.push(ChatMessage { role, content, images });
+            messages.push(ChatMessage::multimodal(role, content, images));
         }
     }
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
@@ -2888,7 +3173,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                         return send_http(stream, "400 Bad Request", "application/json", &err_body);
                     }
                 };
-                messages.push(ChatMessage { role, content: txt, images: imgs });
+                messages.push(ChatMessage::multimodal(role, txt, imgs));
             }
         } else {
             let (txt, imgs) = match extract_multimodal_content(val.get("input"), state.has_vision) {
@@ -2901,7 +3186,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     return send_http(stream, "400 Bad Request", "application/json", &err_body);
                 }
             };
-            messages.push(ChatMessage { role: "user".into(), content: txt, images: imgs });
+            messages.push(ChatMessage::multimodal("user", txt, imgs));
         }
     } else {
         let (txt, imgs) = match extract_multimodal_content(val.get("input"), state.has_vision) {
@@ -2914,7 +3199,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 return send_http(stream, "400 Bad Request", "application/json", &err_body);
             }
         };
-        messages.push(ChatMessage { role: "user".into(), content: txt, images: imgs });
+        messages.push(ChatMessage::multimodal("user", txt, imgs));
     }
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -3591,14 +3876,47 @@ fn handle_state_fork(stream: &mut TcpStream, state: &AppState, body: &str) -> st
     }
 }
 
+fn handle_state_unload(stream: &mut TcpStream, state: &AppState, state_id_arg: Option<&str>, body: &str) -> std::io::Result<()> {
+    let sid = if let Some(s) = state_id_arg {
+        s.to_string()
+    } else {
+        let Ok(val) = parse_json(body) else {
+            return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        };
+        let Some(s) = val.get("state_id").and_then(|v| v.as_str()) else {
+            return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing state_id\"}");
+        };
+        s.to_string()
+    };
+    if sid.is_empty() {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"empty state_id\"}");
+    }
+    match state.sched.unload_state(&sid) {
+        Ok(n_toks) => {
+            let resp = format!(
+                "{{\"status\":\"unloaded\",\"state_id\":\"{}\",\"unpinned_tokens\":{}}}",
+                json_escape(&sid),
+                n_toks
+            );
+            send_http(stream, "200 OK", "application/json", &resp)
+        }
+        Err(e) => {
+            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            send_http(stream, "404 Not Found", "application/json", &msg)
+        }
+    }
+}
+
 fn load_lora_into_state(
     state: &AppState,
     name: &str,
     path: &str,
     scale_override: Option<f32>,
 ) -> Result<(scheduler::LoraMeta, f64), String> {
+    let _op_guard = state.plugin_op_lock.lock().unwrap();
+    let safe_path = validate_plugin_path_allowed(path)?;
     let t0 = Instant::now();
-    let bundle = load_peft_lora_dir(name, path, scale_override)?;
+    let bundle = load_peft_lora_dir(name, &safe_path, scale_override)?;
     let adapter_id = {
         let reg = state.plugins.lock().unwrap();
         reg.alloc_lora_slot(name)?
@@ -3626,8 +3944,10 @@ fn load_glp_into_state(
     path: &str,
     alpha_override: Option<f32>,
 ) -> Result<(scheduler::GlpMeta, f64), String> {
+    let _op_guard = state.plugin_op_lock.lock().unwrap();
+    let safe_path = validate_plugin_path_allowed(path)?;
     let t0 = Instant::now();
-    let bundle = load_glp_safetensors(name, path, alpha_override)?;
+    let bundle = load_glp_safetensors(name, &safe_path, alpha_override)?;
     let eff_alpha = alpha_override.unwrap_or(bundle.default_alpha);
     let profile_id = {
         let reg = state.plugins.lock().unwrap();
@@ -3727,15 +4047,27 @@ fn handle_plugin_lora_unload(stream: &mut TcpStream, state: &AppState, body: &st
         .map(str::to_string)
         .or_else(|| val.get("id").and_then(|v| v.as_f64()).map(|n| (n as i32).to_string()))
         .unwrap_or_default();
-    let Some(removed) = state.plugins.lock().unwrap().remove_lora(&key) else {
+    let _op_guard = state.plugin_op_lock.lock().unwrap();
+    let Some(target) = state.plugins.lock().unwrap().lookup_lora(&key) else {
         return send_http(stream, "404 Not Found", "application/json", "{\"error\":\"lora adapter not found\"}");
     };
     if let Some(ref gpu_tx) = state.gpu_tx {
         let (reply_tx, reply_rx) = mpsc::channel();
-        if gpu_tx.send(GpuCommand::UnloadLora { adapter_id: removed.id, reply_tx }).is_ok() {
-            let _ = reply_rx.recv_timeout(Duration::from_secs(30));
+        if gpu_tx.send(GpuCommand::UnloadLora { adapter_id: target.id, reply_tx }).is_err() {
+            return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu coordinator channel closed\"}");
+        }
+        match reply_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                return send_http(stream, "500 Internal Server Error", "application/json", &msg);
+            }
+            Err(_) => {
+                return send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"4-node LoRA unload timeout\"}");
+            }
         }
     }
+    let removed = state.plugins.lock().unwrap().remove_lora(&target.id.to_string()).unwrap_or(target);
     let resp = format!(
         "{{\"status\":\"unloaded\",\"id\":{},\"name\":\"{}\",\"freed_bytes\":{}}}",
         removed.id, json_escape(&removed.name), removed.gpu_bytes
@@ -3782,20 +4114,91 @@ fn handle_plugin_glp_unload(stream: &mut TcpStream, state: &AppState, body: &str
         .map(str::to_string)
         .or_else(|| val.get("id").and_then(|v| v.as_f64()).map(|n| (n as i32).to_string()))
         .unwrap_or_default();
-    let Some(removed) = state.plugins.lock().unwrap().remove_glp(&key) else {
+    let _op_guard = state.plugin_op_lock.lock().unwrap();
+    let Some(target) = state.plugins.lock().unwrap().lookup_glp(&key) else {
         return send_http(stream, "404 Not Found", "application/json", "{\"error\":\"glp profile not found\"}");
     };
     if let Some(ref gpu_tx) = state.gpu_tx {
         let (reply_tx, reply_rx) = mpsc::channel();
-        if gpu_tx.send(GpuCommand::UnloadGlp { profile_id: removed.id, reply_tx }).is_ok() {
-            let _ = reply_rx.recv_timeout(Duration::from_secs(30));
+        if gpu_tx.send(GpuCommand::UnloadGlp { profile_id: target.id, reply_tx }).is_err() {
+            return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu coordinator channel closed\"}");
+        }
+        match reply_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                return send_http(stream, "500 Internal Server Error", "application/json", &msg);
+            }
+            Err(_) => {
+                return send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"4-node GLP unload timeout\"}");
+            }
         }
     }
+    let removed = state.plugins.lock().unwrap().remove_glp(&target.id.to_string()).unwrap_or(target);
     let resp = format!(
         "{{\"status\":\"unloaded\",\"id\":{},\"name\":\"{}\",\"freed_bytes\":{}}}",
         removed.id, json_escape(&removed.name), removed.gpu_bytes
     );
     send_http(stream, "200 OK", "application/json", &resp)
+}
+
+fn dispatch_http_request(
+    write_stream: &mut TcpStream,
+    state: &AppState,
+    req: &ParsedHttpRequest,
+) -> std::io::Result<()> {
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+    let body = req.body.as_str();
+    if !check_request_auth(path, method, req.auth_token.as_deref()) {
+        return send_http(
+            write_stream,
+            "401 Unauthorized",
+            "application/json",
+            "{\"error\":{\"message\":\"Missing or invalid API key\",\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}",
+        );
+    }
+    match (method, path) {
+        ("GET", "/health") => handle_health(write_stream, state),
+        ("GET", "/metrics") => handle_metrics(write_stream, state),
+        ("GET", "/v1/models") => handle_models(write_stream, state),
+        ("GET", "/v1/plugins") => handle_plugins_list(write_stream, state),
+        ("GET", "/v1/state/saved") => handle_state_saved(write_stream),
+        ("POST", "/v1/chat/completions") => handle_chat_completions(write_stream, state, body),
+        ("POST", "/v1/completions") => handle_completions(write_stream, state, body),
+        ("POST", "/tokenize") | ("POST", "/v1/tokenize") => handle_tokenize(write_stream, state, body),
+        ("POST", "/v1/messages") => handle_anthropic_messages(write_stream, state, body),
+        ("POST", "/v1/messages/count_tokens") => handle_anthropic_count_tokens(write_stream, state, body),
+        ("POST", "/v1/responses") => handle_responses_api(write_stream, state, body),
+        ("POST", "/v1/nll") => handle_nll(write_stream, state, body),
+        ("POST", "/v1/plugins/lora/load") => handle_plugin_lora_load(write_stream, state, body),
+        ("POST", "/v1/plugins/lora/unload") => handle_plugin_lora_unload(write_stream, state, body),
+        ("POST", "/v1/plugins/glp/load") => handle_plugin_glp_load(write_stream, state, body),
+        ("POST", "/v1/plugins/glp/unload") => handle_plugin_glp_unload(write_stream, state, body),
+        ("POST", "/v1/state/snapshot") => handle_state_snapshot(write_stream, state, body),
+        ("POST", "/v1/state/fork") => handle_state_fork(write_stream, state, body),
+        ("POST", "/v1/state/load") => handle_state_load(write_stream, state, body),
+        ("POST", "/v1/state/unload") => handle_state_unload(write_stream, state, None, body),
+        ("DELETE", p) if p.starts_with("/v1/state/") => {
+            let sid = &p["/v1/state/".len()..];
+            handle_state_unload(write_stream, state, Some(sid), body)
+        }
+        ("POST", p) if p.starts_with("/v1/state/") && p.ends_with("/save") => {
+            match p.strip_prefix("/v1/state/").and_then(|s| s.strip_suffix("/save")) {
+                Some(sid) if !sid.is_empty() && !sid.contains('/') => {
+                    handle_state_save(write_stream, state, sid, body)
+                }
+                _ => send_http(
+                    write_stream,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"error\":\"missing or invalid state_id in /v1/state/{state_id}/save\"}",
+                ),
+            }
+        }
+        ("OPTIONS", _) => send_http(write_stream, "204 No Content", "text/plain", ""),
+        _ => send_http(write_stream, "404 Not Found", "application/json", "{\"error\":\"not found\"}"),
+    }
 }
 
 fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConnGuard) {
@@ -3806,10 +4209,19 @@ fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConn
     };
     let mut reader = BufReader::new(stream);
     for req_idx in 0..KEEP_ALIVE_MAX_REQS {
-        let idle_secs = if req_idx == 0 { 180 } else { KEEP_ALIVE_IDLE_SECS };
+        let idle_secs = if req_idx == 0 { HTTP_HEADER_TIMEOUT_SECS } else { KEEP_ALIVE_IDLE_SECS };
         let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(idle_secs)));
-        let (method, path, body, keep_alive) = match read_http_request(&mut reader) {
-            HttpReadResult::Ok(m, p, b, ka) => (m, p, b, ka && req_idx + 1 < KEEP_ALIVE_MAX_REQS),
+        let req = match read_http_request(&mut reader) {
+            HttpReadResult::Ok(mut r) => {
+                r.keep_alive = r.keep_alive && (req_idx + 1 < KEEP_ALIVE_MAX_REQS);
+                r
+            }
+            HttpReadResult::BadRequest(msg) => {
+                CONN_KEEP_ALIVE.with(|c| c.set(false));
+                let body = format!("{{\"error\":\"{}\"}}", json_escape(msg));
+                let _ = send_http(&mut write_stream, "400 Bad Request", "application/json", &body);
+                return;
+            }
             HttpReadResult::TooLarge => {
                 CONN_KEEP_ALIVE.with(|c| c.set(false));
                 let _ = send_http(&mut write_stream, "413 Payload Too Large", "application/json", "{\"error\":\"payload exceeds 64 MiB limit\"}");
@@ -3818,36 +4230,28 @@ fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConn
             HttpReadResult::Closed => return,
         };
         let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(180)));
-        CONN_KEEP_ALIVE.with(|c| c.set(keep_alive));
-        let res = match (method.as_str(), path.as_str()) {
-            ("GET", "/health") => handle_health(&mut write_stream, &state),
-            ("GET", "/metrics") => handle_metrics(&mut write_stream, &state),
-            ("GET", "/v1/models") => handle_models(&mut write_stream, &state),
-            ("GET", "/v1/plugins") => handle_plugins_list(&mut write_stream, &state),
-            ("GET", "/v1/state/saved") => handle_state_saved(&mut write_stream),
-            ("POST", "/v1/chat/completions") => handle_chat_completions(&mut write_stream, &state, &body),
-            ("POST", "/v1/completions") => handle_completions(&mut write_stream, &state, &body),
-            ("POST", "/tokenize") | ("POST", "/v1/tokenize") => handle_tokenize(&mut write_stream, &state, &body),
-            ("POST", "/v1/messages") => handle_anthropic_messages(&mut write_stream, &state, &body),
-            ("POST", "/v1/messages/count_tokens") => handle_anthropic_count_tokens(&mut write_stream, &state, &body),
-            ("POST", "/v1/responses") => handle_responses_api(&mut write_stream, &state, &body),
-            ("POST", "/v1/nll") => handle_nll(&mut write_stream, &state, &body),
-            ("POST", "/v1/plugins/lora/load") => handle_plugin_lora_load(&mut write_stream, &state, &body),
-            ("POST", "/v1/plugins/lora/unload") => handle_plugin_lora_unload(&mut write_stream, &state, &body),
-            ("POST", "/v1/plugins/glp/load") => handle_plugin_glp_load(&mut write_stream, &state, &body),
-            ("POST", "/v1/plugins/glp/unload") => handle_plugin_glp_unload(&mut write_stream, &state, &body),
-            ("POST", "/v1/state/snapshot") => handle_state_snapshot(&mut write_stream, &state, &body),
-            ("POST", "/v1/state/fork") => handle_state_fork(&mut write_stream, &state, &body),
-            ("POST", "/v1/state/load") => handle_state_load(&mut write_stream, &state, &body),
-            ("POST", p) if p.starts_with("/v1/state/") && p.ends_with("/save") => {
-                let sid = &p["/v1/state/".len()..p.len() - "/save".len()];
-                handle_state_save(&mut write_stream, &state, sid, &body)
+        CONN_KEEP_ALIVE.with(|c| c.set(req.keep_alive));
+        let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dispatch_http_request(&mut write_stream, &state, &req)
+        }));
+        match dispatched {
+            Ok(Ok(())) => {
+                if !CONN_KEEP_ALIVE.with(|c| c.get()) {
+                    break;
+                }
             }
-            ("OPTIONS", _) => send_http(&mut write_stream, "204 No Content", "text/plain", ""),
-            _ => send_http(&mut write_stream, "404 Not Found", "application/json", "{\"error\":\"not found\"}"),
-        };
-        if res.is_err() || !CONN_KEEP_ALIVE.with(|c| c.get()) {
-            break;
+            Ok(Err(_)) => break,
+            Err(_) => {
+                eprintln!("[WenFeng Serve] RECOVERED panic in HTTP handler ({} {})", req.method, req.path);
+                CONN_KEEP_ALIVE.with(|c| c.set(false));
+                let _ = send_http(
+                    &mut write_stream,
+                    "500 Internal Server Error",
+                    "application/json",
+                    "{\"error\":{\"message\":\"internal server error\",\"type\":\"server_error\"}}",
+                );
+                break;
+            }
         }
     }
 }
@@ -3906,6 +4310,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         has_vision,
         gpu_telemetry,
         plugins: Arc::new(std::sync::Mutex::new(PluginRegistry::new())),
+        plugin_op_lock: Arc::new(std::sync::Mutex::new(())),
     });
 
     // Optional startup auto-load of PEFT LoRAs (`WENFENG_LORA_DIR=ultra=/path[,name2=/path2]`)
@@ -4191,5 +4596,141 @@ mod tests {
         assert_eq!(p_a1.kv_salt, p_a2.kv_salt, "identical cache_salt must match for warm replay");
         assert_ne!(p_a1.kv_salt, p_b.kv_salt, "distinct cache_salt must isolate prefix cache");
         assert_ne!(p_a1.kv_salt, p_k.kv_salt);
+    }
+
+    #[test]
+    fn test_p0_security_hardening_regression() {
+        // P0 #2: Multi-byte UTF-8 model names straddling byte 19 must NEVER panic!
+        let reg = PluginRegistry::new();
+        assert!(reg.resolve_model("aaaaaaaaaaaaaaaaaa中", "DeepSeek-V4.1-Flash").is_none());
+        assert!(reg.resolve_model("中中中中中中中", "DeepSeek-V4.1-Flash").is_none());
+
+        // P0 #3: 20,000 nested '[' must cleanly return Err instead of stack-overflowing!
+        let deep = "[".repeat(20_000) + &"]".repeat(20_000);
+        assert!(parse_json(&deep).is_err());
+
+        // P0 #4a: PNG invalid bit_depth=255 rejected cleanly
+        let mut bad_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bad_png.extend_from_slice(&13u32.to_be_bytes());
+        bad_png.extend_from_slice(b"IHDR");
+        bad_png.extend_from_slice(&1000u32.to_be_bytes());
+        bad_png.extend_from_slice(&1000u32.to_be_bytes());
+        bad_png.extend_from_slice(&[255, 6, 0, 0, 0]);
+        bad_png.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(img_decode::decode_image_rgb8(&bad_png).is_err());
+
+        // P0 #4b: GIF oversized 65535x65535 frame rejected cleanly before LZW alloc
+        let mut bad_gif = b"GIF89a".to_vec();
+        bad_gif.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]); // 1x1 logical screen
+        bad_gif.push(0x2C); // Image Descriptor
+        bad_gif.extend_from_slice(&[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0]); // 65535x65535 frame!
+        bad_gif.extend_from_slice(&[2, 0, 0x3B]);
+        assert!(img_decode::decode_image_rgb8(&bad_gif).is_err());
+
+        // P0 #4c: Progressive JPEG with ns=0 or se=64 rejected cleanly without panic
+        let mut bad_jpg = vec![0xFF, 0xD8];
+        // SOF2 (progressive) 8x8 1 component
+        bad_jpg.extend_from_slice(&[0xFF, 0xC2, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        // SOS with ns=0
+        bad_jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x06, 0, 0, 0, 0]);
+        assert!(img_decode::decode_image_rgb8(&bad_jpg).is_err());
+        let mut bad_jpg_se = vec![0xFF, 0xD8];
+        bad_jpg_se.extend_from_slice(&[0xFF, 0xC2, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        bad_jpg_se.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 1, 64, 0]);
+        assert!(img_decode::decode_image_rgb8(&bad_jpg_se).is_err());
+
+        // P1 #26: HTTP smuggling (CL+TE), duplicate CL, invalid CL rejected as BadRequest
+        let cl_te = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert!(matches!(read_http_request(&mut std::io::Cursor::new(&cl_te[..])), HttpReadResult::BadRequest(_)));
+        let dup_cl = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}";
+        assert!(matches!(read_http_request(&mut std::io::Cursor::new(&dup_cl[..])), HttpReadResult::BadRequest(_)));
+        let bad_cl = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: abc\r\n\r\n";
+        assert!(matches!(read_http_request(&mut std::io::Cursor::new(&bad_cl[..])), HttpReadResult::BadRequest(_)));
+        // Valid chunked with multiple trailers drains cleanly
+        let chunked = b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Trailer-1: a\r\nX-Trailer-2: b\r\n\r\n";
+        match read_http_request(&mut std::io::Cursor::new(&chunked[..])) {
+            HttpReadResult::Ok(req) => assert_eq!(req.body, "{}"),
+            _ => panic!("valid chunked request with trailers must succeed"),
+        }
+
+        // P1 #24: Plugin slot reuse produces distinct generation-mixed swa_tag & kv_salt
+        let mut preg = PluginRegistry::new();
+        let b1 = wenfeng_model::plugins::LoadedLoraBundle {
+            name: "a1".into(), path: "/tmp/a1".into(), rank: 8, alpha: 8.0, scale: 1.0,
+            first_layer: 10, last_layer: 30, targets: Vec::new(),
+        };
+        let id1 = preg.alloc_lora_slot("a1").unwrap();
+        preg.register_lora(id1, &b1);
+        let (_, bind1) = preg.resolve_model("DeepSeek-V4.1-Flash-a1", "DeepSeek-V4.1-Flash").unwrap();
+        preg.remove_lora("a1");
+        let id2 = preg.alloc_lora_slot("a2").unwrap();
+        assert_eq!(id1, id2);
+        let b2 = wenfeng_model::plugins::LoadedLoraBundle { name: "a2".into(), ..b1 };
+        preg.register_lora(id2, &b2);
+        let (_, bind2) = preg.resolve_model("DeepSeek-V4.1-Flash-a2", "DeepSeek-V4.1-Flash").unwrap();
+        assert_ne!(bind1.swa_tag, bind2.swa_tag, "reused plugin slot must get fresh swa_tag");
+        assert_ne!(bind1.kv_salt, bind2.kv_salt, "reused plugin slot must get fresh kv_salt");
+
+        // P1 #27: JsonGrammarFsm blocks TOK_EOS while inside `<think>`
+        let vtab = JsonVocabTable::from_pieces(&["<s>", "</s>", "{", "}", "</think>"]);
+        let fsm = JsonGrammarFsm::new(true, true);
+        assert!(fsm.try_step_token(TOKEN_EOS, &vtab).is_none());
+        let mask = fsm.build_mask_words(&vtab);
+        assert_eq!((mask[0] >> (TOKEN_EOS as usize)) & 1, 0);
+
+        // P1 #28: ThinkingGuard clamps budget_tokens=0 and budget_tokens>=max_tokens (never unlimited!)
+        let gcfg = wenfeng_guard::ThinkingGuardConfig::default();
+        let mut g_zero = wenfeng_guard::RequestThinkingGuard::new(true, 128, 50, Some(0), &gcfg);
+        assert!(g_zero.effective_budget() > 0 && g_zero.effective_budget() < 128);
+        let mut tok = 42;
+        assert_eq!(g_zero.filter_token(&mut tok), wenfeng_guard::GuardTrigger::BudgetReached);
+        assert_eq!(tok, TOKEN_THINK_END);
+        let mut g_over = wenfeng_guard::RequestThinkingGuard::new(true, 10, 50, Some(999), &gcfg);
+        assert!(g_over.effective_budget() > 0 && g_over.effective_budget() < 10);
+        let mut triggered = false;
+        for _ in 0..10 {
+            let mut t = 42;
+            if g_over.filter_token(&mut t) == wenfeng_guard::GuardTrigger::BudgetReached {
+                triggered = true;
+                break;
+            }
+        }
+        assert!(triggered, "budget_tokens >= max_tokens must still enforce bounded thinking");
+    }
+
+    #[test]
+    fn test_official_template_parity_tools_namespace_order_and_effort() {
+        // P1 #9 & #10: No-system thinking has trailing `\n\n` and `minimal` -> 50
+        let mut msgs = vec![ChatMessage::text("user", "hi")];
+        apply_explicit_effort_hint(Some("minimal"), true, &mut msgs);
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(
+            msgs[0].content,
+            "Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+        );
+
+        // P1 #13 & #14 & #17: Insertion-order JSON, Python spacing, namespace::name + dict description, trailing `\n`
+        let req = parse_json(
+            r#"{"tools":[{"type":"function","namespace":{"name":"inventory","description":"Warehouse API"},"function":{"name":"lookup","description":"Find SKU","parameters":{"type":"object","properties":{"sku":{"type":"string"},"qty":{"type":"integer"}}}}}]}"#,
+        ).unwrap();
+        let mut tmsgs = vec![ChatMessage::text("user", "check sku")];
+        let (has_t, names) = configure_tools_for_request(&req, &mut tmsgs);
+        assert!(has_t);
+        assert_eq!(names, vec!["inventory::lookup"]);
+        assert!(tmsgs[0].content.ends_with("to invoke tool calls.\n"));
+        assert!(tmsgs[0].content.contains("\"name\": \"inventory::lookup\""));
+        assert!(tmsgs[0].content.contains("\"description\": \"Warehouse API\\nFind SKU\""));
+        // Verify insertion order preserved (`sku` before `qty`)
+        let p_sku = tmsgs[0].content.find("\"sku\"").unwrap();
+        let p_qty = tmsgs[0].content.find("\"qty\"").unwrap();
+        assert!(p_sku < p_qty);
+
+        // Assistant tool_calls preserve exact arg insertion order (`unit` before `city`) and Python spacing
+        let tc = parse_json(r#"[{"id":"c1","namespace":"inventory","function":{"name":"lookup","arguments":{"unit":"kg","city":"Tokyo","meta":{"z":1,"a":2}}}}]"#).unwrap();
+        let (dsml, ids) = format_dsml_assistant_calls(tc.as_arr().unwrap());
+        assert_eq!(ids, vec!["c1"]);
+        assert!(dsml.contains("invoke name=\"inventory::lookup\""));
+        assert!(dsml.find("name=\"unit\"").unwrap() < dsml.find("name=\"city\"").unwrap());
+        assert!(dsml.contains("{\"z\": 1, \"a\": 2}"));
     }
 }

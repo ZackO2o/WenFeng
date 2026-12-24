@@ -16,13 +16,37 @@ pub const TOK_THINK_START: i32 = 128_821;
 pub const TOK_THINK_END: i32 = 128_822;
 pub const TOK_DSML: i32 = 128_825;
 pub const TOK_DEEPSEEK_IMAGE: i32 = 129_264;
+pub const TOK_GROUND_POLYGON_END: i32 = 129_271;
+pub const TOK_GROUND_POLYGON_START: i32 = 129_272;
+pub const TOK_GROUND_POINT_END: i32 = 129_273;
+pub const TOK_GROUND_POINT_START: i32 = 129_274;
+pub const TOK_GROUND_BOX_END: i32 = 129_275;
+pub const TOK_GROUND_BOX_START: i32 = 129_276;
+pub const TOK_GROUND_REF_END: i32 = 129_277;
+pub const TOK_GROUND_REF_START: i32 = 129_278;
 pub const IMG_SENTINEL: &str = "\x00<WENFENG_IMG>\x00";
 
-#[derive(Debug, Clone)]
+const GROUNDING_SPEC_FALLBACK: &[(&str, i32)] = &[
+    ("<｜/polygon｜>", TOK_GROUND_POLYGON_END),
+    ("<｜polygon｜>", TOK_GROUND_POLYGON_START),
+    ("<｜/point｜>", TOK_GROUND_POINT_END),
+    ("<｜point｜>", TOK_GROUND_POINT_START),
+    ("<｜/box｜>", TOK_GROUND_BOX_END),
+    ("<｜box｜>", TOK_GROUND_BOX_START),
+    ("<｜/ref｜>", TOK_GROUND_REF_END),
+    ("<｜ref｜>", TOK_GROUND_REF_START),
+];
+
+#[derive(Debug, Clone, Default)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
     pub images: Vec<crate::vision::PreparedImage>,
+    pub reasoning_content: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub tool_call_ids: Vec<String>,
+    pub dsml_calls: Option<String>,
+    pub has_template_specials: bool,
 }
 
 impl ChatMessage {
@@ -30,7 +54,20 @@ impl ChatMessage {
         Self {
             role: role.into(),
             content: content.into(),
-            images: Vec::new(),
+            ..Self::default()
+        }
+    }
+
+    pub fn multimodal(
+        role: impl Into<String>,
+        content: impl Into<String>,
+        images: Vec<crate::vision::PreparedImage>,
+    ) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            images,
+            ..Self::default()
         }
     }
 }
@@ -39,6 +76,8 @@ pub struct BpeTokenizer {
     vocab: HashMap<String, i32>,
     id_to_piece: Vec<String>,
     merges: HashMap<(String, String), usize>,
+    added_tokens: Vec<(String, i32)>,
+    grounding_tokens: Vec<(String, i32)>,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
 }
@@ -83,16 +122,28 @@ impl BpeTokenizer {
                 if id >= 0 && (id as usize) > max_id { max_id = id as usize; }
             }
         }
+        let mut added_tokens: Vec<(String, i32)> = Vec::new();
         if let Some(added) = root.get("added_tokens").and_then(|v| v.as_arr()) {
             for at in added {
                 if let (Some(content), Some(id)) = (
                     at.get("content").and_then(|v| v.as_str()),
                     at.get("id").and_then(|v| v.as_i64()),
                 ) {
-                    vocab.insert(content.to_string(), id as i32);
+                    let id_i32 = id as i32;
+                    vocab.insert(content.to_string(), id_i32);
+                    if !content.is_empty() {
+                        added_tokens.push((content.to_string(), id_i32));
+                    }
                     if id >= 0 && (id as usize) > max_id { max_id = id as usize; }
                 }
             }
+        }
+        // Sort longest-first so longer added tokens win over shorter prefixes in raw `encode()`.
+        added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+        let mut grounding_tokens: Vec<(String, i32)> = Vec::new();
+        for &(pat, fallback_id) in GROUNDING_SPEC_FALLBACK {
+            let tid = vocab.get(pat).copied().unwrap_or(fallback_id);
+            grounding_tokens.push((pat.to_string(), tid));
         }
 
         let mut id_to_piece = vec![String::new(); max_id + 1];
@@ -121,7 +172,7 @@ impl BpeTokenizer {
         }
 
         let (byte_to_char, char_to_byte) = build_byte_unicode_maps();
-        Ok(Self { vocab, id_to_piece, merges, byte_to_char, char_to_byte })
+        Ok(Self { vocab, id_to_piece, merges, added_tokens, grounding_tokens, byte_to_char, char_to_byte })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -140,9 +191,47 @@ impl BpeTokenizer {
         )
     }
 
+    /// Zero-crate Unicode General Category `\p{M}` (Combining Marks: Mn/Mc/Me) covering
+    /// Latin/Greek/Cyrillic/Arabic/Hebrew/Devanagari/Bengali/Indic/Thai/Lao/Tibetan/CJK marks.
+    #[inline]
+    fn is_mark(ch: char) -> bool {
+        let cp = ch as u32;
+        if cp < 0x0300 {
+            return false;
+        }
+        matches!(
+            cp,
+            0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5 | 0x05C7 | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670
+            | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED
+            | 0x0711 | 0x0730..=0x074A | 0x07A6..=0x07B0 | 0x07EB..=0x07F3
+            | 0x0900..=0x0903 | 0x093A..=0x093C | 0x093E..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963
+            | 0x0981..=0x0983 | 0x09BC | 0x09BE..=0x09C4 | 0x09C7..=0x09C8 | 0x09CB..=0x09CD | 0x09D7 | 0x09E2..=0x09E3 | 0x09FE
+            | 0x0A01..=0x0A03 | 0x0A3C | 0x0A3E..=0x0A42 | 0x0A47..=0x0A48 | 0x0A4B..=0x0A4D | 0x0A51 | 0x0A70..=0x0A71 | 0x0A75
+            | 0x0A81..=0x0A83 | 0x0ABC | 0x0ABE..=0x0AC5 | 0x0AC7..=0x0AC9 | 0x0ACB..=0x0ACD | 0x0AE2..=0x0AE3 | 0x0AFA..=0x0AFF
+            | 0x0B01..=0x0B03 | 0x0B3C | 0x0B3E..=0x0B44 | 0x0B47..=0x0B48 | 0x0B4B..=0x0B4D | 0x0B55..=0x0B57 | 0x0B62..=0x0B63
+            | 0x0B82 | 0x0BBE..=0x0BC2 | 0x0BC6..=0x0BC8 | 0x0BCA..=0x0BCD | 0x0BD7
+            | 0x0C00..=0x0C04 | 0x0C3C | 0x0C3E..=0x0C44 | 0x0C46..=0x0C48 | 0x0C4A..=0x0C4D | 0x0C55..=0x0C56 | 0x0C62..=0x0C63
+            | 0x0C81..=0x0C83 | 0x0CBC | 0x0CBE..=0x0CC4 | 0x0CC6..=0x0CC8 | 0x0CCA..=0x0CCD | 0x0CD5..=0x0CD6 | 0x0CE2..=0x0CE3
+            | 0x0D00..=0x0D03 | 0x0D3B..=0x0D3C | 0x0D3E..=0x0D44 | 0x0D46..=0x0D48 | 0x0D4A..=0x0D4D | 0x0D57 | 0x0D62..=0x0D63
+            | 0x0D81..=0x0D83 | 0x0DCA | 0x0DCF..=0x0DD4 | 0x0DD6 | 0x0DD8..=0x0DDF | 0x0DF2..=0x0DF3
+            | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E
+            | 0x0EB1 | 0x0EB4..=0x0EBC | 0x0EC8..=0x0ECE
+            | 0x0F18..=0x0F19 | 0x0F35 | 0x0F37 | 0x0F39 | 0x0F3E..=0x0F3F | 0x0F71..=0x0F84 | 0x0F86..=0x0F87 | 0x0F8D..=0x0F97 | 0x0F99..=0x0FBC | 0x0FC6
+            | 0x102B..=0x103E | 0x1056..=0x1059 | 0x105E..=0x1060 | 0x1062..=0x1064 | 0x1067..=0x106D | 0x1071..=0x1074 | 0x1082..=0x108D | 0x108F | 0x109A..=0x109D
+            | 0x17B4..=0x17D3 | 0x17DD | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF
+            | 0x302A..=0x302F | 0x3099..=0x309A | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0xE0100..=0xE01EF
+        )
+    }
+
+    #[inline]
+    fn is_letter_or_mark(ch: char) -> bool {
+        ch.is_alphabetic() || Self::is_mark(ch)
+    }
+
     #[inline]
     fn is_punct_or_sym(ch: char) -> bool {
-        ch.is_ascii_punctuation() || (!ch.is_alphanumeric() && !ch.is_whitespace())
+        ch.is_ascii_punctuation() || (!ch.is_alphanumeric() && !Self::is_mark(ch) && !ch.is_whitespace())
     }
 
     fn pretokenize_non_digit_cjk<'a>(seg: &'a str, out: &mut Vec<&'a str>) {
@@ -171,15 +260,15 @@ impl BpeTokenizer {
             }
 
             // 2. [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
-            let starts_word = c0.is_alphabetic()
+            let starts_word = Self::is_letter_or_mark(c0)
                 || (c0 != '\r'
                     && c0 != '\n'
                     && !Self::is_punct_or_sym(c0)
-                    && next_pair.map(|(_, c1)| c1.is_alphabetic()).unwrap_or(false));
+                    && next_pair.map(|(_, c1)| Self::is_letter_or_mark(c1)).unwrap_or(false));
             if starts_word {
                 let mut j = i + l0;
                 for (off, ch) in seg[j..].char_indices() {
-                    if !ch.is_alphabetic() {
+                    if !Self::is_letter_or_mark(ch) {
                         j += off;
                         break;
                     }
@@ -187,8 +276,8 @@ impl BpeTokenizer {
                         j = n;
                     }
                 }
-                if j == i + l0 && !c0.is_alphabetic() {
-                    // Consume the first alphabetic char we peeked
+                if j == i + l0 && !Self::is_letter_or_mark(c0) {
+                    // Consume the first letter/mark char we peeked
                     let c1 = next_pair.unwrap().1;
                     j += c1.len_utf8();
                 }
@@ -404,52 +493,81 @@ impl BpeTokenizer {
         }
     }
 
-    fn encode_slice_seq(&self, text: &str) -> Vec<i32> {
+    fn encode_slice_with_specials(&self, text: &str, specials: &[(&str, i32)]) -> Vec<i32> {
         let mut out = Vec::with_capacity((text.len() / 3).max(16));
         let mut cache: HashMap<String, Vec<i32>> = HashMap::with_capacity((text.len() / 4).clamp(16, 65536));
-        // Fast-path preserve native DeepSeek-V4.1 special tokens (`｜DSML｜`=128825, `<think>`=128821, `</think>`=128822)
-        // when present in official `## Tools` / multi-turn templates (zero overhead when absent!).
-        if text.contains("｜DSML｜") || text.contains("<think>") || text.contains("</think>") {
-            const SPECIALS: &[(&str, i32)] = &[
-                ("｜DSML｜", TOK_DSML),
-                ("<think>", TOK_THINK_START),
-                ("</think>", TOK_THINK_END),
-            ];
-            let mut rest = text;
-            while !rest.is_empty() {
-                let next = SPECIALS
-                    .iter()
-                    .filter_map(|&(pat, tid)| rest.find(pat).map(|pos| (pos, pat.len(), tid)))
-                    .min_by_key(|&(pos, _, _)| pos);
-                match next {
-                    Some((pos, len, tid)) => {
-                        if pos > 0 {
-                            self.encode_slice_plain(&rest[..pos], &mut out, &mut cache);
+        if specials.is_empty() || (!text.contains('<') && !text.contains('｜') && !text.contains('|')) {
+            self.encode_slice_plain(text, &mut out, &mut cache);
+            return out;
+        }
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut best: Option<(usize, usize, i32)> = None;
+            for &(pat, tid) in specials {
+                if let Some(pos) = rest.find(pat) {
+                    let take = match best {
+                        None => true,
+                        Some((bp, bl, _)) => pos < bp || (pos == bp && pat.len() > bl),
+                    };
+                    if take {
+                        best = Some((pos, pat.len(), tid));
+                        if pos == 0 {
+                            // Still check longer prefixes only if needed; specials are sorted longest-first.
+                            break;
                         }
-                        out.push(tid);
-                        rest = &rest[pos + len..];
-                    }
-                    None => {
-                        self.encode_slice_plain(rest, &mut out, &mut cache);
-                        break;
                     }
                 }
             }
+            match best {
+                Some((pos, len, tid)) => {
+                    if pos > 0 {
+                        self.encode_slice_plain(&rest[..pos], &mut out, &mut cache);
+                    }
+                    out.push(tid);
+                    rest = &rest[pos + len..];
+                }
+                None => {
+                    self.encode_slice_plain(rest, &mut out, &mut cache);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn encode_slice_seq_added(&self, text: &str) -> Vec<i32> {
+        if self.added_tokens.is_empty() || (!text.contains('<') && !text.contains('｜') && !text.contains('|')) {
+            let mut out = Vec::with_capacity((text.len() / 3).max(16));
+            let mut cache: HashMap<String, Vec<i32>> = HashMap::with_capacity((text.len() / 4).clamp(16, 65536));
+            self.encode_slice_plain(text, &mut out, &mut cache);
             return out;
         }
+        // Only test added_tokens that actually occur in `text` (O(1) on normal prompts, exact HF parity on all 1,283 added_tokens!).
+        let active: Vec<(&str, i32)> = self
+            .added_tokens
+            .iter()
+            .filter(|(s, _)| text.contains(s.as_str()))
+            .map(|(s, id)| (s.as_str(), *id))
+            .collect();
+        self.encode_slice_with_specials(text, &active)
+    }
+
+    fn encode_slice_literal_seq(&self, text: &str) -> Vec<i32> {
+        let mut out = Vec::with_capacity((text.len() / 3).max(16));
+        let mut cache: HashMap<String, Vec<i32>> = HashMap::with_capacity((text.len() / 4).clamp(16, 65536));
         self.encode_slice_plain(text, &mut out, &mut cache);
         out
     }
 
-    /// 100% Bit-Identical Multi-Core Parallel BPE Encoder (zero external crates!).
-    /// Splits large prompts (>= 16 KiB) ONLY at safe `\n` + ASCII non-whitespace boundaries where
-    /// DeepSeek's 3-stage regex guarantees `pretokenize(a) ++ pretokenize(b) == pretokenize(a ++ b)`.
-    pub fn encode(&self, text: &str, add_bos: bool) -> Vec<i32> {
+    fn parallel_encode_with<F>(&self, text: &str, add_bos: bool, f: F) -> Vec<i32>
+    where
+        F: Fn(&Self, &str) -> Vec<i32> + Sync,
+    {
         let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
         if text.len() < 16_384 || n_threads <= 1 {
             let mut out = Vec::with_capacity((text.len() / 3).max(8));
             if add_bos { out.push(TOK_BOS); }
-            out.extend(self.encode_slice_seq(text));
+            out.extend(f(self, text));
             return out;
         }
         let bytes = text.as_bytes();
@@ -464,8 +582,6 @@ impl BpeTokenizer {
             while p < lim {
                 if bytes[p] == b'\n' {
                     let nxt = bytes[p + 1];
-                    // Safe boundary: `\n` terminates Stage-3 regex; next byte is ASCII non-whitespace
-                    // (cannot merge across `\n` in Stage 1 digits, Stage 2 CJK, or Stage 3 rules!)
                     if nxt >= 0x21 && nxt < 0x7F {
                         found = Some(p + 1);
                         break;
@@ -486,14 +602,17 @@ impl BpeTokenizer {
         if cuts.len() <= 2 {
             let mut out = Vec::with_capacity((text.len() / 3).max(8));
             if add_bos { out.push(TOK_BOS); }
-            out.extend(self.encode_slice_seq(text));
+            out.extend(f(self, text));
             return out;
         }
         let slices: Vec<&str> = cuts.windows(2).map(|w| &text[w[0]..w[1]]).collect();
         let parts: Vec<Vec<i32>> = std::thread::scope(|s| {
             let handles: Vec<_> = slices
                 .into_iter()
-                .map(|sl| s.spawn(move || self.encode_slice_seq(sl)))
+                .map(|sl| {
+                    let fref = &f;
+                    s.spawn(move || fref(self, sl))
+                })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
         });
@@ -504,6 +623,51 @@ impl BpeTokenizer {
             out.extend_from_slice(&p);
         }
         out
+    }
+
+    /// 100% Bit-Identical Multi-Core Parallel BPE Encoder with full HF `added_tokens` recognition.
+    /// Used by `/tokenize` and raw completion prompts.
+    pub fn encode(&self, text: &str, add_bos: bool) -> Vec<i32> {
+        self.parallel_encode_with(text, add_bos, Self::encode_slice_seq_added)
+    }
+
+    /// Pure literal BPE encoder (NEVER converts user text `<think>` / `｜DSML｜` / added tokens into special IDs).
+    /// Matches official `encoding.py` `tokenize_prompt` behavior for user content & tool results.
+    pub fn encode_literal(&self, text: &str) -> Vec<i32> {
+        self.parallel_encode_with(text, false, Self::encode_slice_literal_seq)
+    }
+
+    /// Encodes assistant content / reasoning recognizing ONLY the 8 official DeepSeek grounding tokens.
+    pub fn encode_assistant_text(&self, text: &str, include_dsml: bool) -> Vec<i32> {
+        if !text.contains('<') && !text.contains('｜') {
+            return self.encode_literal(text);
+        }
+        let mut specs: Vec<(&str, i32)> = self
+            .grounding_tokens
+            .iter()
+            .filter(|(s, _)| text.contains(s.as_str()))
+            .map(|(s, id)| (s.as_str(), *id))
+            .collect();
+        if include_dsml && text.contains("｜DSML｜") {
+            specs.push(("｜DSML｜", TOK_DSML));
+        }
+        if specs.is_empty() {
+            return self.encode_literal(text);
+        }
+        specs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        self.encode_slice_with_specials(text, &specs)
+    }
+
+    fn encode_system_text(&self, text: &str, allow_template_specials: bool) -> Vec<i32> {
+        if !allow_template_specials {
+            return self.encode_literal(text);
+        }
+        const SYS_SPECS: &[(&str, i32)] = &[
+            ("｜DSML｜", TOK_DSML),
+            ("</think>", TOK_THINK_END),
+            ("<think>", TOK_THINK_START),
+        ];
+        self.encode_slice_with_specials(text, SYS_SPECS)
     }
 
     /// Decodes a single token ID into raw UTF-8 byte sequence (may be a partial multi-byte CJK/Emoji prefix!).
@@ -553,22 +717,27 @@ impl BpeTokenizer {
         self.apply_chat_template_multimodal(messages, thinking).0
     }
 
-    fn encode_content_with_images(
+    fn encode_content_with_images_fn<F>(
         &self,
         content: &str,
         images: &[crate::vision::PreparedImage],
         ids: &mut Vec<i32>,
         out_images: &mut Vec<(usize, crate::vision::PreparedImage)>,
-    ) {
+        enc: F,
+    ) where
+        F: Fn(&Self, &str) -> Vec<i32>,
+    {
         if images.is_empty() {
-            ids.extend(self.encode(content, false));
+            if !content.is_empty() {
+                ids.extend(enc(self, content));
+            }
             return;
         }
         let mut img_idx = 0usize;
         let mut rest = content;
         while let Some(pos) = rest.find(IMG_SENTINEL) {
             if pos > 0 {
-                ids.extend(self.encode(&rest[..pos], false));
+                ids.extend(enc(self, &rest[..pos]));
             }
             if img_idx < images.len() {
                 let img = &images[img_idx];
@@ -581,7 +750,7 @@ impl BpeTokenizer {
             rest = &rest[pos + IMG_SENTINEL.len()..];
         }
         if !rest.is_empty() {
-            ids.extend(self.encode(rest, false));
+            ids.extend(enc(self, rest));
         }
         while img_idx < images.len() {
             let img = &images[img_idx];
@@ -593,45 +762,213 @@ impl BpeTokenizer {
         }
     }
 
-    /// Formats multimodal messages into exact DeepSeek-V4.1-Flash token IDs plus `(start_pos, PreparedImage)` spans.
+    /// Formats multimodal messages into exact DeepSeek-V4.1-Flash token IDs plus `(start_pos, PreparedImage)` spans,
+    /// matching official `chat_template.jinja` / `encoding.py`:
+    /// - Merges consecutive `tool` and `user` turns into a single `<｜User｜>` turn (`\n\n` separated)
+    /// - Reorders `tool_result` blocks by preceding assistant `tool_calls` order (`sort_tool_results_by_call_order`)
+    /// - Keeps user body `<think>`/`｜DSML｜` strictly literal while enabling 8 grounding tokens on assistant turns
+    /// - Supports multi-turn `reasoning_content` with official `drop_thinking` semantics
+    /// - Eliminates duplicate `<｜Assistant｜></think>` on consecutive assistant messages and trailing assistant/system turns
     pub fn apply_chat_template_multimodal(
         &self,
         messages: &[ChatMessage],
         thinking: bool,
     ) -> (Vec<i32>, Vec<(usize, crate::vision::PreparedImage)>) {
-        let mut ids = vec![TOK_BOS];
-        let mut out_images: Vec<(usize, crate::vision::PreparedImage)> = Vec::new();
+        #[derive(Clone)]
+        struct UserBlock {
+            is_tool_result: bool,
+            tool_use_id: String,
+            text: String,
+            images: Vec<crate::vision::PreparedImage>,
+        }
+        enum MergedMsg<'a> {
+            System(&'a ChatMessage),
+            User(Vec<UserBlock>),
+            Assistant(&'a ChatMessage),
+            Other(&'a ChatMessage),
+        }
+
+        // 1. Merge consecutive `tool` + `user` messages (official `merge_tool_messages` + consecutive user merge).
+        let mut merged: Vec<MergedMsg<'_>> = Vec::with_capacity(messages.len());
         for m in messages {
             match m.role.as_str() {
-                "system" | "developer" => {
-                    ids.push(TOK_SYSTEM);
-                    self.encode_content_with_images(&m.content, &m.images, &mut ids, &mut out_images);
+                "system" | "developer" => merged.push(MergedMsg::System(m)),
+                "tool" => {
+                    let blk = UserBlock {
+                        is_tool_result: true,
+                        tool_use_id: m.tool_call_id.clone().unwrap_or_default(),
+                        text: format!("<tool_result>{}</tool_result>", m.content),
+                        images: m.images.clone(),
+                    };
+                    if let Some(MergedMsg::User(blocks)) = merged.last_mut() {
+                        blocks.push(blk);
+                    } else {
+                        merged.push(MergedMsg::User(vec![blk]));
+                    }
                 }
                 "user" => {
-                    ids.push(TOK_USER);
-                    self.encode_content_with_images(&m.content, &m.images, &mut ids, &mut out_images);
+                    let blk = UserBlock {
+                        is_tool_result: false,
+                        tool_use_id: String::new(),
+                        text: m.content.clone(),
+                        images: m.images.clone(),
+                    };
+                    if let Some(MergedMsg::User(blocks)) = merged.last_mut() {
+                        blocks.push(blk);
+                    } else {
+                        merged.push(MergedMsg::User(vec![blk]));
+                    }
                 }
-                "tool" => {
-                    ids.push(TOK_USER);
-                    let wrapped = format!("<tool_result>{}</tool_result>", m.content);
-                    self.encode_content_with_images(&wrapped, &m.images, &mut ids, &mut out_images);
-                }
-                "assistant" => {
-                    ids.push(TOK_ASSISTANT);
-                    ids.push(TOK_THINK_END);
-                    self.encode_content_with_images(&m.content, &m.images, &mut ids, &mut out_images);
-                    ids.push(TOK_EOS);
-                }
-                _ => {
-                    self.encode_content_with_images(&m.content, &m.images, &mut ids, &mut out_images);
-                }
+                "assistant" => merged.push(MergedMsg::Assistant(m)),
+                _ => merged.push(MergedMsg::Other(m)),
             }
         }
-        ids.push(TOK_ASSISTANT);
-        if thinking {
-            ids.push(TOK_THINK_START);
-        } else {
-            ids.push(TOK_THINK_END);
+
+        // 2. Reorder `tool_result` blocks in each User turn to match the preceding assistant's `tool_calls` order.
+        let mut last_tc_ids: Vec<String> = Vec::new();
+        for m in &mut merged {
+            match m {
+                MergedMsg::Assistant(am) => {
+                    if !am.tool_call_ids.is_empty() {
+                        last_tc_ids = am.tool_call_ids.clone();
+                    }
+                }
+                MergedMsg::User(blocks) => {
+                    let tr_count = blocks.iter().filter(|b| b.is_tool_result).count();
+                    if tr_count > 1 && !last_tc_ids.is_empty() {
+                        let mut tr_items: Vec<(usize, UserBlock)> = blocks
+                            .iter()
+                            .filter(|b| b.is_tool_result)
+                            .map(|b| {
+                                let ord = last_tc_ids
+                                    .iter()
+                                    .position(|id| !id.is_empty() && id == &b.tool_use_id)
+                                    .unwrap_or(0);
+                                (ord, b.clone())
+                            })
+                            .collect();
+                        tr_items.sort_by_key(|(ord, _)| *ord);
+                        let mut it = tr_items.into_iter().map(|(_, b)| b);
+                        for b in blocks.iter_mut() {
+                            if b.is_tool_result {
+                                if let Some(sorted_b) = it.next() {
+                                    *b = sorted_b;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Determine `last_user` and `has_tools` (`effective_drop = !has_tools`, exact `chat_template.jinja` rule).
+        let mut last_user: isize = -1;
+        let mut has_tools = false;
+        for (idx, m) in merged.iter().enumerate() {
+            match m {
+                MergedMsg::System(sm) => {
+                    if idx > 0 {
+                        last_user = idx as isize;
+                    }
+                    if sm.has_template_specials {
+                        has_tools = true;
+                    }
+                }
+                MergedMsg::User(blocks) => {
+                    let has_non_tool = blocks.is_empty() || blocks.iter().any(|b| !b.is_tool_result);
+                    if has_non_tool {
+                        last_user = idx as isize;
+                    }
+                    if blocks.iter().any(|b| b.is_tool_result) {
+                        has_tools = true;
+                    }
+                }
+                MergedMsg::Assistant(am) => {
+                    if am.dsml_calls.is_some() {
+                        has_tools = true;
+                    }
+                }
+                MergedMsg::Other(_) => {}
+            }
+        }
+        let effective_drop = !has_tools;
+
+        let mut ids = vec![TOK_BOS];
+        let mut out_images: Vec<(usize, crate::vision::PreparedImage)> = Vec::new();
+        if merged.is_empty() {
+            ids.push(TOK_ASSISTANT);
+            ids.push(if thinking { TOK_THINK_START } else { TOK_THINK_END });
+            return (ids, out_images);
+        }
+
+        for (idx, m) in merged.iter().enumerate() {
+            match m {
+                MergedMsg::System(sm) => {
+                    ids.push(TOK_SYSTEM);
+                    let allow_sp = sm.has_template_specials;
+                    self.encode_content_with_images_fn(&sm.content, &sm.images, &mut ids, &mut out_images, |t, s| {
+                        t.encode_system_text(s, allow_sp)
+                    });
+                }
+                MergedMsg::User(blocks) => {
+                    ids.push(TOK_USER);
+                    // Concatenate blocks with "\n\n" while tracking per-block images (user content is strictly literal!).
+                    let mut combined_txt = String::new();
+                    let mut combined_imgs = Vec::new();
+                    for (bi, b) in blocks.iter().enumerate() {
+                        if bi > 0 {
+                            combined_txt.push_str("\n\n");
+                        }
+                        combined_txt.push_str(&b.text);
+                        combined_imgs.extend(b.images.iter().cloned());
+                    }
+                    self.encode_content_with_images_fn(&combined_txt, &combined_imgs, &mut ids, &mut out_images, |t, s| {
+                        t.encode_literal(s)
+                    });
+                }
+                MergedMsg::Assistant(am) => {
+                    if thinking && (!effective_drop || (idx as isize) > last_user) {
+                        if let Some(ref rc) = am.reasoning_content {
+                            if !rc.is_empty() {
+                                ids.extend(self.encode_assistant_text(rc, false));
+                            }
+                        }
+                        ids.push(TOK_THINK_END);
+                    }
+                    self.encode_content_with_images_fn(&am.content, &am.images, &mut ids, &mut out_images, |t, s| {
+                        t.encode_assistant_text(s, false)
+                    });
+                    if let Some(ref dsml) = am.dsml_calls {
+                        if !dsml.is_empty() {
+                            let full_dsml = format!("\n\n{dsml}");
+                            ids.extend(self.encode_assistant_text(&full_dsml, true));
+                        }
+                    }
+                    ids.push(TOK_EOS);
+                }
+                MergedMsg::Other(om) => {
+                    self.encode_content_with_images_fn(&om.content, &om.images, &mut ids, &mut out_images, |t, s| {
+                        t.encode_literal(s)
+                    });
+                }
+            }
+
+            // Official transition tokens: ONLY after `user` (or mid-conversation `system` idx > 0)
+            // when next message is `assistant` OR this is the last message (generation prompt).
+            // Never emits duplicate `<｜Assistant｜></think>` on consecutive assistants or trailing assistant/system(0)!
+            let is_last = idx + 1 == merged.len();
+            let next_is_assistant = !is_last && matches!(merged[idx + 1], MergedMsg::Assistant(_));
+            let is_trigger_role = matches!(m, MergedMsg::User(_))
+                || (matches!(m, MergedMsg::System(_)) && idx > 0);
+            if is_trigger_role && (is_last || next_is_assistant) {
+                ids.push(TOK_ASSISTANT);
+                if thinking && (!effective_drop || (idx as isize) >= last_user) {
+                    ids.push(TOK_THINK_START);
+                } else {
+                    ids.push(TOK_THINK_END);
+                }
+            }
         }
         (ids, out_images)
     }
@@ -765,5 +1102,108 @@ mod tests {
             par.extend(BpeTokenizer::pretokenize(&big[w[0]..w[1]]));
         }
         assert_eq!(seq, par);
+    }
+
+    #[test]
+    fn test_pretokenize_indic_and_thai_combining_marks() {
+        // Devanagari combining marks (\p{M}) must stay attached to their base letters, while Danda `।` splits as punct
+        let hindi = "नमस्ते दुनिया।";
+        let chunks = BpeTokenizer::pretokenize(hindi);
+        assert_eq!(chunks, vec!["नमस्ते", " दुनिया", "।"]);
+
+        // Thai combining vowel/tone marks must stay attached inside word
+        let thai = "สวัสดีครับ!";
+        let tchunks = BpeTokenizer::pretokenize(thai);
+        assert_eq!(tchunks, vec!["สวัสดีครับ", "!"]);
+    }
+
+    #[test]
+    fn test_chat_template_official_merging_ordering_literal_and_grounding() {
+        let (b2c, c2b) = build_byte_unicode_maps();
+        let mut vocab = HashMap::new();
+        let mut id_to_piece = vec![String::new(); 130_000];
+        for b in 0u8..=255u8 {
+            let s = b2c[b as usize].to_string();
+            let id = (b as i32) + 10;
+            vocab.insert(s.clone(), id);
+            id_to_piece[id as usize] = s;
+        }
+        let added = vec![
+            ("<｜begin▁of▁sentence｜>".to_string(), TOK_BOS),
+            ("<｜end▁of▁sentence｜>".to_string(), TOK_EOS),
+            ("<｜User｜>".to_string(), TOK_USER),
+            ("<｜Assistant｜>".to_string(), TOK_ASSISTANT),
+            ("<think>".to_string(), TOK_THINK_START),
+            ("</think>".to_string(), TOK_THINK_END),
+            ("｜DSML｜".to_string(), TOK_DSML),
+            ("<｜box｜>".to_string(), TOK_GROUND_BOX_START),
+            ("<｜/box｜>".to_string(), TOK_GROUND_BOX_END),
+        ];
+        for (s, id) in &added {
+            vocab.insert(s.clone(), *id);
+            id_to_piece[*id as usize] = s.clone();
+        }
+        let mut sorted_added = added.clone();
+        sorted_added.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let grounding = GROUNDING_SPEC_FALLBACK
+            .iter()
+            .map(|&(s, id)| (s.to_string(), id))
+            .collect();
+        let tok = BpeTokenizer {
+            vocab,
+            id_to_piece,
+            merges: HashMap::new(),
+            added_tokens: sorted_added,
+            grounding_tokens: grounding,
+            byte_to_char: b2c,
+            char_to_byte: c2b,
+        };
+
+        // #6: raw `encode()` recognizes ALL added_tokens (e.g. `<｜User｜>`, `<｜end▁of▁sentence｜>`)
+        let raw_ids = tok.encode("A<｜User｜>B<｜end▁of▁sentence｜>", false);
+        assert!(raw_ids.contains(&TOK_USER));
+        assert!(raw_ids.contains(&TOK_EOS));
+
+        // #11: User body `<think>` and `｜DSML｜` stay strictly literal (NOT special IDs!)
+        let u_ids = tok.apply_chat_template(&[ChatMessage::text("user", "<think>｜DSML｜")], false);
+        assert!(!u_ids.contains(&TOK_THINK_START));
+        assert!(!u_ids.contains(&TOK_DSML));
+
+        // #15: Consecutive `user` turns merge with `\n\n` under ONE `<｜User｜>`
+        let cu = tok.apply_chat_template(
+            &[ChatMessage::text("user", "Hi"), ChatMessage::text("user", "How")],
+            false,
+        );
+        assert_eq!(cu.iter().filter(|&&id| id == TOK_USER).count(), 1);
+
+        // #12, #15, #16, #19: Assistant empty content + tool_calls + out-of-order tool results + grounding + reasoning
+        let mut a1 = ChatMessage::text("assistant", "");
+        a1.tool_call_ids = vec!["c1".into(), "c2".into()];
+        a1.dsml_calls = Some("<｜DSML｜ calls>\n</｜DSML｜ calls>".into());
+        a1.reasoning_content = Some("plan <｜box｜>0<｜/box｜>".into());
+        let mut t2 = ChatMessage::text("tool", "SECOND");
+        t2.tool_call_id = Some("c2".into());
+        let mut t1 = ChatMessage::text("tool", "FIRST");
+        t1.tool_call_id = Some("c1".into());
+        let ids = tok.apply_chat_template(
+            &[ChatMessage::text("user", "go"), a1, t2, t1],
+            true,
+        );
+        assert!(ids.contains(&TOK_GROUND_BOX_START));
+        assert!(ids.contains(&TOK_GROUND_BOX_END));
+        assert!(ids.contains(&TOK_DSML));
+        let decoded = tok.decode(&ids);
+        // Empty assistant content still emits `\n\n` before `<｜DSML｜ calls>`
+        assert!(decoded.contains("</think>\n\n<｜DSML｜ calls>"));
+        // Tool results merged into ONE `<｜User｜>` and reordered `FIRST` before `SECOND`!
+        assert!(decoded.find("FIRST").unwrap() < decoded.find("SECOND").unwrap());
+        assert_eq!(ids.iter().filter(|&&id| id == TOK_USER).count(), 2);
+
+        // #16: Trailing assistant does NOT append an extra `<｜Assistant｜></think>`
+        let trail = tok.apply_chat_template(
+            &[ChatMessage::text("user", "hi"), ChatMessage::text("assistant", "yo")],
+            false,
+        );
+        assert_eq!(*trail.last().unwrap(), TOK_EOS);
     }
 }

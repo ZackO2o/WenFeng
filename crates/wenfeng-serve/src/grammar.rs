@@ -449,6 +449,10 @@ impl JsonGrammarFsm {
     /// Tests whether emitting `tok` is valid in the current FSM state, returning the next state.
     pub fn try_step_token(&self, tok: i32, vocab: &JsonVocabTable) -> Option<Self> {
         if self.in_think {
+            // Never permit EOS inside `<think>` when strict JSON output is required!
+            if tok == TOK_EOS {
+                return None;
+            }
             let mut next = self.clone();
             if tok == TOK_THINK_END {
                 next.in_think = false;
@@ -499,6 +503,11 @@ impl JsonGrammarFsm {
             for w in &mut words {
                 *w = u32::MAX;
             }
+            // Clear TOK_EOS bit so thinking cannot prematurely terminate before emitting JSON!
+            let eos = TOK_EOS as usize;
+            if eos < vocab.vocab_size {
+                words[eos >> 5] &= !(1u32 << (eos & 31));
+            }
             return words;
         }
         for tok in 0..vocab.vocab_size {
@@ -507,16 +516,6 @@ impl JsonGrammarFsm {
             }
         }
         words
-    }
-
-    /// Fast-path filter over distributed TP4 Top-256 `(token_id, logit)` candidates.
-    /// Returns the number of valid candidates remaining.
-    pub fn filter_top256(&self, cands: &mut Vec<(i32, f32)>, vocab: &JsonVocabTable) -> usize {
-        if self.in_think {
-            return cands.len();
-        }
-        cands.retain(|&(tok, _)| self.try_step_token(tok, vocab).is_some());
-        cands.len()
     }
 }
 

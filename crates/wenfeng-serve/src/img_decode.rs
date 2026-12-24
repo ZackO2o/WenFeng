@@ -2,7 +2,8 @@
 //! Replaces external `python3` + PIL subprocesses completely with memory-safe, bounded pure-Rust decoding.
 
 pub const MAX_DECODE_DIM: usize = 16384;
-pub const MAX_DECODE_PIXELS: usize = 64 * 1024 * 1024;
+pub const MAX_DECODE_PIXELS: usize = 32 * 1024 * 1024;
+pub const MAX_DECODED_BYTES: usize = 128 * 1024 * 1024;
 
 /// Decodes PNG, JPEG (baseline SOF0 & progressive SOF2 + EXIF orientation), GIF (87a/89a LZW),
 /// BMP (24/32-bit), or binary PPM/PGM directly into tightly packed RGB8 `(width, height, rgb)`.
@@ -400,9 +401,15 @@ fn unfilter_png_pass(
     channels: usize,
 ) -> Result<Vec<u8>, String> {
     let bits_per_pixel = (bit_depth as usize) * channels;
-    let row_bytes = (w * bits_per_pixel + 7) / 8;
+    let row_bytes = (w.saturating_mul(bits_per_pixel).saturating_add(7)) / 8;
     let bpp = (bits_per_pixel + 7) / 8;
-    let mut recon = vec![0u8; h * row_bytes];
+    let total_bytes = h
+        .checked_mul(row_bytes)
+        .ok_or_else(|| "PNG pass byte size overflow".to_string())?;
+    if total_bytes > MAX_DECODED_BYTES {
+        return Err(format!("PNG decoded pass exceeds {} MiB limit", MAX_DECODED_BYTES >> 20));
+    }
+    let mut recon = vec![0u8; total_bytes];
     for y in 0..h {
         if *offset + 1 + row_bytes > raw.len() {
             return Err("truncated PNG scanline".into());
@@ -509,6 +516,15 @@ fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                 color_type = cdata[9];
                 interlace = cdata[12];
                 check_dims(w, h)?;
+                let valid_depth = match color_type {
+                    0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+                    2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+                    3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+                    _ => false,
+                };
+                if !valid_depth {
+                    return Err(format!("invalid PNG bit_depth={bit_depth} for color_type={color_type}"));
+                }
                 if cdata[10] != 0 || cdata[11] != 0 || interlace > 1 {
                     return Err("unsupported PNG compression/filter/interlace".into());
                 }
@@ -537,8 +553,9 @@ fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
         _ => return Err(format!("unsupported PNG color type {color_type}")),
     };
     let max_raw = h
-        .saturating_mul(w.saturating_mul(channels).saturating_mul(2) + 8)
-        .saturating_add(4096);
+        .saturating_mul(w.saturating_mul(channels).saturating_mul((bit_depth as usize + 7) / 8) + 8)
+        .saturating_add(4096)
+        .min(MAX_DECODED_BYTES + 4096);
     let raw = zlib_inflate(&idat, max_raw)?;
     let mut rgb = vec![0u8; w * h * 3];
     let mut off = 0usize;
@@ -634,6 +651,13 @@ fn decode_gif(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                 let top = u16::from_le_bytes(bytes[pos + 3..pos + 5].try_into().unwrap()) as usize;
                 let iw = u16::from_le_bytes(bytes[pos + 5..pos + 7].try_into().unwrap()) as usize;
                 let ih = u16::from_le_bytes(bytes[pos + 7..pos + 9].try_into().unwrap()) as usize;
+                check_dims(iw, ih)?;
+                let expected_px = iw
+                    .checked_mul(ih)
+                    .ok_or_else(|| "GIF frame pixel count overflow".to_string())?;
+                if expected_px > MAX_DECODE_PIXELS {
+                    return Err(format!("GIF frame dimensions out of bounds: {iw}x{ih}"));
+                }
                 let ip = bytes[pos + 9];
                 let interlaced = (ip & 0x40) != 0;
                 pos += 10;
@@ -726,7 +750,7 @@ fn lzw_decode_gif(data: &[u8], min_cs: u32, expected: usize) -> Result<Vec<u8>, 
     let mut next_code = eoi + 1;
     let mut prev_code: Option<u16> = None;
     let mut stack = Vec::with_capacity(4096);
-    let mut out = Vec::with_capacity(expected);
+    let mut out = Vec::with_capacity(expected.min(1024 * 1024));
 
     while out.len() < expected {
         let Ok(code) = br.read_bits(code_size) else {
@@ -742,26 +766,34 @@ fn lzw_decode_gif(data: &[u8], min_cs: u32, expected: usize) -> Result<Vec<u8>, 
         if code == eoi {
             break;
         }
+        if code > next_code || (code as usize) >= 4096 {
+            return Err(format!("corrupt GIF LZW out-of-range code {code} (next={next_code})"));
+        }
         let in_code = code;
         stack.clear();
         let mut c = code;
-        if c >= next_code {
+        if c == next_code {
             let Some(p) = prev_code else {
                 return Err("corrupt GIF LZW initial code".into());
             };
             let mut f = p;
+            let mut steps = 0usize;
             while f >= clear {
+                steps += 1;
+                if steps > 4096 || (f as usize) >= 4096 {
+                    return Err("corrupt GIF LZW prefix cycle".into());
+                }
                 f = prefix[f as usize];
             }
             stack.push(suffix[f as usize]);
             c = p;
         }
         while c >= clear {
-            stack.push(suffix[c as usize]);
-            c = prefix[c as usize];
-            if stack.len() > 4096 {
+            if (c as usize) >= 4096 || stack.len() >= 4096 {
                 return Err("corrupt GIF LZW cycle".into());
             }
+            stack.push(suffix[c as usize]);
+            c = prefix[c as usize];
         }
         let first_char = suffix[c as usize];
         stack.push(first_char);
@@ -772,6 +804,9 @@ fn lzw_decode_gif(data: &[u8], min_cs: u32, expected: usize) -> Result<Vec<u8>, 
         }
         if let Some(p) = prev_code {
             if next_code < 4096 {
+                if p == next_code {
+                    return Err("corrupt GIF LZW self-referential prefix".into());
+                }
                 prefix[next_code as usize] = p;
                 suffix[next_code as usize] = first_char;
                 next_code += 1;
@@ -1161,6 +1196,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                 // SOS
                 if comps.is_empty() || seg.is_empty() { return Err("SOS before SOF".into()); }
                 let ns = seg[0] as usize;
+                if ns == 0 || ns > 4 { return Err(format!("invalid JPEG SOS component count {ns}")); }
                 if seg.len() < 1 + ns * 2 + 3 { return Err("truncated SOS".into()); }
                 let mut scan_comps = Vec::with_capacity(ns);
                 for i in 0..ns {
@@ -1179,6 +1215,12 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                 let ah_al = seg[3 + ns * 2];
                 let ah = ah_al >> 4;
                 let al = ah_al & 0x0F;
+                if ss > 63 || se > 63 || ss > se {
+                    return Err(format!("invalid JPEG spectral selection ss={ss} se={se}"));
+                }
+                if ah > 13 || al > 13 {
+                    return Err(format!("invalid JPEG successive approximation ah={ah} al={al}"));
+                }
 
                 for &ci in &scan_comps {
                     comps[ci].dc_pred = 0;
@@ -1256,10 +1298,16 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                                 let hs = if ns == 1 { 1 } else { comps[ci].h_samp };
                                 let vs = if ns == 1 { 1 } else { comps[ci].v_samp };
                                 let dch = &dc_huffs[comps[ci].dc_id];
+                                if ah == 0 && !dch.valid {
+                                    return Err("missing JPEG DC Huffman table".into());
+                                }
                                 let bx_stride = comps[ci].bx_stride;
                                 for v in 0..vs {
                                     for u in 0..hs {
                                         let bi = (my * vs + v) * bx_stride + (mx * hs + u);
+                                        if bi >= comps[ci].blocks.len() {
+                                            return Err("JPEG progressive DC block index out of bounds".into());
+                                        }
                                         if ah == 0 {
                                             let t = br.decode_huff(dch)?;
                                             let diff = br.receive_extend(t);
@@ -1276,9 +1324,15 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                         }
                     }
                 } else {
-                    // Progressive AC scan (always single component)
+                    // Progressive AC scan (always single component, ss >= 1)
+                    if ns != 1 || ss == 0 {
+                        return Err("invalid JPEG progressive AC scan parameters".into());
+                    }
                     let ci = scan_comps[0];
                     let ach = &ac_huffs[comps[ci].ac_id];
+                    if !ach.valid {
+                        return Err("missing JPEG AC Huffman table".into());
+                    }
                     let bx_w = (w * comps[ci].h_samp + h_max * 8 - 1) / (h_max * 8);
                     let by_h = (h * comps[ci].v_samp + v_max * 8 - 1) / (v_max * 8);
                     let bx_stride = comps[ci].bx_stride;
@@ -1288,6 +1342,9 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                                 handle_restart(&mut br, &mut comps, &mut eobrun);
                             }
                             let bi = by * bx_stride + bx;
+                            if bi >= comps[ci].blocks.len() {
+                                return Err("JPEG progressive AC block index out of bounds".into());
+                            }
                             let blk = &mut comps[ci].blocks[bi];
                             if ah == 0 {
                                 if eobrun > 0 {

@@ -410,6 +410,7 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
     let corpus = collect_source_corpus(&src_dir);
     let cpt = calibrate_cpt(&addr, &host, &corpus);
     println!("=== WenFeng Pure-Rust Benchmark Suite (url={url}, calib_cpt={cpt:.3}) ===");
+    let mut any_fail = false;
 
     if suites.contains("single") {
         println!("\n=== 1. SINGLE-STREAM C=1 (PROSE / CODE / MATH, T=0.0 & T=1.0) ===");
@@ -429,7 +430,10 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                     "  {name:24}: toks={:3} ttft={:6.1}ms dec_tps={:6.1} e2e_tps={:6.1}",
                     r.completion_tokens, r.ttft_s * 1e3, r.dec_tps, r.e2e_tps
                 ),
-                Err(e) => eprintln!("  {name:24}: ERROR {e}"),
+                Err(e) => {
+                    any_fail = true;
+                    eprintln!("  {name:24}: ERROR {e}");
+                }
             }
         }
     }
@@ -453,7 +457,10 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                             sz, rep + 1, reps, r.prompt_tokens, r.cached_tokens, r.ttft_s, tps
                         );
                     }
-                    Err(e) => eprintln!("  prefill {sz} rep {}: ERROR {e}", rep + 1),
+                    Err(e) => {
+                        any_fail = true;
+                        eprintln!("  prefill {sz} rep {}: ERROR {e}", rep + 1);
+                    }
                 }
             }
             if ok_n > 1 {
@@ -500,6 +507,8 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             for h in handles {
                 if let Ok(Ok(st)) = h.join() {
                     outs.push(st);
+                } else {
+                    any_fail = true;
                 }
             }
             let wall = t0.elapsed().as_secs_f64();
@@ -593,7 +602,10 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                         percentile(&itls, 0.99)
                     );
                 }
-                Err(e) => eprintln!("  stall-{n_dec:2}: ERROR {e}"),
+                Err(e) => {
+                    any_fail = true;
+                    eprintln!("  stall-{n_dec:2}: ERROR {e}");
+                }
             }
         }
     }
@@ -603,26 +615,42 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
         let dp = format!("[Det-{ts}] List 8 fundamental invariants of a wait-free ring buffer in concise bullet points.");
         let r1 = http_post_chat(&addr, &host, &dp, 128, 0.0, 1.0, 42, true, false, 120);
         let r2 = http_post_chat(&addr, &host, &dp, 128, 0.0, 1.0, 42, true, false, 120);
-        if let (Ok(a), Ok(b)) = (r1, r2) {
-            println!(
-                "  T=0 C=1 repeat: match={} (hash={:016x} vs {:016x})",
-                a.text_hash == b.text_hash, a.text_hash, b.text_hash
-            );
+        match (r1, r2) {
+            (Ok(a), Ok(b)) => {
+                let matched = a.text_hash == b.text_hash;
+                if !matched {
+                    any_fail = true;
+                }
+                println!(
+                    "  T=0 C=1 repeat: match={matched} (hash={:016x} vs {:016x})",
+                    a.text_hash, b.text_hash
+                );
+            }
+            _ => {
+                any_fail = true;
+                eprintln!("  T=0 C=1 repeat: ERROR request failed");
+            }
         }
         let p32 = make_unique_source_prompt(&corpus, 32_768, ts + 5555, cpt);
-        if let (Ok(cold), Ok(warm)) = (
+        match (
             http_post_chat(&addr, &host, &p32, 1, 0.0, 1.0, 1, false, false, 180),
             http_post_chat(&addr, &host, &p32, 1, 0.0, 1.0, 1, false, false, 180),
         ) {
-            let ctps = (cold.prompt_tokens as f64) / cold.ttft_s.max(1e-6);
-            println!(
-                "  32K prefix cache: cold={:.3}s ({ctps:.0} tok/s) -> warm={:.3}s (cached={})",
-                cold.ttft_s, warm.ttft_s, warm.cached_tokens
-            );
+            (Ok(cold), Ok(warm)) => {
+                let ctps = (cold.prompt_tokens as f64) / cold.ttft_s.max(1e-6);
+                println!(
+                    "  32K prefix cache: cold={:.3}s ({ctps:.0} tok/s) -> warm={:.3}s (cached={})",
+                    cold.ttft_s, warm.ttft_s, warm.cached_tokens
+                );
+            }
+            _ => {
+                any_fail = true;
+                eprintln!("  32K prefix cache: ERROR request failed");
+            }
         }
     }
 
-    ExitCode::SUCCESS
+    if any_fail { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
 /// Pure-Rust Zero-Spill SASS Gate (`wenfeng audit-sass [obj_or_binary...]`).

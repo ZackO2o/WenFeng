@@ -344,8 +344,8 @@ __global__ void nr_argmax_rows_f32_kernel(
 }
 
 // Exact 1-Pass Full-Vocab (129,280) GPU Coupled Gumbel-Max Argmax (`top_p >= 1.0 && top_k == 0`)!
-// Bit-identical PRNG to D-Spark `ndsp_splitmix64_gumbel` and Rust `sample_top256_exact`:
-// eliminates 128x bitonic sort + 64x RDMA AllGather + CPU sort on c32_sampled (`KL = 0.0000000`, 0 spills)!
+// Uses IEEE-754 `logf` matching Rust `f32::ln()` (0-ULP Gumbel noise parity; full-vocab when top_p=1/top_k=0,
+// while top_p<1 / top_k>0 / grammar-constrained sampling uses distributed TP4 Top-256 exact nucleus sampling).
 __device__ __forceinline__ float nr_splitmix64_gumbel(uint64_t seed, int32_t global_tid) {
     uint64_t x = seed ^ (static_cast<uint64_t>(static_cast<uint32_t>(global_tid)) * 0xBF58476D1CE4E5B9ULL);
     x += 0x9E3779B97F4A7C15ULL;
@@ -353,10 +353,9 @@ __device__ __forceinline__ float nr_splitmix64_gumbel(uint64_t seed, int32_t glo
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     z ^= (z >> 31);
-    // Hardware single-cycle SFU __logf (200x faster than FP64 log on SM121!), bit-identical to D-Spark!
     float u = static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
     u = fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
-    return -__logf(-__logf(u));
+    return -logf(-logf(u));
 }
 
 __global__ __launch_bounds__(256, 4)
@@ -480,27 +479,96 @@ void nr_top64_rows_f32_kernel(
     __syncthreads();
     const uint32_t hi16_cut = sm_hi16;
 
-    // Pass 3a: collect all strictly above hi16_cut (< 64 guaranteed)
+    // Pass 3: refine cutoff bin on bits [15:8] -> exact 24-bit cutoff
+    sm_hist[tid] = 0u;
+    if (tid == 0) sm_cnt = 0;
+    __syncthreads();
+    int32_t above_hi16 = 0;
+    for (int v = tid; v < V; v += 256) {
+        const uint32_t ord = nr_f32_to_ord_u32(load_masked(v));
+        const uint32_t h16 = ord >> 16;
+        if (h16 > hi16_cut) {
+            above_hi16 += 1;
+        } else if (h16 == hi16_cut) {
+            atomicAdd(&sm_hist[(ord >> 8) & 0xFFu], 1u);
+        }
+    }
+    if (above_hi16 > 0) atomicAdd(&sm_cnt, above_hi16);
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = static_cast<uint32_t>(sm_cnt);
+        uint32_t cut24 = (hi16_cut << 8);
+        for (int b = 255; b >= 0; --b) {
+            acc += sm_hist[b];
+            if (acc >= 64u) { cut24 = (hi16_cut << 8) | static_cast<uint32_t>(b); break; }
+        }
+        sm_hi16 = cut24;
+        sm_cnt = 0;
+    }
+    __syncthreads();
+    const uint32_t hi24_cut = sm_hi16;
+
+    // Pass 4a: refine cutoff bin on bits [7:0] -> exact 32-bit IEEE-754 cutoff
+    sm_hist[tid] = 0u;
+    __syncthreads();
+    int32_t above_hi24 = 0;
+    for (int v = tid; v < V; v += 256) {
+        const uint32_t ord = nr_f32_to_ord_u32(load_masked(v));
+        const uint32_t h24 = ord >> 8;
+        if (h24 > hi24_cut) {
+            above_hi24 += 1;
+        } else if (h24 == hi24_cut) {
+            atomicAdd(&sm_hist[ord & 0xFFu], 1u);
+        }
+    }
+    if (above_hi24 > 0) atomicAdd(&sm_cnt, above_hi24);
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = static_cast<uint32_t>(sm_cnt);
+        uint32_t cut32 = (hi24_cut << 8);
+        for (int b = 255; b >= 0; --b) {
+            acc += sm_hist[b];
+            if (acc >= 64u) { cut32 = (hi24_cut << 8) | static_cast<uint32_t>(b); break; }
+        }
+        sm_hi16 = cut32;
+        sm_cnt = 0;
+    }
+    __syncthreads();
+    const uint32_t cut32 = sm_hi16;
+
+    // Pass 4b: collect all strictly above cut32 (< 64 guaranteed)
     for (int v = tid; v < V; v += 256) {
         const float val = load_masked(v);
         const uint32_t ord = nr_f32_to_ord_u32(val);
-        if ((ord >> 16) > hi16_cut) {
+        if (ord > cut32) {
             const int idx = atomicAdd(&sm_cnt, 1);
             if (idx < 256) { sm_cand_id[idx] = v; sm_cand_val[idx] = val; }
         }
     }
     __syncthreads();
-    // Pass 3b: collect cutoff bucket elements up to 256 candidates
-    for (int v = tid; v < V; v += 256) {
-        if (sm_cnt >= 256) break;
-        const float val = load_masked(v);
-        const uint32_t ord = nr_f32_to_ord_u32(val);
-        if ((ord >> 16) == hi16_cut) {
-            const int idx = atomicAdd(&sm_cnt, 1);
-            if (idx < 256) { sm_cand_id[idx] = v; sm_cand_val[idx] = val; }
+    // Pass 4c: deterministically collect exact ties (ord == cut32) in ascending v order up to 64
+    for (int v0 = 0; v0 < V; v0 += 256) {
+        if (sm_cnt >= 64) break;
+        const int v = v0 + tid;
+        const float val = (v < V) ? load_masked(v) : -1e30f;
+        const bool hit = (v < V) && (nr_f32_to_ord_u32(val) == cut32);
+        const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, hit);
+        if (lane == 0) sm_hist[wid] = static_cast<uint32_t>(__popc(wmask));
+        __syncthreads();
+        if (hit) {
+            int base = sm_cnt;
+            for (int w = 0; w < wid; ++w) base += static_cast<int>(sm_hist[w]);
+            const int pos = base + __popc(wmask & ((1u << lane) - 1u));
+            if (pos < 64) { sm_cand_id[pos] = v; sm_cand_val[pos] = val; }
         }
+        __syncthreads();
+        if (tid == 0) {
+            int tot = 0;
+            for (int w = 0; w < 8; ++w) tot += static_cast<int>(sm_hist[w]);
+            sm_cnt = min(64, sm_cnt + tot);
+        }
+        __syncthreads();
     }
-    __syncthreads();
     const int n_cand = min(sm_cnt, 256);
     if (tid >= n_cand) {
         sm_cand_id[tid] = -1;
@@ -692,14 +760,18 @@ __global__ void nr_cert_filter_kernel(
 
 __global__ void nr_cert_rescore_bf16_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ head_bf16,
-    const int32_t* __restrict__ surv, const int32_t* __restrict__ nsurv, unsigned long long* __restrict__ best_pack, int K
+    const int32_t* __restrict__ surv, const int32_t* __restrict__ nsurv, unsigned long long* __restrict__ best_pack,
+    int V, int K
 ) {
-    const int ns = min(*nsurv, 4096), tid = static_cast<int>(threadIdx.x), wid = tid >> 5, lane = tid & 31;
+    const int raw_ns = *nsurv;
+    const bool overflow = (raw_ns > 4096);
+    const int ns = overflow ? V : raw_ns;
+    const int tid = static_cast<int>(threadIdx.x), wid = tid >> 5, lane = tid & 31;
     const int gw = static_cast<int>(blockIdx.x) * 8 + wid, sw = static_cast<int>(gridDim.x) * 8;
     __shared__ unsigned long long sm_p[8];
     unsigned long long bp = 0ULL;
     for (int s = gw; s < ns; s += sw) {
-        int r = surv[s];
+        const int r = overflow ? s : surv[s];
         const uint4* wr = reinterpret_cast<const uint4*>(head_bf16 + static_cast<size_t>(r) * K);
         const uint4* xr = reinterpret_cast<const uint4*>(x);
         float acc = 0.0f;
@@ -1299,25 +1371,94 @@ void nr_cert_top64_rescore_bf16_kernel(
     __syncthreads();
     const uint32_t hi16_cut = sm_hi16;
 
-    // Pass 3a: collect all strictly above hi16_cut (< 256 guaranteed)
+    // Pass 3: refine cutoff bin on bits [15:8] -> exact 24-bit cutoff
+    sm_hist[tid] = 0u;
+    if (tid == 0) sm_cnt = 0;
+    __syncthreads();
+    int32_t above_hi16 = 0;
     for (int v = tid; v < V; v += 256) {
         const uint32_t ord = nr_f32_to_ord_u32(__ldg(row_ub + v));
-        if ((ord >> 16) > hi16_cut) {
+        const uint32_t h16 = ord >> 16;
+        if (h16 > hi16_cut) {
+            above_hi16 += 1;
+        } else if (h16 == hi16_cut) {
+            atomicAdd(&sm_hist[(ord >> 8) & 0xFFu], 1u);
+        }
+    }
+    if (above_hi16 > 0) atomicAdd(&sm_cnt, above_hi16);
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = static_cast<uint32_t>(sm_cnt);
+        uint32_t cut24 = (hi16_cut << 8);
+        for (int b = 255; b >= 0; --b) {
+            acc += sm_hist[b];
+            if (acc >= 256u) { cut24 = (hi16_cut << 8) | static_cast<uint32_t>(b); break; }
+        }
+        sm_hi16 = cut24;
+        sm_cnt = 0;
+    }
+    __syncthreads();
+    const uint32_t hi24_cut = sm_hi16;
+
+    // Pass 3b: refine cutoff bin on bits [7:0] -> exact 32-bit cutoff
+    sm_hist[tid] = 0u;
+    __syncthreads();
+    int32_t above_hi24 = 0;
+    for (int v = tid; v < V; v += 256) {
+        const uint32_t ord = nr_f32_to_ord_u32(__ldg(row_ub + v));
+        const uint32_t h24 = ord >> 8;
+        if (h24 > hi24_cut) {
+            above_hi24 += 1;
+        } else if (h24 == hi24_cut) {
+            atomicAdd(&sm_hist[ord & 0xFFu], 1u);
+        }
+    }
+    if (above_hi24 > 0) atomicAdd(&sm_cnt, above_hi24);
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = static_cast<uint32_t>(sm_cnt);
+        uint32_t cut32 = (hi24_cut << 8);
+        for (int b = 255; b >= 0; --b) {
+            acc += sm_hist[b];
+            if (acc >= 256u) { cut32 = (hi24_cut << 8) | static_cast<uint32_t>(b); break; }
+        }
+        sm_hi16 = cut32;
+        sm_cnt = 0;
+    }
+    __syncthreads();
+    const uint32_t cut32 = sm_hi16;
+
+    // Pass 3c: collect all strictly above cut32 (< 256 guaranteed)
+    for (int v = tid; v < V; v += 256) {
+        const uint32_t ord = nr_f32_to_ord_u32(__ldg(row_ub + v));
+        if (ord > cut32) {
             const int idx = atomicAdd(&sm_cnt, 1);
             if (idx < 256) sm_cand_id[idx] = v;
         }
     }
     __syncthreads();
-    // Pass 3b: fill remaining slots up to 256 from exact cutoff bucket
-    for (int v = tid; v < V; v += 256) {
+    // Pass 3d: deterministically fill remaining slots up to 256 from exact cut32 ties in ascending v order
+    for (int v0 = 0; v0 < V; v0 += 256) {
         if (sm_cnt >= 256) break;
-        const uint32_t ord = nr_f32_to_ord_u32(__ldg(row_ub + v));
-        if ((ord >> 16) == hi16_cut) {
-            const int idx = atomicAdd(&sm_cnt, 1);
-            if (idx < 256) sm_cand_id[idx] = v;
+        const int v = v0 + tid;
+        const bool hit = (v < V) && (nr_f32_to_ord_u32(__ldg(row_ub + v)) == cut32);
+        const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, hit);
+        if (lane == 0) sm_hist[wid] = static_cast<uint32_t>(__popc(wmask));
+        __syncthreads();
+        if (hit) {
+            int base = sm_cnt;
+            for (int w = 0; w < wid; ++w) base += static_cast<int>(sm_hist[w]);
+            const int pos = base + __popc(wmask & ((1u << lane) - 1u));
+            if (pos < 256) sm_cand_id[pos] = v;
         }
+        __syncthreads();
+        if (tid == 0) {
+            int tot = 0;
+            for (int w = 0; w < 8; ++w) tot += static_cast<int>(sm_hist[w]);
+            sm_cnt = min(256, sm_cnt + tot);
+        }
+        __syncthreads();
     }
-    __syncthreads();
     const int n_cand = min(sm_cnt, 256);
 
     // Pass 4: Exact BF16 rescore of all n_cand (<= 256) rows using all 8 warps (32 rows/warp!)

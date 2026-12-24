@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WenFeng v1.0.0 — Effortless 1-Command 4x GB10 Cluster Launcher
+# WenFeng v1.5.0 — Effortless 1-Command 4x GB10 Cluster Launcher
 # Direct unmodified Hugging Face *.safetensors on Rank 0 + 200GbE zero-disk streaming to Workers (0 GiB disk on Ranks 1..3)!
 #
 # Quickstart:
@@ -84,7 +84,7 @@ case "$CMD" in
     ulimit -l unlimited 2>/dev/null || true
     ulimit -n 65536 2>/dev/null || true
     verify_model_dir "$MODEL_DIR"
-    echo "[WenFeng v1.0.0] Starting Rank 0 Head (model_dir=$MODEL_DIR, mode=$MODE, gid=$ROCE_GID)..."
+    echo "[WenFeng v1.5.0] Starting Rank 0 Head (model_dir=$MODEL_DIR, mode=$MODE, gid=$ROCE_GID)..."
     exec "$BIN" serve --cluster \
       --model-dir "$MODEL_DIR" \
       --head-ip "$HEAD_IP" \
@@ -108,7 +108,7 @@ case "$CMD" in
     pvar="RANK${RANK}_PREV"
     WNEXT="${!nvar:-rocep1s0f1,roceP2p1s0f1}"
     WPREV="${!pvar:-rocep1s0f0,roceP2p1s0f0}"
-    echo "[WenFeng v1.0.0] Starting Rank $RANK Worker (head=$HEAD_IP:$CTRL_PORT, gid=$ROCE_GID)..."
+    echo "[WenFeng v1.5.0] Starting Rank $RANK Worker (head=$HEAD_IP:$CTRL_PORT, gid=$ROCE_GID)..."
     exec "$BIN" worker \
       --rank "$RANK" \
       --head-ip "$HEAD_IP" \

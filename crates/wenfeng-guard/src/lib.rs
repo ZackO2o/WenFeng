@@ -53,20 +53,32 @@ impl RequestThinkingGuard {
     ) -> Self {
         let mut budget = 0u32;
         if thinking_enabled && max_tokens > 0 {
+            let reserve_budget = if cfg.answer_reserve_tokens > 0 {
+                if max_tokens > 32 {
+                    let min_res = 64u32.min(max_tokens / 2);
+                    let eff_res = cfg.answer_reserve_tokens.min(min_res.max(max_tokens / 3));
+                    max_tokens.saturating_sub(eff_res).max(1)
+                } else if max_tokens >= 4 {
+                    // Tiny max_tokens (4..32): reserve at least half for the final answer!
+                    (max_tokens / 2).max(1)
+                } else {
+                    max_tokens.saturating_sub(1).max(1)
+                }
+            } else {
+                max_tokens.saturating_sub(1).max(1)
+            };
             if let Some(eb) = explicit_budget {
-                if eb > 0 && eb < max_tokens {
+                // Never allow `budget_tokens == 0` or `>= max_tokens` to disable the budget guard (`budget == 0` = unlimited)!
+                if eb == 0 {
+                    budget = 1;
+                } else if eb >= max_tokens {
+                    budget = reserve_budget.min(max_tokens.saturating_sub(1).max(1));
+                } else {
                     budget = eb;
                 }
             } else {
-                if cfg.answer_reserve_tokens > 0 {
-                    if max_tokens > 32 {
-                        let min_res = 64u32.min(max_tokens / 2);
-                        let eff_res = cfg.answer_reserve_tokens.min(min_res.max(max_tokens / 3));
-                        budget = max_tokens.saturating_sub(eff_res).max(1);
-                    } else if max_tokens >= 4 {
-                        // Tiny max_tokens (4..32): reserve at least half for the final answer!
-                        budget = (max_tokens / 2).max(1);
-                    }
+                if cfg.answer_reserve_tokens > 0 && max_tokens >= 4 {
+                    budget = reserve_budget;
                 }
                 if cfg.max_thinking_tokens > 0 {
                     let cap = if effort <= 10 {

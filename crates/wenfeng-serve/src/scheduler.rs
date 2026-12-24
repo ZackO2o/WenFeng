@@ -44,6 +44,7 @@ impl PluginBinding {
 #[derive(Debug, Clone)]
 pub struct LoraMeta {
     pub id: i32,
+    pub generation: u64,
     pub name: String,
     pub path: String,
     pub rank: i32,
@@ -59,6 +60,7 @@ pub struct LoraMeta {
 #[derive(Debug, Clone)]
 pub struct GlpMeta {
     pub id: i32,
+    pub generation: u64,
     pub name: String,
     pub path: String,
     pub version: u32,
@@ -77,6 +79,7 @@ pub struct GlpMeta {
 pub struct PluginRegistry {
     loras: [Option<LoraMeta>; MAX_LORA_ADAPTERS],
     glps: [Option<GlpMeta>; MAX_GLP_PROFILES],
+    next_gen: u64,
 }
 
 impl PluginRegistry {
@@ -101,8 +104,10 @@ impl PluginRegistry {
     }
 
     pub fn register_lora(&mut self, id: i32, bundle: &LoadedLoraBundle) -> LoraMeta {
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
         let meta = LoraMeta {
             id,
+            generation: self.next_gen,
             name: bundle.name.clone(),
             path: bundle.path.clone(),
             rank: bundle.rank,
@@ -118,6 +123,22 @@ impl PluginRegistry {
             self.loras[id as usize] = Some(meta.clone());
         }
         meta
+    }
+
+    pub fn lookup_lora(&self, name_or_id: &str) -> Option<LoraMeta> {
+        if let Ok(id) = name_or_id.parse::<usize>() {
+            if id > 0 && id < MAX_LORA_ADAPTERS {
+                return self.loras[id].clone();
+            }
+        }
+        for slot in 1..MAX_LORA_ADAPTERS {
+            if let Some(ref m) = self.loras[slot] {
+                if m.name.eq_ignore_ascii_case(name_or_id) {
+                    return Some(m.clone());
+                }
+            }
+        }
+        None
     }
 
     pub fn remove_lora(&mut self, name_or_id: &str) -> Option<LoraMeta> {
@@ -153,8 +174,10 @@ impl PluginRegistry {
     }
 
     pub fn register_glp(&mut self, id: i32, bundle: &LoadedGlpBundle, default_alpha: f32) -> GlpMeta {
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
         let meta = GlpMeta {
             id,
+            generation: self.next_gen,
             name: bundle.name.clone(),
             path: bundle.path.clone(),
             version: bundle.version,
@@ -170,6 +193,22 @@ impl PluginRegistry {
             self.glps[id as usize] = Some(meta.clone());
         }
         meta
+    }
+
+    pub fn lookup_glp(&self, name_or_id: &str) -> Option<GlpMeta> {
+        if let Ok(id) = name_or_id.parse::<usize>() {
+            if id > 0 && id < MAX_GLP_PROFILES {
+                return self.glps[id].clone();
+            }
+        }
+        for slot in 1..MAX_GLP_PROFILES {
+            if let Some(ref m) = self.glps[slot] {
+                if m.name.eq_ignore_ascii_case(name_or_id) {
+                    return Some(m.clone());
+                }
+            }
+        }
+        None
     }
 
     pub fn remove_glp(&mut self, name_or_id: &str) -> Option<GlpMeta> {
@@ -227,26 +266,28 @@ impl PluginRegistry {
     }
 
     fn make_binding(&self, lora: Option<(&LoraMeta, f32)>, glp: Option<(&GlpMeta, f32)>) -> PluginBinding {
-        let (lora_id, lora_scale, lora_late) = match lora {
-            Some((m, sc)) => (m.id, sc, m.late_layer_swa_fork),
-            None => (0, 0.0, true),
+        let (lora_id, lora_gen, lora_scale, lora_late) = match lora {
+            Some((m, sc)) => (m.id, m.generation, sc, m.late_layer_swa_fork),
+            None => (0, 0, 0.0, true),
         };
-        let (glp_id, glp_alpha, glp_late) = match glp {
-            Some((m, al)) => (m.id, al, m.late_layer_swa_fork),
-            None => (0, 0.0, true),
+        let (glp_id, glp_gen, glp_alpha, glp_late) = match glp {
+            Some((m, al)) => (m.id, m.generation, al, m.late_layer_swa_fork),
+            None => (0, 0, 0.0, true),
         };
         if lora_id == 0 && glp_id == 0 {
             return PluginBinding::default();
         }
-        let sc_q = ((lora_scale * 100.0).round() as i32).clamp(-999, 999) & 0x3FF;
-        let al_q = ((glp_alpha * 100.0).round() as i32).clamp(-999, 999) & 0x3FF;
-        let swa_tag = (lora_id & 0xF) | ((glp_id & 0xF) << 4) | (sc_q << 8) | (al_q << 18);
+        let sc_q = ((lora_scale * 100.0).round() as i32).clamp(-999, 999) as u64 & 0x3FF;
+        let al_q = ((glp_alpha * 100.0).round() as i32).clamp(-999, 999) as u64 & 0x3FF;
+        // Include monotonic weight generations so slot reuse after unload/reload NEVER collides with stale KV/SWA!
+        let mut h = 0x517C_C1B7_2722_0A95u64
+            ^ ((lora_id as u64 & 0xF) | ((glp_id as u64 & 0xF) << 4) | (sc_q << 8) | (al_q << 18));
+        h = (h ^ lora_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15)).rotate_left(27);
+        h = (h ^ glp_gen.wrapping_mul(0xBF58_476D_1CE4_E5B9)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+        let swa_tag = ((h as i32) & 0x7FFF_FFFF).max(1);
         let late_safe = lora_late && glp_late;
-        let kv_salt = if late_safe {
-            0u64
-        } else {
-            0x517C_C1B7_2722_0A95u64 ^ ((swa_tag as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        };
+        let kv_salt = if late_safe { 0u64 } else { h.max(1) };
         PluginBinding {
             lora_id,
             lora_scale,
@@ -321,7 +362,7 @@ impl PluginRegistry {
         let req_base = req.rsplit('/').next().unwrap_or(req);
         let cfg_base = configured.rsplit('/').next().unwrap_or(configured);
         let suffix = if req_base.len() > cfg_base.len()
-            && req_base[..cfg_base.len()].eq_ignore_ascii_case(cfg_base)
+            && req_base.as_bytes()[..cfg_base.len()].eq_ignore_ascii_case(cfg_base.as_bytes())
             && req_base.as_bytes()[cfg_base.len()] == b'-'
         {
             &req_base[cfg_base.len() + 1..]
@@ -945,6 +986,17 @@ impl BatchScheduler {
             .unwrap_or(0);
         if pin_state {
             let mut st = self.states.lock().unwrap();
+            // Enforce the same 64-handle cap as register_state_from_prefix so repeated /v1/state/load cannot exhaust KV!
+            while st.len() >= 64 {
+                if let Some(oldest_k) = st.iter().min_by_key(|(_, v)| v.created_ts).map(|(k, _)| k.clone()) {
+                    if let Some(old) = st.remove(&oldest_k) {
+                        let mut p = self.kv_pool.lock().unwrap();
+                        p.unpin_prefix_chain(&old.prefix_hashes);
+                    }
+                } else {
+                    break;
+                }
+            }
             st.insert(
                 id.clone(),
                 ResidentStateRecord {
@@ -957,6 +1009,19 @@ impl BatchScheduler {
             );
         }
         Ok((id, n_toks))
+    }
+
+    /// Unpins and removes a resident state handle so its KV blocks return to LRU eviction.
+    pub fn unload_state(&self, state_id: &str) -> Result<usize, String> {
+        let removed = {
+            let mut st = self.states.lock().unwrap();
+            st.remove(state_id)
+                .ok_or_else(|| format!("unknown state_id '{state_id}'"))?
+        };
+        let n_toks = removed.tokens.len();
+        let mut p = self.kv_pool.lock().unwrap();
+        p.unpin_prefix_chain(&removed.prefix_hashes);
+        Ok(n_toks)
     }
 
     /// Emergency Linux host RAM / Swap safety check before admitting a new concurrent agent.

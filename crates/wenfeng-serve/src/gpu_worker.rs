@@ -732,19 +732,23 @@ impl SharedBatchPld {
 }
 
 fn prefill_chunk_size() -> usize {
+    let sp4_on = std::env::var("WENFENG_SP4").map(|v| v != "0").unwrap_or(true);
+    let max_chunk = if sp4_on { 32768 } else { 1024 };
     std::env::var("WENFENG_PREFILL_CHUNK")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .map(|v| v.clamp(1, 32768))
-        .unwrap_or(DEFAULT_PREFILL_CHUNK)
+        .map(|v| v.clamp(1, max_chunk))
+        .unwrap_or(DEFAULT_PREFILL_CHUNK.min(max_chunk))
 }
 
 fn interactive_prefill_chunk_size() -> usize {
+    let sp4_on = std::env::var("WENFENG_SP4").map(|v| v != "0").unwrap_or(true);
+    let max_chunk = if sp4_on { 32768 } else { 1024 };
     std::env::var("WENFENG_INTERACTIVE_CHUNK")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .map(|v| v.clamp(512, 32768))
-        .unwrap_or(INTERACTIVE_PREFILL_CHUNK)
+        .map(|v| v.clamp(512.min(max_chunk), max_chunk))
+        .unwrap_or(INTERACTIVE_PREFILL_CHUNK.min(max_chunk))
 }
 
 fn interactive_decode_burst_size() -> usize {

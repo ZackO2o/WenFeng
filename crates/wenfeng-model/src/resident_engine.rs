@@ -2195,7 +2195,7 @@ impl ResidentClusterEngine {
                 } else if self.sp4_enabled {
                     rem
                 } else {
-                    rem.min(4096)
+                    rem.min(1024)
                 };
                 let end = off + chunk_m;
                 let is_last = end == plen;
@@ -3629,6 +3629,7 @@ impl ResidentClusterEngine {
             let ag4_max_m: usize = std::env::var("WENFENG_AG4_MAX_M")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
+                .map(|v| v.clamp(0, 512))
                 .unwrap_or(512);
             let use_bf16 = if ag4_on && m >= 1 && m <= ag4_max_m { 2 } else if m >= 1 { 1 } else { 0 };
             let rdma_ptr = self.ring.data_ptr();

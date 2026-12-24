@@ -2,6 +2,75 @@
 
 use std::collections::HashMap;
 
+pub const MAX_JSON_DEPTH: usize = 128;
+
+/// Insertion-order-preserving O(1) lookup JSON object (zero external crates).
+#[derive(Debug, Clone, Default)]
+pub struct JsonObj {
+    entries: Vec<(String, JsonVal)>,
+    index: HashMap<String, usize>,
+}
+
+impl PartialEq for JsonObj {
+    fn eq(&self, other: &Self) -> bool {
+        if self.entries.len() != other.entries.len() {
+            return false;
+        }
+        self.entries.iter().all(|(k, v)| other.get(k) == Some(v))
+    }
+}
+
+impl JsonObj {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, key: String, val: JsonVal) {
+        if let Some(&idx) = self.index.get(&key) {
+            self.entries[idx].1 = val;
+        } else {
+            let idx = self.entries.len();
+            self.index.insert(key.clone(), idx);
+            self.entries.push((key, val));
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&JsonVal> {
+        self.index.get(key).map(|&idx| &self.entries[idx].1)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &JsonVal)> {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.iter().map(|(k, _)| k)
+    }
+}
+
+impl<'a> IntoIterator for &'a JsonObj {
+    type Item = (&'a String, &'a JsonVal);
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (String, JsonVal)>,
+        fn(&'a (String, JsonVal)) -> (&'a String, &'a JsonVal),
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        fn map_pair<'a>(p: &'a (String, JsonVal)) -> (&'a String, &'a JsonVal) {
+            (&p.0, &p.1)
+        }
+        self.entries.iter().map(map_pair)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonVal {
     Null,
@@ -9,7 +78,7 @@ pub enum JsonVal {
     Num(f64),
     Str(String),
     Arr(Vec<JsonVal>),
-    Obj(HashMap<String, JsonVal>),
+    Obj(JsonObj),
 }
 
 impl JsonVal {
@@ -28,7 +97,7 @@ impl JsonVal {
     pub fn as_arr(&self) -> Option<&[JsonVal]> {
         match self { JsonVal::Arr(a) => Some(a), _ => None }
     }
-    pub fn as_obj(&self) -> Option<&HashMap<String, JsonVal>> {
+    pub fn as_obj(&self) -> Option<&JsonObj> {
         match self { JsonVal::Obj(o) => Some(o), _ => None }
     }
     pub fn get(&self, key: &str) -> Option<&JsonVal> {
@@ -36,10 +105,19 @@ impl JsonVal {
     }
     pub fn to_json_string(&self) -> String {
         let mut out = String::new();
-        self.write_json(&mut out);
+        self.write_json(&mut out, false);
         out
     }
-    fn write_json(&self, out: &mut String) {
+    /// Serializes matching Python `json.dumps(obj, ensure_ascii=False)` default separators
+    /// (`", "` and `": "`) while preserving exact JSON key insertion order.
+    pub fn to_python_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out, true);
+        out
+    }
+    fn write_json(&self, out: &mut String, py_style: bool) {
+        let sep_item = if py_style { ", " } else { "," };
+        let sep_kv = if py_style { "\": " } else { "\":" };
         match self {
             JsonVal::Null => out.push_str("null"),
             JsonVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -58,21 +136,19 @@ impl JsonVal {
             JsonVal::Arr(arr) => {
                 out.push('[');
                 for (i, v) in arr.iter().enumerate() {
-                    if i > 0 { out.push(','); }
-                    v.write_json(out);
+                    if i > 0 { out.push_str(sep_item); }
+                    v.write_json(out, py_style);
                 }
                 out.push(']');
             }
             JsonVal::Obj(map) => {
                 out.push('{');
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                for (i, k) in keys.iter().enumerate() {
-                    if i > 0 { out.push(','); }
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 { out.push_str(sep_item); }
                     out.push('"');
                     out.push_str(&json_escape(k));
-                    out.push_str("\":");
-                    map[*k].write_json(out);
+                    out.push_str(sep_kv);
+                    v.write_json(out, py_style);
                 }
                 out.push('}');
             }
@@ -81,7 +157,7 @@ impl JsonVal {
 }
 
 pub fn parse_json(src: &str) -> Result<JsonVal, String> {
-    let mut p = Parser { b: src.as_bytes(), i: 0 };
+    let mut p = Parser { b: src.as_bytes(), i: 0, depth: 0 };
     let v = p.parse_val()?;
     p.skip_ws();
     Ok(v)
@@ -90,6 +166,7 @@ pub fn parse_json(src: &str) -> Result<JsonVal, String> {
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -203,26 +280,46 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_arr(&mut self) -> Result<JsonVal, String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeded (max {MAX_JSON_DEPTH})"));
+        }
         self.i += 1; // '['
         let mut arr = Vec::new();
         self.skip_ws();
-        if self.peek() == Some(b']') { self.i += 1; return Ok(JsonVal::Arr(arr)); }
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            self.depth -= 1;
+            return Ok(JsonVal::Arr(arr));
+        }
         loop {
             arr.push(self.parse_val()?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => { self.i += 1; }
-                Some(b']') => { self.i += 1; return Ok(JsonVal::Arr(arr)); }
+                Some(b']') => {
+                    self.i += 1;
+                    self.depth -= 1;
+                    return Ok(JsonVal::Arr(arr));
+                }
                 _ => return Err(format!("expected ',' or ']' at {}", self.i)),
             }
         }
     }
 
     fn parse_obj(&mut self) -> Result<JsonVal, String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeded (max {MAX_JSON_DEPTH})"));
+        }
         self.i += 1; // '{'
-        let mut map = HashMap::new();
+        let mut map = JsonObj::new();
         self.skip_ws();
-        if self.peek() == Some(b'}') { self.i += 1; return Ok(JsonVal::Obj(map)); }
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            self.depth -= 1;
+            return Ok(JsonVal::Obj(map));
+        }
         loop {
             self.skip_ws();
             let k = self.parse_str()?;
@@ -234,7 +331,11 @@ impl<'a> Parser<'a> {
             self.skip_ws();
             match self.peek() {
                 Some(b',') => { self.i += 1; }
-                Some(b'}') => { self.i += 1; return Ok(JsonVal::Obj(map)); }
+                Some(b'}') => {
+                    self.i += 1;
+                    self.depth -= 1;
+                    return Ok(JsonVal::Obj(map));
+                }
                 _ => return Err(format!("expected ',' or '}}' at {}", self.i)),
             }
         }
