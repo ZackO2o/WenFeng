@@ -1106,10 +1106,14 @@ pub fn spawn_gpu_coordinator(
                     }
                 }
             }
-            // Pack concurrent short/medium prompts (<=1024t) into ONE LM_HEAD_SLOT_ENDS forward pass
-            // up to `max_pack_m` (8,192 tokens in lossless mode, 1,024 in turbo mode)!
-            // Prioritize oldest waiting short jobs first (FIFO aging) so zero short jobs ever starve!
-            let max_pack_m: usize = if engine.is_lossless() { 8192 } else { 1024 };
+            // Pack concurrent short/medium prompts into ONE LM_HEAD_SLOT_ENDS forward pass.
+            // In lossless mode cap at 256 (strict BINV=1 M<=256 envelope -> 0-ULP cold/cached/concurrent parity!);
+            // in turbo mode allow up to 1,024. Override via WENFENG_MAX_PACK_M.
+            let max_pack_m: usize = std::env::var("WENFENG_MAX_PACK_M")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(if engine.is_lossless() { 256 } else { 1024 })
+                .clamp(64, 8192);
             let mut pack_cands: Vec<(Instant, usize, usize)> = Vec::new();
             for (idx, j) in active.iter().enumerate() {
                 if j.ready_to_decode || j.cancel.load(Ordering::Acquire) {
@@ -2190,14 +2194,15 @@ pub fn spawn_gpu_coordinator(
                             .map(|&idx| active[idx].decoded)
                             .min()
                             .unwrap_or(0);
-                        // Stay strictly inside M <= 16 (K=3 on B=4 prose -> 1-pass m16_n16 + 0.42ms certified head!)
-                        // while keeping full K=7 on high-acc code!
+                        // With 1-pass M32/M64 BINV=1 TC, M<=32 no longer pays a 2x weight-read penalty!
+                        // Optional WENFENG_C4_M16_CAP=1 restores the legacy M<=16 cap for A/B comparison.
+                        let c4_m16_en = std::env::var("WENFENG_C4_M16_CAP").as_deref() == Ok("1");
                         let c4_prose_k: usize = std::env::var("WENFENG_C4_PROSE_K")
                             .ok()
                             .and_then(|s| s.parse::<usize>().ok())
                             .unwrap_or(3)
                             .clamp(1, 7);
-                        let c4_m16_cap = b_dec <= 4 && (min_decoded < 6 || avg_acc_ema < 3.4);
+                        let c4_m16_cap = c4_m16_en && b_dec <= 4 && (min_decoded < 6 || avg_acc_ema < 3.4);
                         let slot_k_cap = if c4_m16_cap && b_dec == 4 && avg_acc_ema < 2.9 {
                             c4_prose_k.min(multi_max_k)
                         } else if c4_m16_cap {
@@ -2243,7 +2248,7 @@ pub fn spawn_gpu_coordinator(
                             let j = &active[idx];
                             let rem_toks = (j.max_tokens.saturating_sub(j.decoded)) as usize;
                             let mut sc = slot_k_cap.min(rem_toks.saturating_sub(1));
-                            if b_dec >= 6 && max_rem > rem_toks {
+                            if b_dec >= 4 && max_rem > rem_toks {
                                 let lead = max_rem - rem_toks;
                                 if straggler_sync_on && b_dec >= 16 {
                                     if lead >= 64 {
@@ -2251,13 +2256,19 @@ pub fn spawn_gpu_coordinator(
                                     } else if lead >= 40 {
                                         sc = sc.min(2);
                                     }
-                                } else if (c8_sync_on || straggler_sync_on) && b_dec <= 12 {
+                                } else if (c8_sync_on || straggler_sync_on) && b_dec >= 6 && b_dec <= 12 {
                                     if lead >= 128 {
                                         sc = 0;
                                     } else if lead >= 88 {
                                         sc = sc.min(2);
                                     } else if lead >= 56 {
                                         sc = sc.min(5);
+                                    }
+                                } else if b_dec >= 4 && b_dec <= 5 && std::env::var("WENFENG_C4_STRAGGLER_SYNC").as_deref() != Ok("0") {
+                                    if lead >= 112 {
+                                        sc = 0;
+                                    } else if lead >= 64 {
+                                        sc = sc.min(2);
                                     }
                                 }
                             }

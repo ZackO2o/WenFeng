@@ -807,17 +807,17 @@ void* wenfeng_engram_reader_open_hf_head(
         }
     }
 
-    /* Async-boot 100% RAM-resident UE8M0 scale tables (default ON when host has >= 108 GiB pre-boot
-     * MemAvailable so Desktop/Docker GB10 nodes never starve below 6 GiB after ~90 GiB GPU load;
+    /* Async-boot 100% RAM-resident UE8M0 scale tables (default ON when host has >= 100 GiB pre-boot
+     * MemAvailable; Elastic CUDA VMM frees +6.5 GiB so Desktop/Docker GB10 nodes still keep >12 GiB free;
      * operators may force ON with WENFENG_ENGRAM_FULL_SCALE=1 or OFF with =0). */
     const char* fs_env = getenv("WENFENG_ENGRAM_FULL_SCALE");
     int force_fs_on = (fs_env && fs_env[0] == '1');
     int force_fs_off = (fs_env && fs_env[0] == '0');
     uint64_t pre_avail_mib = engram_host_mem_avail_mib();
     int want_fs = !force_fs_off && (s_rows_l1 > 0ULL && s_rows_l14 > 0ULL);
-    if (want_fs && !force_fs_on && pre_avail_mib > 0ULL && pre_avail_mib < 108000ULL) {
+    if (want_fs && !force_fs_on && pre_avail_mib > 0ULL && pre_avail_mib < 100000ULL) {
         fprintf(stderr,
-                "[WenFeng Engram] Host MemAvailable=%llu MiB < 108000 MiB -> auto-disabling 5.72 GiB full_scale "
+                "[WenFeng Engram] Host MemAvailable=%llu MiB < 100000 MiB -> auto-disabling 5.72 GiB full_scale "
                 "(using 64 MiB 4KiB Scale-Page Cache; set WENFENG_ENGRAM_FULL_SCALE=1 to force)\n",
                 (unsigned long long)pre_avail_mib);
         want_fs = 0;

@@ -648,6 +648,62 @@ static void vec_add_bf16_copy(uint16_t* __restrict__ d, const uint16_t* __restri
     for (; i < n; ++i) d[i] = bf16_add_rn(a[i], b[i]);
 }
 
+/* 100% Rank-Invariant & Batch-Invariant Canonical 4-Way BF16 Reduction:
+ * Computes bf16((f32(p0) + f32(p1)) + (f32(p2) + f32(p3))) in ONE single pass! */
+static inline uint16_t bf16_add4_canon_rn(uint16_t a, uint16_t b, uint16_t c, uint16_t e) {
+    uint32_t ua = (uint32_t)a << 16, ub = (uint32_t)b << 16, uc = (uint32_t)c << 16, ue = (uint32_t)e << 16;
+    float fa, fb, fc, fe;
+    memcpy(&fa, &ua, 4); memcpy(&fb, &ub, 4); memcpy(&fc, &uc, 4); memcpy(&fe, &ue, 4);
+    float s = (fa + fb) + (fc + fe);
+    uint32_t us;
+    memcpy(&us, &s, 4);
+    uint32_t lsb = (us >> 16) & 1u;
+    return (uint16_t)((us + 0x7FFFu + lsb) >> 16);
+}
+
+static void vec_add4_bf16_canon(
+    uint16_t* __restrict__ d,
+    const uint16_t* __restrict__ p0, const uint16_t* __restrict__ p1,
+    const uint16_t* __restrict__ p2, const uint16_t* __restrict__ p3, size_t n
+) {
+    size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16)
+    for (; i + 8 <= n; i += 8) {
+        bfloat16x8_t v0 = vreinterpretq_bf16_u16(vld1q_u16(p0 + i));
+        bfloat16x8_t v1 = vreinterpretq_bf16_u16(vld1q_u16(p1 + i));
+        bfloat16x8_t v2 = vreinterpretq_bf16_u16(vld1q_u16(p2 + i));
+        bfloat16x8_t v3 = vreinterpretq_bf16_u16(vld1q_u16(p3 + i));
+        float32x4_t lo01 = vaddq_f32(vcvt_f32_bf16(vget_low_bf16(v0)), vcvt_f32_bf16(vget_low_bf16(v1)));
+        float32x4_t lo23 = vaddq_f32(vcvt_f32_bf16(vget_low_bf16(v2)), vcvt_f32_bf16(vget_low_bf16(v3)));
+        float32x4_t hi01 = vaddq_f32(vcvt_high_f32_bf16(v0), vcvt_high_f32_bf16(v1));
+        float32x4_t hi23 = vaddq_f32(vcvt_high_f32_bf16(v2), vcvt_high_f32_bf16(v3));
+        bfloat16x8_t out = vcvt_high_bf16_f32(vcvt_bf16_f32(vaddq_f32(lo01, lo23)), vaddq_f32(hi01, hi23));
+        vst1q_u16(d + i, vreinterpretq_u16_bf16(out));
+    }
+#elif defined(__aarch64__)
+    const uint32x4_t c_round = vdupq_n_u32(0x7FFFu);
+    const uint32x4_t c_one   = vdupq_n_u32(1u);
+    for (; i + 8 <= n; i += 8) {
+        uint16x8_t v0 = vld1q_u16(p0 + i), v1 = vld1q_u16(p1 + i);
+        uint16x8_t v2 = vld1q_u16(p2 + i), v3 = vld1q_u16(p3 + i);
+        float32x4_t lo01 = vaddq_f32(vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(v0), 16)),
+                                     vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(v1), 16)));
+        float32x4_t lo23 = vaddq_f32(vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(v2), 16)),
+                                     vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(v3), 16)));
+        float32x4_t hi01 = vaddq_f32(vreinterpretq_f32_u32(vshll_high_n_u16(v0, 16)),
+                                     vreinterpretq_f32_u32(vshll_high_n_u16(v1, 16)));
+        float32x4_t hi23 = vaddq_f32(vreinterpretq_f32_u32(vshll_high_n_u16(v2, 16)),
+                                     vreinterpretq_f32_u32(vshll_high_n_u16(v3, 16)));
+        uint32x4_t r_lo = vreinterpretq_u32_f32(vaddq_f32(lo01, lo23));
+        uint32x4_t r_hi = vreinterpretq_u32_f32(vaddq_f32(hi01, hi23));
+        r_lo = vaddq_u32(r_lo, vaddq_u32(c_round, vandq_u32(vshrq_n_u32(r_lo, 16), c_one)));
+        r_hi = vaddq_u32(r_hi, vaddq_u32(c_round, vandq_u32(vshrq_n_u32(r_hi, 16), c_one)));
+        vst1q_u16(d + i, vcombine_u16(vshrn_n_u32(r_lo, 16), vshrn_n_u32(r_hi, 16)));
+    }
+#endif
+    for (; i < n; ++i) d[i] = bf16_add4_canon_rn(p0[i], p1[i], p2[i], p3[i]);
+}
+
 /* Lightweight 12-thread spin-assisted reduce pool (keeps 20-core Grace CPU hot between W2 bands!) */
 #define RED_WORKERS 11
 typedef struct {
@@ -658,6 +714,7 @@ typedef struct {
     volatile uint32_t done_cnt;
     uint8_t* d0; const uint8_t* s0; size_t n0;
     uint8_t* d1; const uint8_t* s1; size_t n1;
+    const uint16_t* c0; const uint16_t* c1; const uint16_t* c2; const uint16_t* c3;
     int is_bf16;
 } ReducePool;
 
@@ -672,7 +729,12 @@ static void reduce_pool_exec_slice(int tid) {
     size_t e0 = (n0 * (size_t)(tid + 1)) / (size_t)nt;
     size_t b1 = (n1 * (size_t)tid) / (size_t)nt;
     size_t e1 = (n1 * (size_t)(tid + 1)) / (size_t)nt;
-    if (g_red_pool.is_bf16) {
+    if (g_red_pool.is_bf16 == 2) {
+        b0 &= ~7ULL; if (tid + 1 < nt) e0 &= ~7ULL;
+        if (e0 > b0) vec_add4_bf16_canon((uint16_t*)g_red_pool.d0 + b0,
+                                         g_red_pool.c0 + b0, g_red_pool.c1 + b0,
+                                         g_red_pool.c2 + b0, g_red_pool.c3 + b0, e0 - b0);
+    } else if (g_red_pool.is_bf16) {
         b0 &= ~7ULL; if (tid + 1 < nt) e0 &= ~7ULL;
         b1 &= ~7ULL; if (tid + 1 < nt) e1 &= ~7ULL;
         if (e0 > b0) vec_add_bf16_range((uint16_t*)g_red_pool.d0 + b0, (const uint16_t*)g_red_pool.s0 + b0, e0 - b0);
@@ -764,6 +826,24 @@ static void reduce_dual_parallel(
     g_red_pool.d0 = d0; g_red_pool.s0 = s0; g_red_pool.n0 = n0;
     g_red_pool.d1 = d1; g_red_pool.s1 = s1; g_red_pool.n1 = n1;
     g_red_pool.is_bf16 = is_bf16;
+    __atomic_store_n(&g_red_pool.done_cnt, 0u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_red_pool.gen, 1ULL, __ATOMIC_RELEASE);
+    reduce_pool_exec_slice(0);
+    while (__atomic_load_n(&g_red_pool.done_cnt, __ATOMIC_ACQUIRE) < (uint32_t)RED_WORKERS) {}
+}
+
+static void reduce4_bf16_canon_parallel(
+    uint16_t* dst, const uint16_t* p0, const uint16_t* p1,
+    const uint16_t* p2, const uint16_t* p3, size_t n_elems
+) {
+    if (n_elems < 32768ULL) {
+        vec_add4_bf16_canon(dst, p0, p1, p2, p3, n_elems);
+        return;
+    }
+    reduce_pool_ensure();
+    g_red_pool.d0 = (uint8_t*)dst; g_red_pool.n0 = n_elems; g_red_pool.n1 = 0;
+    g_red_pool.c0 = p0; g_red_pool.c1 = p1; g_red_pool.c2 = p2; g_red_pool.c3 = p3;
+    g_red_pool.is_bf16 = 2;
     __atomic_store_n(&g_red_pool.done_cnt, 0u, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_red_pool.gen, 1ULL, __ATOMIC_RELEASE);
     reduce_pool_exec_slice(0);
@@ -1474,27 +1554,19 @@ static int ring4_allreduce_bidir_2hop_bf16(
         }
     }
 
+    if (wait_flag(&f_ccw[0], ep1) != 0 || wait_flag(&f_ccw[1], ep1) != 0) return -8;
+    if (wait_flag(&f_h2[0], ep2) != 0 || wait_flag(&f_h2[1], ep2) != 0) return -9;
+
+    /* Map all 4 ranks into canonical order [r0, r1, r2, r3] -> 1-pass exact FP32 ((r0+r1)+(r2+r3))!
+     * Eliminates rank-order BF16 drift AND guarantees 0-ULP BINV=1 parity across M=1..341! */
     const size_t ne = nbytes >> 1;
     uint16_t* dst = (uint16_t*)(slab + data_off);
-    if (nbytes >= 131072ULL) {
-        const size_t half_b = (nbytes / 2) & ~63ULL;
-        const size_t rem_b  = nbytes - half_b;
-        memcpy(dst, slab + tx_off, nbytes);
-        reduce_dual_parallel((uint8_t*)dst, slab + rx_prev, half_b,
-                             (uint8_t*)dst + half_b, slab + rx_prev + half_b, rem_b, 1);
-        if (wait_flag(&f_ccw[0], ep1) != 0 || wait_flag(&f_ccw[1], ep1) != 0) return -8;
-        reduce_dual_parallel((uint8_t*)dst, slab + rx_next, half_b,
-                             (uint8_t*)dst + half_b, slab + rx_next + half_b, rem_b, 1);
-        if (wait_flag(&f_h2[0], ep2) != 0 || wait_flag(&f_h2[1], ep2) != 0) return -9;
-        reduce_dual_parallel((uint8_t*)dst, slab + rx_opp, half_b,
-                             (uint8_t*)dst + half_b, slab + rx_opp + half_b, rem_b, 1);
-    } else {
-        vec_add_bf16_copy(dst, (const uint16_t*)(slab + tx_off), (const uint16_t*)(slab + rx_prev), ne);
-        if (wait_flag(&f_ccw[0], ep1) != 0 || wait_flag(&f_ccw[1], ep1) != 0) return -8;
-        vec_add_bf16_range(dst, (const uint16_t*)(slab + rx_next), ne);
-        if (wait_flag(&f_h2[0], ep2) != 0 || wait_flag(&f_h2[1], ep2) != 0) return -9;
-        vec_add_bf16_range(dst, (const uint16_t*)(slab + rx_opp), ne);
-    }
+    const uint16_t* p[4];
+    p[rank & 3]       = (const uint16_t*)(slab + tx_off);
+    p[(rank + 3) & 3] = (const uint16_t*)(slab + rx_prev);
+    p[(rank + 1) & 3] = (const uint16_t*)(slab + rx_next);
+    p[(rank + 2) & 3] = (const uint16_t*)(slab + rx_opp);
+    reduce4_bf16_canon_parallel(dst, p[0], p[1], p[2], p[3], ne);
 
     if ((sn0 && drain_one_cq(&next_r[0]) != 0) || (sn1 && drain_one_cq(&next_r[1]) != 0) ||
         (sp0 && drain_one_cq(&prev_r[0]) != 0) || (sp1 && drain_one_cq(&prev_r[1]) != 0) ||
@@ -2083,7 +2155,9 @@ int wenfeng_ring4_allreduce_inplace_bf16(void* handle, size_t n_elems) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
     if (!h || n_elems == 0 || n_elems * 2 > LIVE_DATA_BYTES) return -1;
     const size_t nbytes = n_elems * 2;
-    if (nbytes <= 393216 && (nbytes & 15ULL) == 0) {
+    /* Up to 4 MiB (M <= 341 Engram: 8*4*4 MiB = 128 MiB <= 256 MiB LIVE_RX_OFF!):
+     * 100% canonical 1-pass ((r0+r1)+(r2+r3)) BF16 reduction -> 0-ULP BINV=1 across M=1..256! */
+    if (nbytes <= 4194304ULL && (nbytes & 15ULL) == 0) {
         return ring4_allreduce_bidir_2hop_bf16(
             h->rank, h->next_r, h->prev_r, h->slab, nbytes,
             LIVE_DATA_OFF, LIVE_RX_OFF, LIVE_FLAG_OFF, &h->epoch, &h->bidir_seq);
