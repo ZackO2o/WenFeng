@@ -741,6 +741,15 @@ impl ResidentClusterEngine {
 
             let gpu_bytes_allocated = unsafe { wenfeng_kernels::nr_engine_gpu_bytes(gpu) };
             let boot_sec = t0.elapsed().as_secs_f64();
+            #[cfg(target_os = "linux")]
+            {
+                extern "C" {
+                    fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+                }
+                unsafe {
+                    let _ = malloc_trim(0);
+                }
+            }
             eprintln!(
                 "[WenFeng rank={}] READY! 40/40 layers resident ({:.2} GiB GPU) + 4-Node CX-7 Ring4 synced in {:.1}s",
                 cfg.rank, gpu_bytes_allocated as f64 / 1_073_741_824.0, boot_sec
@@ -3617,10 +3626,10 @@ impl ResidentClusterEngine {
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(512);
-            let use_bf16 = if ag4_on && m >= 2 && m <= ag4_max_m { 2 } else if m >= 2 { 1 } else { 0 };
+            let use_bf16 = if ag4_on && m >= 1 && m <= ag4_max_m { 2 } else if m >= 1 { 1 } else { 0 };
             let rdma_ptr = self.ring.data_ptr();
             let n_eng = m * 6144;
-            let async_eng = m >= 2;
+            let async_eng = m >= 1;
             if async_eng {
                 for (mi, toks4) in engram_toks4.iter().enumerate() {
                     let r1 = self.engram_hash.row_ids(0, *toks4);
@@ -3712,10 +3721,10 @@ impl ResidentClusterEngine {
                     } else {
                         0i32
                     };
-                    // Unlock FULL 1M-Context SEG_GRAPH (48-SM Split-K MXFP8 & Paged Top-512 are 100% fixed-pointer Graph-safe!)
+                    // Unlock FULL 1M-Context SEG_GRAPH (including M=1 for 100% BINV=1 T=0 cold vs cached parity!)
                     let seg_graph_on = use_bf16 == 2
                         && !self.active_batch_has_plugins
-                        && m >= 2
+                        && m >= 1
                         && m <= 512
                         && max_pos <= 1_048_576
                         && std::env::var("WENFENG_SEG_GRAPH").as_deref() != Ok("0");
@@ -3934,7 +3943,7 @@ impl ResidentClusterEngine {
                 // Eliminates 128x bitonic sort + 64x RDMA AllGather + CPU sort on c8/c16/c32_sampled (`KL = 0.0000000`)!
                 let can_gpu_gumbel = est_out_m >= 17
                     && cfgs.len() >= est_out_m
-                    && cfgs[..est_out_m].iter().all(|c| c.top_k <= 0 && (!c.top_p.is_finite() || c.top_p >= 0.9999));
+                    && cfgs[..est_out_m].iter().all(|c| c.temperature > 0.0 && c.top_k <= 0 && (!c.top_p.is_finite() || c.top_p >= 0.9999));
                 if can_gpu_gumbel {
                     let mut inv_temps = Vec::with_capacity(est_out_m);
                     let mut seeds = Vec::with_capacity(est_out_m);

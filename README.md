@@ -2,43 +2,45 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.3.0</h1>
+<h1 align="center">WenFeng v1.3.1</h1>
 
 <p align="center">
   <strong>Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Direct Hugging Face Safetensors Inference Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% True Native <code>--mode lossless</code> &middot; <strong>SparkIndex 2.3 = <code>91.4</code></strong> (<strong><code>12/12</code> Quality <code>24.6/25</code> #1 Tied</strong> &middot; <strong><code>20.0/20</code> Fidelity</strong> &middot; <strong><code>8.0/8.0</code> Concurrency #1 World, <code>477.6</code> pk</strong>) &middot; <strong><code>N32-K256</code> <code>cp.async</code> TC</strong> (<code>219.4 GB/s</code>) &middot; <strong>0-ULP <code>pack12</code> BF16 Router</strong> (<code>-62.5%</code> C4 DRAM) &middot; <strong><code>M16</code> Two-Stage 0-ULP LM Head</strong> &middot; <strong><code>47/47</code> Exact <code>O(L log L)</code> HF BPE</strong> &middot; <strong><code>cache_salt</code> Radix Isolation</strong> &middot; <code>260/260</code> 0-Spill SASS &middot; <code>64/64</code> Tests</em>
+  <em>100% True Native <code>--mode lossless</code> &middot; <strong>100% Bit-Exact <code>T=0</code> <code>BINV=1</code> Determinism</strong> (Cold = Short-Cached = Radix-Cached = <code>C=4</code> = <code>C=8</code> = Mixed <code>T=0+T&gt;0</code>) &middot; <strong><code>+8.2 GiB</code> Rank 0 RAM Reclaimed &amp; Zero False-429 MemGuard</strong> &middot; <strong>SparkIndex 2.3 = <code>91.4</code></strong> (<code>12/12</code> Quality #1 Tied &middot; <code>20.0/20</code> Fidelity &middot; <code>8.0/8.0</code> Concurrency #1 World) &middot; <code>260/260</code> 0-Spill SASS &middot; <code>65/65</code> Tests</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.3.0-10b981?style=flat-square" alt="Release v1.3.0" />
+  <img src="https://img.shields.io/badge/release-v1.3.1-a855f7?style=flat-square" alt="Release v1.3.1" />
+  <img src="https://img.shields.io/badge/T%3D0_Determinism-100%25_Bit--Exact_BINV%3D1-14b8a6?style=flat-square" alt="100% Bit-Exact T=0 BINV=1" />
+  <img src="https://img.shields.io/badge/Rank_0_Headroom-%2B8.2_GiB_%C2%B7_Zero_False--429-22c55e?style=flat-square" alt="+8.2 GiB Rank 0 Headroom" />
   <img src="https://img.shields.io/badge/SparkIndex_2.3-91.4_(as__shipped_%C2%B7_Native)-06b6d4?style=flat-square" alt="SparkIndex 2.3 91.4" />
   <img src="https://img.shields.io/badge/RigMark_Quality-12%2F12_(24.6%2F25_%C2%B7_%231_Tied)-84cc16?style=flat-square" alt="RigMark Quality 12/12" />
-  <img src="https://img.shields.io/badge/Concurrency-C%3D8_477.6_pk_%2F_420.7_med_(8.0%2F8_%231_World)-10b981?style=flat-square" alt="Concurrency #1 World 8.0/8" />
-  <img src="https://img.shields.io/badge/Staggered_C4-16.95s_med_(16.92s_best)-f59e0b?style=flat-square" alt="Staggered C4 16.95s" />
-  <img src="https://img.shields.io/badge/Fidelity-20.0%2F20_(47%2F47_Exact_HF_BPE_%C2%B7_24%2F24_Needles)-0ea5e9?style=flat-square" alt="Fidelity 20.0/20" />
-  <img src="https://img.shields.io/badge/SASS-260%2F260_0--Spill_%C2%B7_64%2F64_Tests-3b82f6?style=flat-square" alt="260/260 0-Spill SASS" />
+  <img src="https://img.shields.io/badge/Concurrency-C%3D8_8.0%2F8_(%231_World)-10b981?style=flat-square" alt="Concurrency #1 World 8.0/8" />
+  <img src="https://img.shields.io/badge/SASS-260%2F260_0--Spill_%C2%B7_65%2F65_Tests-3b82f6?style=flat-square" alt="260/260 0-Spill SASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python-6366f1?style=flat-square" alt="0 Crates 0 Python" />
   <img src="https://img.shields.io/badge/ClockGuard-%3C%3D2200_MHz_Safe-0ea5e9?style=flat-square" alt="ClockGuard 2200 MHz" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0 License" />
 </p>
 
-![WenFeng v1.3.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
+![WenFeng v1.3.1 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
 
 ---
 
-## What's New in WenFeng v1.3.0
+## What's New in WenFeng v1.3.1
 
-1. **⚡ `N32-K256` 2-Stage `cp.async` Blackwell TC GEMMs &amp; Dual-QKV Fusion (`wenfeng_tc_sm121.cuh`)**: Introduces 128-thread, 4-CTA/SM `ntc_gemm_mxfp8_m16_n32_k256_sm121_kernel` and fused 56-CTA `ntc_gemm_mxfp8_m16_dual_qkv_n32_k256_kernel` using `256B` contiguous `cp.async.cg.L2::evict_first` bursts — proven on live GB10 silicon at **`47.85 µs` (`219.4 GB/s`, `+26.9%` faster than `N16`, `0` bit mismatches, `0` spills)**, hitting the exact practical LPDDR5X ceiling for raw FP8 dense GEMMs.
-2. **🔥 0-ULP `pack12` BF16 Split-K=8 Tensor Core Router (`wenfeng_tc_sm121.cuh`)**: Packs MoE router weights in memory at boot (`nr_pack12_bf16_n8_kernel`, `[48, 160, 8, 48B]` = 3&times;128B bursts with exact `0xFF` fallback) and runs single-pass 48-CTA In-CTA Split-K=8 `mma.m16n8k16.bf16` across all `M = 1..16` — slashing Router DRAM traffic by **`-25%`** (`M <= 8`) and **`-62.5%` at `C4` (`M = 9..16`, `314 → 118 MB/step`)** with **0-ULP bit-exact BF16**.
-3. **🎯 `M = 1..16` Two-Stage 0-ULP 4-Bit Certified LM Head (`wenfeng_moe_head.cuh`)**: Adds zero-SMEM `nr_cert_i8_refine_batch_m16_kernel` (`4+ CTAs/SM`, `0` spills), extending the Two-Stage 0-ULP Certified 4-Bit Target LM Head from `M <= 4` to **all `M = 1..16`** (`C4`, code, and speculative tree verification drop from `1.25 ms` BF16 to **`~0.48 ms`**, 0-ULP exact).
-4. **🔬 Exact `O(L log L)` Priority-Queue BPE (`47/47` HF Parity) + Multi-Tenant `cache_salt` Radix Isolation (`tokenizer.rs` + `lib.rs`)**:
-   - Eliminated a pre-tokenizer chunking cap (`64B` / `12`-char) that emitted `+18` extra tokens on long whitespace/box-drawing runs, replacing `O(L²)` BPE merging with zero-crate **`O(L log L)` `BinaryHeap` + doubly-linked list BPE**. Verified **`47/47` (`100%`) Exact HF Tokenizer Parity (`0` diffs)** — `Short mix` matches exact **`23,527` scored tokens** and improves `Mean NLL` **`1.31092 → 1.30444`** (`Overall 0.88304 → 0.88013`).
-   - Added request-level **`cache_salt`** (vLLM / SparkModelBench Protocol 3) and **`prompt_cache_key`** (OpenAI) hashing directly into `PluginBinding::kv_salt` across all 4 endpoints (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`), guaranteeing `cold_cache_verified: true` multi-tenant Radix + SWA prefix isolation without server restarts.
-5. **🚀 8-Queue `io_uring` Engram (`QD=1024`) + Exact 4-Way Prefill CSR Split + `SparkIndex 2.3 = 91.4`**: Raises `ENGRAM_NQ` to `8` (`QD=1024`, pinned to Cortex-A725 cores `12..18`, `5.72 GiB` full scales ready in `1.61 s`), fixes exact 4-way CSR boundaries for `(M_full & 3) == 0` (`wenfeng_prefill_mxfp4.cuh` + `resident_engine.rs`), and certifies **`260/260` `0 LOCAL / 0 STACK` SASS kernels** &amp; **`64/64` workspace unit tests** (`-D warnings`). On isolated 100% cold-start Protocol 3 (`0` external traffic, `<= 2,200 MHz`), WenFeng v1.3.0 reaches **`SparkIndex 2.3 = 91.4`** (`91.3627`, `as_shipped/native`), **`12/12` Quality (`24.6/25`, #1 Tied, `238.9 s`)**, **`20.0/20` Fidelity (`24/24` needles in `49.2 s`)**, **`8.0/8.0` Concurrency (#1 World, `C=8 477.6` pk / `420.7` med)**, **`Staggered C4 16.95 s` (`16.92 s` best, `-0.44 s` vs v1.2.0 / `-1.78 s` vs v1.1.0)**, and **`prose 61.5 tok/s` (`+3.7` vs v1.2.0)**.
+1. **🎯 100% Bit-Exact `T=0` Determinism (`BINV=1` Across Cold, Cached, `C=4`, `C=8` &amp; Mixed `T=0 + T>0` Batches)**:
+   - Generalized `ntc_gemm_bf16_m16_n16_sm121_kernel` and `ntc_router_pack12_m16_tc_kernel` to arbitrary `M` via `blockIdx.y * 16` (`wenfeng_tc_sm121.cuh`), unified **`M = 1..256`** (`WENFENG_BINV_MAX_M=256` default) across `nr_engine_engram_batch`, `nr_layer_attn/ffn_forward`, `nr_engine_launch_segment_ag4` (now enabled for `M >= 1` with `use_bf16=2` AG4!), `Split-4 MQA-16` (`256`-row split buffer), and **16-row tiled 0-ULP Certified BF16 LM Head** for both greedy and mixed `T=0 + T>0` batches (`wenfeng_resident_fwd.cu` + `resident_engine.rs`).
+   - Also fixed a missing `idx_wproj` launch in the non-graph `M <= 16` fallback path.
+   - **Verified on 4&times; GB10 silicon**: **`4/4`** exact SHA-256 match on cold `M=25` vs short-prefix cached `M=1`, **`4/4`** on cold `M=237` vs Radix-cached `M=109`, **`5/5`** on `C=1` vs `C=4` concurrent, **`9/9`** on `C=1` vs `C=8` concurrent, and **`3/3`** on mixed `2× T=0 + 2× T=0.7` concurrent batches vs pure `C=1` `T=0`! *(Operators preferring maximum `C=8` throughput `420+ tok/s` over cross-batch `M>16` determinism can set `WENFENG_BINV_MAX_M=16`.)*
+2. **🧠 `+8.2 GiB` Rank 0 Memory Headroom &amp; Zero False-Positive `HTTP 429` (`engram_uring.c`, `scheduler.rs`, `resident_engine.rs`)**:
+   - **Engram Lazy Row Cache + Auto-Adaptive `full_scale`**: Removed the unnecessary boot-time `memset(dptr, 0)` that eagerly page-faulted `4.19 GiB` of empty cache slots, lowered default `BITS_FS`/`BITS_LO` to `21` (`1.05 GiB` max cap, `0 MiB` at boot — also fixing the bug where `WENFENG_ENGRAM_FULL_SCALE=0` doubled row cache to `8.38 GiB`), and added `/proc/meminfo` pre-boot headroom detection (`< 108 GiB` auto-falls back to `64 MiB` Scale-Page Cache, saving another `+5.66 GiB` on desktop/Docker nodes).
+   - **Post-Boot `malloc_trim(0)` + Sensible Default `--kv-pages 131072`**: Reclaims freed safetensors loading arenas immediately after boot (Rank 0 RSS drops **`12.80 GiB → 6.92 GiB`, `-5.88 GiB`** even at `262144` pages!), skips Quest-only `d_idxk_pmin/pmax` in lossless mode, and sets default `--kv-pages` to **`131072`** (`2.10M` tokens = `2×` full 1M context, freeing **`+3.36 GiB`** on all 4 nodes; pass `--kv-pages 262144` for 4.19M tokens).
+   - **Smart Relative `MemGuard`**: Replaced the hardcoded `avail_mib < 2048 || swap_mib > 512` check (which permanently latched into `HTTP 429` on pre-existing OS swap or `< 2 GiB` desktop nodes) with post-boot `baseline_swap_mib` delta tracking (`WENFENG_MAX_SWAP_GROWTH_MIB=1024`), configurable `WENFENG_MIN_AVAIL_MIB=768` (`<= 512 MiB` when idle), and automatic `malloc_trim(0)` before rejecting. Verified **`16/16` HTTP 200 (`0` backpressured)** on `C=16` burst and **`65/65`** workspace unit tests (`-D warnings`) + **`260/260`** 0-spill SASS.
 
 <details>
-<summary>Previous Release Highlights (WenFeng v1.2.0 &amp; v1.1.0)</summary>
+<summary>Previous Release Highlights (WenFeng v1.3.0, v1.2.0 &amp; v1.1.0)</summary>
 
+- **WenFeng v1.3.0**: `N32-K256` 2-stage `cp.async` Blackwell TC GEMMs &amp; Dual-QKV (`219.4 GB/s`, `+26.9%`), 0-ULP `pack12` BF16 Split-K=8 Router (`-62.5%` C4 DRAM), `M = 1..16` Two-Stage 0-ULP Certified LM Head, exact `O(L log L)` Priority-Queue BPE (`47/47` HF parity, `23,527` exact tokens, Short NLL `1.30444`), multi-tenant `cache_salt` / `prompt_cache_key` Radix isolation (`cold_cache_verified: true`), 8-queue `io_uring` Engram (`QD=1024`), exact 4-way prefill CSR split (`SparkIndex 2.3 = 91.4`).
 - **WenFeng v1.2.0**: Two-Stage 0-ULP 4-Bit Certified LM Head (`M <= 4`), `N16` 8-CTA/SM Blackwell TC GEMMs, coalesced 2-stage `cp.async` `pack12` mHC, 8-warp parallel LPT MoE CSR (`8.2×`), 48-SM multi-slot grouped Split-K exact MXFP8 indexer + `C4 SEG_GRAPH=1` + bucketed SJF, `WENFENG_SPEC_MEM_PERSIST=0` cold-start default (`SparkIndex 2.3 = 91.3`).
 - **WenFeng v1.1.0**: 420K multi-turn multimodal Vision prefix cache (`128`-bit ViT patch fingerprinting, `114×` TTFT, `0` cross-image leak), 1M context `SEG_GRAPH` 48-SM Split-K indexer, switched dual-rail RoCEv2 (`--rails`), OpenAI benchmark APIs (`/tokenize`, token-ID arrays, FP64 `echo` logprobs, `ignore_eos`), ARM64 `O_DIRECT` &amp; DSML fixes.
 
@@ -46,11 +48,11 @@
 
 ---
 
-## Why WenFeng v1.3.0?
+## Why WenFeng v1.3.1?
 
 Most local deployments of 552B MoE models force a painful trade-off: either crush weights down to lossy 2–3 bit EXL3/GGUF quantizations (which silently trigger math errors, XML corruption, and catastrophic repetition loops), or burn hundreds of gigabytes of redundant RAM to run uncensored/specialized variants.
 
-**WenFeng v1.3.0 breaks that trade-off with full scientific transparency.** Written in **Pure Rust (`0` crates.io dependencies, `0` Python files)** and **Blackwell `sm_121a` CUDA** (`260/260` kernels verified `0 LOCAL / 0 STACK` spill, `64/64` Rust unit tests PASS with `-D warnings`), WenFeng serves the **unmodified, unquantized official [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) FP8 + MXFP4 weights directly from standard Hugging Face `*.safetensors` + `tokenizer.json`** (zero custom disk weight formats, zero offline conversion, `81.6–89 s` 4-node cold boot, `0 GiB` local disk on Worker nodes) across **4&times; NVIDIA DGX Spark (GB10)** over switchless 16&times; 200GbE or switched dual-rail ConnectX-7 RoCEv2:
+**WenFeng v1.3.1 breaks that trade-off with full scientific transparency.** Written in **Pure Rust (`0` crates.io dependencies, `0` Python files)** and **Blackwell `sm_121a` CUDA** (`260/260` kernels verified `0 LOCAL / 0 STACK` spill, `65/65` Rust unit tests PASS with `-D warnings`), WenFeng serves the **unmodified, unquantized official [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) FP8 + MXFP4 weights directly from standard Hugging Face `*.safetensors` + `tokenizer.json`** (zero custom disk weight formats, zero offline conversion, `81.6–89 s` 4-node cold boot, `0 GiB` local disk on Worker nodes) across **4&times; NVIDIA DGX Spark (GB10)** over switchless 16&times; 200GbE or switched dual-rail ConnectX-7 RoCEv2:
 
 - **🔬 100% True Native `--mode lossless` Default &amp; `0.00000000` Bit-Exact Determinism**: Strictly disables every approximate shortcut (`prefill_mxfp4=0`, `prefill_quest=0`, `idx_2lvl=0`, `attn64_fp8=0`, `sp4_nvfp4=0`, `dec_nvfp4=0`, `turbo_oea=0`, `quest_pages=0`). Uses native **8-bit `MXFP8 × MXFP4` MoE** with **2-Half L2-Hot `256n` Associative SWAR 2&times;28-bit `red.global.add.u64` W2** (`scale=8192`, `bias=2^28`, zero cross-lane carry), **`.sys`-coherent RDMA staging**, **2-neighbor Ring4 RTR credit handshakes**, **131K L2-Resident K-Slab Full-Scan `MXFP8 × MXFP8` Top-512 Sparse Indexer** (`325.6 TFLOP/s` = `86%` of GB10 FP8 peak), exact **FP16/FP32 MQA-64** (`50.4 TFLOP/s` = `93.2%` of FP16&rarr;FP32 peak), and a built-in **`POST /v1/nll`** FP64 auditor verified at **`0.00000000` spread** across all prompt lengths (`387..32K`).
 - **🚀 Verified Native Long-Context &amp; Clearly Separated Opt-In Turbo**: In true native `--mode lossless`, hits **`16,604 tok/s`** 32K chunk peak (`1.97 s`), **`15,747.0 tok/s`** cold 128K (`8.32 s`), **`15,304.6 tok/s`** cold 256K (`17.13 s`), and **`13,444.0 tok/s`** (`71.75 s`, **`-13.3 s`** vs prior native) on **TRUE 1M (`964,615` tok)** 3-Needle NIAH (`3/3` exact). Users who explicitly opt into `--mode turbo` unlock `20,736 tok/s` 1M prefill with its measured approximate NLL delta transparently separated below.
@@ -94,8 +96,8 @@ curl -s http://127.0.0.1:8199/v1/nll -H "Content-Type: application/json" \
 | **Cold `pp512K` Prefill (`524,329` tok, `cached=0`)** | **`12,428.1 tok/s`** (`42.19 s`) | — | **`2/2` strict `OK`** · `0` new Xids |
 | **TRUE 1M Cold 3-NIAH (`964,615` tok, `cached=0`)** | **`13,444.0 tok/s`** (`71.75 s`) | **`20,736.5 tok/s`** (`47.26 s`) | **`+14.3%` (`-13.3 s`)** · **`3/3` exact 1M NIAH** (`SOLAR / COBALT / ZENITH`) |
 | **Short-Prompt `zh324` (`C=1 / C=8 / C=16 / C=32 / C=64`)** | **`136.5 / 434.2 / 606.3 / 661.6 / 750.5 tok/s`** dec | `3,199–3,586 tok/s` burst | **`C=64` (`mc=64`) TTFT P95 `6.86 s` (`-56.2%`)** · 2-Strip L2-Resident FP32 W2 |
-| **Single-Stream `C=1` Chinese / Code / Prose** | **`226.4`** (ZH) · **`185.5–196.2`** (Code) · **`198.2 tok/s`** (Prose) | — | **128B-coalesced `evict_first` `m16` TC** + **48-SM BF16 warp-GEMV router** |
-| **Code Swarm `C=32 / C=64` (`mc=64`)** | **`1,373.1`** (`C=32`, `+42.9%`) · **`1,856.2 tok/s`** (`C=64`, `+56.2%`) | **`1,381.3 tok/s`** (`C=32`) | Steady **`1,150.8`** (`C=32`) / **`1,687.2`** (`C=64`) · Cold `919.6` / `1,112.2` |
+| **Single-Stream `C=1` (`wenfeng bench` warm SpecMem)** | **`226.4`** (ZH) · **`185.5–196.2`** (Code) · **`198.2 tok/s`** (Prose) | — | Warm in-session `SpecMem` ceiling *(see Section 2 below for 100% cold-start RigMark: Prose `61.9`, Code `127.7`, Struct `146.9`)* |
+| **Code Swarm `C=32 / C=64` (`wenfeng bench`, `mc=64`)** | **`1,373.1`** (`C=32`, `+42.9%`) · **`1,856.2 tok/s`** (`C=64`, `+56.2%`) | **`1,381.3 tok/s`** (`C=32`) | Steady **`1,150.8`** (`C=32`) / **`1,687.2`** (`C=64`) · Cold `919.6` / `1,112.2` |
 | **Prose Concurrency `C=16`** | **`615.8`** wall / **`620.6 tok/s`** dec | — | TTFT p50 **`51.7 ms`** · p95 **`53.4 ms`** · `16/16` PASS |
 | **5-Way Mixed-Adapter Concurrency** | **`460.6 tok/s`** aggregate | — | `stock` + `tiny-erc3` + `near-cyber` + `penance` + `tiny-erc3+warmind` |
 | **Ramp `C*` &amp; Poisson Goodput SLA** | **`C* = 16 (PASS)`** · **`120 req/min (PASS)`** | — | `C=16` p99 `4.985 s` · TPOT `60.56 ms` · Poisson `92.9%` good |
@@ -114,7 +116,9 @@ Measured strictly offline in one continuous isolated session (`--effort low`, al
 | **⚡ RigMark Concurrency (`8`)** | `8.0 / 8.0` | **`8.0 / 8.0`** (**#1 WORLD**) | **`C=8 420.7 tok/s`** median (**`477.6` peak**) · `C=4 260.6` (`289.7` pk) · `C=2 177.7` (`201.6` pk) · `C=1 113.1` (`134.0` pk) |
 | **🌊 SparkGLM Staggered C4 (`20`)** | `16.6` (`17.39 s`) | **`16.9 / 20.0`** (**`16.95 s`**, best **`16.92 s`**) | **`-0.44 s` vs v1.2.0 / `-1.78 s` vs v1.1.0** via `N32-K256` TC + 0-ULP `pack12` Router + `M16` LM Head · `gap=1.23 s` (`3/3`) · `4/4` full (`3/3`) |
 | **🚀 RigMark Prefill (`15`)** | `12.7` | **`12.7 / 15.0`** (`6.7` cold + **`6.0/6` warm**) | **`cold_cache_verified: true`** (`cache_salt` isolated) · Cold: `8K 12,473` · `32K 15,509` · `64K 15,791` · `128K 15,749` · `256K 15,461` · Warm 256K: **`1.645M tok/s` (`0.159 s`)** |
-| **💬 RigMark Decode (`12`)** | `9.4` | **`9.2 / 12.0`** (**100% Cold Honest**) | **`prose 61.5 tok/s` (`+3.7` vs v1.2.0, `63.0` pk)** · **`code 127.7` (`133.4` pk)** · **`structured 146.9` (`180.7` pk)** · **`15/15` Gates PASS** |
+| **💬 RigMark Decode (`12`)** | `9.4` | **`9.2 / 12.0`** (**100% Cold Honest**) | **`prose 61.5–61.9 tok/s` (`+4.1` vs v1.2.0)** · **`code 127.7` (`133.4` pk)** · **`structured 146.9` (`180.7` pk)** · **`15/15` Gates PASS** |
+
+> **v1.3.1 Strict `BINV=1` (`WENFENG_BINV_MAX_M=256` default) Spot Verification**: `prose 61.9 tok/s`, `C=1 130.7 tok/s`, `C=8 369.9 tok/s` *(still `8.0/8.0` #1 World)*, `C4 17.34 s` best, with **100% bit-exact `T=0` SHA-256 identity** across cold, short-cached, Radix-cached, `C=4`, `C=8`, and mixed `T=0 + T=0.7` batches. Set `WENFENG_BINV_MAX_M=16` for peak `C=8 420.7–477.6 tok/s` / `C4 16.95 s`.
 
 ### 2B. Live `>420K` Multi-Turn Multimodal Vision Prefix Cache
 
@@ -130,7 +134,7 @@ Measured strictly offline in one continuous isolated session (`--effort low`, al
 
 Evaluated end-to-end on real **4&times; GB10** silicon (`--mode lossless`, `T=0`, `seed=42`) against the full DGX Talk Golden Benchmark v2.0 quality matrix:
 
-| Quality Dimension | WenFeng v1.3.0 (`--mode lossless`) | Verified Evidence on 4&times; GB10 |
+| Quality Dimension | WenFeng v1.3.1 (`--mode lossless`) | Verified Evidence on 4&times; GB10 |
 |---|---:|---|
 | **Surface A Intelligence Hard-Set (18 Qs)** | **`18 / 18` (`100%`)** | Derivative `x·ln(x)`=`2`, `1..100 div 3|5`=`47` (`3.39s`), Fib one-liner w/ `print`, `electron-rich`, `pair annihilation`, all 6 trivia, all 3 abstentions, **Collatz `996`**, **Pelican SVG** |
 | **Community Lab: Collatz 996 &amp; Pelican SVG** | **PASS / PASS** | Collatz converges cleanly to **`996`** (`stop`); Pelican SVG **`6,361 B`** passes strict Python `ET.fromstring` **`VALID_XML`** |
@@ -260,7 +264,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete low-level hardware, plug
 
 Our live 4&times; GB10 production cluster is certified on a **mixed-OEM topology** (`2× NVIDIA DGX Spark OEM` + `2× FusionXpark GB10`) running 100% seamlessly at `9.29 µs` Ring4 latency and `0` Xids:
 
-| Layer | Certified Reference Version (`v1.3.0`) | Must Match Across All 4 Nodes? | Why It Matters |
+| Layer | Certified Reference Version (`v1.3.1`) | Must Match Across All 4 Nodes? | Why It Matters |
 |---|---|---|---|
 | **DGX OS / OTA** | Ubuntu `24.04.5 LTS` &middot; **DGX OTA `7.6.0`** | **YES (Mandatory)** | Keeps `libibverbs`, `liburing`, systemd, and glibc ABI identical across all 4 ranks |
 | **Linux Kernel** | **`7.0.0-1019-nvidia-64k`** | **YES (Mandatory)** | 64K-page GB10 UMA/UVM memory policy and inbox `mlx5_ib` RoCEv2 driver parity |
@@ -306,7 +310,11 @@ sudo reboot
 | `WENFENG_SEG_GRAPH` | `1` | Multi-layer in-graph RDMA mailbox CUDA Graphs across `C=1..32` |
 | `WENFENG_SPEC_MEM` | `1` | Zero-overhead lossless Per-Alias multi-order `SpecMem` + cross-slot `SharedBatchPld` (in-memory per process) |
 | `WENFENG_SPEC_MEM_PERSIST` | `0` | Opt-in cross-restart disk persistence for `SpecMem` (`0` default guarantees 100% cold-start benchmark honesty) |
-| `WENFENG_CERT_2STAGE` | `1` | Two-Stage 0-ULP 4-Bit Certified Target LM Head (`M = 1..16` exact MXFP4 screen + zero-SMEM shared INT8 refiner; `M > 16` exact cuBLASLt BF16 TC) |
+| `WENFENG_CERT_2STAGE` | `1` | Two-Stage 0-ULP 4-Bit Certified Target LM Head (`M = 1..binv_max_m` 16-row tiled MXFP4+INT8+BF16 for both greedy &amp; mixed batches) |
+| `WENFENG_BINV_MAX_M` | `256` | Strict 100% Batch-Invariant (`BINV=1`) `M` ceiling guaranteeing bit-exact `T=0` parity across cold, prefix-cached, `C=4`/`C=8`, and mixed `T=0+T>0` batches (`16` = peak `C=8` cuBLASLt throughput) |
+| `WENFENG_MIN_AVAIL_MIB` | `768` | Emergency host `MemAvailable` admission floor in MiB (`<= 512 MiB` when idle; `0` disables). Triggers `malloc_trim(0)` before returning HTTP 429 |
+| `WENFENG_MAX_SWAP_GROWTH_MIB` | `1024` | Max allowed runtime swap growth (MiB) above post-boot baseline before HTTP 429 backpressure (`0` disables; eliminates false-429 lockouts from pre-existing OS swap) |
+| `WENFENG_KV_PAGES` | `131072` | Default paged KV pool per rank (`2.10M` tokens = `2×` 1M context; pass `262144` for `4.19M` tokens) |
 | `WENFENG_L2_PERSIST` | `1` | Dynamic GB10 `0 ↔ 16 MiB` hardware L2 persisting cache window around `resw2` |
 | `WENFENG_MAX_CONCURRENCY` | `32` | Maximum concurrent active KV slots (`1M` context capable) |
 | `WENFENG_MAX_HTTP_CONNS` | `256` | Bounded HTTP/1.1 Keep-Alive connection cap (returns 503 cleanly on overflow) |

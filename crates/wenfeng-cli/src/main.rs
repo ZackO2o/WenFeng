@@ -298,7 +298,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                 i += 2;
             }
             "--kv-pages" if i + 1 < args.len() => {
-                cfg.max_kv_pages = args[i + 1].parse().unwrap_or(262_144).clamp(512, 524_288);
+                cfg.max_kv_pages = args[i + 1].parse().unwrap_or(131_072).clamp(512, 524_288);
                 i += 2;
             }
             "--cluster" => { enable_cluster = true; i += 1; }
@@ -310,7 +310,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             "--prev" if i + 1 < args.len() => { prev_s = args[i + 1].clone(); i += 2; }
             "--dry-verify" => { cfg.dry_verify = true; i += 1; }
             "-h" | "--help" => {
-                println!("Usage: wenfeng serve --cluster --model-dir <hf_dir> [--bind 0.0.0.0:8199] [--head-ip <ip>] [--port 29799] [--gid -1] [--mode lossless|turbo] [--max-concurrency 32] [--kv-pages 262144] [--next hca0,hca1] [--prev hca0,hca1]");
+                println!("Usage: wenfeng serve --cluster --model-dir <hf_dir> [--bind 0.0.0.0:8199] [--head-ip <ip>] [--port 29799] [--gid -1] [--mode lossless|turbo] [--max-concurrency 32] [--kv-pages 131072] [--next hca0,hca1] [--prev hca0,hca1]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -358,7 +358,7 @@ fn cmd_worker(args: &[String]) -> ExitCode {
     let mut model_dir = "/data/models/DeepSeek-V4.1-Flash-1214".to_string();
     let mut mode = wenfeng_model::resident::PrecisionMode::Lossless;
     let mut max_slots = 32usize;
-    let mut max_kv_pages = 262_144usize;
+    let mut max_kv_pages = 131_072usize;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -380,9 +380,9 @@ fn cmd_worker(args: &[String]) -> ExitCode {
                 i += 2;
             }
             "--max-concurrency" if i + 1 < args.len() => { max_slots = args[i + 1].parse().unwrap_or(32).clamp(1, 256); i += 2; }
-            "--kv-pages" if i + 1 < args.len() => { max_kv_pages = args[i + 1].parse().unwrap_or(262_144).clamp(512, 524_288); i += 2; }
+            "--kv-pages" if i + 1 < args.len() => { max_kv_pages = args[i + 1].parse().unwrap_or(131_072).clamp(512, 524_288); i += 2; }
             "-h" | "--help" => {
-                println!("Usage: wenfeng worker --rank <1|2|3> --head-ip <ip> [--port 29799] [--gid -1] [--model-dir <hf_dir>] [--mode lossless|turbo] [--max-concurrency 32] [--kv-pages 262144] [--next hca0,hca1] [--prev hca0,hca1]");
+                println!("Usage: wenfeng worker --rank <1|2|3> --head-ip <ip> [--port 29799] [--gid -1] [--model-dir <hf_dir>] [--mode lossless|turbo] [--max-concurrency 32] [--kv-pages 131072] [--next hca0,hca1] [--prev hca0,hca1]");
                 return ExitCode::SUCCESS;
             }
             other => {

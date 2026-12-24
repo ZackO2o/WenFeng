@@ -197,10 +197,26 @@ int wenfeng_bench_engram_uring(const char* path, WenfengEngramBenchResult* out) 
 #define ENGRAM_Q_QD 128
 #define ENGRAM_QD (ENGRAM_NQ * ENGRAM_Q_QD)
 #define ENGRAM_ROWS_PER_TOK 24
-#define ENGRAM_ROW_CACHE_BITS_HI 25
-#define ENGRAM_ROW_CACHE_BITS_LO 24
-#define ENGRAM_ROW_CACHE_BITS_FS 23
+#define ENGRAM_ROW_CACHE_BITS_HI 24
+#define ENGRAM_ROW_CACHE_BITS_LO 21
+#define ENGRAM_ROW_CACHE_BITS_FS 21
 #define ENGRAM_CACHE_LOCK_STRIPES 256
+
+static uint64_t engram_host_mem_avail_mib(void) {
+    FILE* f = fopen("/proc/meminfo", "r");
+    if (!f) return 0ULL;
+    char line[256];
+    uint64_t avail_kb = 0ULL;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "MemAvailable:", 13) == 0) {
+            unsigned long long v = 0ULL;
+            if (sscanf(line + 13, "%llu", &v) == 1) avail_kb = (uint64_t)v;
+            break;
+        }
+    }
+    fclose(f);
+    return avail_kb / 1024ULL;
+}
 
 static inline size_t engram_row_hash(uint64_t local_row, uint64_t mask) {
     return (size_t)(((local_row * 2654435761ULL) >> 8) & mask);
@@ -369,7 +385,9 @@ static void engram_init_row_cache(WenfengEngramReader* r, int default_bits) {
             if (tptr && posix_memalign(&dptr, 4096, data_bytes) == 0) {
                 madvise(dptr, data_bytes, MADV_NOHUGEPAGE);
                 memset(tptr, 0xFF, (size_t)(slots * sizeof(uint32_t)));
-                memset(dptr, 0, data_bytes);
+                /* Leave dptr untouched so Linux demand-faults pages lazily only on cache misses
+                 * (tags are all 0xFFFFFFFF = empty, so dptr is never read before being written;
+                 * saves >1–4 GiB of physical UMA RAM immediately after boot!). */
                 r->cache_tags[li] = tptr;
                 r->cache_data[li] = (uint8_t*)dptr;
             } else {
@@ -789,9 +807,21 @@ void* wenfeng_engram_reader_open_hf_head(
         }
     }
 
-    /* Async-boot 100% RAM-resident UE8M0 scale tables (default ON when scale rows fit cleanly) */
+    /* Async-boot 100% RAM-resident UE8M0 scale tables (default ON when host has >= 108 GiB pre-boot
+     * MemAvailable so Desktop/Docker GB10 nodes never starve below 6 GiB after ~90 GiB GPU load;
+     * operators may force ON with WENFENG_ENGRAM_FULL_SCALE=1 or OFF with =0). */
     const char* fs_env = getenv("WENFENG_ENGRAM_FULL_SCALE");
-    int want_fs = (!fs_env || fs_env[0] != '0') && (s_rows_l1 > 0ULL && s_rows_l14 > 0ULL);
+    int force_fs_on = (fs_env && fs_env[0] == '1');
+    int force_fs_off = (fs_env && fs_env[0] == '0');
+    uint64_t pre_avail_mib = engram_host_mem_avail_mib();
+    int want_fs = !force_fs_off && (s_rows_l1 > 0ULL && s_rows_l14 > 0ULL);
+    if (want_fs && !force_fs_on && pre_avail_mib > 0ULL && pre_avail_mib < 108000ULL) {
+        fprintf(stderr,
+                "[WenFeng Engram] Host MemAvailable=%llu MiB < 108000 MiB -> auto-disabling 5.72 GiB full_scale "
+                "(using 64 MiB 4KiB Scale-Page Cache; set WENFENG_ENGRAM_FULL_SCALE=1 to force)\n",
+                (unsigned long long)pre_avail_mib);
+        want_fs = 0;
+    }
     if (want_fs) {
         int alloc_ok = 1;
         for (int li = 0; li < 2; ++li) {

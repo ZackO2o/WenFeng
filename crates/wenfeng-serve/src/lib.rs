@@ -3868,6 +3868,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let (gpu_tx, has_vision) = if !dry {
         if let Some(cc) = cluster_cfg {
             let engine = ResidentClusterEngine::boot(&cc)?;
+            sched.record_post_boot_mem_baseline();
             let hv = engine.has_vision();
             (
                 Some(spawn_gpu_coordinator(

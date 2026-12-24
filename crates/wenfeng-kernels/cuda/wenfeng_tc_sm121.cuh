@@ -1621,7 +1621,7 @@ void ntc_gemm_bf16_sm121_kernel(
 }
 
 // High-Occupancy 0-ULP Deterministic N16 BF16 TC GEMM for M <= 16 (comp_wkv/wgate: 32 CTAs vs 8 -> 4x faster!)
-// Grid: (cdiv(N, 16), 1), Block: 64 threads (2 warps), 4.6 KiB SMEM -> 8 CTAs/SM, 0 spills!
+// Grid: (cdiv(N, 16), cdiv(M, 16)), Block: 64 threads (2 warps), 4.6 KiB SMEM -> 8 CTAs/SM, 0 spills!
 __global__ __launch_bounds__(64, 8)
 void ntc_gemm_bf16_m16_n16_sm121_kernel(
     const __nv_bfloat16* __restrict__ A, // [M, K]
@@ -1630,7 +1630,8 @@ void ntc_gemm_bf16_m16_n16_sm121_kernel(
     int M, int N, int K
 ) {
     const int n0 = static_cast<int>(blockIdx.x) * 16;
-    if (n0 >= N) return;
+    const int m0 = static_cast<int>(blockIdx.y) * 16;
+    if (n0 >= N || m0 >= M) return;
     const int tid  = static_cast<int>(threadIdx.x); // 0..63
     const int wid  = tid >> 5;
     const int lane = tid & 31;
@@ -1646,14 +1647,15 @@ void ntc_gemm_bf16_m16_n16_sm121_kernel(
     const int r = tid >> 2;        // 0..15
     const int c = (tid & 3) * 8;   // 0, 8, 16, 24 (16B uint4!)
     const int gn = n0 + r;
+    const int gm = m0 + r;
     const int n_stages = K >> 5;
 
     auto issue_stage = [&](int s_idx, int buf) {
         const int k0 = s_idx * 32;
         const bool pb = (gn < N);
-        const bool pa = (r < M);
+        const bool pa = (gm < M);
         ntc_cp_async_ef_16(&smB[buf][r][c], pb ? (W + static_cast<size_t>(gn) * K + k0 + c) : W, ev_first, pb);
-        ntc_cp_async_16(&smA[buf][r][c],    pa ? (A + static_cast<size_t>(r)  * K + k0 + c) : A, pa);
+        ntc_cp_async_16(&smA[buf][r][c],    pa ? (A + static_cast<size_t>(gm) * K + k0 + c) : A, pa);
         ntc_cp_async_commit();
     };
 
@@ -1679,13 +1681,14 @@ void ntc_gemm_bf16_m16_n16_sm121_kernel(
     }
 
     const int gc = n0 + wn + t * 2;
-    if (g < M && gc + 1 < N) {
-        Y_f32[static_cast<size_t>(g) * N + gc]     = d0;
-        Y_f32[static_cast<size_t>(g) * N + gc + 1] = d1;
+    const int gr0 = m0 + g, gr1 = m0 + g + 8;
+    if (gr0 < M && gc + 1 < N) {
+        Y_f32[static_cast<size_t>(gr0) * N + gc]     = d0;
+        Y_f32[static_cast<size_t>(gr0) * N + gc + 1] = d1;
     }
-    if (g + 8 < M && gc + 1 < N) {
-        Y_f32[static_cast<size_t>(g + 8) * N + gc]     = d2;
-        Y_f32[static_cast<size_t>(g + 8) * N + gc + 1] = d3;
+    if (gr1 < M && gc + 1 < N) {
+        Y_f32[static_cast<size_t>(gr1) * N + gc]     = d2;
+        Y_f32[static_cast<size_t>(gr1) * N + gc + 1] = d3;
     }
 }
 
@@ -2039,8 +2042,9 @@ void ntc_router_pack12_m16_tc_kernel(
     int M, int N
 ) {
     const int g_n  = static_cast<int>(blockIdx.x); // 0..47 (N/8)
+    const int m0   = static_cast<int>(blockIdx.y) * 16;
     const int n0   = g_n * 8;
-    if (n0 >= N) return;
+    if (n0 >= N || m0 >= M) return;
     const int tid  = static_cast<int>(threadIdx.x); // 0..255
     const int wid  = tid >> 5;                      // 0..7 (In-CTA Split-K = 8!)
     const int lane = tid & 31;
@@ -2054,7 +2058,7 @@ void ntc_router_pack12_m16_tc_kernel(
     const uint64_t ev_first = ntc_evict_first_pol();
     const int ci_beg = wid * 20;
     const int ci_end = ci_beg + 20;
-    const int r0 = g, r1 = g + 8;
+    const int r0 = m0 + g, r1 = m0 + g + 8;
     const bool r0_ok = (r0 < M), r1_ok = (r1 < M);
     const __nv_bfloat16* x_r0 = X + static_cast<size_t>(r0_ok ? r0 : 0) * 5120ULL;
     const __nv_bfloat16* x_r1 = X + static_cast<size_t>(r1_ok ? r1 : 0) * 5120ULL;
@@ -2109,11 +2113,12 @@ void ntc_router_pack12_m16_tc_kernel(
     __syncthreads();
 
     if (tid < 128) {
-        const int mr = tid >> 3; // 0..15
+        const int lr = tid >> 3; // 0..15
+        const int mr = m0 + lr;
         const int nc = tid & 7;  // 0..7
         if (mr < M) {
-            float s0 = (smRed[0][mr][nc] + smRed[1][mr][nc]) + (smRed[2][mr][nc] + smRed[3][mr][nc]);
-            float s1 = (smRed[4][mr][nc] + smRed[5][mr][nc]) + (smRed[6][mr][nc] + smRed[7][mr][nc]);
+            float s0 = (smRed[0][lr][nc] + smRed[1][lr][nc]) + (smRed[2][lr][nc] + smRed[3][lr][nc]);
+            float s1 = (smRed[4][lr][nc] + smRed[5][lr][nc]) + (smRed[6][lr][nc] + smRed[7][lr][nc]);
             Y_f32[static_cast<size_t>(mr) * N + n0 + nc] = s0 + s1;
         }
     }

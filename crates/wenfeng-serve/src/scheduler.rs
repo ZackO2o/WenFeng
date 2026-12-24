@@ -398,8 +398,8 @@ impl Default for ServerConfig {
             model_name: "DeepSeek-V4.1-Flash".into(),
             model_dir: "/data/models/DeepSeek-V4.1-Flash-1214".into(),
             mode: PrecisionMode::Lossless,
-            max_concurrency: 16,
-            max_kv_pages: 48_000,
+            max_concurrency: 32,
+            max_kv_pages: 131_072,
             guard_cfg: ThinkingGuardConfig::default(),
             dry_verify: false,
             cluster: None,
@@ -731,11 +731,29 @@ pub struct BatchScheduler {
     pub metrics: Arc<ServerMetrics>,
     pub states: Mutex<HashMap<String, ResidentStateRecord>>,
     state_seq: AtomicU64,
+    baseline_swap_mib: AtomicU64,
+    mem_guard_last_log_s: AtomicU64,
 }
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub fn trim_host_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+pub fn trim_host_heap() {}
 
 impl BatchScheduler {
     pub fn new(cfg: ServerConfig) -> Self {
         let pool = PagedKvPool::new(cfg.max_concurrency, cfg.max_kv_pages);
+        let (_, init_swap) = Self::host_mem_mib();
         Self {
             cfg,
             kv_pool: Arc::new(Mutex::new(pool)),
@@ -743,7 +761,67 @@ impl BatchScheduler {
             metrics: Arc::new(ServerMetrics::default()),
             states: Mutex::new(HashMap::new()),
             state_seq: AtomicU64::new(1),
+            baseline_swap_mib: AtomicU64::new(init_swap),
+            mem_guard_last_log_s: AtomicU64::new(0),
         }
+    }
+
+    /// Captures post-boot OS swap baseline after model weights finish loading and trims glibc arenas
+    /// back to the OS so pre-existing desktop/boot swap never triggers false-positive HTTP 429s.
+    pub fn record_post_boot_mem_baseline(&self) {
+        trim_host_heap();
+        let (avail, swap) = Self::host_mem_mib();
+        self.baseline_swap_mib.store(swap, Ordering::Relaxed);
+        if avail > 0 {
+            eprintln!(
+                "[WenFeng MemGuard] Post-boot baseline: MemAvailable={} MiB, SwapUsed={} MiB (floor={} MiB, max_swap_growth=+{} MiB)",
+                avail,
+                swap,
+                Self::mem_min_avail_mib(),
+                Self::mem_max_swap_growth_mib(),
+            );
+        }
+    }
+
+    fn mem_min_avail_mib() -> u64 {
+        std::env::var("WENFENG_MIN_AVAIL_MIB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(768)
+    }
+
+    fn mem_max_swap_growth_mib() -> u64 {
+        std::env::var("WENFENG_MAX_SWAP_GROWTH_MIB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1024)
+    }
+
+    #[inline]
+    fn mem_pressure_exceeded(
+        avail_mib: u64,
+        swap_mib: u64,
+        baseline_swap_mib: u64,
+        active_slots: usize,
+        min_avail_mib: u64,
+        max_swap_growth_mib: u64,
+    ) -> bool {
+        if avail_mib == 0 {
+            return false;
+        }
+        // When idle (active_slots == 0), cap floor at 512 MiB so a single request is only rejected
+        // on imminent Linux OOM (GPU weights & KV pool are already 100% pre-allocated at boot!).
+        let eff_min_avail = if min_avail_mib == 0 {
+            0
+        } else if active_slots == 0 {
+            min_avail_mib.min(512)
+        } else {
+            min_avail_mib
+        };
+        let low_avail = eff_min_avail > 0 && avail_mib < eff_min_avail;
+        let swap_growth_bad = max_swap_growth_mib > 0
+            && swap_mib > baseline_swap_mib.saturating_add(max_swap_growth_mib);
+        low_avail || swap_growth_bad
     }
 
     fn next_state_id(&self) -> String {
@@ -882,16 +960,34 @@ impl BatchScheduler {
     }
 
     /// Emergency Linux host RAM / Swap safety check before admitting a new concurrent agent.
-    /// Prevents OOM-killer & swap thrashing on unified-memory GB10 nodes!
+    /// Uses configurable `WENFENG_MIN_AVAIL_MIB` (default 768 MiB; <=512 MiB when idle) and
+    /// relative swap growth `WENFENG_MAX_SWAP_GROWTH_MIB` (default +1024 MiB over post-boot baseline),
+    /// calling `malloc_trim(0)` first so stale glibc arenas or pre-existing OS swap never cause 429 loops.
     pub fn check_host_mem_safe(&self) -> Result<(), &'static str> {
+        let min_avail = Self::mem_min_avail_mib();
+        let max_swap_growth = Self::mem_max_swap_growth_mib();
+        let base_swap = self.baseline_swap_mib.load(Ordering::Relaxed);
+        let active = self.kv_pool.lock().map(|p| p.active_slots()).unwrap_or(0);
         let (avail_mib, swap_mib) = Self::host_mem_mib();
-        // On Linux (avail_mib > 0), enforce emergency admission floor (2048 MiB) & Swap guard (512 MiB)
-        if avail_mib > 0 && (avail_mib < 2048 || swap_mib > 512) {
+        if Self::mem_pressure_exceeded(avail_mib, swap_mib, base_swap, active, min_avail, max_swap_growth) {
+            trim_host_heap();
             if let Ok(mut p) = self.kv_pool.lock() {
                 p.evict_lru_unpinned(4096);
             }
             let (avail2, swap2) = Self::host_mem_mib();
-            if avail2 > 0 && (avail2 < 2048 || swap2 > 512) {
+            if Self::mem_pressure_exceeded(avail2, swap2, base_swap, active, min_avail, max_swap_growth) {
+                let now_s = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let prev = self.mem_guard_last_log_s.load(Ordering::Relaxed);
+                if now_s >= prev.saturating_add(10)
+                    && self.mem_guard_last_log_s.compare_exchange(prev, now_s, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                {
+                    eprintln!(
+                        "[WenFeng MemGuard] 429 backpressure: avail={avail2} MiB (floor={min_avail} MiB, active={active}), swap={swap2} MiB (baseline={base_swap} + max_growth={max_swap_growth} MiB)"
+                    );
+                }
                 return Err("host memory/swap safety floor active (try again shortly)");
             }
         }
@@ -1176,5 +1272,21 @@ mod tests {
         drop(lease_a);
         drop(lease_a2);
         drop(lease_b);
+    }
+
+    #[test]
+    fn test_mem_guard_prevents_false_429_on_low_ram_and_preexisting_swap() {
+        // Downstream report: 1344 MiB MemAvailable + pre-existing 600 MiB OS swap MUST NOT trigger 429!
+        assert!(!BatchScheduler::mem_pressure_exceeded(1344, 600, 600, 0, 768, 1024));
+        assert!(!BatchScheduler::mem_pressure_exceeded(1344, 600, 600, 4, 768, 1024));
+        // Idle server (active=0) allows requests down to 512 MiB; busy server enforces configured 768 MiB floor.
+        assert!(!BatchScheduler::mem_pressure_exceeded(600, 600, 600, 0, 768, 1024));
+        assert!(BatchScheduler::mem_pressure_exceeded(600, 600, 600, 2, 768, 1024));
+        assert!(BatchScheduler::mem_pressure_exceeded(400, 600, 600, 0, 768, 1024));
+        // Only swap GROWTH > +1024 MiB over post-boot baseline triggers swap guard!
+        assert!(!BatchScheduler::mem_pressure_exceeded(4096, 1600, 600, 1, 768, 1024));
+        assert!(BatchScheduler::mem_pressure_exceeded(4096, 1700, 600, 1, 768, 1024));
+        // Explicit 0 disables guards cleanly.
+        assert!(!BatchScheduler::mem_pressure_exceeded(256, 8000, 0, 8, 0, 0));
     }
 }
