@@ -960,9 +960,8 @@ __global__ void np4_moe_csr_hist48_kernel(
     for (int e = tid; e < 384; e += 256) sm_cnt[e] = 0;
     __syncthreads();
     const int total = M * 6;
-    const int per_blk = (total + kNp4CsrBlks - 1) / kNp4CsrBlks;
-    const int p_beg = bid * per_blk;
-    const int p_end = min(total, p_beg + per_blk);
+    const int p_beg = static_cast<int>((static_cast<int64_t>(bid) * total) / kNp4CsrBlks);
+    const int p_end = static_cast<int>((static_cast<int64_t>(bid + 1) * total) / kNp4CsrBlks);
     for (int p = p_beg + tid; p < p_end; p += 256) {
         int eid = __ldg(top6_ids + p);
         if (eid >= 0 && eid < 384) atomicAdd(&sm_cnt[eid], 1);
@@ -1098,9 +1097,8 @@ __global__ void np4_moe_csr_scatter48_kernel(
     for (int e = tid; e < 384; e += 256) sm_cur[e] = blk_off[bid * 384 + e];
     __syncthreads();
     const int total = M * 6;
-    const int per_blk = (total + kNp4CsrBlks - 1) / kNp4CsrBlks;
-    const int p_beg = bid * per_blk;
-    const int p_end = min(total, p_beg + per_blk);
+    const int p_beg = static_cast<int>((static_cast<int64_t>(bid) * total) / kNp4CsrBlks);
+    const int p_end = static_cast<int>((static_cast<int64_t>(bid + 1) * total) / kNp4CsrBlks);
     for (int p = p_beg + tid; p < p_end; p += 256) {
         int eid = __ldg(top6_ids + p);
         if (eid >= 0 && eid < 384) {

@@ -60,6 +60,29 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+/// Mixes optional request-level `cache_salt` (vLLM / SparkModelBench Protocol 3) or
+/// `prompt_cache_key` (OpenAI) into `plugin.kv_salt` so distinct salts isolate both Radix
+/// prefix cache lookups and short-prompt cache hits with zero cross-contamination.
+fn apply_request_cache_salt(val: &JsonVal, plugin: &mut PluginBinding) {
+    let salt_str = val
+        .get("cache_salt")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("prompt_cache_key").and_then(|v| v.as_str()));
+    if let Some(s) = salt_str {
+        if !s.is_empty() {
+            let mut h: u64 = 0xcbf29ce484222325 ^ plugin.kv_salt.wrapping_mul(0x9e3779b97f4a7c15);
+            for &b in s.as_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xff51afd7ed558ccd);
+            h ^= h >> 33;
+            plugin.kv_salt = if h == 0 { 0x5A17_5A17_u64 } else { h };
+        }
+    }
+}
+
 fn resolve_model_openai(
     stream: &mut TcpStream,
     state: &AppState,
@@ -67,8 +90,10 @@ fn resolve_model_openai(
 ) -> Result<(String, PluginBinding), std::io::Result<()>> {
     let req_m = val.get("model").and_then(|v| v.as_str()).unwrap_or("");
     let reg = state.plugins.lock().unwrap();
-    if let Some(resolved) = reg.resolve_model(req_m, &state.sched.cfg.model_name) {
-        return Ok(resolved);
+    if let Some((model, mut plugin)) = reg.resolve_model(req_m, &state.sched.cfg.model_name) {
+        drop(reg);
+        apply_request_cache_salt(val, &mut plugin);
+        return Ok((model, plugin));
     }
     let avail = reg.active_model_ids(&state.sched.cfg.model_name).join("', '");
     drop(reg);
@@ -87,8 +112,10 @@ fn resolve_model_anthropic(
 ) -> Result<(String, PluginBinding), std::io::Result<()>> {
     let req_m = val.get("model").and_then(|v| v.as_str()).unwrap_or("");
     let reg = state.plugins.lock().unwrap();
-    if let Some(resolved) = reg.resolve_model(req_m, &state.sched.cfg.model_name) {
-        return Ok(resolved);
+    if let Some((model, mut plugin)) = reg.resolve_model(req_m, &state.sched.cfg.model_name) {
+        drop(reg);
+        apply_request_cache_salt(val, &mut plugin);
+        return Ok((model, plugin));
     }
     let avail = reg.active_model_ids(&state.sched.cfg.model_name).join("', '");
     drop(reg);
@@ -4140,5 +4167,28 @@ mod tests {
         assert!(models.contains(&"DeepSeek-V4.1-Flash-ultra".to_string()));
         assert!(models.contains(&"DeepSeek-V4.1-Flash-uncensored".to_string()));
         assert!(models.contains(&"DeepSeek-V4.1-Flash-ultra-uncensored".to_string()));
+    }
+
+    #[test]
+    fn test_request_cache_salt_isolation() {
+        let v_none = parse_json(r#"{"model":"DeepSeek-V4.1-Flash"}"#).unwrap();
+        let v_a = parse_json(r#"{"model":"DeepSeek-V4.1-Flash","cache_salt":"run-a-001"}"#).unwrap();
+        let v_b = parse_json(r#"{"model":"DeepSeek-V4.1-Flash","cache_salt":"run-b-002"}"#).unwrap();
+        let v_k = parse_json(r#"{"model":"DeepSeek-V4.1-Flash","prompt_cache_key":"tenant-42"}"#).unwrap();
+        let mut p_none = PluginBinding::default();
+        let mut p_a1 = PluginBinding::default();
+        let mut p_a2 = PluginBinding::default();
+        let mut p_b = PluginBinding::default();
+        let mut p_k = PluginBinding::default();
+        apply_request_cache_salt(&v_none, &mut p_none);
+        apply_request_cache_salt(&v_a, &mut p_a1);
+        apply_request_cache_salt(&v_a, &mut p_a2);
+        apply_request_cache_salt(&v_b, &mut p_b);
+        apply_request_cache_salt(&v_k, &mut p_k);
+        assert_eq!(p_none.kv_salt, 0);
+        assert_ne!(p_a1.kv_salt, 0);
+        assert_eq!(p_a1.kv_salt, p_a2.kv_salt, "identical cache_salt must match for warm replay");
+        assert_ne!(p_a1.kv_salt, p_b.kv_salt, "distinct cache_salt must isolate prefix cache");
+        assert_ne!(p_a1.kv_salt, p_k.kv_salt);
     }
 }

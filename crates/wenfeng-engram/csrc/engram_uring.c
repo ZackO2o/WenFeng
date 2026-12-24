@@ -193,7 +193,7 @@ int wenfeng_bench_engram_uring(const char* path, WenfengEngramBenchResult* out) 
  * - 3-pass 10-bit LSD radix LBA sort + gid dedup + 8 KiB physical-page coalescing
  * - Persistent zero-page-fault scratch buffers + 256-stripe race-free row cache
  * ============================================================================ */
-#define ENGRAM_NQ 4
+#define ENGRAM_NQ 8
 #define ENGRAM_Q_QD 128
 #define ENGRAM_QD (ENGRAM_NQ * ENGRAM_Q_QD)
 #define ENGRAM_ROWS_PER_TOK 24
@@ -762,8 +762,8 @@ void* wenfeng_engram_reader_open_hf_head(
         r->n_queues = q + 1;
     }
 
-    /* Spawn persistent pinned io_uring helper threads for queues 1..n_queues-1 (cores 15, 16, 17) */
-    const int worker_cpus[ENGRAM_NQ] = { -1, 15, 16, 17 };
+    /* Spawn persistent pinned io_uring helper threads for queues 1..n_queues-1 (A725 cores 12..18) */
+    const int worker_cpus[ENGRAM_NQ] = { -1, 12, 13, 14, 15, 16, 17, 18 };
     for (int q = 1; q < r->n_queues; ++q) {
         r->pool_args[q].r = r;
         r->pool_args[q].qid = q;

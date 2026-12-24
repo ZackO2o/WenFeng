@@ -4204,7 +4204,7 @@ impl ResidentClusterEngine {
                 5
             } else if m <= 8192 {
                 10
-            } else if m <= w2_nb10_max_m || (use_2half && (m & 7) == 0) {
+            } else if m <= w2_nb10_max_m || (use_2half && (m & 3) == 0) {
                 20
             } else {
                 40

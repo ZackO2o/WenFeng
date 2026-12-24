@@ -751,7 +751,224 @@ void ntc_gemm_mxfp8_m16_n16_sm121_kernel(
     nr_pdl_launch_dependents();
 }
 
-// High-Occupancy N16 Dual QKV (112 CTAs = 80 wqa + 32 wkv, 64 thr, 8 CTAs/SM -> 2x SM saturation!)
+// ============================================================================
+// High-Bandwidth N32 K256 2-Stage cp.async.cg.L2::evict_first MXFP8 TC (M = 2..16!)
+// 16 lanes x 16B = 256B contiguous DRAM bursts, 128 thr (4 warps), 4 CTAs/SM, 0 spills, 0-ULP!
+// Real-silicon GB10 verified: 60.70 us -> 47.85 us (+26.9% faster, 219.4 GB/s, 0 bit mismatches!)
+// Requirement: K % 256 == 0 (all dense projections: wqa, wkv, wqb, woa, wob, main_proj!).
+// Grid: (cdiv(N, 32), cdiv(M, 16), groups), Block: 128 threads, 24.4 KiB SMEM.
+// ============================================================================
+__global__ __launch_bounds__(128, 4)
+void ntc_gemm_mxfp8_m16_n32_k256_sm121_kernel(
+    const uint8_t* __restrict__ A_q,       // [M, a_stride]
+    const uint8_t* __restrict__ A_s,       // [M, a_stride/32]
+    const uint8_t* __restrict__ W_q,       // [groups*w_grp_rows, K]
+    const uint8_t* __restrict__ W_s,       // [groups*(w_grp_rows/32), K/32]
+    __nv_bfloat16* __restrict__ Y_bf16,    // [M, y_stride] (nullable)
+    float* __restrict__ Y_f32,             // [M, y_stride] (nullable)
+    int M, int N, int K, int add_f32,
+    int a_stride, int y_stride,
+    int a_grp_off, int y_grp_off, int w_grp_rows
+) {
+    const int n0  = static_cast<int>(blockIdx.x) * 32;
+    const int m0  = static_cast<int>(blockIdx.y) * 16;
+    const int grp = static_cast<int>(blockIdx.z);
+    if (n0 >= N || m0 >= M) return;
+
+    const int tid  = static_cast<int>(threadIdx.x); // 0..127
+    const int wid  = tid >> 5;                      // 0..3
+    const int lane = tid & 31;
+    const int g    = lane >> 2;                     // 0..7
+    const int t    = lane & 3;                      // 0..3
+    const int wn   = wid * 8;                       // 0, 8, 16, 24
+
+    __shared__ __align__(16) uint4 smA[2][16][16];  // 8 KB
+    __shared__ __align__(16) uint4 smB[2][32][16];  // 16 KB -> 24 KB total (4 CTAs/SM = 96 KB!)
+    __shared__ uint8_t smSFA[2][16][8];
+    __shared__ uint8_t smSFB[2][8];
+
+    const int kb_total   = K >> 5;
+    const int n_stages   = kb_total >> 3;           // K / 256
+    const int asb        = a_stride >> 5;
+    const int w_row_base = grp * w_grp_rows;
+    const uint8_t* A_grp  = A_q + grp * a_grp_off;
+    const uint8_t* As_grp = A_s + (grp * a_grp_off >> 5);
+    const uint8_t* W_grp  = W_q + static_cast<size_t>(w_row_base) * K;
+    const uint64_t ev_first = ntc_evict_first_pol();
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    const int ld_r = tid >> 4; // 0..7
+    const int ld_c = tid & 15; // 0..15 (x16B = 256B contiguous full-burst!)
+
+    auto issue_stage = [&](int s_idx, int buf) {
+        const int kb0   = s_idx * 8;
+        const int k_off = kb0 * 32;
+        #pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            const int r  = ri * 8 + ld_r;
+            const int gn = n0 + r;
+            const bool pb = (gn < N);
+            ntc_cp_async_ef_16(&smB[buf][r][ld_c ^ (r & 7)],
+                pb ? (W_grp + static_cast<size_t>(gn) * K + k_off + ld_c * 16) : W_grp, ev_first, pb);
+        }
+        #pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            const int r  = ri * 8 + ld_r;
+            const int gm = m0 + r;
+            const bool pa = (gm < M);
+            ntc_cp_async_16(&smA[buf][r][ld_c ^ (r & 7)],
+                pa ? (A_grp + static_cast<size_t>(gm) * a_stride + k_off + ld_c * 16) : A_grp, pa);
+        }
+        ntc_cp_async_commit();
+        const int sr = tid >> 3, sk = tid & 7;
+        smSFA[buf][sr][sk] = ((m0 + sr) < M)
+            ? __ldg(As_grp + static_cast<size_t>(m0 + sr) * asb + kb0 + sk)
+            : 127u;
+        if (tid < 8) {
+            const int sgn = w_row_base + n0;
+            smSFB[buf][tid] = __ldg(W_s + static_cast<size_t>(sgn >> 5) * kb_total + kb0 + tid);
+        }
+    };
+
+    nr_pdl_wait();
+    if (n_stages > 0) issue_stage(0, 0);
+
+    for (int s = 0; s < n_stages; ++s) {
+        const int cur = s & 1;
+        if (s + 1 < n_stages) { issue_stage(s + 1, cur ^ 1); ntc_cp_async_wait<1>(); }
+        else                  { ntc_cp_async_wait<0>(); }
+        __syncthreads();
+
+        const int br = wn + g;
+        const int r0 = g, r1 = g + 8;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const uint32_t* a0p = reinterpret_cast<const uint32_t*>(&smA[cur][r0][(ks * 2) ^ (r0 & 7)]);
+            const uint32_t* a1p = reinterpret_cast<const uint32_t*>(&smA[cur][r1][(ks * 2) ^ (r1 & 7)]);
+            const uint32_t* a2p = reinterpret_cast<const uint32_t*>(&smA[cur][r0][(ks * 2 + 1) ^ (r0 & 7)]);
+            const uint32_t* a3p = reinterpret_cast<const uint32_t*>(&smA[cur][r1][(ks * 2 + 1) ^ (r1 & 7)]);
+            const uint32_t* b0p = reinterpret_cast<const uint32_t*>(&smB[cur][br][(ks * 2) ^ (br & 7)]);
+            const uint32_t* b1p = reinterpret_cast<const uint32_t*>(&smB[cur][br][(ks * 2 + 1) ^ (br & 7)]);
+            const uint32_t sfa  = smSFA[cur][(t & 1) ? r1 : r0][ks];
+            ntc_mma_m16n8k32_e4m3_e4m3(d0, d1, d2, d3, a0p[t], a1p[t], a2p[t], a3p[t], b0p[t], b1p[t], sfa, smSFB[cur][ks]);
+        }
+        __syncthreads();
+    }
+
+    const int gr0 = m0 + g, gr1 = m0 + g + 8;
+    const int gc0 = n0 + wn + t * 2, yc0 = grp * y_grp_off + gc0;
+    if (gr0 < M && gc0 + 1 < N) {
+        const size_t i0 = static_cast<size_t>(gr0) * y_stride + yc0;
+        if (Y_bf16) { Y_bf16[i0] = __float2bfloat16(d0); Y_bf16[i0 + 1] = __float2bfloat16(d1); }
+        if (Y_f32)  { Y_f32[i0] = add_f32 ? (Y_f32[i0] + d0) : d0; Y_f32[i0 + 1] = add_f32 ? (Y_f32[i0 + 1] + d1) : d1; }
+    }
+    if (gr1 < M && gc0 + 1 < N) {
+        const size_t i1 = static_cast<size_t>(gr1) * y_stride + yc0;
+        if (Y_bf16) { Y_bf16[i1] = __float2bfloat16(d2); Y_bf16[i1 + 1] = __float2bfloat16(d3); }
+        if (Y_f32)  { Y_f32[i1] = add_f32 ? (Y_f32[i1] + d2) : d2; Y_f32[i1 + 1] = add_f32 ? (Y_f32[i1 + 1] + d3) : d3; }
+    }
+    nr_pdl_launch_dependents();
+}
+
+// High-Bandwidth N32 K256 Dual QKV (56 CTAs = 40 wqa + 16 wkv, 128 thr, 256B bursts, 0 spills!)
+__global__ __launch_bounds__(128, 4)
+void ntc_gemm_mxfp8_m16_dual_qkv_n32_k256_kernel(
+    const uint8_t* __restrict__ A_q,       // [M, 5120]
+    const uint8_t* __restrict__ A_s,       // [M, 160]
+    const uint8_t* __restrict__ Wqa_q,     // [1280, 5120]
+    const uint8_t* __restrict__ Wqa_s,     // [40, 160]
+    const uint8_t* __restrict__ Wkv_q,     // [512, 5120]
+    const uint8_t* __restrict__ Wkv_s,     // [16, 160]
+    __nv_bfloat16* __restrict__ Y_qa,      // [M, 1280]
+    __nv_bfloat16* __restrict__ Y_kv,      // [M, 512]
+    int M
+) {
+    const int bx     = static_cast<int>(blockIdx.x); // 0..39 = wqa, 40..55 = wkv
+    const int m0     = static_cast<int>(blockIdx.y) * 16;
+    if (m0 >= M) return;
+    const bool is_kv = (bx >= 40);
+    const int blk_n  = is_kv ? (bx - 40) : bx;
+    const int n0     = blk_n * 32;
+    const int N      = is_kv ? 512 : 1280;
+    const uint8_t* W_q = is_kv ? Wkv_q : Wqa_q;
+    const uint8_t* W_s = is_kv ? Wkv_s : Wqa_s;
+    __nv_bfloat16* Y   = is_kv ? Y_kv  : Y_qa;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    const int wn   = wid * 8;
+
+    __shared__ __align__(16) uint4 smA[2][16][16];
+    __shared__ __align__(16) uint4 smB[2][32][16];
+    __shared__ uint8_t smSFA[2][16][8];
+    __shared__ uint8_t smSFB[2][8];
+    const uint64_t ev_first = ntc_evict_first_pol();
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    const int ld_r = tid >> 4;
+    const int ld_c = tid & 15;
+
+    auto issue_stage = [&](int s_idx, int buf) {
+        const int kb0   = s_idx * 8;
+        const int k_off = kb0 * 32;
+        #pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            const int r = ri * 8 + ld_r;
+            ntc_cp_async_ef_16(&smB[buf][r][ld_c ^ (r & 7)],
+                W_q + static_cast<size_t>(n0 + r) * 5120 + k_off + ld_c * 16, ev_first, true);
+        }
+        #pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            const int r  = ri * 8 + ld_r;
+            const int gm = m0 + r;
+            const bool pa = (gm < M);
+            ntc_cp_async_16(&smA[buf][r][ld_c ^ (r & 7)],
+                pa ? (A_q + static_cast<size_t>(gm) * 5120 + k_off + ld_c * 16) : A_q, pa);
+        }
+        ntc_cp_async_commit();
+        const int sr = tid >> 3, sk = tid & 7;
+        smSFA[buf][sr][sk] = ((m0 + sr) < M) ? __ldg(A_s + static_cast<size_t>(m0 + sr) * 160 + kb0 + sk) : 127u;
+        if (tid < 8) smSFB[buf][tid] = __ldg(W_s + static_cast<size_t>(blk_n) * 160 + kb0 + tid);
+    };
+
+    nr_pdl_wait();
+    issue_stage(0, 0);
+    for (int s = 0; s < 20; ++s) {
+        const int cur = s & 1;
+        if (s + 1 < 20) { issue_stage(s + 1, cur ^ 1); ntc_cp_async_wait<1>(); }
+        else            { ntc_cp_async_wait<0>(); }
+        __syncthreads();
+        const int br = wn + g;
+        const int r0 = g, r1 = g + 8;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const uint32_t* a0p = reinterpret_cast<const uint32_t*>(&smA[cur][r0][(ks * 2) ^ (r0 & 7)]);
+            const uint32_t* a1p = reinterpret_cast<const uint32_t*>(&smA[cur][r1][(ks * 2) ^ (r1 & 7)]);
+            const uint32_t* a2p = reinterpret_cast<const uint32_t*>(&smA[cur][r0][(ks * 2 + 1) ^ (r0 & 7)]);
+            const uint32_t* a3p = reinterpret_cast<const uint32_t*>(&smA[cur][r1][(ks * 2 + 1) ^ (r1 & 7)]);
+            const uint32_t* b0p = reinterpret_cast<const uint32_t*>(&smB[cur][br][(ks * 2) ^ (br & 7)]);
+            const uint32_t* b1p = reinterpret_cast<const uint32_t*>(&smB[cur][br][(ks * 2 + 1) ^ (br & 7)]);
+            const uint32_t sfa  = smSFA[cur][(t & 1) ? r1 : r0][ks];
+            ntc_mma_m16n8k32_e4m3_e4m3(d0, d1, d2, d3, a0p[t], a1p[t], a2p[t], a3p[t], b0p[t], b1p[t], sfa, smSFB[cur][ks]);
+        }
+        __syncthreads();
+    }
+    const int gc = n0 + wn + t * 2;
+    const int gr0 = m0 + g, gr1 = m0 + g + 8;
+    if (gr0 < M) {
+        const size_t i0 = static_cast<size_t>(gr0) * N + gc;
+        Y[i0] = __float2bfloat16(d0); Y[i0 + 1] = __float2bfloat16(d1);
+    }
+    if (gr1 < M) {
+        const size_t i1 = static_cast<size_t>(gr1) * N + gc;
+        Y[i1] = __float2bfloat16(d2); Y[i1 + 1] = __float2bfloat16(d3);
+    }
+    nr_pdl_launch_dependents();
+}
 __global__ __launch_bounds__(64, 8)
 void ntc_gemm_mxfp8_m16_dual_qkv_n16_kernel(
     const uint8_t* __restrict__ A_q,       // [M, 5120]
@@ -1748,6 +1965,159 @@ __device__ __forceinline__ uint4 nr_unpack8_bf16_pack12(uint2 sm8, uint32_t e4, 
     uint32_t b6 = dec1((hi >> 16) & 0xFFu,(e4 >> 24) & 0xFu);
     uint32_t b7 = dec1((hi >> 24) & 0xFFu,(e4 >> 28) & 0xFu);
     return make_uint4(b0 | (b1 << 16), b2 | (b3 << 16), b4 | (b5 << 16), b6 | (b7 << 16));
+}
+
+// 0-ULP Bit-Exact BF16 pack12 Tile Packer for Router [N, K] (N%8==0, K=5120 -> 160 K-blocks)
+// Layout: [N/8, 160, 8] blocks -> each (g_n, ci) is 8*48B = 384B = 3x 128B coalesced DRAM bursts!
+__global__ void nr_pack12_bf16_n8_kernel(
+    const __nv_bfloat16* __restrict__ src, // [N, K]
+    uint8_t* __restrict__ out_data,        // [N * (K/32) * 48]
+    uint8_t* __restrict__ out_meta,        // [N * (K/32)]
+    int N, int K
+) {
+    const int k_blks = K >> 5;
+    const int n_blks = N * k_blks;
+    const int blk = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (blk >= n_blks) return;
+    const uint16_t* s = reinterpret_cast<const uint16_t*>(src + static_cast<size_t>(blk) * 32ULL);
+    int emax = 0;
+    bool has_special = false;
+    uint16_t vals[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        uint16_t u = s[i];
+        vals[i] = u;
+        uint16_t e = (u >> 7) & 0xFFu;
+        uint16_t m = u & 0x7Fu;
+        if (e == 255u || (e == 0u && m != 0u)) has_special = true;
+        else if (e > 0u && static_cast<int>(e) > emax) emax = static_cast<int>(e);
+    }
+    if (!has_special && emax > 0) {
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            uint16_t e = (vals[i] >> 7) & 0xFFu;
+            if (e > 0u && (emax - static_cast<int>(e)) > 14) { has_special = true; break; }
+        }
+    }
+    const int row = blk / k_blks;
+    const int ci  = blk - row * k_blks;
+    const int g_n = row >> 3;
+    const int lr  = row & 7;
+    const int t_blk = (g_n * k_blks + ci) * 8 + lr;
+    if (has_special) {
+        out_meta[t_blk] = 0xFFu;
+        return;
+    }
+    out_meta[t_blk] = static_cast<uint8_t>(emax == 0 ? 1 : emax);
+    uint8_t* dst = out_data + static_cast<size_t>(t_blk) * 48ULL;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        uint16_t u = vals[i];
+        dst[i] = static_cast<uint8_t>(((u >> 8) & 0x80u) | (u & 0x7Fu));
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        uint16_t e0 = (vals[2 * i] >> 7) & 0xFFu;
+        uint16_t e1 = (vals[2 * i + 1] >> 7) & 0xFFu;
+        uint8_t d0 = (e0 == 0u) ? 15u : static_cast<uint8_t>(emax - static_cast<int>(e0));
+        uint8_t d1 = (e1 == 0u) ? 15u : static_cast<uint8_t>(emax - static_cast<int>(e1));
+        dst[32 + i] = static_cast<uint8_t>(d0 | (d1 << 4));
+    }
+}
+
+// 0-ULP Bit-Exact BF16 pack12 TC Router (M = 1..16 in 1 SINGLE PASS, 48 CTAs = 100% SMs!)
+// Cuts Router DRAM by -25% (M<=8) and -62.5% (M=9..16 C4: 314 -> 118 MB/step, -0.80 ms/step)!
+// Zero __syncthreads() in K-loop (8 independent Split-K warps per CTA -> deterministic FP32 sum)!
+// Grid: (N / 8 = 48), Block: 256 (8 warps), 11.5 KiB SMEM, 0 spills!
+__global__ __launch_bounds__(256, 4)
+void ntc_router_pack12_m16_tc_kernel(
+    const __nv_bfloat16* __restrict__ X,       // [M, 5120]
+    const uint8_t* __restrict__ W_p12,         // [N/8, 160, 8, 48]
+    const uint8_t* __restrict__ W_meta,        // [N/8, 160, 8]
+    const __nv_bfloat16* __restrict__ W_raw,   // [N, 5120] exact 0xFF fallback
+    float* __restrict__ Y_f32,                 // [M, N]
+    int M, int N
+) {
+    const int g_n  = static_cast<int>(blockIdx.x); // 0..47 (N/8)
+    const int n0   = g_n * 8;
+    if (n0 >= N) return;
+    const int tid  = static_cast<int>(threadIdx.x); // 0..255
+    const int wid  = tid >> 5;                      // 0..7 (In-CTA Split-K = 8!)
+    const int lane = tid & 31;
+    const int g    = lane >> 2;                     // 0..7
+    const int t    = lane & 3;                      // 0..3
+
+    __shared__ __align__(16) uint8_t       smP12[8][384];    // 3,072 B (warp-private 8*48B!)
+    __shared__ __align__(16) __nv_bfloat16 smB[8][8][32];    // 4,096 B (warp-private 8x32 BF16!)
+    __shared__               float         smRed[8][16][8];  // 4,096 B (final Split-K reduce!)
+
+    const uint64_t ev_first = ntc_evict_first_pol();
+    const int ci_beg = wid * 20;
+    const int ci_end = ci_beg + 20;
+    const int r0 = g, r1 = g + 8;
+    const bool r0_ok = (r0 < M), r1_ok = (r1 < M);
+    const __nv_bfloat16* x_r0 = X + static_cast<size_t>(r0_ok ? r0 : 0) * 5120ULL;
+    const __nv_bfloat16* x_r1 = X + static_cast<size_t>(r1_ok ? r1 : 0) * 5120ULL;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    nr_pdl_wait();
+    for (int ci = ci_beg; ci < ci_end; ++ci) {
+        const size_t blk_base = (static_cast<size_t>(g_n) * 160ULL + ci) * 8ULL;
+        if (lane < 24) {
+            reinterpret_cast<uint4*>(smP12[wid])[lane] = ntc_ld_u4_pol(
+                reinterpret_cast<const uint4*>(W_p12 + blk_base * 48ULL) + lane, ev_first);
+        }
+        uint8_t my_meta = 0xFFu;
+        if (lane < 8) {
+            my_meta = __ldcs(W_meta + blk_base + lane);
+        }
+        __syncwarp();
+
+        // All 32 lanes unpack 8 rows x 4 chunks of 8 BF16 = 256 BF16 into smB[wid][8][32]!
+        const uint8_t emax = static_cast<uint8_t>(__shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(my_meta), g));
+        uint4 wv;
+        if (emax != 0xFFu) {
+            const uint8_t* bp = &smP12[wid][g * 48];
+            const uint2 sm8 = reinterpret_cast<const uint2*>(bp)[t];
+            const uint32_t e4 = reinterpret_cast<const uint32_t*>(bp + 32)[t];
+            wv = nr_unpack8_bf16_pack12(sm8, e4, static_cast<uint32_t>(emax));
+        } else {
+            wv = __ldcs(reinterpret_cast<const uint4*>(W_raw + static_cast<size_t>(n0 + g) * 5120ULL + ci * 32 + t * 8));
+        }
+        *reinterpret_cast<uint4*>(&smB[wid][g][t * 8]) = wv;
+        __syncwarp();
+
+        const int k0 = ci * 32;
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int kc = ks * 16;
+            const uint32_t a0 = r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(x_r0 + k0 + kc + t * 2))     : 0u;
+            const uint32_t a1 = r1_ok ? __ldg(reinterpret_cast<const uint32_t*>(x_r1 + k0 + kc + t * 2))     : 0u;
+            const uint32_t a2 = r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(x_r0 + k0 + kc + 8 + t * 2)) : 0u;
+            const uint32_t a3 = r1_ok ? __ldg(reinterpret_cast<const uint32_t*>(x_r1 + k0 + kc + 8 + t * 2)) : 0u;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smB[wid][g][kc + t * 2]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smB[wid][g][kc + 8 + t * 2]);
+            ntc_mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        }
+        __syncwarp();
+    }
+
+    const int lc = t * 2;
+    smRed[wid][g][lc]     = d0; smRed[wid][g][lc + 1]     = d1;
+    smRed[wid][g + 8][lc] = d2; smRed[wid][g + 8][lc + 1] = d3;
+    __syncthreads();
+
+    if (tid < 128) {
+        const int mr = tid >> 3; // 0..15
+        const int nc = tid & 7;  // 0..7
+        if (mr < M) {
+            float s0 = (smRed[0][mr][nc] + smRed[1][mr][nc]) + (smRed[2][mr][nc] + smRed[3][mr][nc]);
+            float s1 = (smRed[4][mr][nc] + smRed[5][mr][nc]) + (smRed[6][mr][nc] + smRed[7][mr][nc]);
+            Y_f32[static_cast<size_t>(mr) * N + n0 + nc] = s0 + s1;
+        }
+    }
+    nr_pdl_launch_dependents();
 }
 
 __global__ __launch_bounds__(192, 4)

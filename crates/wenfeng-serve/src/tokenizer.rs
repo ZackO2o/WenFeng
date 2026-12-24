@@ -149,7 +149,7 @@ impl BpeTokenizer {
         // Exact Stage-3 regex of DeepSeek-V4.1 `tokenizer.json`:
         // [ascii_punct][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
         // | ?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
-        // with 64-byte chunk cap for O(L^2) BPE DoS immunity.
+        // Exact HF DeepSeek-V4.1 regex boundaries (O(L log L) heap BPE handles arbitrary chunk lengths safely!).
         let bytes = seg.as_bytes();
         let n = seg.len();
         let mut i = 0usize;
@@ -162,7 +162,7 @@ impl BpeTokenizer {
             // 1. [!"#$%&'*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
             if c0.is_ascii_punctuation() && next_pair.map(|(_, c1)| c1.is_ascii_alphabetic()).unwrap_or(false) {
                 let mut j = i + l0;
-                while j < n && (j - i) < 64 && bytes[j].is_ascii_alphabetic() {
+                while j < n && bytes[j].is_ascii_alphabetic() {
                     j += 1;
                 }
                 out.push(&seg[i..j]);
@@ -179,7 +179,7 @@ impl BpeTokenizer {
             if starts_word {
                 let mut j = i + l0;
                 for (off, ch) in seg[j..].char_indices() {
-                    if !ch.is_alphabetic() || (j - i) + off + ch.len_utf8() > 64 {
+                    if !ch.is_alphabetic() {
                         j += off;
                         break;
                     }
@@ -203,7 +203,7 @@ impl BpeTokenizer {
             if starts_punct {
                 let mut j = if Self::is_punct_or_sym(c0) { i } else { i + 1 };
                 for (off, ch) in seg[j..].char_indices() {
-                    if !Self::is_punct_or_sym(ch) || (j - i) + off + ch.len_utf8() > 64 {
+                    if !Self::is_punct_or_sym(ch) {
                         j += off;
                         break;
                     }
@@ -211,7 +211,7 @@ impl BpeTokenizer {
                         j = n;
                     }
                 }
-                while j < n && (j - i) < 64 && (bytes[j] == b'\r' || bytes[j] == b'\n') {
+                while j < n && (bytes[j] == b'\r' || bytes[j] == b'\n') {
                     j += 1;
                 }
                 out.push(&seg[i..j]);
@@ -225,7 +225,7 @@ impl BpeTokenizer {
                 let mut last_nl_end = None;
                 let mut last_ws_start = i;
                 for (off, ch) in seg[i..].char_indices() {
-                    if !ch.is_whitespace() || off + ch.len_utf8() > 64 {
+                    if !ch.is_whitespace() {
                         break;
                     }
                     let cur_s = i + off;
@@ -286,13 +286,11 @@ impl BpeTokenizer {
                 }
                 let c_start = idx;
                 let mut c_end = idx;
-                let mut c_cnt = 0usize;
                 while let Some(&(ci, cch)) = it.peek() {
-                    if !Self::is_cjk(cch) || c_cnt >= 12 {
+                    if !Self::is_cjk(cch) {
                         break;
                     }
                     c_end = ci + cch.len_utf8();
-                    c_cnt += 1;
                     it.next();
                 }
                 chunks.push(&text[c_start..c_end]);
@@ -313,23 +311,82 @@ impl BpeTokenizer {
             return vec![id];
         }
         let mut symbols: Vec<String> = mapped.chars().map(|c| c.to_string()).collect();
-        while symbols.len() >= 2 {
-            let mut best_rank = usize::MAX;
-            let mut best_pos = None;
-            for i in 0..symbols.len() - 1 {
-                if let Some(&r) = self.merges.get(&(symbols[i].clone(), symbols[i + 1].clone())) {
-                    if r < best_rank {
-                        best_rank = r;
-                        best_pos = Some(i);
+        let n = symbols.len();
+        if n <= 1 {
+            return symbols.iter().filter_map(|s| self.vocab.get(s).copied()).collect();
+        }
+        // Fast path for typical short tokens (<= 32 bytes): zero heap overhead
+        if n <= 32 {
+            while symbols.len() >= 2 {
+                let mut best_rank = usize::MAX;
+                let mut best_pos = None;
+                for i in 0..symbols.len() - 1 {
+                    if let Some(&r) = self.merges.get(&(symbols[i].clone(), symbols[i + 1].clone())) {
+                        if r < best_rank {
+                            best_rank = r;
+                            best_pos = Some(i);
+                        }
                     }
                 }
+                let Some(pos) = best_pos else { break; };
+                let merged = format!("{}{}", symbols[pos], symbols[pos + 1]);
+                symbols[pos] = merged;
+                symbols.remove(pos + 1);
             }
-            let Some(pos) = best_pos else { break; };
-            let merged = format!("{}{}", symbols[pos], symbols[pos + 1]);
-            symbols[pos] = merged;
-            symbols.remove(pos + 1);
+            return symbols.iter().filter_map(|s| self.vocab.get(s).copied()).collect();
         }
-        symbols.iter().filter_map(|s| self.vocab.get(s).copied()).collect()
+        // O(L log L) Priority-Queue BPE with doubly-linked list (100% DoS-immune & 100% bit-exact HF parity!)
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut prev: Vec<isize> = (0..n).map(|i| i as isize - 1).collect();
+        let mut next: Vec<isize> = (0..n).map(|i| if i + 1 < n { (i + 1) as isize } else { -1 }).collect();
+        let mut alive = vec![true; n];
+        let mut gen = vec![0u32; n];
+        let mut heap: BinaryHeap<Reverse<(usize, usize, u32, u32)>> = BinaryHeap::with_capacity(n * 2);
+        for i in 0..n - 1 {
+            if let Some(&r) = self.merges.get(&(symbols[i].clone(), symbols[i + 1].clone())) {
+                heap.push(Reverse((r, i, 0, 0)));
+            }
+        }
+        while let Some(Reverse((_rank, left, g_l, g_r))) = heap.pop() {
+            if !alive[left] || gen[left] != g_l { continue; }
+            let right_i = next[left];
+            if right_i < 0 { continue; }
+            let right = right_i as usize;
+            if !alive[right] || gen[right] != g_r { continue; }
+            // Merge `left` + `right` into `left`
+            let rhs = std::mem::take(&mut symbols[right]);
+            symbols[left].push_str(&rhs);
+            alive[right] = false;
+            gen[left] = gen[left].wrapping_add(1);
+            let nr = next[right];
+            next[left] = nr;
+            if nr >= 0 {
+                prev[nr as usize] = left as isize;
+                if let Some(&r) = self.merges.get(&(symbols[left].clone(), symbols[nr as usize].clone())) {
+                    heap.push(Reverse((r, left, gen[left], gen[nr as usize])));
+                }
+            }
+            let pl = prev[left];
+            if pl >= 0 {
+                let pu = pl as usize;
+                if let Some(&r) = self.merges.get(&(symbols[pu].clone(), symbols[left].clone())) {
+                    heap.push(Reverse((r, pu, gen[pu], gen[left])));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut cur = 0isize;
+        while cur >= 0 {
+            let u = cur as usize;
+            if alive[u] {
+                if let Some(&id) = self.vocab.get(&symbols[u]) {
+                    out.push(id);
+                }
+            }
+            cur = next[u];
+        }
+        out
     }
 
     fn encode_slice_plain(&self, text: &str, out: &mut Vec<i32>, cache: &mut HashMap<String, Vec<i32>>) {
@@ -649,15 +706,21 @@ mod tests {
     }
 
     #[test]
-    fn test_pretokenize_bounded_cjk_and_base64() {
+    fn test_pretokenize_exact_hf_long_runs_and_spaces() {
         let cjk = "人工智能推理集群性能优化".repeat(500);
         let b64 = "QWxhZGRpbjpvcGVuIHNlc2FtZTEyMzQ1Njc4OTBBQkNERUZHSElK".repeat(200);
         let chunks_cjk = BpeTokenizer::pretokenize(&cjk);
         let chunks_b64 = BpeTokenizer::pretokenize(&b64);
-        assert!(chunks_cjk.iter().all(|c| c.chars().count() <= 12 && c.len() <= 64));
-        assert!(chunks_b64.iter().all(|c| c.len() <= 64));
         assert_eq!(chunks_cjk.concat(), cjk);
         assert_eq!(chunks_b64.concat(), b64);
+        // Exact HF DeepSeek-V4.1 behavior on 72 spaces before '│' (must NOT cap at 63!)
+        let box_line = format!("│{}│", " ".repeat(72));
+        assert_eq!(
+            BpeTokenizer::pretokenize(&box_line),
+            vec!["│", &" ".repeat(71), " │"]
+        );
+        let dashes = "─".repeat(72);
+        assert_eq!(BpeTokenizer::pretokenize(&dashes), vec![dashes.as_str()]);
     }
 
     #[test]
