@@ -7,13 +7,207 @@
 //! - Exact GPU bitmask fallback (`build_mask_words`) produces a `[ceil(V / 32)]` `u32` bitset
 //! consumed directly by `nr_top64_rows_f32_kernel` across all 4 ranks if all Top-256 fail.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use crate::json::JsonVal;
 use crate::tokenizer::{BpeTokenizer, TOK_EOS, TOK_THINK_END};
 
-/// Pre-decoded byte representation of every token ID in the vocabulary for `< 20 ns` FSM checks.
+/// Bitmask of allowed JSON value types for a compiled JSON Schema property.
+pub const SCHEMA_TYPE_STRING: u8 = 1 << 0;
+pub const SCHEMA_TYPE_NUMBER: u8 = 1 << 1;
+pub const SCHEMA_TYPE_INTEGER: u8 = 1 << 2;
+pub const SCHEMA_TYPE_BOOLEAN: u8 = 1 << 3;
+pub const SCHEMA_TYPE_ARRAY: u8 = 1 << 4;
+pub const SCHEMA_TYPE_OBJECT: u8 = 1 << 5;
+pub const SCHEMA_TYPE_NULL: u8 = 1 << 6;
+pub const SCHEMA_TYPE_ANY: u8 = 0x7F;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaPropSpec {
+    pub name: Vec<u8>,
+    pub allowed_types: u8,
+    pub str_enums: Vec<Vec<u8>>,
+}
+
+/// Zero-dependency compiled root-object JSON Schema specification (`properties`, `required`,
+/// `additionalProperties`, per-property `type`, and string `enum`) enforced byte-for-byte on GPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonSchemaSpec {
+    pub fingerprint: u64,
+    pub props: Vec<SchemaPropSpec>,
+    pub required_mask: u64,
+    pub additional_properties: bool,
+}
+
+impl JsonSchemaSpec {
+    fn parse_type_mask(v: Option<&JsonVal>) -> u8 {
+        match v {
+            Some(JsonVal::Str(s)) => match s.as_str() {
+                "string" => SCHEMA_TYPE_STRING,
+                "number" => SCHEMA_TYPE_NUMBER,
+                "integer" => SCHEMA_TYPE_INTEGER,
+                "boolean" => SCHEMA_TYPE_BOOLEAN,
+                "array" => SCHEMA_TYPE_ARRAY,
+                "object" => SCHEMA_TYPE_OBJECT,
+                "null" => SCHEMA_TYPE_NULL,
+                _ => SCHEMA_TYPE_ANY,
+            },
+            Some(JsonVal::Arr(arr)) => {
+                let mut m = 0u8;
+                for it in arr {
+                    m |= Self::parse_type_mask(Some(it));
+                }
+                if m == 0 { SCHEMA_TYPE_ANY } else { m }
+            }
+            _ => SCHEMA_TYPE_ANY,
+        }
+    }
+
+    /// Compiles a root-object JSON Schema `JsonVal` into a fast byte-level constraint table.
+    /// Returns `None` if the schema is not a constrained object schema (falling back to generic JSON).
+    pub fn from_json_val(schema: &JsonVal) -> Option<Self> {
+        let obj = schema.as_obj()?;
+        let props_obj = obj.get("properties").and_then(|v| v.as_obj())?;
+        if props_obj.is_empty() || props_obj.len() > 64 {
+            return None;
+        }
+        let mut props = Vec::with_capacity(props_obj.len());
+        let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(props_obj.len());
+        for (k, pv) in props_obj {
+            let mut allowed_types = Self::parse_type_mask(pv.get("type"));
+            let mut str_enums = Vec::new();
+            if let Some(en) = pv.get("enum").and_then(|v| v.as_arr()) {
+                let mut all_str = !en.is_empty();
+                for ev in en {
+                    if let Some(s) = ev.as_str() {
+                        str_enums.push(s.as_bytes().to_vec());
+                    } else {
+                        all_str = false;
+                        break;
+                    }
+                }
+                if all_str {
+                    allowed_types = SCHEMA_TYPE_STRING;
+                } else {
+                    str_enums.clear();
+                }
+            }
+            if allowed_types == SCHEMA_TYPE_ANY {
+                if let Some(any_arr) = pv.get("anyOf").and_then(|v| v.as_arr()) {
+                    let mut m = 0u8;
+                    for sub in any_arr {
+                        m |= Self::parse_type_mask(sub.get("type"));
+                    }
+                    if m != 0 {
+                        allowed_types = m;
+                    }
+                }
+            }
+            name_to_idx.insert(k.as_str(), props.len());
+            props.push(SchemaPropSpec {
+                name: k.as_bytes().to_vec(),
+                allowed_types,
+                str_enums,
+            });
+        }
+        let mut required_mask = 0u64;
+        if let Some(req_arr) = obj.get("required").and_then(|v| v.as_arr()) {
+            for r in req_arr {
+                if let Some(rk) = r.as_str() {
+                    if let Some(&idx) = name_to_idx.get(rk) {
+                        required_mask |= 1u64 << idx;
+                    }
+                }
+            }
+        }
+        let additional_properties = obj
+            .get("additionalProperties")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let mut fp = 0xcbf29ce484222325u64 ^ required_mask ^ ((additional_properties as u64) << 63);
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        mix(&mut fp, props.len() as u64);
+        for p in &props {
+            mix(&mut fp, 0xA5A5_0001);
+            mix(&mut fp, p.name.len() as u64);
+            for &b in &p.name {
+                mix(&mut fp, b as u64);
+            }
+            mix(&mut fp, p.allowed_types as u64);
+            mix(&mut fp, p.str_enums.len() as u64);
+            for ev in &p.str_enums {
+                mix(&mut fp, 0x5A5A_0002);
+                mix(&mut fp, ev.len() as u64);
+                for &b in ev {
+                    mix(&mut fp, b as u64);
+                }
+            }
+        }
+        Some(Self {
+            fingerprint: fp,
+            props,
+            required_mask,
+            additional_properties,
+        })
+    }
+
+    #[inline]
+    fn has_key_prefix(&self, prefix: &[u8]) -> bool {
+        self.props.iter().any(|p| p.name.starts_with(prefix))
+    }
+
+    #[inline]
+    fn find_prop(&self, key: &[u8]) -> Option<usize> {
+        self.props.iter().position(|p| p.name.as_slice() == key)
+    }
+}
+
+struct BitmaskLru {
+    entries: HashMap<u64, (Arc<Vec<u32>>, u64)>,
+    tick: u64,
+    max_entries: usize,
+}
+
+impl BitmaskLru {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(max_entries),
+            tick: 0,
+            max_entries,
+        }
+    }
+
+    fn get(&mut self, key: u64) -> Option<Arc<Vec<u32>>> {
+        if let Some((v, ts)) = self.entries.get_mut(&key) {
+            self.tick = self.tick.wrapping_add(1);
+            *ts = self.tick;
+            return Some(Arc::clone(v));
+        }
+        None
+    }
+
+    fn put(&mut self, key: u64, mask: Arc<Vec<u32>>) {
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
+            if let Some(vk) = self.entries.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k) {
+                self.entries.remove(&vk);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(key, (mask, self.tick));
+    }
+}
+
+/// Pre-decoded byte representation of every token ID in the vocabulary for `< 20 ns` FSM checks,
+/// plus a 256-slot state-hash LRU cache for repeated GPU bitmask builds.
 pub struct JsonVocabTable {
     pub vocab_size: usize,
     pub tok_bytes: Vec<Vec<u8>>,
     pub is_special: Vec<bool>,
+    mask_cache: Mutex<BitmaskLru>,
 }
 
 impl JsonVocabTable {
@@ -36,6 +230,7 @@ impl JsonVocabTable {
             vocab_size,
             tok_bytes,
             is_special,
+            mask_cache: Mutex::new(BitmaskLru::new(256)),
         }
     }
 
@@ -48,6 +243,7 @@ impl JsonVocabTable {
             vocab_size,
             tok_bytes,
             is_special,
+            mask_cache: Mutex::new(BitmaskLru::new(64)),
         }
     }
 }
@@ -88,6 +284,11 @@ pub struct JsonGrammarFsm {
     in_think: bool,
     phase: Phase,
     stack: Vec<Container>,
+    schema: Option<Arc<JsonSchemaSpec>>,
+    seen_req_mask: u64,
+    active_prop: Option<usize>,
+    cur_key_buf: Vec<u8>,
+    cur_enum_buf: Vec<u8>,
 }
 
 impl JsonGrammarFsm {
@@ -97,7 +298,98 @@ impl JsonGrammarFsm {
             in_think: start_in_think,
             phase: Phase::ExpectValue,
             stack: Vec::with_capacity(16),
+            schema: None,
+            seen_req_mask: 0,
+            active_prop: None,
+            cur_key_buf: Vec::new(),
+            cur_enum_buf: Vec::new(),
         }
+    }
+
+    pub fn with_schema(schema: Arc<JsonSchemaSpec>, start_in_think: bool) -> Self {
+        Self {
+            require_object: true,
+            in_think: start_in_think,
+            phase: Phase::ExpectValue,
+            stack: Vec::with_capacity(16),
+            schema: Some(schema),
+            seen_req_mask: 0,
+            active_prop: None,
+            cur_key_buf: Vec::new(),
+            cur_enum_buf: Vec::new(),
+        }
+    }
+
+    fn state_hash(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        mix(&mut h, (self.require_object as u64) | ((self.in_think as u64) << 1));
+        let pcode: u64 = match self.phase {
+            Phase::ExpectValue => 1,
+            Phase::ExpectObjKeyOrClose => 2,
+            Phase::ExpectObjKey => 3,
+            Phase::ExpectColon => 4,
+            Phase::ExpectArrValOrClose => 5,
+            Phase::ExpectCommaOrClose => 6,
+            Phase::InString { in_key, escaped, hex_rem } => {
+                100 + (in_key as u64) * 32 + (escaped as u64) * 16 + (hex_rem as u64)
+            }
+            Phase::InNumber { stage } => 200 + (stage as u64),
+            Phase::InLiteral { lit, pos } => 300 + (lit[0] as u64) * 16 + (pos as u64),
+            Phase::Done => 400,
+        };
+        mix(&mut h, pcode);
+        mix(&mut h, self.stack.len() as u64);
+        for &c in &self.stack {
+            mix(&mut h, if c == Container::Object { 1 } else { 2 });
+        }
+        if let Some(ref sc) = self.schema {
+            mix(&mut h, sc.fingerprint);
+            mix(&mut h, self.seen_req_mask);
+            mix(&mut h, self.active_prop.map_or(u64::MAX, |i| i as u64));
+            if !self.cur_key_buf.is_empty() {
+                mix(&mut h, 0xAAAA_5555);
+                for &b in &self.cur_key_buf {
+                    mix(&mut h, b as u64);
+                }
+            }
+            if !self.cur_enum_buf.is_empty() {
+                mix(&mut h, 0x5555_AAAA);
+                for &b in &self.cur_enum_buf {
+                    mix(&mut h, b as u64);
+                }
+            }
+        }
+        h
+    }
+
+    #[inline]
+    fn at_root_obj(&self) -> bool {
+        self.stack.len() == 1 && self.stack[0] == Container::Object
+    }
+
+    #[inline]
+    fn can_close_root_obj(&self) -> bool {
+        if !self.at_root_obj() {
+            return true;
+        }
+        match self.schema {
+            Some(ref sc) => (self.seen_req_mask & sc.required_mask) == sc.required_mask,
+            None => true,
+        }
+    }
+
+    #[inline]
+    fn active_root_prop_spec(&self) -> Option<&SchemaPropSpec> {
+        if !self.at_root_obj() {
+            return None;
+        }
+        let sc = self.schema.as_ref()?;
+        let idx = self.active_prop?;
+        sc.props.get(idx)
     }
 
     #[inline]
@@ -118,6 +410,10 @@ impl JsonGrammarFsm {
     }
 
     fn finish_value(&mut self) {
+        if self.stack.len() == 1 && self.stack[0] == Container::Object {
+            self.active_prop = None;
+            self.cur_enum_buf.clear();
+        }
         if self.stack.is_empty() {
             self.phase = Phase::Done;
         } else {
@@ -156,6 +452,9 @@ impl JsonGrammarFsm {
                     return true;
                 }
                 if b == b'}' {
+                    if !self.can_close_root_obj() {
+                        return false;
+                    }
                     if self.stack.pop() != Some(Container::Object) {
                         return false;
                     }
@@ -163,6 +462,9 @@ impl JsonGrammarFsm {
                     return true;
                 }
                 if b == b'"' {
+                    if self.at_root_obj() && self.schema.is_some() {
+                        self.cur_key_buf.clear();
+                    }
                     self.phase = Phase::InString {
                         in_key: true,
                         escaped: false,
@@ -177,6 +479,9 @@ impl JsonGrammarFsm {
                     return true;
                 }
                 if b == b'"' {
+                    if self.at_root_obj() && self.schema.is_some() {
+                        self.cur_key_buf.clear();
+                    }
                     self.phase = Phase::InString {
                         in_key: true,
                         escaped: false,
@@ -206,6 +511,9 @@ impl JsonGrammarFsm {
                             self.phase = Phase::ExpectObjKey;
                             true
                         } else if b == b'}' {
+                            if !self.can_close_root_obj() {
+                                return false;
+                            }
                             self.stack.pop();
                             self.finish_value();
                             true
@@ -265,6 +573,21 @@ impl JsonGrammarFsm {
                         _ => false,
                     }
                 } else if b == b'\\' {
+                    // Reject backslash escapes when enforcing strict root keys or string enums so
+                    // escaped bytes cannot bypass prefix/exact schema validation.
+                    if in_key && self.at_root_obj() {
+                        if let Some(ref sc) = self.schema {
+                            if !sc.additional_properties {
+                                return false;
+                            }
+                        }
+                    } else if !in_key && self.stack.len() == 1 && self.stack[0] == Container::Object {
+                        if let (Some(ref sc), Some(idx)) = (&self.schema, self.active_prop) {
+                            if !sc.props[idx].str_enums.is_empty() {
+                                return false;
+                            }
+                        }
+                    }
                     self.phase = Phase::InString {
                         in_key,
                         escaped: true,
@@ -273,8 +596,28 @@ impl JsonGrammarFsm {
                     true
                 } else if b == b'"' {
                     if in_key {
+                        if self.at_root_obj() {
+                            if let Some(ref sc) = self.schema {
+                                if let Some(pidx) = sc.find_prop(&self.cur_key_buf) {
+                                    self.active_prop = Some(pidx);
+                                    self.seen_req_mask |= 1u64 << pidx;
+                                } else if !sc.additional_properties {
+                                    return false;
+                                } else {
+                                    self.active_prop = None;
+                                }
+                                self.cur_key_buf.clear();
+                            }
+                        }
                         self.phase = Phase::ExpectColon;
                     } else {
+                        if let Some(ps) = self.active_root_prop_spec() {
+                            if !ps.str_enums.is_empty()
+                                && !ps.str_enums.iter().any(|ev| ev.as_slice() == self.cur_enum_buf.as_slice())
+                            {
+                                return false;
+                            }
+                        }
                         self.finish_value();
                     }
                     true
@@ -282,6 +625,24 @@ impl JsonGrammarFsm {
                     // RFC 8259 forbids unescaped control characters inside JSON strings
                     false
                 } else {
+                    if in_key && self.at_root_obj() {
+                        if let Some(ref sc) = self.schema {
+                            self.cur_key_buf.push(b);
+                            if !sc.additional_properties && !sc.has_key_prefix(&self.cur_key_buf) {
+                                return false;
+                            }
+                        }
+                    } else if !in_key && self.stack.len() == 1 && self.stack[0] == Container::Object {
+                        if let (Some(ref sc), Some(idx)) = (&self.schema, self.active_prop) {
+                            let ps = &sc.props[idx];
+                            if !ps.str_enums.is_empty() {
+                                self.cur_enum_buf.push(b);
+                                if !ps.str_enums.iter().any(|ev| ev.starts_with(&self.cur_enum_buf)) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
                     true
                 }
             }
@@ -302,11 +663,21 @@ impl JsonGrammarFsm {
                     }
                     1 => {
                         // After leading '0'
+                        let integer_only = self
+                            .active_root_prop_spec()
+                            .map(|ps| (ps.allowed_types & (SCHEMA_TYPE_INTEGER | SCHEMA_TYPE_NUMBER)) == SCHEMA_TYPE_INTEGER)
+                            .unwrap_or(false);
                         if b == b'.' {
+                            if integer_only {
+                                return false;
+                            }
                             self.phase = Phase::InNumber { stage: 3 };
                             return true;
                         }
                         if b == b'e' || b == b'E' {
+                            if integer_only {
+                                return false;
+                            }
                             self.phase = Phase::InNumber { stage: 5 };
                             return true;
                         }
@@ -318,14 +689,24 @@ impl JsonGrammarFsm {
                     }
                     2 => {
                         // Integer digits
+                        let integer_only = self
+                            .active_root_prop_spec()
+                            .map(|ps| (ps.allowed_types & (SCHEMA_TYPE_INTEGER | SCHEMA_TYPE_NUMBER)) == SCHEMA_TYPE_INTEGER)
+                            .unwrap_or(false);
                         if b.is_ascii_digit() {
                             return true;
                         }
                         if b == b'.' {
+                            if integer_only {
+                                return false;
+                            }
                             self.phase = Phase::InNumber { stage: 3 };
                             return true;
                         }
                         if b == b'e' || b == b'E' {
+                            if integer_only {
+                                return false;
+                            }
                             self.phase = Phase::InNumber { stage: 5 };
                             return true;
                         }
@@ -403,18 +784,32 @@ impl JsonGrammarFsm {
         if self.stack.len() >= 64 && matches!(b, b'{' | b'[') {
             return false; // Prevent pathological recursion depth
         }
+        let allowed_types = self
+            .active_root_prop_spec()
+            .map(|ps| ps.allowed_types)
+            .unwrap_or(SCHEMA_TYPE_ANY);
         match b {
             b'{' => {
+                if (allowed_types & SCHEMA_TYPE_OBJECT) == 0 {
+                    return false;
+                }
                 self.stack.push(Container::Object);
                 self.phase = Phase::ExpectObjKeyOrClose;
                 true
             }
             b'[' => {
+                if (allowed_types & SCHEMA_TYPE_ARRAY) == 0 {
+                    return false;
+                }
                 self.stack.push(Container::Array);
                 self.phase = Phase::ExpectArrValOrClose;
                 true
             }
             b'"' => {
+                if (allowed_types & SCHEMA_TYPE_STRING) == 0 {
+                    return false;
+                }
+                self.cur_enum_buf.clear();
                 self.phase = Phase::InString {
                     in_key: false,
                     escaped: false,
@@ -423,22 +818,37 @@ impl JsonGrammarFsm {
                 true
             }
             b'-' => {
+                if (allowed_types & (SCHEMA_TYPE_NUMBER | SCHEMA_TYPE_INTEGER)) == 0 {
+                    return false;
+                }
                 self.phase = Phase::InNumber { stage: 0 };
                 true
             }
             b'0' => {
+                if (allowed_types & (SCHEMA_TYPE_NUMBER | SCHEMA_TYPE_INTEGER)) == 0 {
+                    return false;
+                }
                 self.phase = Phase::InNumber { stage: 1 };
                 true
             }
             b'1'..=b'9' => {
+                if (allowed_types & (SCHEMA_TYPE_NUMBER | SCHEMA_TYPE_INTEGER)) == 0 {
+                    return false;
+                }
                 self.phase = Phase::InNumber { stage: 2 };
                 true
             }
             b't' => {
+                if (allowed_types & SCHEMA_TYPE_BOOLEAN) == 0 {
+                    return false;
+                }
                 self.phase = Phase::InLiteral { lit: b"true", pos: 1 };
                 true
             }
             b'f' => {
+                if (allowed_types & SCHEMA_TYPE_BOOLEAN) == 0 {
+                    return false;
+                }
                 self.phase = Phase::InLiteral {
                     lit: b"false",
                     pos: 1,
@@ -446,6 +856,9 @@ impl JsonGrammarFsm {
                 true
             }
             b'n' => {
+                if (allowed_types & SCHEMA_TYPE_NULL) == 0 {
+                    return false;
+                }
                 self.phase = Phase::InLiteral { lit: b"null", pos: 1 };
                 true
             }
@@ -503,7 +916,14 @@ impl JsonGrammarFsm {
 
     /// Builds a packed `[ceil(vocab_size / 32)]` `u32` bitmask (1 bit per vocab token)
     /// compatible with GPU `nr_top64_rows_f32_kernel` vocabulary masking across all 4 ranks.
+    /// Uses `vocab.mask_cache` (256-slot state-hash LRU) so repeated states hit in nanoseconds!
     pub fn build_mask_words(&self, vocab: &JsonVocabTable) -> Vec<u32> {
+        let key = self.state_hash();
+        if let Ok(mut c) = vocab.mask_cache.lock() {
+            if let Some(hit) = c.get(key) {
+                return (*hit).clone();
+            }
+        }
         let n_words = (vocab.vocab_size + 31) / 32;
         let mut words = vec![0u32; n_words];
         if self.in_think {
@@ -515,12 +935,15 @@ impl JsonGrammarFsm {
             if eos < vocab.vocab_size {
                 words[eos >> 5] &= !(1u32 << (eos & 31));
             }
-            return words;
-        }
-        for tok in 0..vocab.vocab_size {
-            if self.try_step_token(tok as i32, vocab).is_some() {
-                words[tok >> 5] |= 1u32 << (tok & 31);
+        } else {
+            for tok in 0..vocab.vocab_size {
+                if self.try_step_token(tok as i32, vocab).is_some() {
+                    words[tok >> 5] |= 1u32 << (tok & 31);
+                }
             }
+        }
+        if let Ok(mut c) = vocab.mask_cache.lock() {
+            c.put(key, Arc::new(words.clone()));
         }
         words
     }
@@ -584,5 +1007,71 @@ mod tests {
         assert!(fsm.has_vocab_mask());
         assert!(fsm.try_step_token(2, &vocab).is_none());
         assert!(fsm.try_step_token(3, &vocab).is_some());
+    }
+
+    #[test]
+    fn test_compiled_json_schema_required_types_enum_and_mask_lru() {
+        let schema_json = crate::json::parse_json(
+            r#"{
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string", "enum": ["ok", "err"]},
+                    "count": {"type": "integer"}
+                },
+                "required": ["status", "count"],
+                "additionalProperties": false
+            }"#,
+        )
+        .unwrap();
+        let spec = Arc::new(JsonSchemaSpec::from_json_val(&schema_json).expect("valid schema"));
+        let pieces = [
+            "<s>",        // 0
+            "</s>",       // 1
+            "{",          // 2
+            "}",          // 3
+            "\"status\"", // 4
+            "\"count\"",  // 5
+            "\"bogus\"",  // 6 (disallowed additionalProperty)
+            ":",          // 7
+            "\"ok\"",     // 8 (valid enum)
+            "\"bad\"",    // 9 (disallowed enum value)
+            ",",          // 10
+            "42",         // 11 (valid integer)
+            "3.14",       // 12 (disallowed float for integer)
+        ];
+        let vocab = JsonVocabTable::from_pieces(&pieces);
+        let mut fsm = JsonGrammarFsm::with_schema(spec, false);
+
+        // Root must start with '{'
+        assert!(fsm.try_step_token(2, &vocab).is_some());
+        fsm.advance_committed(2, &vocab);
+        // Cannot close '}' before required keys are emitted!
+        assert!(fsm.try_step_token(3, &vocab).is_none());
+        // Disallowed property rejected, allowed property accepted
+        assert!(fsm.try_step_token(6, &vocab).is_none());
+        assert!(fsm.try_step_token(4, &vocab).is_some());
+        fsm.advance_committed(4, &vocab);
+        fsm.advance_committed(7, &vocab);
+        // Enum check: "ok" allowed, "bad" rejected, integer 42 rejected for string enum
+        assert!(fsm.try_step_token(8, &vocab).is_some());
+        assert!(fsm.try_step_token(9, &vocab).is_none());
+        assert!(fsm.try_step_token(11, &vocab).is_none());
+        fsm.advance_committed(8, &vocab);
+        // Still missing required "count", so '}' must remain blocked
+        assert!(fsm.try_step_token(3, &vocab).is_none());
+        fsm.advance_committed(10, &vocab);
+        fsm.advance_committed(5, &vocab);
+        fsm.advance_committed(7, &vocab);
+        // Integer check: 42 allowed, 3.14 rejected
+        assert!(fsm.try_step_token(11, &vocab).is_some());
+        assert!(fsm.try_step_token(12, &vocab).is_none());
+        fsm.advance_committed(11, &vocab);
+        // Both required keys present -> '}' allowed!
+        let m1 = fsm.build_mask_words(&vocab);
+        let m2 = fsm.build_mask_words(&vocab); // LRU hit
+        assert_eq!(m1, m2, "bitmask LRU must return bit-exact mask");
+        assert_eq!((m1[0] >> 3) & 1, 1);
+        fsm.advance_committed(3, &vocab);
+        assert!(fsm.is_complete());
     }
 }

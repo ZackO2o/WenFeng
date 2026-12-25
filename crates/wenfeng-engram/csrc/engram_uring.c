@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
@@ -973,11 +974,31 @@ void wenfeng_engram_reader_close(void* handle) {
 }
 
 /* Helper: submit n_sqes already filled into u->sqes[tail0..tail0+n_sqes) and reap ALL submitted CQEs,
- * verifying each CQE res >= min_res[cqe->user_data]. Loops until all n_sqes are submitted on partial
- * submit or EINTR and always drains every submitted CQE before returning so short reads / EIO / interrupts
- * NEVER deadlock or leave stale CQEs behind to corrupt subsequent fetches! */
+ * verifying each CQE res >= min_res[cqe->user_data]. Enforces a 15-second NVMe read deadline using
+ * poll() on the io_uring fd (and issues IORING_OP_ASYNC_CANCEL on timeout) so a stalled NVMe device
+ * fails fast into Watchdog recovery instead of hanging indefinitely. */
+static void engram_uring_cancel_all(UringCtx* u) {
+    uint32_t stail = *u->sq_tail;
+    uint32_t smask = *u->sq_mask;
+    uint32_t shead = __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE);
+    if ((stail - shead) >= u->params.sq_entries) return;
+    struct io_uring_sqe* sqe = &u->sqes[stail & smask];
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = IORING_OP_ASYNC_CANCEL;
+#if defined(IORING_ASYNC_CANCEL_ALL) && defined(IORING_ASYNC_CANCEL_ANY)
+    sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY;
+#elif defined(IORING_ASYNC_CANCEL_ALL)
+    sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL | (1U << 1);
+#endif
+    sqe->user_data = UINT64_MAX;
+    u->sq_array[stail & smask] = stail & smask;
+    __atomic_store_n(u->sq_tail, stail + 1, __ATOMIC_RELEASE);
+    (void)sys_io_uring_enter(u->fd, 1, 0, 0);
+}
+
 static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_res) {
     if (n_sqes == 0) return 0;
+    const uint64_t deadline_ms = now_ms_u64() + 15000ULL;
     size_t submitted = 0;
     size_t done = 0;
     int err = 0;
@@ -986,9 +1007,7 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
 
     while (submitted < n_sqes) {
         unsigned rem_sub = (unsigned)(n_sqes - submitted);
-        unsigned min_comp = (submitted == 0) ? rem_sub : 0;
-        unsigned flags = (min_comp > 0) ? IORING_ENTER_GETEVENTS : 0;
-        int enter_rc = sys_io_uring_enter(u->fd, rem_sub, min_comp, flags);
+        int enter_rc = sys_io_uring_enter(u->fd, rem_sub, 0, 0);
         if (enter_rc < 0) {
             if (errno == EINTR) continue;
             if (errno != EBUSY && errno != EAGAIN) {
@@ -1002,28 +1021,42 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
 
         /* enter_rc == 0, or errno == EBUSY / EAGAIN: drain ready CQEs and publish cq_head */
         uint32_t ctail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
+        uint32_t prev_chead = chead;
         size_t reaped = 0;
         while (chead != ctail && done < submitted) {
             struct io_uring_cqe* cqe = &u->cqes[chead & cmask];
             int res = cqe->res;
             size_t tag = (size_t)cqe->user_data;
             chead++;
+            if (cqe->user_data == UINT64_MAX) continue;
             done++;
             reaped++;
             if (tag >= n_sqes || res < min_res[tag]) {
                 err = -5;
             }
         }
-        if (reaped > 0) {
+        if (chead != prev_chead) {
             __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
+        }
+        if (reaped > 0) {
             continue;
         }
         if (done < submitted) {
-            /* Wait for at least 1 in-flight completion so SQ/CQ pressure drains instead of stranding SQEs. */
-            int wrc = sys_io_uring_enter(u->fd, 0, 1, IORING_ENTER_GETEVENTS);
-            if (wrc >= 0 || errno == EINTR) {
-                continue;
+            uint64_t now = now_ms_u64();
+            if (now >= deadline_ms) {
+                engram_uring_cancel_all(u);
+                __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
+                return -6;
             }
+            struct pollfd pfd;
+            pfd.fd = u->fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1, (int)(deadline_ms - now));
+            if (prc > 0 || (prc < 0 && errno == EINTR)) continue;
+            engram_uring_cancel_all(u);
+            __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
+            return -6;
         }
         err = -3;
         break;
@@ -1032,10 +1065,24 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
     while (done < submitted) {
         uint32_t ctail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
         if (chead == ctail) {
-            int rc2 = sys_io_uring_enter(u->fd, 0, (unsigned)(submitted - done), IORING_ENTER_GETEVENTS);
-            if (rc2 < 0 && errno != EINTR) {
-                __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
-                return -4;
+            /* Publish cq_head BEFORE poll() so kernel io_uring_poll sleeps until new CQEs arrive! */
+            __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
+            uint64_t now = now_ms_u64();
+            if (now >= deadline_ms) {
+                engram_uring_cancel_all(u);
+                fprintf(stderr, "[WenFeng Engram] ERROR: io_uring read timed out after 15s (done=%zu/%zu)\n", done, submitted);
+                return -6;
+            }
+            struct pollfd pfd;
+            pfd.fd = u->fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1, (int)(deadline_ms - now));
+            if (prc < 0 && errno == EINTR) continue;
+            if (prc <= 0) {
+                engram_uring_cancel_all(u);
+                fprintf(stderr, "[WenFeng Engram] ERROR: io_uring poll failed/timeout (prc=%d errno=%d done=%zu/%zu)\n", prc, errno, done, submitted);
+                return -6;
             }
             continue;
         }
@@ -1044,6 +1091,7 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
             int res = cqe->res;
             size_t tag = (size_t)cqe->user_data;
             chead++;
+            if (cqe->user_data == UINT64_MAX) continue;
             done++;
             if (tag >= n_sqes || res < min_res[tag]) {
                 err = -5;

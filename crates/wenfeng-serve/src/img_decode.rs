@@ -265,8 +265,17 @@ fn zlib_inflate(zdata: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     const CL_ORDER: [usize; 19] = [
         16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
     ];
+    // Cache RFC 1951 fixed Huffman tables once globally so adversarial PNGs with millions of empty
+    // fixed-Huffman blocks cannot trigger repeated table rebuilds / heap allocations.
+    static FIXED_HUFF: std::sync::OnceLock<(InflateHuff, InflateHuff)> = std::sync::OnceLock::new();
+    const MAX_DEFLATE_BLOCKS: usize = 262_144;
+    let mut n_blocks = 0usize;
 
     loop {
+        n_blocks += 1;
+        if n_blocks > MAX_DEFLATE_BLOCKS {
+            return Err("deflate block count exceeds safety limit".into());
+        }
         let bfinal = br.read_bits(1)?;
         let btype = br.read_bits(2)?;
         match btype {
@@ -285,14 +294,21 @@ fn zlib_inflate(zdata: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
                 }
             }
             1 | 2 => {
-                let (lit_huff, dist_huff) = if btype == 1 {
-                    let mut ll = [0u8; 288];
-                    for v in &mut ll[0..144] { *v = 8; }
-                    for v in &mut ll[144..256] { *v = 9; }
-                    for v in &mut ll[256..280] { *v = 7; }
-                    for v in &mut ll[280..288] { *v = 8; }
-                    let dl = [5u8; 32];
-                    (InflateHuff::from_lengths(&ll)?, InflateHuff::from_lengths(&dl)?)
+                let dyn_huff: Option<(InflateHuff, InflateHuff)>;
+                let (lit_huff, dist_huff): (&InflateHuff, &InflateHuff) = if btype == 1 {
+                    let (fl, fd) = FIXED_HUFF.get_or_init(|| {
+                        let mut ll = [0u8; 288];
+                        for v in &mut ll[0..144] { *v = 8; }
+                        for v in &mut ll[144..256] { *v = 9; }
+                        for v in &mut ll[256..280] { *v = 7; }
+                        for v in &mut ll[280..288] { *v = 8; }
+                        let dl = [5u8; 32];
+                        (
+                            InflateHuff::from_lengths(&ll).expect("valid RFC 1951 fixed lit table"),
+                            InflateHuff::from_lengths(&dl).expect("valid RFC 1951 fixed dist table"),
+                        )
+                    });
+                    (fl, fd)
                 } else {
                     let hlit = br.read_bits(5)? as usize + 257;
                     let hdist = br.read_bits(5)? as usize + 1;
@@ -329,10 +345,12 @@ fn zlib_inflate(zdata: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
                     if lens.len() > total {
                         return Err("deflate code-length overflow".into());
                     }
-                    (
+                    dyn_huff = Some((
                         InflateHuff::from_lengths(&lens[..hlit])?,
                         InflateHuff::from_lengths(&lens[hlit..])?,
-                    )
+                    ));
+                    let (dl, dd) = dyn_huff.as_ref().unwrap();
+                    (dl, dd)
                 };
 
                 loop {

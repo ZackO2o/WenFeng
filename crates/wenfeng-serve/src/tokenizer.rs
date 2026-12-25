@@ -225,11 +225,92 @@ impl PrefixTokCache {
     }
 }
 
+/// Zero-dependency single-pass byte-prefix Trie for exact longest-match special/added token scanning.
+/// Eliminates both O(N * |added_tokens|) `.contains()` pre-scans (~1.28 GB on 1 MB prompts)
+/// and O(N^2) repeated `.find()` rescans on adversarial repeated-special inputs.
+struct SpecialTrieNode {
+    edges: Vec<(u8, u32)>,
+    token_id: Option<i32>,
+}
+
+struct SpecialTokenTrie {
+    nodes: Vec<SpecialTrieNode>,
+    start_mask: [bool; 256],
+}
+
+impl SpecialTokenTrie {
+    fn from_pairs<'a, I>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (&'a str, i32)>,
+    {
+        let mut nodes = vec![SpecialTrieNode {
+            edges: Vec::new(),
+            token_id: None,
+        }];
+        let mut start_mask = [false; 256];
+        for (pat, tid) in pairs {
+            let bytes = pat.as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            start_mask[bytes[0] as usize] = true;
+            let mut cur = 0usize;
+            for &b in bytes {
+                if let Some(&(_, next)) = nodes[cur].edges.iter().find(|&&(eb, _)| eb == b) {
+                    cur = next as usize;
+                } else {
+                    let next = nodes.len() as u32;
+                    nodes.push(SpecialTrieNode {
+                        edges: Vec::new(),
+                        token_id: None,
+                    });
+                    nodes[cur].edges.push((b, next));
+                    cur = next as usize;
+                }
+            }
+            // Keep first-inserted ID if identical strings appear (mirrors longest/first order).
+            if nodes[cur].token_id.is_none() {
+                nodes[cur].token_id = Some(tid);
+            }
+        }
+        Self { nodes, start_mask }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.nodes.len() <= 1
+    }
+
+    /// Finds the longest special token starting at `bytes[start..]`, returning `(len, token_id)`.
+    #[inline]
+    fn longest_match_at(&self, bytes: &[u8], start: usize) -> Option<(usize, i32)> {
+        if !self.start_mask[bytes[start] as usize] {
+            return None;
+        }
+        let mut cur = 0usize;
+        let mut best: Option<(usize, i32)> = None;
+        let mut i = start;
+        while i < bytes.len() {
+            let b = bytes[i];
+            let Some(&(_, next)) = self.nodes[cur].edges.iter().find(|&&(eb, _)| eb == b) else {
+                break;
+            };
+            cur = next as usize;
+            i += 1;
+            if let Some(tid) = self.nodes[cur].token_id {
+                best = Some((i - start, tid));
+            }
+        }
+        best
+    }
+}
+
 pub struct BpeTokenizer {
     vocab: HashMap<String, i32>,
     id_to_piece: Vec<String>,
     merges: HashMap<(String, String), usize>,
     added_tokens: Vec<(String, i32)>,
+    added_trie: SpecialTokenTrie,
     grounding_tokens: Vec<(String, i32)>,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
@@ -327,11 +408,13 @@ impl BpeTokenizer {
         }
 
         let (byte_to_char, char_to_byte) = build_byte_unicode_maps();
+        let added_trie = SpecialTokenTrie::from_pairs(added_tokens.iter().map(|(s, id)| (s.as_str(), *id)));
         Ok(Self {
             vocab,
             id_to_piece,
             merges,
             added_tokens,
+            added_trie,
             grounding_tokens,
             byte_to_char,
             char_to_byte,
@@ -733,63 +816,56 @@ impl BpeTokenizer {
         self.encode_slice_plain_with_cuts(text, 0, out, cache, None);
     }
 
-    fn encode_slice_with_specials(&self, text: &str, specials: &[(&str, i32)]) -> Vec<i32> {
+    fn encode_slice_with_trie(&self, text: &str, trie: &SpecialTokenTrie) -> Vec<i32> {
         let mut out = Vec::with_capacity((text.len() / 3).max(16));
         let mut cache: HashMap<String, Vec<i32>> = HashMap::with_capacity((text.len() / 4).clamp(16, 65536));
-        if specials.is_empty() || (!text.contains('<') && !text.contains('｜') && !text.contains('|')) {
+        if trie.is_empty() {
             self.encode_slice_plain(text, &mut out, &mut cache);
             return out;
         }
-        let mut rest = text;
-        while !rest.is_empty() {
-            let mut best: Option<(usize, usize, i32)> = None;
-            for &(pat, tid) in specials {
-                if let Some(pos) = rest.find(pat) {
-                    let take = match best {
-                        None => true,
-                        Some((bp, bl, _)) => pos < bp || (pos == bp && pat.len() > bl),
-                    };
-                    if take {
-                        best = Some((pos, pat.len(), tid));
-                        if pos == 0 {
-                            // Still check longer prefixes only if needed; specials are sorted longest-first.
-                            break;
-                        }
-                    }
-                }
-            }
-            match best {
-                Some((pos, len, tid)) => {
-                    if pos > 0 {
-                        self.encode_slice_plain(&rest[..pos], &mut out, &mut cache);
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let mut plain_start = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            if trie.start_mask[bytes[i] as usize] {
+                if let Some((mlen, tid)) = trie.longest_match_at(bytes, i) {
+                    if i > plain_start {
+                        self.encode_slice_plain(&text[plain_start..i], &mut out, &mut cache);
                     }
                     out.push(tid);
-                    rest = &rest[pos + len..];
-                }
-                None => {
-                    self.encode_slice_plain(rest, &mut out, &mut cache);
-                    break;
+                    i += mlen;
+                    plain_start = i;
+                    continue;
                 }
             }
+            i += 1;
+        }
+        if plain_start < n {
+            self.encode_slice_plain(&text[plain_start..], &mut out, &mut cache);
         }
         out
     }
 
-    fn encode_slice_seq_added(&self, text: &str) -> Vec<i32> {
-        if self.added_tokens.is_empty() || (!text.contains('<') && !text.contains('｜') && !text.contains('|')) {
+    fn encode_slice_with_specials(&self, text: &str, specials: &[(&str, i32)]) -> Vec<i32> {
+        if specials.is_empty() {
             let mut out = Vec::with_capacity((text.len() / 3).max(16));
             let mut cache: HashMap<String, Vec<i32>> = HashMap::with_capacity((text.len() / 4).clamp(16, 65536));
             self.encode_slice_plain(text, &mut out, &mut cache);
             return out;
         }
-        // Only test added_tokens that actually occur in `text` (O(1) on normal prompts, exact HF parity on all 1,283 added_tokens!).
-        let active: Vec<(&str, i32)> = self
-            .added_tokens
-            .iter()
-            .filter(|(s, _)| text.contains(s.as_str()))
-            .map(|(s, id)| (s.as_str(), *id))
-            .collect();
-        self.encode_slice_with_specials(text, &active)
+        let trie = SpecialTokenTrie::from_pairs(specials.iter().copied());
+        self.encode_slice_with_trie(text, &trie)
+    }
+
+    fn encode_slice_seq_added(&self, text: &str) -> Vec<i32> {
+        if self.added_tokens.is_empty() {
+            let mut out = Vec::with_capacity((text.len() / 3).max(16));
+            let mut cache: HashMap<String, Vec<i32>> = HashMap::with_capacity((text.len() / 4).clamp(16, 65536));
+            self.encode_slice_plain(text, &mut out, &mut cache);
+            return out;
+        }
+        self.encode_slice_with_trie(text, &self.added_trie)
     }
 
     #[cfg(test)]
@@ -1559,11 +1635,15 @@ mod tests {
             .iter()
             .map(|&(s, id)| (s.to_string(), id))
             .collect();
+        let added_trie = SpecialTokenTrie::from_pairs(
+            sorted_added.iter().map(|(s, id)| (s.as_str(), *id)),
+        );
         let tok = BpeTokenizer {
             vocab,
             id_to_piece,
             merges: HashMap::new(),
             added_tokens: sorted_added,
+            added_trie,
             grounding_tokens: grounding,
             byte_to_char: b2c,
             char_to_byte: c2b,
@@ -1642,5 +1722,40 @@ mod tests {
         let tricky_ref = tok.encode_slice_literal_seq(&tricky);
         let tricky_fast = tok.encode_literal(&tricky);
         assert_eq!(tricky_fast, tricky_ref, "tricky whitespace growth diverged from scalar ref");
+    }
+
+    #[test]
+    fn test_special_trie_linear_time_and_exact_longest_match() {
+        let specials = vec![
+            ("<think>".to_string(), 128_798),
+            ("</think>".to_string(), 128_799),
+            ("<｜DSML｜ calls>".to_string(), 128_825),
+            ("<｜DSML｜>".to_string(), 128_824),
+        ];
+        let trie = SpecialTokenTrie::from_pairs(specials.iter().map(|(s, id)| (s.as_str(), *id)));
+        // Longest match at same position must win (`<｜DSML｜ calls>` over `<｜DSML｜>`)
+        let sample = "<｜DSML｜ calls>hello</think>";
+        assert_eq!(trie.longest_match_at(sample.as_bytes(), 0), Some(("<｜DSML｜ calls>".len(), 128_825)));
+
+        // Adversarial 100 KB repeated-special input must complete in linear O(N) time (< 500 ms even in debug)
+        let mut big = String::with_capacity(110_000);
+        for _ in 0..8000 {
+            big.push_str("<think>ab");
+        }
+        big.push_str("</think>");
+        let t0 = std::time::Instant::now();
+        let mut hits = 0usize;
+        let bytes = big.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if let Some((len, _)) = trie.longest_match_at(bytes, i) {
+                hits += 1;
+                i += len;
+            } else {
+                i += 1;
+            }
+        }
+        assert_eq!(hits, 8001);
+        assert!(t0.elapsed().as_millis() < 500, "special trie scan must stay O(N), took {:?}", t0.elapsed());
     }
 }

@@ -7,6 +7,7 @@
 #include <infiniband/verbs.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
@@ -1667,12 +1668,34 @@ static int ring4_allgather_bidir_4hca(
     return 0;
 }
 
+static void set_sock_timeout_sec(int fd, int secs) {
+    struct timeval tv;
+    tv.tv_sec = secs;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static int poll_fd_readable(int fd, int timeout_ms) {
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int rc = poll(&pfd, 1, timeout_ms);
+        if (rc < 0 && errno == EINTR) continue;
+        return rc;
+    }
+}
+
 static int tcp_barrier(int rank, int peer_fds[4]) {
-    uint32_t tok = 0x5746454Eu;
+    const uint32_t tok = 0x5746454Eu;
+    const int BARRIER_TIMEOUT_MS = 15000;
     if (rank == 0) {
         for (int r = 1; r < 4; ++r) {
             uint32_t v = 0;
-            if (recv_all(peer_fds[r], &v, 4) != 0) return -1;
+            if (poll_fd_readable(peer_fds[r], BARRIER_TIMEOUT_MS) <= 0) return -5;
+            if (recv_all(peer_fds[r], &v, 4) != 0 || v != tok) return -1;
         }
         for (int r = 1; r < 4; ++r) {
             if (send_all(peer_fds[r], &tok, 4) != 0) return -2;
@@ -1680,7 +1703,8 @@ static int tcp_barrier(int rank, int peer_fds[4]) {
     } else {
         uint32_t v = 0;
         if (send_all(peer_fds[0], &tok, 4) != 0) return -3;
-        if (recv_all(peer_fds[0], &v, 4) != 0) return -4;
+        if (poll_fd_readable(peer_fds[0], BARRIER_TIMEOUT_MS) <= 0) return -5;
+        if (recv_all(peer_fds[0], &v, 4) != 0 || v != tok) return -4;
     }
     return 0;
 }
@@ -2079,17 +2103,46 @@ void* wenfeng_ring4_open(
                     port, errno);
             goto fail;
         }
-        for (int c = 0; c < 3; ++c) {
+        /* Accept the 3 worker ranks with a 60s overall deadline and "WFR4" protocol magic check
+         * so stray port probes or silent connections never hang or abort cluster bringup. */
+        const uint32_t HANDSHAKE_MAGIC = 0x57465234u;
+        struct timespec ts_start;
+        clock_gettime(CLOCK_MONOTONIC, &ts_start);
+        int connected_peers = 0;
+        while (connected_peers < 3) {
+            struct timespec ts_now;
+            clock_gettime(CLOCK_MONOTONIC, &ts_now);
+            long elapsed_ms = (ts_now.tv_sec - ts_start.tv_sec) * 1000L + (ts_now.tv_nsec - ts_start.tv_nsec) / 1000000L;
+            if (elapsed_ms >= 60000L) {
+                fprintf(stderr, "[WenFeng Ring4 rank=0] ERROR: timed out waiting for 3 worker peers on port %d (connected=%d/3)\n",
+                        port, connected_peers);
+                goto fail;
+            }
+            int prc = poll_fd_readable(h->listen_fd, (int)(60000L - elapsed_ms));
+            if (prc <= 0) {
+                fprintf(stderr, "[WenFeng Ring4 rank=0] ERROR: TCP accept poll failed/timeout on port %d (prc=%d errno=%d)\n",
+                        port, prc, errno);
+                goto fail;
+            }
             int cfd = accept(h->listen_fd, NULL, NULL);
             if (cfd < 0) {
-                fprintf(stderr, "[WenFeng Ring4 rank=0] ERROR: TCP accept failed for peer %d on port %d (errno=%d)\n",
-                        c + 1, port, errno);
+                if (errno == EINTR || errno == EAGAIN) continue;
+                fprintf(stderr, "[WenFeng Ring4 rank=0] ERROR: TCP accept failed on port %d (errno=%d)\n",
+                        port, errno);
                 goto fail;
             }
             int one2 = 1;
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one2, sizeof(one2));
+            set_sock_timeout_sec(cfd, 10);
+            uint32_t magic = 0;
             int32_t wrank = -1;
             QpWireInfo wn[2], wp[2];
+            if (recv_all(cfd, &magic, 4) != 0 || magic != HANDSHAKE_MAGIC) {
+                fprintf(stderr, "[WenFeng Ring4 rank=0] WARN: ignoring non-WenFeng TCP connection on port %d (magic=0x%08x)\n",
+                        port, magic);
+                close(cfd);
+                continue;
+            }
             if (recv_all(cfd, &wrank, 4) != 0 || wrank < 1 || wrank > 3 ||
                 h->peer_fds[wrank] >= 0 ||
                 recv_all(cfd, wn, sizeof(wn)) != 0 || recv_all(cfd, wp, sizeof(wp)) != 0) {
@@ -2100,6 +2153,7 @@ void* wenfeng_ring4_open(
             h->peer_fds[wrank] = cfd;
             all_next[wrank][0] = wn[0]; all_next[wrank][1] = wn[1];
             all_prev[wrank][0] = wp[0]; all_prev[wrank][1] = wp[1];
+            connected_peers++;
         }
         for (int r = 1; r < 4; ++r) {
             if (send_all(h->peer_fds[r], all_next, sizeof(all_next)) != 0 ||
@@ -2138,9 +2192,13 @@ void* wenfeng_ring4_open(
         }
         int one2 = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one2, sizeof(one2));
+        /* Match Rank 0's 60s staggered worker accept window (+5s margin) before clearing post-handshake */
+        set_sock_timeout_sec(cfd, 65);
         h->peer_fds[0] = cfd;
+        const uint32_t HANDSHAKE_MAGIC = 0x57465234u;
         int32_t wrank = rank;
-        if (send_all(cfd, &wrank, 4) != 0 ||
+        if (send_all(cfd, &HANDSHAKE_MAGIC, 4) != 0 ||
+            send_all(cfd, &wrank, 4) != 0 ||
             send_all(cfd, all_next[rank], sizeof(all_next[rank])) != 0 ||
             send_all(cfd, all_prev[rank], sizeof(all_prev[rank])) != 0 ||
             recv_all(cfd, all_next, sizeof(all_next)) != 0 ||
@@ -2166,6 +2224,10 @@ void* wenfeng_ring4_open(
         fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: initial TCP barrier failed (errno=%d)\n",
                 rank, errno);
         goto fail;
+    }
+    /* Clear handshake socket timeouts once the 4-node ring is live so idle serving never falsely times out. */
+    for (int r = 0; r < 4; ++r) {
+        if (h->peer_fds[r] >= 0) set_sock_timeout_sec(h->peer_fds[r], 0);
     }
     fprintf(
         stderr,

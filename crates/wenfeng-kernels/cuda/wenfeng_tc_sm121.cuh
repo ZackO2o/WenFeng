@@ -4397,7 +4397,7 @@ void ntc_moe_decode_w1w3_sm121_kernel(
         const int p0  = csr_offs[eid];
         const int p1  = csr_offs[eid + 1];
         const int m_cnt = p1 - p0;
-        if (m_cnt <= 0) continue;
+        if (m_cnt <= 0) { __syncthreads(); continue; }
 
         const uint8_t* w1_e = exp_w1 + static_cast<size_t>(eid) * 576ULL * 2560ULL;
         const uint8_t* s1_e = exp_s1 + static_cast<size_t>(eid) * 576ULL * 160ULL;
@@ -4669,7 +4669,7 @@ void ntc_moe_decode_w2_fast576_sm121_kernel(
         const int p0  = csr_offs[eid];
         const int p1  = csr_offs[eid + 1];
         const int m_cnt = p1 - p0;
-        if (m_cnt <= 0) continue;
+        if (m_cnt <= 0) { __syncthreads(); continue; }
 
         const uint8_t* w2_e = exp_w2 + static_cast<size_t>(eid) * 5120ULL * 288ULL;
         const uint8_t* s2_e = exp_s2 + static_cast<size_t>(eid) * 5120ULL * 18ULL;

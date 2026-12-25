@@ -485,6 +485,9 @@ pub struct ResidentClusterEngine {
     dspark_hot_base_local: i32,
     sp4_enabled: bool,
     pad_slot: i32,
+    max_kv_pages: usize,
+    /// Online integer microsecond EWMA of one SP4 layer normalized to 16,384 rows (zero floats, NaN-immune).
+    ilv_layer_us_ewma_16k: u64,
     // Pending multimodal vision H4 overrides for the NEXT forward step only (consumed & cleared at embed)
     pending_vis_rows: Vec<i32>,
     pending_vis_bf16: Vec<u16>,
@@ -533,6 +536,58 @@ impl ResidentClusterEngine {
                 (&cfg.prev.0, &cfg.prev.1),
             )
             .map_err(|rc| format!("Ring4Session::open failed rc={rc}"))?;
+
+            // 64-byte Cluster Startup Configuration Agreement Frame:
+            // Verifies all 4 ranks agree on engine version, precision mode, max_slots, max_kv_pages,
+            // and BINV threshold before loading weights so misconfigured clusters fail fast with the exact field name.
+            {
+                let mut ver_hash = 0xcbf29ce484222325u64;
+                for &b in env!("CARGO_PKG_VERSION").as_bytes() {
+                    ver_hash ^= b as u64;
+                    ver_hash = ver_hash.wrapping_mul(0x100000001b3);
+                }
+                let local_mode_u32 = if cfg.mode == PrecisionMode::Turbo { 1u32 } else { 0u32 };
+                let local_binv_u32: u32 = std::env::var("WENFENG_BINV_MAX_M")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(16);
+                let mut agree = [0u8; 64];
+                if cfg.rank == 0 {
+                    agree[0..4].copy_from_slice(b"WFC1");
+                    agree[4..12].copy_from_slice(&ver_hash.to_le_bytes());
+                    agree[12..16].copy_from_slice(&local_mode_u32.to_le_bytes());
+                    agree[16..20].copy_from_slice(&(cfg.max_slots as u32).to_le_bytes());
+                    agree[20..24].copy_from_slice(&(cfg.max_kv_pages as u32).to_le_bytes());
+                    agree[24..28].copy_from_slice(&local_binv_u32.to_le_bytes());
+                }
+                ring.bcast_cmd(&mut agree)
+                    .map_err(|rc| format!("cluster startup agreement broadcast failed rc={rc}"))?;
+                if cfg.rank != 0 {
+                    if &agree[0..4] != b"WFC1" {
+                        return Err(format!("rank {} received invalid cluster agreement magic", cfg.rank));
+                    }
+                    let head_ver = u64::from_le_bytes(agree[4..12].try_into().unwrap());
+                    let head_mode = u32::from_le_bytes(agree[12..16].try_into().unwrap());
+                    let head_slots = u32::from_le_bytes(agree[16..20].try_into().unwrap());
+                    let head_kv = u32::from_le_bytes(agree[20..24].try_into().unwrap());
+                    let head_binv = u32::from_le_bytes(agree[24..28].try_into().unwrap());
+                    if head_ver != ver_hash {
+                        return Err(format!("rank {} version mismatch vs rank 0 (local={})", cfg.rank, env!("CARGO_PKG_VERSION")));
+                    }
+                    if head_mode != local_mode_u32 {
+                        return Err(format!("rank {} precision mode mismatch vs rank 0 (local={}, head={})", cfg.rank, local_mode_u32, head_mode));
+                    }
+                    if head_slots != cfg.max_slots as u32 {
+                        return Err(format!("rank {} max_concurrency mismatch vs rank 0 (local={}, head={})", cfg.rank, cfg.max_slots, head_slots));
+                    }
+                    if head_kv != cfg.max_kv_pages as u32 {
+                        return Err(format!("rank {} max_kv_pages mismatch vs rank 0 (local={}, head={})", cfg.rank, cfg.max_kv_pages, head_kv));
+                    }
+                    if head_binv != local_binv_u32 {
+                        return Err(format!("rank {} WENFENG_BINV_MAX_M mismatch vs rank 0 (local={}, head={})", cfg.rank, local_binv_u32, head_binv));
+                    }
+                }
+            }
 
             let mut pack = WeightSource::open_for_cluster(&cfg.model_dir, cfg.rank)?;
             let engram_hash = if cfg.rank == 0 {
@@ -1045,6 +1100,8 @@ impl ResidentClusterEngine {
                 dspark_hot_base_local,
                 sp4_enabled,
                 pad_slot: cfg.max_slots as i32,
+                max_kv_pages: cfg.max_kv_pages,
+                ilv_layer_us_ewma_16k: 32_000,
                 pending_vis_rows: Vec::new(),
                 pending_vis_bf16: Vec::new(),
                 eng_bf16_buf: vec![0u16; MAX_STEP_BATCH * 6144],
@@ -1574,8 +1631,14 @@ impl ResidentClusterEngine {
             f.write_all(&csum.to_le_bytes()).map_err(|e| format!("write csum {tmp_path}: {e}"))?;
             written += 8;
             f.flush().map_err(|e| format!("flush {tmp_path}: {e}"))?;
+            f.get_ref().sync_all().map_err(|e| format!("fsync {tmp_path}: {e}"))?;
             drop(f);
             std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("rename {final_path}: {e}"))?;
+            if let Some(parent_dir) = std::path::Path::new(&final_path).parent() {
+                if let Ok(dir_f) = std::fs::File::open(parent_dir) {
+                    let _ = dir_f.sync_all();
+                }
+            }
             // Populate L2 1 MiB Paged Slab -> L3 O_DIRECT NVMe 3-tier cache if blob fits within L2 budget
             let l2_cap_bytes = self.tiered_kv.telemetry().l2_capacity_pages * crate::kv_store::KV_SLAB_PAGE_BYTES;
             if (written as usize) <= l2_cap_bytes {
@@ -1826,12 +1889,26 @@ impl ResidentClusterEngine {
                 })
                 .unwrap_or(false);
         let interleave_sp4 = on_boundary.is_some();
+        let ilv_plan_code: u8 = if interleave_sp4 {
+            static ILV_TARGET_US: OnceLock<u64> = OnceLock::new();
+            let target_us = *ILV_TARGET_US.get_or_init(|| {
+                std::env::var("WENFENG_ILV_TARGET_MS")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|ms| ms.clamp(80, 1000).saturating_mul(1000))
+                    .unwrap_or(220_000)
+            });
+            select_ilv_plan_code(m, self.ilv_layer_us_ewma_16k, target_us)
+        } else {
+            0
+        };
         let mut hdr = [0u8; 16];
         let mode_flags = (lm_head_mode & 0xFFFF)
             | (if spec_verify { 1i32 << 16 } else { 0 })
             | (if use_top64 { 1i32 << 17 } else { 0 })
             | (if interleave_sp4 { 1i32 << 18 } else { 0 })
-            | (if use_gpu_gumbel { 1i32 << 19 } else { 0 });
+            | (if use_gpu_gumbel { 1i32 << 19 } else { 0 })
+            | (((ilv_plan_code as i32) & 0x3) << 20);
         hdr[0..4].copy_from_slice(&CMD_OP_STEP.to_le_bytes());
         hdr[4..8].copy_from_slice(&(m as i32).to_le_bytes());
         hdr[8..12].copy_from_slice(&mode_flags.to_le_bytes());
@@ -1858,7 +1935,7 @@ impl ResidentClusterEngine {
             }
             self.ring.bcast_cmd(&mut gbuf).map_err(|e| format!("bcast_cmd STEP gumbel rc={e}"))?;
         }
-        self.execute_step_local(slots, tokens, positions, engram_toks4, lm_head_mode, spec_verify, ced_target_pos, use_top64, sample_cfgs, spec_drafts, interleave_sp4, on_boundary)
+        self.execute_step_local(slots, tokens, positions, engram_toks4, lm_head_mode, spec_verify, ced_target_pos, use_top64, sample_cfgs, spec_drafts, interleave_sp4, ilv_plan_code, on_boundary)
     }
 
     /// Queues next prefill chunk's L1 Engram NVMe fetch on all 4 ranks so it overlaps completely with current chunk's L2..L19!
@@ -2666,7 +2743,11 @@ impl ResidentClusterEngine {
                 CMD_OP_SET_PT => {
                     let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
                     let src_idx = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
-                    let n = i32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                    let n_raw = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                    if slot < 0 || slot > self.pad_slot || !(0..4).contains(&src_idx) || n_raw < 0 || (n_raw as usize) > self.max_kv_pages {
+                        return Err(format!("worker CMD_OP_SET_PT out-of-bounds header: slot={slot} src={src_idx} n={n_raw}"));
+                    }
+                    let n = n_raw as usize;
                     if n > 0 {
                         let mut payload = vec![0u8; n * 4];
                         self.ring.bcast_cmd(&mut payload).map_err(|e| format!("worker recv PT rc={e}"))?;
@@ -2681,13 +2762,19 @@ impl ResidentClusterEngine {
                     }
                 }
                 CMD_OP_STEP => {
-                    let m = i32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                    let m_raw = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
                     let mode_flags = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    const KNOWN_STEP_FLAG_BITS: i32 = 0xFFFF | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (3 << 20);
+                    if m_raw <= 0 || (m_raw as usize) > MAX_STEP_BATCH * 4 || (mode_flags & !KNOWN_STEP_FLAG_BITS) != 0 {
+                        return Err(format!("worker CMD_OP_STEP invalid header: m={m_raw} flags=0x{mode_flags:08x}"));
+                    }
+                    let m = m_raw as usize;
                     let lm_head_mode = mode_flags & 0xFFFF;
                     let spec_verify = (mode_flags & (1i32 << 16)) != 0;
                     let use_top64 = (mode_flags & (1i32 << 17)) != 0;
                     let interleave_sp4 = (mode_flags & (1i32 << 18)) != 0;
                     let use_gpu_gumbel = (mode_flags & (1i32 << 19)) != 0;
+                    let ilv_plan_code = ((mode_flags >> 20) & 0x3) as u8;
                     let ced_target_pos = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
                     let mut body = vec![0u8; m * 28];
                     self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv STEP rc={e}"))?;
@@ -2726,7 +2813,7 @@ impl ResidentClusterEngine {
                     } else {
                         None
                     };
-                    let _ = self.execute_step_local(&slots, &tokens, &positions, &etoks, lm_head_mode, spec_verify, ced_target_pos, use_top64, worker_cfgs.as_deref(), None, interleave_sp4, None)?;
+                    let _ = self.execute_step_local(&slots, &tokens, &positions, &etoks, lm_head_mode, spec_verify, ced_target_pos, use_top64, worker_cfgs.as_deref(), None, interleave_sp4, ilv_plan_code, None)?;
                 }
                 CMD_OP_DSPARK_DRAFT | CMD_OP_DSPARK_DRAFT_SAMPLED => {
                     let packed = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
@@ -3938,11 +4025,12 @@ impl ResidentClusterEngine {
         sample_cfgs: Option<&[SlotSampleCfg]>,
         spec_drafts: Option<&[i32]>,
         interleave_sp4: bool,
+        ilv_plan_code: u8,
         on_boundary: Option<&mut dyn FnMut(&mut Self) -> Result<(), String>>,
     ) -> Result<Vec<i32>, String> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (slots, tokens, positions, engram_toks4, lm_head_mode, spec_verify, ced_target_pos, use_top64, sample_cfgs, spec_drafts, interleave_sp4, on_boundary);
+            let _ = (slots, tokens, positions, engram_toks4, lm_head_mode, spec_verify, ced_target_pos, use_top64, sample_cfgs, spec_drafts, interleave_sp4, ilv_plan_code, on_boundary);
             return Err("requires Linux".into());
         }
 
@@ -3960,7 +4048,7 @@ impl ResidentClusterEngine {
             if self.sp4_enabled && is_same_slot && !self.active_batch_has_plugins {
                 return self.execute_step_sp4_local(
                     slots, tokens, positions, engram_toks4, lm_head_mode, ced_target_pos, use_top64, sample_cfgs,
-                    interleave_sp4, on_boundary,
+                    interleave_sp4, ilv_plan_code, on_boundary,
                 );
             }
             let rcfg = rt_env();
@@ -4505,6 +4593,7 @@ impl ResidentClusterEngine {
         use_top64: bool,
         sample_cfgs: Option<&[SlotSampleCfg]>,
         interleave_sp4: bool,
+        ilv_plan_code: u8,
         mut on_boundary: Option<&mut dyn FnMut(&mut Self) -> Result<(), String>>,
     ) -> Result<Vec<i32>, String> {
         let m = tokens.len();
@@ -4684,6 +4773,8 @@ impl ResidentClusterEngine {
                 if vrc != 0 { return Err(format!("inject_vision_h4 sp4(ilv) rc={vrc}")); }
             }
             let mut prev_post_mode: i32 = 0;
+            let mut slice_t0 = Instant::now();
+            let mut slice_layers = 0u64;
             for lid in 0..NUM_LAYERS {
                 if lid == 1 || lid == 14 {
                     let mut rids = vec![0u64; m * ENGRAM_ROWS_PER_LAYER];
@@ -4741,6 +4832,8 @@ impl ResidentClusterEngine {
                 if rc != 0 { return Err(format!("sp4_attn_kv(ilv) L{lid} rc={rc}")); }
 
                 if lid == 20 && (ced_stop_l20 || ced_tail_tp4) {
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_wait_pack_event(self.gpu) };
+                    if rc != 0 { return Err(format!("sp4_wait_kv_pack(ilv) L20 rc={rc}")); }
                     self.ring.allgather_inplace_bytes(0, kv_chunk_bytes).map_err(|e| format!("CED AG kv(ilv) L20: {e}"))?;
                     let commit_swa = if ced_stop_l20 { 1 } else { 0 };
                     let rc = unsafe {
@@ -4752,10 +4845,11 @@ impl ResidentClusterEngine {
                     if ced_stop_l20 { did_ced_stop = true; } else { did_ced_tail = true; }
                     break;
                 }
-                self.ring.async_allgather_inplace(0, kv_chunk_bytes).map_err(|e| format!("async AG kv(ilv) L{lid}: {e}"))?;
                 let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_wqb_rope(self.gpu, lid as i32, m as i32) };
                 if rc != 0 { return Err(format!("sp4_wqb_rope(ilv) L{lid} rc={rc}")); }
-                self.ring.async_wait().map_err(|e| format!("wait AG kv(ilv) L{lid}: {e}"))?;
+                let rc = unsafe { wenfeng_kernels::nr_engine_sp4_wait_pack_event(self.gpu) };
+                if rc != 0 { return Err(format!("sp4_wait_kv_pack(ilv) L{lid} rc={rc}")); }
+                self.ring.allgather_inplace_bytes(0, kv_chunk_bytes).map_err(|e| format!("AG kv(ilv) L{lid}: {e}"))?;
                 let mut moe_chunk_bytes: usize = 0;
                 let rc = unsafe {
                     wenfeng_kernels::nr_engine_sp4_layer_attn_to_moe_in(
@@ -4764,10 +4858,11 @@ impl ResidentClusterEngine {
                     )
                 };
                 if rc != 0 { return Err(format!("sp4_attn_to_moe(ilv) L{lid} rc={rc}")); }
-                self.ring.async_allgather_inplace(0, moe_chunk_bytes).map_err(|e| format!("async AG moe(ilv) L{lid}: {e}"))?;
                 let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_shared_expert(self.gpu, lid as i32, m as i32) };
                 if rc != 0 { return Err(format!("sp4_shared(ilv) L{lid} rc={rc}")); }
-                self.ring.async_wait().map_err(|e| format!("wait AG moe(ilv) L{lid}: {e}"))?;
+                let rc = unsafe { wenfeng_kernels::nr_engine_sp4_wait_pack_event(self.gpu) };
+                if rc != 0 { return Err(format!("sp4_wait_moe_pack(ilv) L{lid} rc={rc}")); }
+                self.ring.allgather_inplace_bytes(0, moe_chunk_bytes).map_err(|e| format!("AG moe(ilv) L{lid}: {e}"))?;
                 let rc = unsafe {
                     wenfeng_kernels::nr_engine_sp4_layer_moe_w1w3(
                         self.gpu, lid as i32, m as i32, moe_chunk_bytes, rdma_ptr,
@@ -4797,13 +4892,10 @@ impl ResidentClusterEngine {
                 }
                 self.ring.async_wait().map_err(|e| format!("wait A2A w2(ilv) L{lid} sb={}: {e}", w2_nb - 1))?;
 
-                // Layer boundaries (~250ms cadence): 3 pauses on <=16K chunks (L9/L19/L29 -> <0.30s visible gap
-                // with 3x less suspend/resume overhead), 7 pauses on >16K chunks!
-                let is_ilv_boundary = if m <= 16384 {
-                    matches!(lid, 9 | 19 | 29)
-                } else {
-                    matches!(lid, 4 | 9 | 14 | 19 | 24 | 29 | 34)
-                };
+                // Adaptive microsecond-EWMA layer-boundary cadence (`ilv_plan_code` broadcast identically
+                // to all 4 ranks in CMD_OP_STEP bits 20..21; strictly avoids L13/L14 Engram boundary).
+                slice_layers += 1;
+                let is_ilv_boundary = is_adaptive_ilv_boundary(lid, ilv_plan_code);
                 let must_flush_post = is_ilv_boundary || lid == 0 || lid == 13 || lid >= 36;
                 if must_flush_post {
                     let rc = unsafe {
@@ -4820,6 +4912,15 @@ impl ResidentClusterEngine {
                 }
 
                 if is_ilv_boundary {
+                    if self.rank == 0 && slice_layers > 0 && m > 0 {
+                        let slice_us = slice_t0.elapsed().as_micros() as u64;
+                        let per_layer_16k = slice_us
+                            .saturating_mul(16_384)
+                            .saturating_div(slice_layers.saturating_mul(m as u64).max(1))
+                            .clamp(5_000, 250_000);
+                        self.ilv_layer_us_ewma_16k =
+                            (self.ilv_layer_us_ewma_16k.saturating_mul(7) + per_layer_16k.saturating_mul(3)) / 10;
+                    }
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_suspend_state(self.gpu, m as i32) };
                     if rc != 0 { return Err(format!("sp4_suspend_state L{lid} rc={rc}")); }
                     let aborted = execute_sp4_boundary_with_resume(
@@ -4848,6 +4949,8 @@ impl ResidentClusterEngine {
                             Ok(())
                         },
                     )?;
+                    slice_t0 = Instant::now();
+                    slice_layers = 0;
                     if sp4_boundary_action(aborted) == Sp4BoundaryAction::AbortStepCleanly {
                         did_ced_stop = true;
                         break;
@@ -5022,6 +5125,8 @@ impl ResidentClusterEngine {
                     if let Some(t) = tp1 { prof_ms[1] += t.elapsed().as_secs_f64() * 1e3; }
 
                     if lid == 20 && (ced_stop_l20 || ced_tail_tp4) {
+                        let rc = unsafe { wenfeng_kernels::nr_engine_sp4_wait_pack_event(gpu) };
+                        if rc != 0 { return Err(format!("sp4_wait_kv_pack L20 rc={rc}")); }
                         ring.allgather_inplace_bytes(0, kv_chunk_bytes).map_err(|e| format!("CED AG kv L20: {e}"))?;
                         let commit_swa = if ced_stop_l20 { 1 } else { 0 };
                         let rc = unsafe {
@@ -5034,10 +5139,11 @@ impl ResidentClusterEngine {
                         break;
                     }
                     let tp2 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
-                    ring.async_allgather_inplace(0, kv_chunk_bytes).map_err(|e| format!("async AG kv L{lid}: {e}"))?;
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_wqb_rope(gpu, lid as i32, m as i32) };
                     if rc != 0 { return Err(format!("sp4_wqb_rope L{lid} rc={rc}")); }
-                    ring.async_wait().map_err(|e| format!("wait AG kv L{lid}: {e}"))?;
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_wait_pack_event(gpu) };
+                    if rc != 0 { return Err(format!("sp4_wait_kv_pack L{lid} rc={rc}")); }
+                    ring.allgather_inplace_bytes(0, kv_chunk_bytes).map_err(|e| format!("AG kv L{lid}: {e}"))?;
                     if let Some(t) = tp2 { prof_ms[2] += t.elapsed().as_secs_f64() * 1e3; }
                     let tp3 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
                     let mut moe_chunk_bytes: usize = 0;
@@ -5050,10 +5156,11 @@ impl ResidentClusterEngine {
                     if rc != 0 { return Err(format!("sp4_attn_to_moe L{lid} rc={rc}")); }
                     if let Some(t) = tp3 { prof_ms[3] += t.elapsed().as_secs_f64() * 1e3; }
                     let tp4 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
-                    ring.async_allgather_inplace(0, moe_chunk_bytes).map_err(|e| format!("async AG moe L{lid}: {e}"))?;
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_shared_expert(gpu, lid as i32, m as i32) };
                     if rc != 0 { return Err(format!("sp4_shared L{lid} rc={rc}")); }
-                    ring.async_wait().map_err(|e| format!("wait AG moe L{lid}: {e}"))?;
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_wait_pack_event(gpu) };
+                    if rc != 0 { return Err(format!("sp4_wait_moe_pack L{lid} rc={rc}")); }
+                    ring.allgather_inplace_bytes(0, moe_chunk_bytes).map_err(|e| format!("AG moe L{lid}: {e}"))?;
                     if let Some(t) = tp4 { prof_ms[4] += t.elapsed().as_secs_f64() * 1e3; }
                     let tp5 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
                     let rc = unsafe {
@@ -5202,10 +5309,11 @@ impl ResidentClusterEngine {
                         wenfeng_kernels::nr_engine_sp4_layer_attn_kv(gpu, lid as i32, cur_m as i32, prev_post_mode, rdma_ptr, &mut kv_bytes)
                     };
                     if rc != 0 { return Err(format!("ced_sp4 attn_kv L{lid} rc={rc}")); }
-                    ring.async_allgather_inplace(0, kv_bytes).map_err(|e| format!("ced_sp4 AG kv L{lid}: {e}"))?;
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_wqb_rope(gpu, lid as i32, cur_m as i32) };
                     if rc != 0 { return Err(format!("ced_sp4 wqb L{lid} rc={rc}")); }
-                    ring.async_wait().map_err(|e| format!("ced_sp4 wait kv L{lid}: {e}"))?;
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_wait_pack_event(gpu) };
+                    if rc != 0 { return Err(format!("ced_sp4 wait_kv_pack L{lid} rc={rc}")); }
+                    ring.allgather_inplace_bytes(0, kv_bytes).map_err(|e| format!("ced_sp4 AG kv L{lid}: {e}"))?;
 
                     let mut moe_bytes: usize = 0;
                     let rc = unsafe {
@@ -5215,10 +5323,11 @@ impl ResidentClusterEngine {
                         )
                     };
                     if rc != 0 { return Err(format!("ced_sp4 attn2moe L{lid} rc={rc}")); }
-                    ring.async_allgather_inplace(0, moe_bytes).map_err(|e| format!("ced_sp4 AG moe L{lid}: {e}"))?;
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_shared_expert(gpu, lid as i32, cur_m as i32) };
                     if rc != 0 { return Err(format!("ced_sp4 shared L{lid} rc={rc}")); }
-                    ring.async_wait().map_err(|e| format!("ced_sp4 wait moe L{lid}: {e}"))?;
+                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_wait_pack_event(gpu) };
+                    if rc != 0 { return Err(format!("ced_sp4 wait_moe_pack L{lid} rc={rc}")); }
+                    ring.allgather_inplace_bytes(0, moe_bytes).map_err(|e| format!("ced_sp4 AG moe L{lid}: {e}"))?;
 
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_moe_w1w3(gpu, lid as i32, cur_m as i32, moe_bytes, rdma_ptr) };
                     if rc != 0 { return Err(format!("ced_sp4 w1w3 L{lid} rc={rc}")); }
@@ -5548,6 +5657,36 @@ impl ResidentClusterEngine {
     }
 }
 
+/// Selects a lockstep 2-bit adaptive SP4 interleave cadence (`0..=3`) using pure integer microsecond math.
+/// Broadcast in `CMD_OP_STEP` `mode_flags` bits `20..21` so all 4 ranks yield at identical layers.
+pub fn select_ilv_plan_code(m: usize, ewma_us_per_16k_layer: u64, target_us: u64) -> u8 {
+    let est_layer_us = ewma_us_per_16k_layer
+        .saturating_mul((m as u64).max(1))
+        .saturating_div(16_384)
+        .max(1_000);
+    if est_layer_us.saturating_mul(10) <= target_us {
+        0
+    } else if est_layer_us.saturating_mul(6) <= target_us {
+        1
+    } else if est_layer_us.saturating_mul(4) <= target_us {
+        2
+    } else {
+        3
+    }
+}
+
+/// Returns `true` if layer `lid` is an SP4 interleave yield point for `plan_code` (`0..=3`).
+/// Strictly avoids layers 13 and 14 so L14 Engram NVMe overlap and pre-norm invariants stay clean.
+#[inline]
+pub fn is_adaptive_ilv_boundary(lid: usize, plan_code: u8) -> bool {
+    match plan_code & 0x3 {
+        0 => matches!(lid, 9 | 19 | 29),
+        1 => matches!(lid, 5 | 11 | 17 | 23 | 29 | 35),
+        2 => matches!(lid, 4 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 36),
+        _ => matches!(lid, 3 | 6 | 9 | 12 | 16 | 19 | 22 | 25 | 28 | 31 | 34 | 37),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum Sp4BoundaryAction {
@@ -5791,5 +5930,35 @@ mod spec_sampling_tests {
         assert_eq!(res.unwrap_err(), "bcast failed");
         assert!(st.resumed);
         assert_eq!(st.events, vec!["cb_err", "bcast_err", "local_resume"]);
+    }
+
+    #[test]
+    fn test_adaptive_ilv_plan_never_cuts_engram_layers_13_14() {
+        for plan in 0u8..=3u8 {
+            assert!(!is_adaptive_ilv_boundary(13, plan), "plan {plan} must never cut after L13 (before Engram L14)");
+            assert!(!is_adaptive_ilv_boundary(14, plan), "plan {plan} must never cut after L14 (Engram boundary)");
+            assert!(!is_adaptive_ilv_boundary(39, plan), "plan {plan} must never cut after final layer L39");
+        }
+        let target_us = 180_000u64;
+        // Fast layer latency (15ms/layer -> 10*15=150ms <= 180ms) -> plan 0 (3 cuts)
+        assert_eq!(select_ilv_plan_code(16_384, 15_000, target_us), 0);
+        let cuts_p0: Vec<usize> = (0..40).filter(|&l| is_adaptive_ilv_boundary(l, 0)).collect();
+        assert_eq!(cuts_p0, vec![9, 19, 29]);
+
+        // Medium layer latency (28ms/layer -> 6*28=168ms <= 180ms) -> plan 1 (6 cuts)
+        assert_eq!(select_ilv_plan_code(16_384, 28_000, target_us), 1);
+        let cuts_p1: Vec<usize> = (0..40).filter(|&l| is_adaptive_ilv_boundary(l, 1)).collect();
+        assert_eq!(cuts_p1, vec![5, 11, 17, 23, 29, 35]);
+
+        // Heavy layer latency (40ms/layer -> 4*40=160ms <= 180ms) -> plan 2 (9 cuts, strictly skipping L13/L14)
+        assert_eq!(select_ilv_plan_code(16_384, 40_000, target_us), 2);
+        let cuts_p2: Vec<usize> = (0..40).filter(|&l| is_adaptive_ilv_boundary(l, 2)).collect();
+        assert_eq!(cuts_p2, vec![4, 8, 12, 16, 20, 24, 28, 32, 36]);
+
+        // Very heavy layer latency (60ms/layer -> 4*60=240ms > 180ms) -> plan 3 (12 cuts, strictly skipping L13/L14)
+        assert_eq!(select_ilv_plan_code(16_384, 60_000, target_us), 3);
+        let cuts_p3: Vec<usize> = (0..40).filter(|&l| is_adaptive_ilv_boundary(l, 3)).collect();
+        assert_eq!(cuts_p3, vec![3, 6, 9, 12, 16, 19, 22, 25, 28, 31, 34, 37]);
+        assert!(!cuts_p3.contains(&13) && !cuts_p3.contains(&14));
     }
 }

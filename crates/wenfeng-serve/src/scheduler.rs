@@ -2,7 +2,7 @@
 //! `PagedKvPool` 1M-Context Allocator, `ThinkingGuard` Integration & Live Metrics.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -469,6 +469,8 @@ pub struct SamplingParams {
     pub stop: Vec<String>,
     /// Enforce strict RFC 8259 JSON grammar via zero-crate GPU bitmask FSM.
     pub json_strict: bool,
+    /// Optional compiled root-object JSON Schema constraints enforced directly on GPU.
+    pub json_schema: Option<Arc<crate::grammar::JsonSchemaSpec>>,
     /// True when the request binds external tools (activates Syntax-Exact DSML/JSON GLP Auto-Shield).
     pub has_tools: bool,
     /// Standard `ignore_eos`: continue generating until `max_tokens` even on EOS.
@@ -505,6 +507,7 @@ impl SamplingParams {
             explicit_think_budget,
             stop,
             json_strict: false,
+            json_schema: None,
             has_tools: false,
             ignore_eos: false,
         }
@@ -522,6 +525,7 @@ pub struct ServerMetrics {
     pub guard_loop_triggers: AtomicU64,
     pub watchdog_tripped: AtomicBool,
     pub watchdog_total_trips: AtomicU64,
+    pub active_prefills: AtomicUsize,
 }
 
 impl Default for ServerMetrics {
@@ -537,6 +541,7 @@ impl Default for ServerMetrics {
             guard_loop_triggers: AtomicU64::new(0),
             watchdog_tripped: AtomicBool::new(false),
             watchdog_total_trips: AtomicU64::new(0),
+            active_prefills: AtomicUsize::new(0),
         }
     }
 }
@@ -690,6 +695,12 @@ impl SlotLease {
             self.plugin.swa_tag,
             &self.image_spans,
         )
+    }
+
+    /// Quarantines and purges any prefix/tail blocks pinned by this slot after a numerical fault.
+    pub fn taint_and_purge_prefixes(&self) -> usize {
+        let mut p = self.pool.lock().unwrap();
+        p.taint_and_purge_slot_prefixes(self.slot_id)
     }
 
     pub fn commit_tail_prefix(&self, computed_prefix: &[i32]) -> Option<(i32, [(i32, i32); 5], usize)> {

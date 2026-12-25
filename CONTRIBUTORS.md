@@ -1,6 +1,6 @@
 # WenFeng Contributors
 
-Thank you to all **31** maintainers, collaborators, and community contributors powering **WenFeng v1.7.0**!
+Thank you to all **31** maintainers, collaborators, and community contributors powering **WenFeng v1.8.0**!
 
 All repository write, merge, and release permissions are maintained exclusively by **[@ZackO2o](https://github.com/ZackO2o)**. Community contributions are always welcome via **Fork & Pull Request**!
 

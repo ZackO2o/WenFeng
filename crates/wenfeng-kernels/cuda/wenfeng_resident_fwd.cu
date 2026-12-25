@@ -897,7 +897,7 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     c->dspark_diet = (diet_env && diet_env[0] == '1') ? 1 : 0;
     const char* fp4tc_env = std::getenv("WENFENG_DSPARK_FP4_TC");
     c->dspark_fp4_tc = (fp4tc_env && fp4tc_env[0] == '0') ? 0 : 1;
-    // Strict 100% Batch-Invariant (BINV=1) M range (default 16: 100% bit-exact C=1..C=4 small-M + 361+ tok/s C=8 cuBLASLt!)
+    // Strict 100% Batch-Invariant (BINV=1) M range (default 16: 100% bit-exact C=1..C=4 small-M + full-speed C=8 cuBLASLt!)
     const char* binv_env = std::getenv("WENFENG_BINV_MAX_M");
     c->binv_max_m = (binv_env && binv_env[0]) ? std::max(0, std::min(256, std::atoi(binv_env))) : 16;
     const char* ltm_env = std::getenv("WENFENG_LT_MIN_M");
@@ -7257,10 +7257,14 @@ extern "C" int nr_engine_sp4_load_layer_attn_full(
         np4_cublaslt_mxfp8_f16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.wqb_full_w, L.wqb_full_swz, reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, c->d_qa_sc, reinterpret_cast<__half*>(c->d_q_loc), 2048, 32768, 1280, 1280, 32768, 0, 0.0f, true);
         np4_cublaslt_mxfp8_f16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.wqb_full_w, L.wqb_full_swz, reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, c->d_qa_sc, reinterpret_cast<__half*>(c->d_q_loc), 512, 32768, 1280, 1280, 32768, 0, 0.0f, true);
         np4_cublaslt_mxfp8_bf16_batched(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.woa_full_w, L.woa_full_swz[0], reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc, c->d_o_mid, M6, 1024, 4096, 8);
+        np4_cublaslt_mxfp8_bf16_batched(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.woa_full_w, L.woa_full_swz[0], reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc, c->d_o_mid, 4096, 1024, 4096, 8);
         np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.woa_full_w, L.woa_full_swz[0], reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc, c->d_o_sc, c->d_o_mid, M6, 1024, 4096, 4096, 1024, 0, 0.0f, true);
         np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.wob_full_w, L.wob_full_swz, reinterpret_cast<const uint8_t*>(c->d_omid_fp8), c->d_omid_sc, c->d_lt_a_swz, c->d_sub_bf16, M6, 5120, 8192, 8192, 5120, 0, 0.0f, true);
+        np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.wob_full_w, L.wob_full_swz, reinterpret_cast<const uint8_t*>(c->d_omid_fp8), c->d_omid_sc, c->d_lt_a_swz, c->d_sub_bf16, 4096, 5120, 8192, 8192, 5120, 0, 0.0f, true);
         np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.sh_w13_full, L.sh_s13_full_swz, reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->d_lt_a_swz, c->d_sh_gu, M6, 4608, 5120, 5120, 4608, 0, 0.0f, true);
+        np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.sh_w13_full, L.sh_s13_full_swz, reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->d_lt_a_swz, c->d_sh_gu, 4096, 4608, 5120, 5120, 4608, 0, 0.0f, true);
         np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.sh_w2_full, L.sh_s2_full_swz, reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, c->d_lt_a_swz, c->d_sub_bf16, M6, 5120, 2304, 2304, 5120, 0, 0.0f, true);
+        np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.sh_w2_full, L.sh_s2_full_swz, reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, c->d_lt_a_swz, c->d_sub_bf16, 4096, 5120, 2304, 2304, 5120, 0, 0.0f, true);
         if (L1.eng_wkv_w && L1.eng_wkv_swz) {
             np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L1.eng_wkv_w, L1.eng_wkv_swz, reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, c->d_lt_a_swz, c->d_eng_kv, M6, 25600, 6144, 6144, 25600, 0, 0.0f, true);
         }
@@ -7447,7 +7451,7 @@ extern "C" int nr_engine_sp4_layer_attn_kv(
             c->d_comp_ckv, (has_gate && !comp_fused) ? c->d_comp_csc : nullptr,
             L.comp_norm, L.idx_wk, L.idx_knorm, freqs,
             c->d_pos + tok_off + m_off, dst, n_out, ratio, comp_fused ? 1024 : 512);
-        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        WENFENG_CHECK(cudaEventRecord(c->ev_mhc_done, c->stream));
         return 0;
     }
 
@@ -7540,7 +7544,15 @@ extern "C" int nr_engine_sp4_layer_attn_kv(
             WENFENG_CHECK(cudaMemcpyAsync(dst + static_cast<size_t>(M_sp) * 528ULL + c_bytes, c->d_comp_csc, c_bytes, cudaMemcpyDeviceToDevice, c->stream));
         }
     }
-    WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    // Zero-drain overlap: record pack-ready event so caller enqueues wqb_rope immediately before waiting!
+    WENFENG_CHECK(cudaEventRecord(c->ev_mhc_done, c->stream));
+    return 0;
+}
+
+extern "C" int nr_engine_sp4_wait_pack_event(void* handle) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c) return -1;
+    WENFENG_CHECK(cudaEventSynchronize(c->ev_mhc_done));
     return 0;
 }
 
@@ -8186,7 +8198,8 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
             det_acc[0] + det_acc[1] + det_acc[2] + det_acc[3] + det_acc[4] + det_acc[5]);
         std::fflush(stderr);
     }
-    WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    // Zero-drain overlap: record pack-ready event so caller enqueues shared_expert immediately before waiting!
+    WENFENG_CHECK(cudaEventRecord(c->ev_mhc_done, c->stream));
     return 0;
 }
 
@@ -8244,9 +8257,13 @@ extern "C" int nr_engine_sp4_layer_moe_w1w3(
 
     if (!c->prefill_mxfp4) {
         const size_t n_pack = (static_cast<size_t>(M_sp) * 5120ULL) >> 4;
+        // Only read GPU-private d_x_fp8 for self_rank when it holds 8-bit MXFP8 (never in hybrid L.sp4_nvfp4 mode!).
+        const uint8_t* self_xf8 = (!L.sp4_nvfp4)
+            ? reinterpret_cast<const uint8_t*>(c->d_x_fp8 + static_cast<size_t>(c->ab_sp_off) * kNH)
+            : nullptr;
         np4_sp4_unpack_moe_in_fp8_kernel<<<dim3(static_cast<int>((n_pack + 255) / 256), 4), 256, 0, c->stream>>>(
             reinterpret_cast<const uint8_t*>(c->d_rdma_mapped) + c->ab_moe_off,
-            c->d_x_fp4, c->d_x_sc4, c->d_top6_ids, c->d_top6_rw, M_sp, moe_chunk_bytes);
+            c->d_x_fp4, c->d_x_sc4, c->d_top6_ids, c->d_top6_rw, M_sp, moe_chunk_bytes, c->rank, self_xf8);
     } else {
         const size_t n_pack = (static_cast<size_t>(M_sp) * 2560ULL) >> 4;
         np4_sp4_unpack_moe_in_kernel<<<dim3(static_cast<int>((n_pack + 255) / 256), 4), 256, 0, c->stream>>>(
@@ -8273,10 +8290,12 @@ extern "C" int nr_engine_sp4_layer_moe_w1w3(
     const int split_w2_parts = (!c->prefill_mxfp4 && M_full >= 16384 && (M_full & 3) == 0)
         ? (use_w2_4qtr ? 4 : ((use_w2_2half && M_full > 16384) ? 2 : 0))
         : 0;
-    static const int use_w13_128 = []() {
+    static const int w13_128_env = []() {
         const char* e = std::getenv("WENFENG_W13_128");
-        return (e && e[0] == '0') ? 0 : 1;
+        if (e && e[0]) return (e[0] == '0') ? 0 : 1;
+        return -1; // Auto: 128x64 for M<=24576 (fine SM balance), 256x64 for M>24576 (2x less W1+W3 DRAM & 40 barriers!)
     }();
+    const bool use_w13_128 = (w13_128_env == -1) ? (M_full <= 24576) : (w13_128_env != 0);
     const int w13_csz = (!c->prefill_mxfp4 && use_w13_128 && M_full <= 24576) ? 128 : 256;
     if (M_full >= 4096 && c->d_csr_blk_cnt) {
         np4_moe_csr_hist48_kernel<<<kNp4CsrBlks, 256, 0, c->stream>>>(c->d_top6_ids, c->d_csr_blk_cnt, M_full);
@@ -8409,7 +8428,7 @@ extern "C" int nr_engine_sp4_layer_w2_mxfp8_band(
         }();
         static const int use_w2_2half_el = []() {
             const char* e = std::getenv("WENFENG_W2_2HALF_EL");
-            return (e && e[0] == '0') ? 0 : 1;
+            return (e && e[0] == '1') ? 1 : 0; // Default OFF: keep L2 headroom for act_fp8 multicast instead of thrashing with 58 MB exp_w2!
         }();
         auto launch_w2_256 = [&](bool pdl_f, int grid_x, int c_off, int nc_off, int tok_base, int w_el) {
             if (f16_band) {

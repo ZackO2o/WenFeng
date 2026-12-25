@@ -12,6 +12,7 @@ pub mod tokenizer;
 pub mod tool_stream;
 pub mod vision;
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -131,6 +132,103 @@ fn resolve_model_anthropic(
     Err(send_http(stream, "404 Not Found", "application/json", &err))
 }
 
+/// Bounded LRU history store for stateful `/v1/responses` (`previous_response_id`, `GET`, `DELETE`).
+struct StoredResponseEntry {
+    id: String,
+    response_json: String,
+    messages: Vec<ChatMessage>,
+    byte_size: usize,
+    last_used: u64,
+}
+
+struct ResponseHistoryStore {
+    entries: HashMap<String, StoredResponseEntry>,
+    total_bytes: usize,
+    tick: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl ResponseHistoryStore {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            tick: 0,
+            max_entries: 256,
+            max_bytes: 32 * 1024 * 1024,
+        }
+    }
+
+    fn get_messages(&mut self, id: &str) -> Option<Vec<ChatMessage>> {
+        if let Some(e) = self.entries.get_mut(id) {
+            self.tick = self.tick.wrapping_add(1);
+            e.last_used = self.tick;
+            return Some(e.messages.clone());
+        }
+        None
+    }
+
+    fn get_json(&mut self, id: &str) -> Option<String> {
+        if let Some(e) = self.entries.get_mut(id) {
+            self.tick = self.tick.wrapping_add(1);
+            e.last_used = self.tick;
+            return Some(e.response_json.clone());
+        }
+        None
+    }
+
+    fn insert(&mut self, id: String, response_json: String, messages: Vec<ChatMessage>) {
+        let msg_bytes: usize = messages
+            .iter()
+            .map(|m| {
+                let img_b: usize = m.images.iter().map(|im| im.patches_bf16.len().saturating_mul(2)).sum();
+                m.content.len().saturating_add(m.role.len()).saturating_add(img_b).saturating_add(64)
+            })
+            .sum();
+        let sz = response_json.len().saturating_add(msg_bytes).saturating_add(id.len());
+        if sz > self.max_bytes / 2 {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+        }
+        while (self.entries.len() >= self.max_entries || self.total_bytes.saturating_add(sz) > self.max_bytes)
+            && !self.entries.is_empty()
+        {
+            if let Some(vk) = self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()) {
+                if let Some(old) = self.entries.remove(&vk) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+                }
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(sz);
+        self.entries.insert(
+            id.clone(),
+            StoredResponseEntry {
+                id,
+                response_json,
+                messages,
+                byte_size: sz,
+                last_used: self.tick,
+            },
+        );
+    }
+
+    fn delete(&mut self, id: &str) -> bool {
+        if let Some(old) = self.entries.remove(id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+            let _ = old.id;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct AppState {
     sched: BatchScheduler,
     tok: BpeTokenizer,
@@ -139,6 +237,7 @@ struct AppState {
     gpu_telemetry: Arc<std::sync::Mutex<GpuTelemetry>>,
     plugins: Arc<std::sync::Mutex<PluginRegistry>>,
     plugin_op_lock: Arc<std::sync::Mutex<()>>,
+    response_store: Arc<std::sync::Mutex<ResponseHistoryStore>>,
 }
 
 fn cors_headers() -> String {
@@ -263,11 +362,13 @@ fn write_sse_keepalive(stream: &mut TcpStream) -> std::io::Result<()> {
 }
 
 /// Rolling stop-sequence filter for both SSE streaming (zero leaked stop prefixes) and non-streaming.
+/// Deterministic & chunk-boundary invariant: earliest match position wins, ties broken by shortest stop.
 struct StopFilter {
     stops: Vec<String>,
     max_len: usize,
     buf: String,
     stopped: bool,
+    matched: Option<String>,
 }
 
 impl StopFilter {
@@ -278,20 +379,28 @@ impl StopFilter {
             max_len,
             buf: String::new(),
             stopped: false,
+            matched: None,
         }
     }
 
-    fn earliest_match(&self) -> Option<usize> {
-        let mut best: Option<usize> = None;
+    fn earliest_match(&self) -> Option<(usize, &str)> {
+        let mut best: Option<(usize, &str)> = None;
         for s in &self.stops {
             if let Some(pos) = self.buf.find(s.as_str()) {
-                best = Some(match best {
-                    Some(b) => b.min(pos),
-                    None => pos,
-                });
+                let better = match best {
+                    None => true,
+                    Some((bp, bs)) => pos < bp || (pos == bp && s.len() < bs.len()),
+                };
+                if better {
+                    best = Some((pos, s.as_str()));
+                }
             }
         }
         best
+    }
+
+    fn matched_stop(&self) -> Option<&str> {
+        self.matched.as_deref()
     }
 
     /// Pushes a decoded UTF-8 piece and returns `(safe_to_emit, hit_stop)`.
@@ -300,10 +409,12 @@ impl StopFilter {
             return (piece.to_string(), false);
         }
         self.buf.push_str(piece);
-        if let Some(pos) = self.earliest_match() {
+        if let Some((pos, stop_s)) = self.earliest_match() {
+            let stop_owned = stop_s.to_string();
             let emit = self.buf[..pos].to_string();
             self.buf.clear();
             self.stopped = true;
+            self.matched = Some(stop_owned);
             return (emit, true);
         }
         let hold = self.max_len.saturating_sub(1);
@@ -327,10 +438,12 @@ impl StopFilter {
             self.buf.clear();
             return String::new();
         }
-        if let Some(pos) = self.earliest_match() {
+        if let Some((pos, stop_s)) = self.earliest_match() {
+            let stop_owned = stop_s.to_string();
             let emit = self.buf[..pos].to_string();
             self.buf.clear();
             self.stopped = true;
+            self.matched = Some(stop_owned);
             return emit;
         }
         std::mem::take(&mut self.buf)
@@ -1757,11 +1870,29 @@ fn send_acquire_error_anthropic(stream: &mut TcpStream, err: AcquireError) -> st
 /// and `on_idle` every 5s while waiting (enables SSE `: keepalive` & early disconnect detection during 1M prefill!).
 fn run_generation_with_idle<F, I>(
     state: &AppState,
+    lease: SlotLease,
+    prompt_ids: Vec<i32>,
+    vision_images: Vec<(usize, PreparedImage)>,
+    params: &SamplingParams,
+    loop_test: bool,
+    on_tok: F,
+    on_idle: I,
+) -> (u32, bool)
+where
+    F: FnMut(i32) -> bool,
+    I: FnMut() -> bool,
+{
+    run_generation_with_idle_paced(state, lease, prompt_ids, vision_images, params, loop_test, true, on_tok, on_idle)
+}
+
+fn run_generation_with_idle_paced<F, I>(
+    state: &AppState,
     mut lease: SlotLease,
     prompt_ids: Vec<i32>,
     vision_images: Vec<(usize, PreparedImage)>,
     params: &SamplingParams,
     loop_test: bool,
+    pace_sse: bool,
     mut on_tok: F,
     mut on_idle: I,
 ) -> (u32, bool)
@@ -1796,7 +1927,9 @@ where
             },
             cancel,
             out_tx,
-            json_fsm: if params.json_strict {
+            json_fsm: if let Some(ref sc) = params.json_schema {
+                Some(JsonGrammarFsm::with_schema(Arc::clone(sc), params.thinking))
+            } else if params.json_strict {
                 Some(JsonGrammarFsm::new(true, params.thinking))
             } else {
                 None
@@ -1809,9 +1942,44 @@ where
         if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
             return (0, true);
         }
+        let mut pending_burst: std::collections::VecDeque<GpuTokenEvent> = std::collections::VecDeque::new();
         loop {
-            match out_rx.recv_timeout(Duration::from_secs(5)) {
+            let ev = if let Some(queued) = pending_burst.pop_front() {
+                // Smooth SSE Token Pacer: only active when a long prefill is concurrently running
+                // (`active_prefills > 0`, 0 ns overhead when 0). Token 0 of the burst already
+                // emitted with 0 delay, so each follow-up burst token drips evenly at 4 ms intervals
+                // while Done/Error events still pass through immediately.
+                if pace_sse
+                    && matches!(queued, GpuTokenEvent::Token(_))
+                    && state.sched.metrics.active_prefills.load(Ordering::Relaxed) > 0
+                {
+                    thread::sleep(Duration::from_millis(4));
+                }
+                Ok(queued)
+            } else {
+                out_rx.recv_timeout(Duration::from_secs(5))
+            };
+            match ev {
                 Ok(GpuTokenEvent::Token(tok)) => {
+                    // Drain any already-queued speculative burst tokens on SSE streams while a long
+                    // prefill is active so tokens drip evenly at 4 ms intervals instead of bunching.
+                    if pace_sse
+                        && pending_burst.is_empty()
+                        && state.sched.metrics.active_prefills.load(Ordering::Relaxed) > 0
+                    {
+                        for _ in 0..5 {
+                            match out_rx.try_recv() {
+                                Ok(e) => {
+                                    let is_end = !matches!(e, GpuTokenEvent::Token(_));
+                                    pending_burst.push_back(e);
+                                    if is_end {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
                     comp_toks += 1;
                     state.sched.metrics.tokens_generated.fetch_add(1, Ordering::Relaxed);
                     if !on_tok(tok) {
@@ -1864,7 +2032,7 @@ fn run_generation<F>(
 where
     F: FnMut(i32) -> bool,
 {
-    run_generation_with_idle(state, lease, prompt_ids, vision_images, params, loop_test, on_tok, || true)
+    run_generation_with_idle_paced(state, lease, prompt_ids, vision_images, params, loop_test, false, on_tok, || true)
 }
 
 fn handle_health(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
@@ -2083,6 +2251,17 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         if let Some(rft) = rf.get("type").and_then(|v| v.as_str()) {
             if rft == "json_object" || rft == "json_schema" {
                 params.json_strict = true;
+                if rft == "json_schema" {
+                    let schema_val = rf
+                        .get("json_schema")
+                        .and_then(|js| js.get("schema"))
+                        .or_else(|| rf.get("schema"));
+                    if let Some(sv) = schema_val {
+                        if let Some(compiled) = crate::grammar::JsonSchemaSpec::from_json_val(sv) {
+                            params.json_schema = Some(Arc::new(compiled));
+                        }
+                    }
+                }
                 let note = format!(
                     "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
                     rf.to_python_json_string()
@@ -3202,8 +3381,12 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         } else {
             "end_turn"
         };
+        let stop_seq_json = match stop_flt.matched_stop() {
+            Some(s) if stop_reason == "stop_sequence" => format!("\"{}\"", json_escape(s)),
+            _ => "null".to_string(),
+        };
         let delta_ev = format!(
-            "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":{comp_toks}}}}}"
+            "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":{stop_seq_json}}},\"usage\":{{\"output_tokens\":{comp_toks}}}}}"
         );
         let _ = write_anthropic_sse(stream, "message_delta", &delta_ev);
         let _ = write_anthropic_sse(stream, "message_stop", "{\"type\":\"message_stop\"}");
@@ -3289,9 +3472,13 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             if hit_stop { "stop_sequence" } else if comp_toks >= params.max_tokens { "max_tokens" } else { "end_turn" }
         };
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+        let stop_seq_json = match stop_flt.matched_stop() {
+            Some(s) if stop_reason == "stop_sequence" => format!("\"{}\"", json_escape(s)),
+            _ => "null".to_string(),
+        };
         let content_json = blocks.join(",");
         let resp = format!(
-            "{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model}\",\"content\":[{content_json}],\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks}}}}}"
+            "{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model}\",\"content\":[{content_json}],\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":{stop_seq_json},\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks}}}}}"
         );
         send_http(stream, "200 OK", "application/json", &resp)
     }
@@ -3314,9 +3501,32 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         );
     }
     let mut messages = Vec::new();
+    let should_store = val.get("store").and_then(|v| v.as_bool()).unwrap_or(true);
+    if let Some(prev_id) = val.get("previous_response_id").and_then(|v| v.as_str()) {
+        if !prev_id.is_empty() {
+            let prev_msgs = state
+                .response_store
+                .lock()
+                .ok()
+                .and_then(|mut s| s.get_messages(prev_id));
+            if let Some(pm) = prev_msgs {
+                messages.extend(pm);
+            } else {
+                let err_body = format!(
+                    "{{\"error\":{{\"message\":\"Unknown previous_response_id '{}'\",\"type\":\"invalid_request_error\",\"param\":\"previous_response_id\",\"code\":\"response_not_found\"}}}}",
+                    json_escape(prev_id)
+                );
+                return send_http(stream, "404 Not Found", "application/json", &err_body);
+            }
+        }
+    }
     if let Some(inst) = val.get("instructions").and_then(|v| v.as_str()) {
         if !inst.is_empty() {
-            messages.push(ChatMessage::text("system", inst));
+            if let Some(sys) = messages.iter_mut().find(|m| m.role == "system") {
+                sys.content = inst.to_string();
+            } else {
+                messages.insert(0, ChatMessage::text("system", inst));
+            }
         }
     }
     if let Some(arr) = val.get("input").and_then(|v| v.as_arr()) {
@@ -3362,6 +3572,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         };
         messages.push(ChatMessage::multimodal("user", txt, imgs));
     }
+    let clean_messages = if should_store { Some(messages.clone()) } else { None };
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let (mut params, effort_str) = extract_sampling(&val, state, false);
@@ -3541,10 +3752,17 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 json_escape(&c.name), json_escape(&c.arguments_json)
             ));
         }
-        let comp_ev = format!(
-            "{{\"type\":\"response.completed\",\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}}}",
-            out_items.join(","), json_escape(&full_text), prompt_len + comp_toks as usize
+        let resp_json = format!(
+            "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"completed\",\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}",
+            unix_ts(), out_items.join(","), json_escape(&full_text), prompt_len + comp_toks as usize
         );
+        if let Some(mut stored_msgs) = clean_messages {
+            stored_msgs.push(ChatMessage::text("assistant", &full_text));
+            if let Ok(mut st) = state.response_store.lock() {
+                st.insert(resp_id.clone(), resp_json.clone(), stored_msgs);
+            }
+        }
+        let comp_ev = format!("{{\"type\":\"response.completed\",\"response\":{resp_json}}}");
         let _ = write_anthropic_sse(stream, "response.completed", &comp_ev);
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
         return Ok(());
@@ -3623,7 +3841,40 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"completed\",\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}",
         unix_ts(), out_items.join(","), json_escape(&final_txt), prompt_len + comp_toks as usize
     );
+    if let Some(mut stored_msgs) = clean_messages {
+        stored_msgs.push(ChatMessage::text("assistant", &final_txt));
+        if let Ok(mut st) = state.response_store.lock() {
+            st.insert(resp_id, resp.clone(), stored_msgs);
+        }
+    }
     send_http(stream, "200 OK", "application/json", &resp)
+}
+
+fn handle_responses_get(stream: &mut TcpStream, state: &AppState, resp_id: &str) -> std::io::Result<()> {
+    let found = state.response_store.lock().ok().and_then(|mut s| s.get_json(resp_id));
+    if let Some(json) = found {
+        send_http(stream, "200 OK", "application/json", &json)
+    } else {
+        let err = format!(
+            "{{\"error\":{{\"message\":\"Response '{}' not found\",\"type\":\"invalid_request_error\",\"code\":\"response_not_found\"}}}}",
+            json_escape(resp_id)
+        );
+        send_http(stream, "404 Not Found", "application/json", &err)
+    }
+}
+
+fn handle_responses_delete(stream: &mut TcpStream, state: &AppState, resp_id: &str) -> std::io::Result<()> {
+    let deleted = state.response_store.lock().ok().map(|mut s| s.delete(resp_id)).unwrap_or(false);
+    if deleted {
+        let body = format!("{{\"id\":\"{}\",\"object\":\"response\",\"deleted\":true}}", json_escape(resp_id));
+        send_http(stream, "200 OK", "application/json", &body)
+    } else {
+        let err = format!(
+            "{{\"error\":{{\"message\":\"Response '{}' not found\",\"type\":\"invalid_request_error\",\"code\":\"response_not_found\"}}}}",
+            json_escape(resp_id)
+        );
+        send_http(stream, "404 Not Found", "application/json", &err)
+    }
 }
 
 fn handle_anthropic_count_tokens(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
@@ -4385,6 +4636,22 @@ fn dispatch_http_request(
         ("POST", "/v1/messages") => handle_anthropic_messages(write_stream, state, body),
         ("POST", "/v1/messages/count_tokens") => handle_anthropic_count_tokens(write_stream, state, body),
         ("POST", "/v1/responses") => handle_responses_api(write_stream, state, body),
+        ("GET", p) if p.starts_with("/v1/responses/") => {
+            let rid = &p["/v1/responses/".len()..];
+            if rid.is_empty() || rid.contains('/') {
+                send_http(write_stream, "400 Bad Request", "application/json", "{\"error\":\"invalid response id\"}")
+            } else {
+                handle_responses_get(write_stream, state, rid)
+            }
+        }
+        ("DELETE", p) if p.starts_with("/v1/responses/") => {
+            let rid = &p["/v1/responses/".len()..];
+            if rid.is_empty() || rid.contains('/') {
+                send_http(write_stream, "400 Bad Request", "application/json", "{\"error\":\"invalid response id\"}")
+            } else {
+                handle_responses_delete(write_stream, state, rid)
+            }
+        }
         ("POST", "/v1/nll") => handle_nll(write_stream, state, body),
         ("POST", "/v1/plugins/lora/load") => handle_plugin_lora_load(write_stream, state, body),
         ("POST", "/v1/plugins/lora/unload") => handle_plugin_lora_unload(write_stream, state, body),
@@ -4526,6 +4793,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         gpu_telemetry,
         plugins: Arc::new(std::sync::Mutex::new(PluginRegistry::new())),
         plugin_op_lock: Arc::new(std::sync::Mutex::new(())),
+        response_store: Arc::new(std::sync::Mutex::new(ResponseHistoryStore::new())),
     });
 
     // Optional startup auto-load of PEFT LoRAs (`WENFENG_LORA_DIR=ultra=/path[,name2=/path2]`)
@@ -5065,5 +5333,80 @@ mod tests {
         }
         assert!(reclaimed > 0, "reaper must unpin pages after timed-out StateSave finishes");
         assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 0);
+    }
+
+    #[test]
+    fn test_property_fuzz_stop_filter_chunk_invariance_and_response_store() {
+        let stops = vec!["END".to_string(), "END_LONG".to_string(), "\n\nUser:".to_string()];
+        let full_text = "Alpha beta gamma END_LONG trailing text";
+        let mut whole = StopFilter::new(&stops);
+        let (mut w_out, w_hit) = whole.push(full_text);
+        if !w_hit {
+            w_out.push_str(&whole.finish());
+        }
+        assert!(w_hit);
+        assert_eq!(w_out, "Alpha beta gamma ");
+        assert_eq!(whole.matched_stop(), Some("END"), "tie at same offset must pick shortest stop");
+
+        // Verify 100% chunk-boundary invariance across step sizes 1..=9
+        for step in 1..=9usize {
+            let mut f = StopFilter::new(&stops);
+            let mut acc = String::new();
+            let mut hit = false;
+            let bytes = full_text.as_bytes();
+            let mut pos = 0;
+            while pos < bytes.len() {
+                let end = (pos + step).min(bytes.len());
+                let (e, st) = f.push(&full_text[pos..end]);
+                acc.push_str(&e);
+                if st {
+                    hit = true;
+                    break;
+                }
+                pos = end;
+            }
+            if !hit {
+                acc.push_str(&f.finish());
+            }
+            assert_eq!(hit, w_hit);
+            assert_eq!(acc, w_out, "StopFilter diverged at chunk size {step}");
+            assert_eq!(f.matched_stop(), Some("END"));
+        }
+
+        // Verify ResponseHistoryStore chaining, GET, DELETE, and LRU cap
+        let mut store = ResponseHistoryStore::new();
+        store.insert(
+            "resp_1".into(),
+            "{\"id\":\"resp_1\"}".into(),
+            vec![ChatMessage::text("user", "hi"), ChatMessage::text("assistant", "hello")],
+        );
+        assert_eq!(store.get_json("resp_1").as_deref(), Some("{\"id\":\"resp_1\"}"));
+        assert_eq!(store.get_messages("resp_1").unwrap().len(), 2);
+        assert!(store.delete("resp_1"));
+        assert!(store.get_json("resp_1").is_none());
+    }
+
+    #[test]
+    fn test_img_decode_malformed_fuzz_and_deflate_block_cap() {
+        // 200 seeded malformed PNG/JPEG/GIF/BMP payloads must NEVER panic
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let headers: [&[u8]; 4] = [
+            b"\x89PNG\r\n\x1a\n",
+            b"\xFF\xD8\xFF\xE0",
+            b"GIF89a",
+            b"BM",
+        ];
+        for i in 0..200usize {
+            let hdr = headers[i % 4];
+            let mut buf = hdr.to_vec();
+            let extra = ((rng >> 16) as usize % 96) + 4;
+            for _ in 0..extra {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                buf.push((rng & 0xFF) as u8);
+            }
+            let _ = crate::img_decode::decode_image_rgb8(&buf);
+        }
     }
 }

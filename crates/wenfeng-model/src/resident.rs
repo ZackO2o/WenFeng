@@ -1091,6 +1091,86 @@ impl PagedKvPool {
         Ok(Some(pm))
     }
 
+    /// Numerical-Fault Prefix Quarantine: if a slot encounters a non-finite logit or invalid token,
+    /// purge all unpinned Radix leaves (`refcount == 0 && child_count == 0`) among this slot's pinned
+    /// blocks, plus any unpinned short/tail snapshots anchored to them, so future requests never inherit tainted KV.
+    pub fn taint_and_purge_slot_prefixes(&mut self, slot: usize) -> usize {
+        if slot >= self.slot_active.len() || !self.slot_active[slot] {
+            return 0;
+        }
+        let mut purged = 0usize;
+        if let Some(sk) = self.slot_pinned_short[slot].take() {
+            if let Some(pos) = self.short_prefixes.iter().position(|e| e.key == sk) {
+                self.short_prefixes[pos].refcount = self.short_prefixes[pos].refcount.saturating_sub(1);
+                if self.short_prefixes[pos].refcount == 0 {
+                    let old = self.short_prefixes.swap_remove(pos);
+                    for &pg in &old.pages {
+                        if pg != u32::MAX {
+                            self.free_page(pg);
+                        }
+                    }
+                    self.free_swa_snaps.push(old.swa_snap_id);
+                    purged += 1;
+                }
+            }
+        }
+        let pinned: Vec<u64> = self.slot_pinned_prefixes[slot].drain(..).collect();
+        for &h in &pinned {
+            if let Some(entry) = self.prefix_cache.get_mut(&h) {
+                entry.refcount = entry.refcount.saturating_sub(1);
+            }
+        }
+        // Purge leaves bottom-up for every hash pinned by this slot that is now unpinned (`refcount == 0`).
+        for &h in pinned.iter().rev() {
+            let can_drop = self
+                .prefix_cache
+                .get(&h)
+                .map(|e| e.refcount == 0 && e.child_count == 0)
+                .unwrap_or(false);
+            if can_drop {
+                if let Some(old) = self.prefix_cache.remove(&h) {
+                    self.remove_leaf(h);
+                    self.remove_snap_owner(h);
+                    for pg in old.pages {
+                        self.free_page(pg);
+                    }
+                    if let Some(sid) = old.swa_snap_id {
+                        self.free_swa_snaps.push(sid);
+                    }
+                    for &(_, sid) in &old.alt_swa_snaps {
+                        self.free_swa_snaps.push(sid);
+                    }
+                    if old.parent_hash != 0 {
+                        if let Some(p) = self.prefix_cache.get_mut(&old.parent_hash) {
+                            p.child_count = p.child_count.saturating_sub(1);
+                            if p.child_count == 0 {
+                                self.add_leaf(old.parent_hash);
+                            }
+                        }
+                    }
+                    // Also purge any unpinned tail snapshots anchored to this purged Radix block.
+                    let mut idx = 0usize;
+                    while idx < self.short_prefixes.len() {
+                        if self.short_prefixes[idx].parent_hash == h && self.short_prefixes[idx].refcount == 0 {
+                            let tail_old = self.short_prefixes.swap_remove(idx);
+                            for &pg in &tail_old.pages {
+                                if pg != u32::MAX {
+                                    self.free_page(pg);
+                                }
+                            }
+                            self.free_swa_snaps.push(tail_old.swa_snap_id);
+                            purged += 1;
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    purged += 1;
+                }
+            }
+        }
+        purged
+    }
+
     /// Promotes a permanent 40-layer SWA-128 snapshot onto a pinned fork block right after SWA-Bridge finishes
     /// reconstructing `[fork_tokens - SWA_BRIDGE_TOKENS .. fork_tokens)`, boosting its LFU score so hot branch
     /// points remain resident for instant 0-bridge hits across all subsequent diverging agents!
@@ -2651,5 +2731,105 @@ mod tests {
         assert_eq!(m1.matched_tokens, 178);
         assert_eq!(m1.short_kv_copy_len, 4);
         pool.free_slot(s1);
+    }
+
+    #[test]
+    fn test_taint_and_purge_slot_prefixes_quarantines_faulty_kv() {
+        let mut pool = PagedKvPool::new(4, 64);
+        let p: Vec<i32> = (100..400).collect();
+        let s0 = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve(s0, &p).unwrap();
+        let _ = pool.commit_computed_prefix(s0, &p, 256);
+        let _ = pool.commit_tail_prefix_tagged_mm(s0, &p[..280], 0, 0, &[]);
+        assert_eq!(pool.cached_prefix_blocks(), 2);
+
+        // Simulate a numerical fault on s0: quarantine must purge committed blocks so future slots start clean.
+        let purged = pool.taint_and_purge_slot_prefixes(s0);
+        assert!(purged >= 2, "must purge tainted radix blocks");
+        pool.free_slot(s0);
+        assert_eq!(pool.cached_prefix_blocks(), 0);
+        assert_eq!(pool.used_pages(), 0);
+    }
+
+    #[test]
+    fn test_kv_pool_property_fuzz_10k_ops_conservation_and_disjointness() {
+        let max_pages = 256usize;
+        let mut pool = PagedKvPool::new(8, max_pages);
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut live: Vec<(usize, Vec<i32>, PrefixMatch)> = Vec::new();
+        let shared_a: Vec<i32> = (1000..1256).collect();
+        let shared_b: Vec<i32> = (2000..2256).collect();
+
+        for _ in 0..10_000 {
+            let op = (next_u64() % 10) as u8;
+            match op {
+                0..=3 if live.len() < 8 => {
+                    if let Some(slot) = pool.alloc_slot() {
+                        let base = if (next_u64() & 1) == 0 { &shared_a } else { &shared_b };
+                        let extra = ((next_u64() % 180) as usize) + 10;
+                        let mut prompt = base[..(((next_u64() % 3) as usize) * 128).min(base.len())].to_vec();
+                        let tag = (next_u64() % 7) as i32;
+                        for k in 0..extra {
+                            prompt.push(10_000 + tag * 1000 + k as i32);
+                        }
+                        match pool.attach_prefix_and_reserve(slot, &prompt) {
+                            Ok(pm) => live.push((slot, prompt, pm)),
+                            Err(_) => pool.free_slot(slot),
+                        }
+                    }
+                }
+                4..=5 if !live.is_empty() => {
+                    let i = (next_u64() as usize) % live.len();
+                    let (slot, ref prompt, _) = live[i];
+                    let blocks_end = (prompt.len().saturating_sub(1) / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
+                    if blocks_end >= PREFIX_BLOCK_TOKENS {
+                        let _ = pool.commit_computed_prefix(slot, prompt, blocks_end);
+                        let tail_even = (prompt.len().saturating_sub(1)) & !1;
+                        if tail_even > blocks_end + 2 && tail_even < blocks_end + PREFIX_BLOCK_TOKENS {
+                            let _ = pool.commit_tail_prefix_tagged_mm(slot, &prompt[..tail_even], 0, 0, &[]);
+                        }
+                    }
+                }
+                6 if !live.is_empty() => {
+                    let i = (next_u64() as usize) % live.len();
+                    let (slot, ref prompt, pm) = live[i];
+                    if let Ok(Some(new_pm)) = pool.reattach_prefix_if_better(slot, prompt, pm, (next_u64() & 1) == 0) {
+                        live[i].2 = new_pm;
+                    }
+                }
+                7 if !live.is_empty() => {
+                    let i = (next_u64() as usize) % live.len();
+                    let (slot, _, _) = live.swap_remove(i);
+                    let _ = pool.taint_and_purge_slot_prefixes(slot);
+                    pool.free_slot(slot);
+                }
+                8 if !live.is_empty() => {
+                    let i = (next_u64() as usize) % live.len();
+                    let (slot, _, _) = live.swap_remove(i);
+                    pool.free_slot(slot);
+                }
+                _ => {
+                    let _ = pool.evict_lru_unpinned(16);
+                }
+            }
+            assert_eq!(
+                pool.used_pages() + pool.free_pages(),
+                max_pages,
+                "exact KV page conservation violated"
+            );
+        }
+        for (slot, _, _) in live {
+            pool.free_slot(slot);
+        }
+        let _ = pool.evict_lru_unpinned(max_pages * 4);
+        assert_eq!(pool.used_pages(), 0, "all KV pages must reclaim cleanly after drain");
+        assert_eq!(pool.free_pages(), max_pages);
+        assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
     }
 }

@@ -883,6 +883,63 @@ pub(crate) fn compute_balanced_chunk_end(
     end
 }
 
+/// Pure-integer Q16 (1.0 == 65536) Multi-Slot Unequal Draft-Row Allocator (zero floats, NaN-immune).
+/// Given each slot's geometric single-token acceptance probability `p_q16[i]` (in `[0, 65536]`)
+/// and maximum available draft count `avail_k[i]`, greedily allocates draft rows up to `total_budget`
+/// to whichever slot maximizes marginal expected acceptance `p_q16[i]^k`, stopping once marginal
+/// gain falls below `min_marginal_q16` (default ~0.04 = 2621). Guarantees high-confidence code slots
+/// keep full width while low-confidence prose slots in the same batch shed wasted verify rows.
+pub(crate) fn allocate_batch_draft_widths_q16(
+    p_q16: &[u32],
+    avail_k: &[usize],
+    total_budget: usize,
+    min_marginal_q16: u32,
+) -> Vec<usize> {
+    let n = p_q16.len().min(avail_k.len());
+    let mut alloc = vec![0usize; n];
+    // surv[i] holds p_i^(alloc[i] + 1) in Q16: marginal expected tokens gained by adding 1 more draft to slot i.
+    let mut surv: Vec<u32> = (0..n).map(|i| p_q16[i].min(65_536)).collect();
+    let mut used = 0usize;
+    while used < total_budget {
+        let mut best_i: Option<usize> = None;
+        let mut best_gain = min_marginal_q16;
+        for i in 0..n {
+            if alloc[i] >= avail_k[i] {
+                continue;
+            }
+            let g = surv[i];
+            let better = match best_i {
+                None => g >= best_gain,
+                Some(bi) => g > best_gain || (g == best_gain && alloc[i] < alloc[bi]),
+            };
+            if better {
+                best_i = Some(i);
+                best_gain = g;
+            }
+        }
+        let Some(bi) = best_i else {
+            break;
+        };
+        alloc[bi] += 1;
+        used += 1;
+        let next_s = ((surv[bi] as u64).saturating_mul(p_q16[bi].min(65_536) as u64)) >> 16;
+        surv[bi] = next_s as u32;
+    }
+    alloc
+}
+
+/// Converts a slot's observed accepted-tokens-per-step EMA into a bounded Q16 single-token acceptance
+/// probability `p_q16 = clamp((acc - 1) / acc, 0.25, 0.90)` without NaN propagation.
+#[inline]
+pub(crate) fn acc_ema_to_p_q16(acc_ema: f32, decoded: u32) -> u32 {
+    if decoded < 6 || !acc_ema.is_finite() {
+        return 45_875; // 0.70 Q16 neutral cold-start prior
+    }
+    let a = acc_ema.clamp(1.0, 10.0);
+    let p = ((a - 1.0) / a).clamp(0.25, 0.90);
+    (p * 65_536.0) as u32
+}
+
 /// Applies a prefix reattach result and synchronizes updated GPU page tables, optional exact-tail
 /// KV pages, and optional SWA snapshot. Returns `Err` if reattach or GPU sync fails so the caller
 /// handles it cleanly without keeping a dangling page-table alias.
@@ -1650,6 +1707,18 @@ pub fn spawn_gpu_coordinator(
                         let _ = engine.set_vocab_mask_head(Some(&mask));
                     }
                 }
+                let _prefill_active_guard = if m >= 4096 {
+                    metrics.active_prefills.fetch_add(1, Ordering::Relaxed);
+                    struct PrefillGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+                    impl<'a> Drop for PrefillGuard<'a> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    Some(PrefillGuard(&metrics.active_prefills))
+                } else {
+                    None
+                };
                 let fwd_res = match vis_err {
                     Some(e) => Err(e),
                     None if use_json_mask => {
@@ -2665,29 +2734,43 @@ pub fn spawn_gpu_coordinator(
                                 let mdsp_us = t_mdsp0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
                                 let mut all_drafts: Vec<Vec<i32>> = vec![Vec::new(); b_dec];
                                 let mut used_pre: Vec<bool> = vec![false; b_dec];
-                                for (ni, &bi) in neural_bi.iter().enumerate() {
-                                    let mut d = base_drafts[ni].clone();
-                                    let j_ref = &active[dec_indices[bi]];
-                                    // EqSpec Per-Slot Adaptive Draft Width K(B, acc_ema):
-                                    // High-acceptance slots keep full K=7 while ForeSpark cum_surv prunes per-step!
-                                    let dyn_k = if b_dec >= 4 && j_ref.decoded >= 8 {
-                                        if j_ref.acc_ema < 1.4 {
-                                            neural_k_cap.min(3)
-                                        } else if j_ref.acc_ema < 2.3 {
-                                            neural_k_cap.min(4)
-                                        } else if j_ref.acc_ema < 3.1 {
-                                            neural_k_cap.min(5)
-                                        } else {
-                                            neural_k_cap
+                                if b_dec >= 4 && !neural_bi.is_empty() {
+                                    // Pure-integer Q16 unequal draft-row allocation across heterogeneous concurrent slots:
+                                    // high-acceptance code slots retain full K while low-acceptance prose slots shed waste.
+                                    let p_vec: Vec<u32> = neural_bi
+                                        .iter()
+                                        .map(|&bi| {
+                                            let jr = &active[dec_indices[bi]];
+                                            acc_ema_to_p_q16(jr.acc_ema, jr.decoded)
+                                        })
+                                        .collect();
+                                    let avail_vec: Vec<usize> = neural_bi
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(ni, &bi)| base_drafts[ni].len().min(slot_caps[bi]).min(neural_k_cap))
+                                        .collect();
+                                    let sum_avail: usize = avail_vec.iter().sum();
+                                    let budget = sum_avail.min(neural_bi.len().saturating_mul(neural_k_cap));
+                                    // Minimum marginal survival threshold (~0.04 Q16) trims only truly dead tail drafts
+                                    // while preserving amortized Tensor-Core verify rows on C=4/C=8 diverse batches.
+                                    let widths = allocate_batch_draft_widths_q16(&p_vec, &avail_vec, budget, 2_621);
+                                    for (ni, &bi) in neural_bi.iter().enumerate() {
+                                        let mut d = base_drafts[ni].clone();
+                                        let k_keep = widths[ni].max(1.min(avail_vec[ni]));
+                                        if d.len() > k_keep {
+                                            d.truncate(k_keep);
                                         }
-                                    } else {
-                                        neural_k_cap
-                                    };
-                                    let k_keep = dyn_k.min(slot_caps[bi]);
-                                    if d.len() > k_keep {
-                                        d.truncate(k_keep);
+                                        all_drafts[bi] = d;
                                     }
-                                    all_drafts[bi] = d;
+                                } else {
+                                    for (ni, &bi) in neural_bi.iter().enumerate() {
+                                        let mut d = base_drafts[ni].clone();
+                                        let k_keep = neural_k_cap.min(slot_caps[bi]);
+                                        if d.len() > k_keep {
+                                            d.truncate(k_keep);
+                                        }
+                                        all_drafts[bi] = d;
+                                    }
                                 }
                                 for bi in 0..b_dec {
                                     if let Some(pd) = pre_drafts[bi].take() {
@@ -2864,13 +2947,23 @@ pub fn spawn_gpu_coordinator(
                                             let mut finished = per_slot_finished[bi];
                                             let j = &mut active[idx];
                                             let mut send_closed = false;
+                                            let mut bad_tok = false;
                                             for &tok in emitted {
+                                                if !(0..129_280).contains(&tok) {
+                                                    bad_tok = true;
+                                                    break;
+                                                }
                                                 if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
                                                     send_closed = true;
                                                     break;
                                                 }
                                             }
-                                            if finished && !send_closed {
+                                            if bad_tok {
+                                                let purged = j.lease.taint_and_purge_prefixes();
+                                                eprintln!("[WenFeng GPU] numerical fault (invalid token id) slot={}: purged {purged} shared prefix blocks", j.slot_id);
+                                                let _ = j.out_tx.send(GpuTokenEvent::Error);
+                                                finished = true;
+                                            } else if finished && !send_closed {
                                                 let _ = j.out_tx.send(GpuTokenEvent::Done);
                                             }
                                             if send_closed {
@@ -4067,5 +4160,32 @@ mod pld_tests {
         assert!(r3.is_ok());
         assert_eq!(order, vec!["sync_pt", "copy_kv", "load_snap"]);
         assert_eq!(job.prefill_cursor, 140);
+    }
+
+    #[test]
+    fn test_fixed_point_draft_allocator_heterogeneous_and_nan_safe() {
+        use super::{acc_ema_to_p_q16, allocate_batch_draft_widths_q16};
+
+        // NaN / Inf / cold-start handling must never panic or return 0
+        let p_nan = acc_ema_to_p_q16(f32::NAN, 20);
+        let p_inf = acc_ema_to_p_q16(f32::INFINITY, 20);
+        assert!(p_nan > 0 && p_nan <= 65_536);
+        assert!(p_inf > 0 && p_inf <= 65_536);
+
+        // Heterogeneous C=4 batch: 2 high-acceptance code slots (acc=5.0 -> p=0.80) + 2 prose slots (acc=1.5 -> p=0.33)
+        let p = [
+            acc_ema_to_p_q16(5.0, 20),
+            acc_ema_to_p_q16(5.0, 20),
+            acc_ema_to_p_q16(1.5, 20),
+            acc_ema_to_p_q16(1.5, 20),
+        ];
+        let avail = [7, 7, 7, 7];
+        let w = allocate_batch_draft_widths_q16(&p, &avail, 16, 6_554);
+        assert_eq!(w.len(), 4);
+        assert!(w.iter().sum::<usize>() <= 16);
+        assert!(w[0] > w[2] && w[1] > w[3], "code slots must receive more drafts than prose slots: {:?}", w);
+        for i in 0..4 {
+            assert!(w[i] <= avail[i]);
+        }
     }
 }
