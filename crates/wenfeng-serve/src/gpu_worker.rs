@@ -863,9 +863,47 @@ struct ActiveJob {
     ignore_eos: bool,
     glp_shield_in_tag: bool,
     glp_json_depth: u16,
+    t_accept: Instant,
+    t_first_tok: Option<Instant>,
+    init_start_pos: usize,
+    stat_steps: u32,
+    stat_toks: u32,
+    stat_m_sum: u64,
+    stat_dsp_us: u64,
+    stat_ver_us: u64,
+    stat_tree: u32,
+    stat_alt: u32,
+    stat_pld: u32,
+    stat_lt512_steps: u32,
+    stat_lt512_toks: u32,
+    stat_lt512_us: u64,
+    stat_ge512_steps: u32,
+    stat_ge512_toks: u32,
+    stat_ge512_us: u64,
 }
 
 impl ActiveJob {
+    fn log_spec_stats(&self, enabled: bool) {
+        if !enabled {
+            return;
+        }
+        let now = Instant::now();
+        let ttft_ms = self.t_first_tok.map(|t| t.duration_since(self.t_accept).as_secs_f64() * 1e3).unwrap_or(0.0);
+        let dec_s = self.t_first_tok.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(0.0);
+        let st = self.stat_steps.max(1) as f64;
+        let lt_st = self.stat_lt512_steps.max(1) as f64;
+        let ge_st = self.stat_ge512_steps.max(1) as f64;
+        let tps = if dec_s > 1e-4 { (self.decoded.saturating_sub(1) as f64) / dec_s } else { 0.0 };
+        eprintln!(
+            "[SPEC_STATS] slot={} plen={} start={} ttft={:.1}ms dec={:.2}s toks={} tps={:.1} steps={} acc={:.2} meanM={:.1} dsp={:.2}ms ver={:.2}ms tree={}/{} pld={} lt512=({}st,{:.2}a,{:.2}ms) ge512=({}st,{:.2}a,{:.2}ms)",
+            self.slot_id, self.prompt_len, self.init_start_pos, ttft_ms, dec_s, self.decoded, tps,
+            self.stat_steps, (self.stat_toks as f64) / st, (self.stat_m_sum as f64) / st,
+            (self.stat_dsp_us as f64) / (st * 1e3), (self.stat_ver_us as f64) / (st * 1e3),
+            self.stat_tree, self.stat_alt, self.stat_pld,
+            self.stat_lt512_steps, (self.stat_lt512_toks as f64) / lt_st, (self.stat_lt512_us as f64) / (lt_st * 1e3),
+            self.stat_ge512_steps, (self.stat_ge512_toks as f64) / ge_st, (self.stat_ge512_us as f64) / (ge_st * 1e3),
+        );
+    }
     #[inline]
     fn alias_salt(&self) -> u64 {
         self.plugin.spec_alias_salt()
@@ -996,7 +1034,8 @@ pub fn spawn_gpu_coordinator(
             .map(|v| if v <= 3 { 3 } else if v <= 5 { 5 } else { 8 })
             .unwrap_or(5);
         let straggler_sync_on: bool = std::env::var("WENFENG_STRAGGLER_SYNC").as_deref() == Ok("1");
-        let c8_sync_on: bool = std::env::var("WENFENG_C8_SYNC").as_deref() != Ok("0");
+        let c8_sync_on: bool = std::env::var("WENFENG_C8_SYNC").as_deref() == Ok("1");
+        let spec_stats_on: bool = std::env::var("WENFENG_SPEC_STATS").as_deref() == Ok("1");
         let mut short_prefill_streak = 0usize;
         let interactive_chunk = interactive_prefill_chunk_size();
         let interactive_burst = interactive_decode_burst_size();
@@ -1222,6 +1261,7 @@ pub fn spawn_gpu_coordinator(
                             } else if j.out_tx.send(GpuTokenEvent::Token(first_tok)).is_err() {
                                 to_remove.push(idx);
                             } else {
+                                j.t_first_tok = Some(Instant::now());
                                 j.decoded = 1;
                                 if j.decoded >= j.max_tokens {
                                     let _ = j.out_tx.send(GpuTokenEvent::Done);
@@ -1259,7 +1299,6 @@ pub fn spawn_gpu_coordinator(
                     .map(|(idx, _)| idx)
             }) {
                 let base_chunk = prefill_chunk_size();
-                let has_other_active = active.len() > 1;
                 let job = &mut active[pidx];
                 // .1 Pass 2: lazily upgrade ONLY the ONE selected prefill job into SWA-Bridge
                 // so it promotes the permanent fork snapshot ONCE for all other waiting agents!
@@ -1295,7 +1334,7 @@ pub fn spawn_gpu_coordinator(
                 // keep FULL 16K weight-amortization chunks and yield at layer boundaries (~120ms/seg) to serve
                 // decode tokens AND bypass short queries (`<= 256t` / `<= 1024t`)! Zero overhead when solo!
                 let want_sp4_interleave = sp4_interleave_on
-                    && (has_ready_decode || has_other_active)
+                    && has_ready_decode
                     && !in_swa_bridge
                     && !job_has_plugins
                     && rem_total >= sp4_interleave_min_rem;
@@ -1528,6 +1567,7 @@ pub fn spawn_gpu_coordinator(
                                     if job.out_tx.send(GpuTokenEvent::Token(first_tok)).is_err() {
                                         active.remove(pidx);
                                     } else {
+                                        job.t_first_tok = Some(Instant::now());
                                         job.decoded = 1;
                                         if job.decoded >= job.max_tokens {
                                             let _ = job.out_tx.send(GpuTokenEvent::Done);
@@ -1562,8 +1602,18 @@ pub fn spawn_gpu_coordinator(
                     && j.fork_snap_pos == 0
                     && j.prompt_len.saturating_sub(j.prefill_cursor) <= 1024
             });
+            let has_fresh_pending_prefill = !has_ready_decode
+                && active.iter().any(|j| {
+                    !j.ready_to_decode
+                        && !j.cancel.load(Ordering::Acquire)
+                        && j.fork_snap_pos == 0
+                        && j.prefill_cursor == j.bridge_start_pos
+                });
             let short_streak_cap = if has_ready_decode { 4 } else { 8 };
-            if starved_pidx.is_none() && has_short_pending_prefill && short_prefill_streak < short_streak_cap {
+            if starved_pidx.is_none()
+                && (has_short_pending_prefill || has_fresh_pending_prefill)
+                && short_prefill_streak < short_streak_cap
+            {
                 short_prefill_streak += 1;
                 continue;
             }
@@ -1693,6 +1743,7 @@ pub fn spawn_gpu_coordinator(
                             };
                             let draft_base_seed = active[idx].sample_cfg.seed;
                             let allow_sm = true;
+                            let t_dsp0 = if spec_stats_on { Some(Instant::now()) } else { None };
                             let draft_res: Result<wenfeng_model::resident_engine::TreeDraft, String> = if slot_cap == 0 {
                                 used_ngram_skip = true;
                                 Ok(wenfeng_model::resident_engine::TreeDraft::default())
@@ -1739,19 +1790,36 @@ pub fn spawn_gpu_coordinator(
                                             sm_feedback = sm_lo_k;
                                             Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: sm_lo, branch_b: Vec::new(), branch_c: Vec::new() })
                                         } else {
+                                            let hl = h.len();
+                                            let t4 = [
+                                                anchor_tok,
+                                                if hl >= 2 { h[hl - 2] } else { 2 },
+                                                if hl >= 3 { h[hl - 3] } else { 2 },
+                                                if hl >= 4 { h[hl - 4] } else { 2 },
+                                            ];
+                                            engine.warm_engram_anchor_head(t4);
                                             engine.dspark_draft_tree_head_sampled(slot_id, anchor_tok, anchor_pos, want_blk, draft_inv_temp, draft_base_seed)
                                         }
                                     }
                                 }
                             } else {
+                                let h = &active[idx].history;
+                                let hl = h.len();
+                                let t4 = [
+                                    anchor_tok,
+                                    if hl >= 2 { h[hl - 2] } else { 2 },
+                                    if hl >= 3 { h[hl - 3] } else { 2 },
+                                    if hl >= 4 { h[hl - 4] } else { 2 },
+                                ];
+                                engine.warm_engram_anchor_head(t4);
                                 engine.dspark_draft_tree_head_sampled(slot_id, anchor_tok, anchor_pos, want_blk, draft_inv_temp, draft_base_seed)
                             };
                             match draft_res {
                                 Ok(mut tree) => {
+                                    let dsp_us = t_dsp0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
                                     let use_tree = !used_ngram_skip
                                         && slot_cap >= 2
-                                        && (!tree.branch_b.is_empty() || !tree.branch_c.is_empty())
-                                        && (active[idx].decoded < 6 || active[idx].acc_ema < 3.2);
+                                        && (!tree.branch_b.is_empty() || !tree.branch_c.is_empty());
                                     if use_tree {
                                         // 100% Lossless 3-Branch Static-Mask Tree Verify (`A:1..a_end-1`, `B@pos0`, `C@pos1`, M <= 12)!
                                         tree.branch_a.truncate(slot_cap.min(5));
@@ -1849,6 +1917,7 @@ pub fn spawn_gpu_coordinator(
                                             let r_gal = vec![egal; verify_len];
                                             let _ = engine.set_batch_plugins_head(&r_lid, &r_lsc, &r_gid, &r_gal);
                                         }
+                                        let t_ver0 = if spec_stats_on { Some(Instant::now()) } else { None };
                                         let verify_res = if all_greedy {
                                             engine.forward_spec_verify_head(&verify_slots, &verify_toks, &verify_pos, &verify_et4)
                                         } else {
@@ -1868,6 +1937,7 @@ pub fn spawn_gpu_coordinator(
                                         let _ = &mut verify_slots;
                                         match verify_res {
                                             Ok(target_toks) => {
+                                                let ver_us = t_ver0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
                                                 let j = &mut active[idx];
                                                 let mut emitted = Vec::with_capacity(6);
                                                 let mut win_rows: Vec<i32> = Vec::with_capacity(6);
@@ -1953,7 +2023,28 @@ pub fn spawn_gpu_coordinator(
                                                 if j.ngram_skip_cooldown > 0 {
                                                     j.ngram_skip_cooldown -= 1;
                                                 }
+                                                if spec_stats_on {
+                                                    let step_us = dsp_us + ver_us;
+                                                    let n_em = emitted.len() as u32;
+                                                    j.stat_steps += 1;
+                                                    j.stat_toks += n_em;
+                                                    j.stat_m_sum += verify_len as u64;
+                                                    j.stat_dsp_us += dsp_us;
+                                                    j.stat_ver_us += ver_us;
+                                                    j.stat_tree += 1;
+                                                    if won_alt { j.stat_alt += 1; }
+                                                    if base_pos + verify_len < 512 {
+                                                        j.stat_lt512_steps += 1;
+                                                        j.stat_lt512_toks += n_em;
+                                                        j.stat_lt512_us += step_us;
+                                                    } else {
+                                                        j.stat_ge512_steps += 1;
+                                                        j.stat_ge512_toks += n_em;
+                                                        j.stat_ge512_us += step_us;
+                                                    }
+                                                }
                                                 if finished {
+                                                    j.log_spec_stats(spec_stats_on);
                                                     active.remove(idx);
                                                 } else {
                                                     for &t in &emitted {
@@ -2036,6 +2127,7 @@ pub fn spawn_gpu_coordinator(
                                         let r_gal = vec![egal; verify_len];
                                         let _ = engine.set_batch_plugins_head(&r_lid, &r_lsc, &r_gid, &r_gal);
                                     }
+                                    let t_ver0 = if spec_stats_on { Some(Instant::now()) } else { None };
                                     let verify_res = if all_greedy {
                                         engine.forward_spec_verify_head(&verify_slots, &verify_toks, &verify_pos, &verify_et4)
                                     } else {
@@ -2054,6 +2146,7 @@ pub fn spawn_gpu_coordinator(
                                     };
                                     match verify_res {
                                         Ok(target_toks) => {
+                                            let ver_us = t_ver0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
                                             // Ping-Pong 1-Step CPU-GPU Async Overlap (C=1):
                                             // 1) Pure-CPU pass computes accepted tokens & `n_keep` in < 2 us.
                                             // 2) Immediately launches async GPU spec_commit + 3L D-Spark tap seeding
@@ -2115,7 +2208,27 @@ pub fn spawn_gpu_coordinator(
                                             } else if j.ngram_skip_cooldown > 0 {
                                                 j.ngram_skip_cooldown -= 1;
                                             }
+                                            if spec_stats_on {
+                                                let step_us = dsp_us + ver_us;
+                                                let n_em = emitted.len() as u32;
+                                                j.stat_steps += 1;
+                                                j.stat_toks += n_em;
+                                                j.stat_m_sum += verify_len as u64;
+                                                j.stat_dsp_us += dsp_us;
+                                                j.stat_ver_us += ver_us;
+                                                if used_ngram_skip { j.stat_pld += 1; }
+                                                if base_pos + verify_len < 512 {
+                                                    j.stat_lt512_steps += 1;
+                                                    j.stat_lt512_toks += n_em;
+                                                    j.stat_lt512_us += step_us;
+                                                } else {
+                                                    j.stat_ge512_steps += 1;
+                                                    j.stat_ge512_toks += n_em;
+                                                    j.stat_ge512_us += step_us;
+                                                }
+                                            }
                                             if finished {
+                                                j.log_spec_stats(spec_stats_on);
                                                 active.remove(idx);
                                             } else {
                                                 for &t in &emitted {
@@ -2201,13 +2314,19 @@ pub fn spawn_gpu_coordinator(
                         // With 1-pass M32/M64 BINV=1 TC, M<=32 no longer pays a 2x weight-read penalty!
                         // Optional WENFENG_C4_M16_CAP=1 restores the legacy M<=16 cap for A/B comparison.
                         let c4_m16_en = std::env::var("WENFENG_C4_M16_CAP").as_deref() == Ok("1");
+                        let c4_long_m16_en = std::env::var("WENFENG_C4_LONG_M16").as_deref() != Ok("0");
+                        let max_b_pos: i32 = b_base_pos.iter().copied().max().unwrap_or(0);
                         let c4_prose_k: usize = std::env::var("WENFENG_C4_PROSE_K")
                             .ok()
                             .and_then(|s| s.parse::<usize>().ok())
                             .unwrap_or(3)
                             .clamp(1, 7);
-                        let c4_m16_cap = c4_m16_en && b_dec <= 4 && (min_decoded < 6 || avg_acc_ema < 3.4);
-                        let slot_k_cap = if c4_m16_cap && b_dec == 4 && avg_acc_ema < 2.9 {
+                        // At long context (>= 4K), every rejected draft row costs ~3.5ms in CSA2+MoE;
+                        // capping C4 long-context verify batch to M<=16 eliminates 74-93ms M=20..28 spikes
+                        // while leaving short-context C4 (concurrency/4) untouched!
+                        let c4_long_cap = c4_long_m16_en && b_dec == 4 && max_b_pos >= 4096;
+                        let c4_m16_cap = (c4_m16_en && b_dec <= 4 && (min_decoded < 6 || avg_acc_ema < 3.4)) || c4_long_cap;
+                        let slot_k_cap = if c4_long_cap {
                             c4_prose_k.min(multi_max_k)
                         } else if c4_m16_cap {
                             (16 / b_dec).saturating_sub(1).clamp(2, multi_max_k)
@@ -2268,12 +2387,15 @@ pub fn spawn_gpu_coordinator(
                                     } else if lead >= 56 {
                                         sc = sc.min(5);
                                     }
-                                } else if b_dec >= 4 && b_dec <= 5 && std::env::var("WENFENG_C4_STRAGGLER_SYNC").as_deref() != Ok("0") {
+                                } else if b_dec >= 4 && b_dec <= 5 && std::env::var("WENFENG_C4_STRAGGLER_SYNC").as_deref() == Ok("1") {
                                     if lead >= 112 {
                                         sc = 0;
                                     } else if lead >= 64 {
                                         sc = sc.min(2);
                                     }
+                                } else if b_dec == 4 && max_b_pos >= 4096 && lead >= 48 {
+                                    // Gentle non-zero trim on C4 long-context leading slots: shrinks M for straggler without stalling leader!
+                                    sc = sc.min(2);
                                 }
                             }
                             slot_caps[bi] = sc;
@@ -2320,6 +2442,7 @@ pub fn spawn_gpu_coordinator(
                             n_anchor_toks.push(b_anchor_toks[bi]);
                             n_anchor_pos.push(b_anchor_pos[bi]);
                         }
+                        let t_mdsp0 = if spec_stats_on { Some(Instant::now()) } else { None };
                         let neural_res = if neural_bi.is_empty() {
                             Ok(Vec::new())
                         } else if all_greedy {
@@ -2343,18 +2466,19 @@ pub fn spawn_gpu_coordinator(
                         };
                         match neural_res {
                             Ok(base_drafts) => {
+                                let mdsp_us = t_mdsp0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
                                 let mut all_drafts: Vec<Vec<i32>> = vec![Vec::new(); b_dec];
                                 let mut used_pre: Vec<bool> = vec![false; b_dec];
                                 for (ni, &bi) in neural_bi.iter().enumerate() {
                                     let mut d = base_drafts[ni].clone();
                                     let j_ref = &active[dec_indices[bi]];
                                     // EqSpec Per-Slot Adaptive Draft Width K(B, acc_ema):
-                                    // High-acceptance slots keep full K=7 while low-acceptance slots trim to K=2..3!
+                                    // High-acceptance slots keep full K=7 while ForeSpark cum_surv prunes per-step!
                                     let dyn_k = if b_dec >= 4 && j_ref.decoded >= 8 {
                                         if j_ref.acc_ema < 1.4 {
-                                            neural_k_cap.min(2)
-                                        } else if j_ref.acc_ema < 2.3 {
                                             neural_k_cap.min(3)
+                                        } else if j_ref.acc_ema < 2.3 {
+                                            neural_k_cap.min(4)
                                         } else if j_ref.acc_ema < 3.1 {
                                             neural_k_cap.min(5)
                                         } else {
@@ -2466,6 +2590,7 @@ pub fn spawn_gpu_coordinator(
                                     }
                                 }
                                 let _ = engine.set_batch_plugins_head(&row_lid, &row_lsc, &row_gid, &row_gal);
+                                let t_mver0 = if spec_stats_on { Some(Instant::now()) } else { None };
                                 let verify_res = if all_greedy {
                                     engine.forward_spec_verify_head(&verify_slots, &verify_toks, &verify_pos, &verify_et4)
                                 } else {
@@ -2493,6 +2618,8 @@ pub fn spawn_gpu_coordinator(
                                 };
                                 match verify_res {
                                     Ok(target_toks) => {
+                                        let mver_us = t_mver0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+                                        let m_tot_used = verify_slots.len() as u64;
                                         // Ping-Pong 1-Step CPU-GPU Async Overlap (C=2..32):
                                         // 1) Fast pure-CPU pass computes all `B` slots' accepted tokens & `b_n_keep` (< 5 us).
                                         // 2) Immediately launches async 4-node GPU rollback + 3L D-Spark tap seeding
@@ -2573,7 +2700,27 @@ pub fn spawn_gpu_coordinator(
                                             } else if j.ngram_skip_cooldown > 0 {
                                                 j.ngram_skip_cooldown -= 1;
                                             }
+                                            if spec_stats_on {
+                                                let step_us = mdsp_us + mver_us;
+                                                let n_em = emitted.len() as u32;
+                                                j.stat_steps += 1;
+                                                j.stat_toks += n_em;
+                                                j.stat_m_sum += m_tot_used;
+                                                j.stat_dsp_us += mdsp_us;
+                                                j.stat_ver_us += mver_us;
+                                                if used_pre[bi] { j.stat_pld += 1; }
+                                                if (b_base_pos[bi] as usize) + (b_verify_len[bi] as usize) < 512 {
+                                                    j.stat_lt512_steps += 1;
+                                                    j.stat_lt512_toks += n_em;
+                                                    j.stat_lt512_us += step_us;
+                                                } else {
+                                                    j.stat_ge512_steps += 1;
+                                                    j.stat_ge512_toks += n_em;
+                                                    j.stat_ge512_us += step_us;
+                                                }
+                                            }
                                             if finished {
+                                                j.log_spec_stats(spec_stats_on);
                                                 finished_indices.push(idx);
                                             } else {
                                                 for &t in emitted {
@@ -3353,6 +3500,23 @@ fn accept_job(
         ignore_eos: job.ignore_eos,
         glp_shield_in_tag: false,
         glp_json_depth: 0,
+        t_accept: Instant::now(),
+        t_first_tok: None,
+        init_start_pos: start_pos,
+        stat_steps: 0,
+        stat_toks: 0,
+        stat_m_sum: 0,
+        stat_dsp_us: 0,
+        stat_ver_us: 0,
+        stat_tree: 0,
+        stat_alt: 0,
+        stat_pld: 0,
+        stat_lt512_steps: 0,
+        stat_lt512_toks: 0,
+        stat_lt512_us: 0,
+        stat_ge512_steps: 0,
+        stat_ge512_toks: 0,
+        stat_ge512_us: 0,
     });
     Ok(())
 }

@@ -642,9 +642,18 @@ impl WeightSource {
 
     /// Loads `mtp.2.confidence_head` (`5377` f32s) directly from Hugging Face `*.safetensors`.
     pub fn read_dspark_confidence_head(&mut self, ring: &mut Ring4Session) -> Result<Option<Vec<f32>>, String> {
-        if self.has_optional(ring, "mtp.2.confidence_head.weight")? {
-            let mut wf = self.read_replicated_f32(ring, "mtp.2.confidence_head.weight")?;
-            if self.has_optional(ring, "mtp.2.confidence_head.bias")? {
+        let w_name = if self.has_optional(ring, "mtp.2.confidence_head.proj.weight")? {
+            Some("mtp.2.confidence_head.proj.weight")
+        } else if self.has_optional(ring, "mtp.2.confidence_head.weight")? {
+            Some("mtp.2.confidence_head.weight")
+        } else {
+            None
+        };
+        if let Some(wn) = w_name {
+            let mut wf = self.read_replicated_f32(ring, wn)?;
+            if self.has_optional(ring, "mtp.2.confidence_head.proj.bias")? {
+                wf.extend_from_slice(&self.read_replicated_f32(ring, "mtp.2.confidence_head.proj.bias")?);
+            } else if self.has_optional(ring, "mtp.2.confidence_head.bias")? {
                 wf.extend_from_slice(&self.read_replicated_f32(ring, "mtp.2.confidence_head.bias")?);
             } else if wf.len() == 5376 {
                 wf.push(0.0f32);

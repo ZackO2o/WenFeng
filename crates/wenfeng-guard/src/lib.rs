@@ -85,9 +85,18 @@ impl RequestThinkingGuard {
                         // reasoning_effort="minimal": ultra-brief thinking cap
                         96u32.min(cfg.max_thinking_tokens / 8).max(32)
                     } else if effort <= 25 {
-                        // reasoning_effort="low": tight thinking cap so concise answers never overthink
-                        let low_cap = (cfg.max_thinking_tokens / 8).max(128).min(256);
-                        if max_tokens > 64 { low_cap.min(max_tokens / 3) } else { low_cap }
+                        // reasoning_effort="low": avoid prematurely chopping multi-thousand-token reasoning/agentic tasks
+                        // (rely on min(6144, max_tokens/2) + loop_ngram); keep tight cap for short max_tokens < 2048.
+                        if max_tokens >= 2048 {
+                            let cap_low = std::env::var("WENFENG_LOW_THINK_CAP")
+                                .ok()
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .unwrap_or(6144);
+                            if cap_low == 0 { 0 } else { cap_low.min(max_tokens / 2) }
+                        } else {
+                            let low_cap = (cfg.max_thinking_tokens / 8).max(128).min(256);
+                            if max_tokens > 64 { low_cap.min(max_tokens / 3) } else { low_cap }
+                        }
                     } else if effort <= 60 {
                         cfg.max_thinking_tokens
                     } else if effort <= 90 {
@@ -320,7 +329,9 @@ mod tests {
         let g_low = RequestThinkingGuard::new(true, 512, 25, None, &cfg);
         assert_eq!(g_low.effective_budget(), 170); // min(256, 512/3) = 170
         let g_low_big = RequestThinkingGuard::new(true, 4096, 25, None, &cfg);
-        assert_eq!(g_low_big.effective_budget(), 256); // tight low cap
+        assert_eq!(g_low_big.effective_budget(), 2048); // min(6144, 4096/2) = 2048
+        let g_low_16k = RequestThinkingGuard::new(true, 16384, 25, None, &cfg);
+        assert_eq!(g_low_16k.effective_budget(), 6144); // min(6144, 16384/2) = 6144
         let g_high = RequestThinkingGuard::new(true, 4096, 85, None, &cfg);
         assert_eq!(g_high.effective_budget(), 3072); // 1.5x default
         let g_tiny = RequestThinkingGuard::new(true, 32, 50, None, &cfg);

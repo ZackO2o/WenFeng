@@ -2198,6 +2198,7 @@ int wenfeng_ring4_allgather4_bf16(void* handle, size_t n_elems, int buf_idx) {
     const size_t q2       = (half1 / 2ULL) & ~63ULL;
     const size_t q3       = half1 - q2;
     const int do_inl      = (half0 <= 4096ULL && half1 <= 4096ULL) ? 1 : 0;
+    const int do_inl_h2   = (q0 <= 4096ULL && q1 <= 4096ULL && q2 <= 4096ULL && q3 <= 4096ULL) ? 1 : 0;
 
     const uint64_t seq = h->bidir_seq++;
     const size_t fslot = (size_t)(seq & 7ULL);
@@ -2233,16 +2234,16 @@ int wenfeng_ring4_allgather4_bf16(void* handle, size_t n_elems, int buf_idx) {
     while (!h2_cw || !h2_ccw) {
         if (!h2_cw && __atomic_load_n(&f_cw[0], __ATOMIC_ACQUIRE) >= ep1) {
             if (post_write_and_flag_opt(&h->next_r[0], h->slab, prev_off,      prev_off,      q0,
-                                        rx_fbase + 32ULL, &tx_f[4], ep2, force_sig, do_inl, &sh0) != 0) return -7;
+                                        rx_fbase + 32ULL, &tx_f[4], ep2, force_sig, do_inl_h2, &sh0) != 0) return -7;
             if (post_write_and_flag_opt(&h->next_r[1], h->slab, prev_off + q0, prev_off + q0, q1,
-                                        rx_fbase + 40ULL, &tx_f[5], ep2, force_sig, do_inl, &sh1) != 0) return -8;
+                                        rx_fbase + 40ULL, &tx_f[5], ep2, force_sig, do_inl_h2, &sh1) != 0) return -8;
             h2_cw = 1;
         }
         if (!h2_ccw && __atomic_load_n(&f_ccw[1], __ATOMIC_ACQUIRE) >= ep1) {
             if (post_write_and_flag_opt(&h->prev_r[0], h->slab, next_off + half0,      next_off + half0,      q2,
-                                        rx_fbase + 48ULL, &tx_f[6], ep2, force_sig, do_inl, &sh2) != 0) return -7;
+                                        rx_fbase + 48ULL, &tx_f[6], ep2, force_sig, do_inl_h2, &sh2) != 0) return -7;
             if (post_write_and_flag_opt(&h->prev_r[1], h->slab, next_off + half0 + q2, next_off + half0 + q2, q3,
-                                        rx_fbase + 56ULL, &tx_f[7], ep2, force_sig, do_inl, &sh3) != 0) return -8;
+                                        rx_fbase + 56ULL, &tx_f[7], ep2, force_sig, do_inl_h2, &sh3) != 0) return -8;
             h2_ccw = 1;
         }
         if (!h2_cw || !h2_ccw) {
@@ -2276,9 +2277,6 @@ int wenfeng_ring4_mailbox_serve_ag4(void* handle, int n_ops) {
         double deadline = 0.0;
         uint32_t spins = 0;
         while (__atomic_load_n(&mb->gpu_req_seq, __ATOMIC_ACQUIRE) < want) {
-#if defined(__aarch64__)
-            __asm__ __volatile__("yield" ::: "memory");
-#endif
             if ((++spins & 4095u) == 0u) {
                 if (deadline == 0.0) deadline = now_us() + 8000000.0;
                 else if (now_us() > deadline) {

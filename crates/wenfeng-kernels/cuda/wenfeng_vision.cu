@@ -545,26 +545,6 @@ extern "C" void* nr_vision_load_from_mem(const uint8_t* data, size_t nbytes) {
     return ctx;
 }
 
-extern "C" void* nr_vision_load(const char* bin_path) {
-    if (!bin_path || !bin_path[0]) return nullptr;
-    FILE* f = std::fopen(bin_path, "rb");
-    if (!f) return nullptr;
-    if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return nullptr; }
-    long fsz = std::ftell(f);
-    if (fsz < static_cast<long>(kVisHeaderBytes) || fsz > static_cast<long>(2ULL << 30)) {
-        std::fclose(f);
-        return nullptr;
-    }
-    std::rewind(f);
-    std::vector<uint8_t> raw(static_cast<size_t>(fsz));
-    if (std::fread(raw.data(), 1, raw.size(), f) != raw.size()) {
-        std::fclose(f);
-        return nullptr;
-    }
-    std::fclose(f);
-    return nr_vision_load_from_mem(raw.data(), raw.size());
-}
-
 extern "C" void nr_vision_free(void* handle) {
     auto* ctx = static_cast<NrVisionCtx*>(handle);
     if (!ctx) return;

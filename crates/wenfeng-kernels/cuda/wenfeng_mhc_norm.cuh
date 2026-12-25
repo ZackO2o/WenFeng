@@ -482,7 +482,7 @@ __global__ void nr_mhc_post_update_bf16_4way_batch_kernel(
 // Strictly 0-ULP bit-identical to post_update + pre_rmsnorm_quant, eliminates 74 launches &
 // 74 full 40 KiB/tok d_h4 DRAM read passes per step!
 template <int WAYS = 4>
-__global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(640, 1)
 void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
     __nv_bfloat16* __restrict__ h4,            // [M, 4, 5120]
     const __nv_bfloat16* __restrict__ r0,      // [M, 5120]
@@ -502,8 +502,8 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int wid  = tid >> 5;
+    const int tid  = static_cast<int>(threadIdx.x); // 0..639 (20 warps = exact 640 uint4s, 1-shot!)
+    const int wid  = tid >> 5;                      // 0..19
     const int lane = tid & 31;
 
     uint4* h0 = reinterpret_cast<uint4*>(h4 + static_cast<size_t>(m) * kNH4 + 0 * kNH);
@@ -527,10 +527,12 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
     const float w2 = next_pre_mix[m * 4 + 2], w3 = next_pre_mix[m * 4 + 3];
 
     __shared__ __align__(16) __nv_bfloat16 sm_x[kNH];
-    __shared__ float sm_sq[8];
+    __shared__ float sm_sq[20];
+    __shared__ float sm_inv_rms;
 
     float sq = 0.0f;
-    for (int d8 = tid; d8 < (kNH >> 3); d8 += 256) {
+    {
+        const int d8 = tid; // 0..639 exact 1-shot!
         const uint4 u0 = h0[d8], u1 = h1[d8], u2 = h2[d8], u3 = h3[d8];
         const uint4 v0 = __ldcv(pr0 + d8);
         uint4 v1 = make_uint4(0u, 0u, 0u, 0u), v2 = v1, v3 = v1;
@@ -595,12 +597,19 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
     for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
     if (lane == 0) sm_sq[wid] = sq;
     __syncthreads();
-    const float tot = (sm_sq[0] + sm_sq[1]) + (sm_sq[2] + sm_sq[3]) + (sm_sq[4] + sm_sq[5]) + (sm_sq[6] + sm_sq[7]);
-    const float inv_rms = rsqrtf(tot * (1.0f / static_cast<float>(kNH)) + kNEps);
+    if (wid == 0) {
+        float wv = (lane < 20) ? sm_sq[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) wv += __shfl_down_sync(0xFFFFFFFFu, wv, off);
+        if (lane == 0) sm_inv_rms = rsqrtf(wv * (1.0f / static_cast<float>(kNH)) + kNEps);
+    }
+    __syncthreads();
+    const float inv_rms = sm_inv_rms;
 
     uint4* xb8 = reinterpret_cast<uint4*>(x_bf16 + row_off);
     const uint4* nw8 = reinterpret_cast<const uint4*>(norm_w);
-    for (int d8 = tid; d8 < (kNH >> 3); d8 += 256) {
+    {
+        const int d8 = tid;
         const uint4 su = reinterpret_cast<const uint4*>(sm_x)[d8];
         const uint4 nu = __ldg(nw8 + d8);
         const __nv_bfloat162* ps = reinterpret_cast<const __nv_bfloat162*>(&su);
@@ -622,11 +631,15 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
         uint8_t* xs       = x_sc  ? (x_sc  + static_cast<size_t>(m) * (kNH >> 5)) : nullptr;
         __half*  xh       = x_f16 ? (x_f16 + row_off) : nullptr;
         if (xh && !xq && !quant_f16) {
-            for (int b = wid; b < (kNH >> 5); b += 8) {
+            #pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                const int b = wid + it * 20;
                 xh[b * 32 + lane] = __float2half(__bfloat162float(sm_x[b * 32 + lane]));
             }
         } else {
-            for (int b = wid; b < (kNH >> 5); b += 8) {
+            #pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                const int b = wid + it * 20;
                 const float v = __bfloat162float(sm_x[b * 32 + lane]);
                 float amax = fabsf(v);
                 #pragma unroll
@@ -679,8 +692,8 @@ __global__ void nr_rdma_mailbox_ag4_kernel(
     *reinterpret_cast<volatile uint64_t*>(gpu_req_seq) = next_seq;
     while (*reinterpret_cast<volatile uint64_t*>(cpu_ack_seq) < next_seq &&
            *reinterpret_cast<volatile uint32_t*>(abort_flag) == 0u) {}
-#endif
     __threadfence_system();
+#endif
 }
 
 __global__ void nr_copy_f32_mapped_kernel(const float* __restrict__ src, float* __restrict__ dst, int n) {
@@ -794,80 +807,6 @@ void nr_linear_mxfp8_m1_fast_kernel(
             if (Y_bf16) Y_bf16[r1] = __float2bfloat16(acc1);
             if (Y_f32)  Y_f32[r1]  = add_f32 ? (Y_f32[r1] + acc1) : acc1;
         }
-    }
-}
-
-__global__ __launch_bounds__(256, 2)
-void nr_linear_mxfp8_batch_kernel(
-    const __nv_fp8_e4m3* __restrict__ A_q, // [M, a_stride]
-    const uint8_t* __restrict__ A_s,       // [M, a_stride/32]
-    const __nv_fp8_e4m3* __restrict__ W_q, // [N, K]
-    const uint8_t* __restrict__ W_s,       // [N/32, K/32]
-    __nv_bfloat16* __restrict__ Y_bf16,    // [M, y_stride] (nullable)
-    float* __restrict__ Y_f32,             // [M, y_stride] (nullable)
-    int M, int N, int K, int add_f32, int a_stride, int y_stride
-) {
-    // Grid: ((N + 7) / 8, (M + 5) / 6) -> 1 weight load reused across up to 6 tokens (0 spills!)
-    const int wid = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int r = static_cast<int>(blockIdx.x) * 8 + wid;
-    const int m0 = static_cast<int>(blockIdx.y) * 6;
-    if (r >= N || m0 >= M) return;
-    const int mt = min(6, M - m0);
-    const int kb = K >> 5;
-    const int asb = a_stride >> 5;
-    const __nv_fp8_e4m3* wr = W_q + static_cast<size_t>(r) * K;
-    const uint8_t* ws = W_s + static_cast<size_t>(r >> 5) * kb;
-
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f, acc4 = 0.0f, acc5 = 0.0f;
-    for (int b = lane; b < kb; b += 32) {
-        const float wsc = nr_ue8m0_to_f32(__ldg(ws + b));
-        const uint4* wp = reinterpret_cast<const uint4*>(wr + b * 32);
-        const uint4 wv0 = __ldcs(wp + 0);
-        const uint4 wv1 = __ldcs(wp + 1);
-        auto dot_tok = [&](int t) -> float {
-            const float sc = wsc * nr_ue8m0_to_f32(__ldg(A_s + static_cast<size_t>(m0 + t) * asb + b));
-            const uint4* ap = reinterpret_cast<const uint4*>(A_q + static_cast<size_t>(m0 + t) * a_stride + b * 32);
-            const uint4 av0 = __ldg(ap + 0), av1 = __ldg(ap + 1);
-            float blk = 0.0f;
-            blk = nr_dot_fp8_u32(wv0.x, av0.x, blk);
-            blk = nr_dot_fp8_u32(wv0.y, av0.y, blk);
-            blk = nr_dot_fp8_u32(wv0.z, av0.z, blk);
-            blk = nr_dot_fp8_u32(wv0.w, av0.w, blk);
-            blk = nr_dot_fp8_u32(wv1.x, av1.x, blk);
-            blk = nr_dot_fp8_u32(wv1.y, av1.y, blk);
-            blk = nr_dot_fp8_u32(wv1.z, av1.z, blk);
-            blk = nr_dot_fp8_u32(wv1.w, av1.w, blk);
-            return blk * sc;
-        };
-        acc0 += dot_tok(0);
-        if (mt > 1) acc1 += dot_tok(1);
-        if (mt > 2) acc2 += dot_tok(2);
-        if (mt > 3) acc3 += dot_tok(3);
-        if (mt > 4) acc4 += dot_tok(4);
-        if (mt > 5) acc5 += dot_tok(5);
-    }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, off);
-        if (mt > 1) acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, off);
-        if (mt > 2) acc2 += __shfl_down_sync(0xFFFFFFFFu, acc2, off);
-        if (mt > 3) acc3 += __shfl_down_sync(0xFFFFFFFFu, acc3, off);
-        if (mt > 4) acc4 += __shfl_down_sync(0xFFFFFFFFu, acc4, off);
-        if (mt > 5) acc5 += __shfl_down_sync(0xFFFFFFFFu, acc5, off);
-    }
-    if (lane == 0) {
-        auto store_t = [&](int t, float v) {
-            size_t idx = static_cast<size_t>(m0 + t) * y_stride + r;
-            if (Y_bf16) Y_bf16[idx] = __float2bfloat16(v);
-            if (Y_f32)  Y_f32[idx]  = add_f32 ? (Y_f32[idx] + v) : v;
-        };
-        store_t(0, acc0);
-        if (mt > 1) store_t(1, acc1);
-        if (mt > 2) store_t(2, acc2);
-        if (mt > 3) store_t(3, acc3);
-        if (mt > 4) store_t(4, acc4);
-        if (mt > 5) store_t(5, acc5);
     }
 }
 

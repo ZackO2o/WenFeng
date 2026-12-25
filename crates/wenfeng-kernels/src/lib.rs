@@ -96,6 +96,17 @@ extern "C" {
         h_eng_bf16_batch: *const u16,
         m: i32,
     ) -> i32;
+    pub fn nr_engine_engram_sharded_proj(
+        handle: *mut std::ffi::c_void,
+        layer_id: i32,
+        h_eng_bf16_batch: *const u16,
+        m: i32,
+    ) -> i32;
+    pub fn nr_engine_engram_gate_add_4slot(
+        handle: *mut std::ffi::c_void,
+        layer_id: i32,
+        m: i32,
+    ) -> i32;
     pub fn nr_engine_register_rdma_slab(
         handle: *mut std::ffi::c_void,
         h_ptr: *mut std::ffi::c_void,
@@ -232,9 +243,7 @@ extern "C" {
         m: i32,
         n_keep: i32,
     ) -> i32;
-    pub fn nr_engine_spec_snap_save(handle: *mut std::ffi::c_void, slot: i32, base_pos: i32, count: i32) -> i32;
     pub fn nr_engine_spec_rollback(handle: *mut std::ffi::c_void, slot: i32, base_pos: i32, new_len: i32, verify_len: i32) -> i32;
-    pub fn nr_engine_dspark_embed(handle: *mut std::ffi::c_void, anchor_tok: i32, anchor_pos: i32) -> i32;
     pub fn nr_engine_dspark_embed_k(handle: *mut std::ffi::c_void, anchor_tok: i32, anchor_pos: i32, blk: i32) -> i32;
     pub fn nr_engine_dspark_launch_full_k(handle: *mut std::ffi::c_void, slot: i32, anchor_pos: i32, blk: i32) -> i32;
     pub fn nr_engine_dspark_launch_full_chain_k(
@@ -283,13 +292,6 @@ extern "C" {
         spec_active: i32,
         need_idx: i32,
     ) -> i32;
-    pub fn nr_engine_dspark_layer_attn(
-        handle: *mut std::ffi::c_void,
-        mtp_idx: i32,
-        slot: i32,
-        anchor_pos: i32,
-        h_attn_partial: *mut std::ffi::c_void,
-    ) -> i32;
     pub fn nr_engine_dspark_layer_attn_k(
         handle: *mut std::ffi::c_void,
         mtp_idx: i32,
@@ -298,12 +300,6 @@ extern "C" {
         blk: i32,
         h_attn_partial: *mut std::ffi::c_void,
     ) -> i32;
-    pub fn nr_engine_dspark_layer_ffn(
-        handle: *mut std::ffi::c_void,
-        mtp_idx: i32,
-        h_attn_reduced: *const std::ffi::c_void,
-        h_ffn_partial: *mut std::ffi::c_void,
-    ) -> i32;
     pub fn nr_engine_dspark_layer_ffn_k(
         handle: *mut std::ffi::c_void,
         mtp_idx: i32,
@@ -311,15 +307,7 @@ extern "C" {
         h_attn_reduced: *const std::ffi::c_void,
         h_ffn_partial: *mut std::ffi::c_void,
     ) -> i32;
-    pub fn nr_engine_dspark_base_logits(handle: *mut std::ffi::c_void) -> i32;
     pub fn nr_engine_dspark_base_logits_k(handle: *mut std::ffi::c_void, blk: i32) -> i32;
-    pub fn nr_engine_dspark_markov_step(
-        handle: *mut std::ffi::c_void,
-        step_j: i32,
-        prev_tok: i32,
-        h_out_local_id: *mut i32,
-        h_out_local_logit: *mut f32,
-    ) -> i32;
     pub fn nr_engine_dspark_markov_step_conf_sampled(
         handle: *mut std::ffi::c_void,
         blk: i32,
@@ -353,13 +341,6 @@ extern "C" {
         h_tap_rows: *const i32,
         n_seed: i32,
     ) -> i32;
-    pub fn nr_engine_dspark_embed_multi(
-        handle: *mut std::ffi::c_void,
-        h_slots: *const i32,
-        h_anchor_toks: *const i32,
-        h_anchor_pos: *const i32,
-        b: i32,
-    ) -> i32;
     pub fn nr_engine_dspark_embed_multi_k(
         handle: *mut std::ffi::c_void,
         h_slots: *const i32,
@@ -368,25 +349,12 @@ extern "C" {
         b: i32,
         blk: i32,
     ) -> i32;
-    pub fn nr_engine_dspark_layer_attn_multi(
-        handle: *mut std::ffi::c_void,
-        mtp_idx: i32,
-        b: i32,
-        h_attn_partial: *mut std::ffi::c_void,
-    ) -> i32;
     pub fn nr_engine_dspark_layer_attn_multi_k(
         handle: *mut std::ffi::c_void,
         mtp_idx: i32,
         b: i32,
         blk: i32,
         h_attn_partial: *mut std::ffi::c_void,
-    ) -> i32;
-    pub fn nr_engine_dspark_layer_ffn_multi(
-        handle: *mut std::ffi::c_void,
-        mtp_idx: i32,
-        b: i32,
-        h_attn_reduced: *const std::ffi::c_void,
-        h_ffn_partial: *mut std::ffi::c_void,
     ) -> i32;
     pub fn nr_engine_dspark_layer_ffn_multi_k(
         handle: *mut std::ffi::c_void,
@@ -396,40 +364,12 @@ extern "C" {
         h_attn_reduced: *const std::ffi::c_void,
         h_ffn_partial: *mut std::ffi::c_void,
     ) -> i32;
-    pub fn nr_engine_dspark_base_logits_multi(handle: *mut std::ffi::c_void, b: i32) -> i32;
     pub fn nr_engine_dspark_base_logits_multi_k(handle: *mut std::ffi::c_void, b: i32, blk: i32) -> i32;
     pub fn nr_engine_dspark_launch_full_multi_k(handle: *mut std::ffi::c_void, b: i32, blk: i32) -> i32;
-    pub fn nr_engine_dspark_markov_step_multi(
-        handle: *mut std::ffi::c_void,
-        b: i32,
-        step_j: i32,
-        h_prev_toks: *const i32,
-        h_out_local_ids: *mut i32,
-        h_out_local_logits: *mut f32,
-    ) -> i32;
     pub fn nr_engine_load_dspark_confidence(
         handle: *mut std::ffi::c_void,
         h_conf_wb: *const f32,
         n_floats: i32,
-    ) -> i32;
-    pub fn nr_engine_dspark_markov_step_multi_k(
-        handle: *mut std::ffi::c_void,
-        b: i32,
-        blk: i32,
-        step_j: i32,
-        h_prev_toks: *const i32,
-        h_out_local_ids: *mut i32,
-        h_out_local_logits: *mut f32,
-    ) -> i32;
-    pub fn nr_engine_dspark_markov_step_multi_conf_k(
-        handle: *mut std::ffi::c_void,
-        b: i32,
-        blk: i32,
-        step_j: i32,
-        h_prev_toks: *const i32,
-        h_out_local_ids: *mut i32,
-        h_out_local_logits: *mut f32,
-        h_out_conf_probs: *mut f32,
     ) -> i32;
     pub fn nr_engine_dspark_markov_step_multi_conf_sampled_k(
         handle: *mut std::ffi::c_void,
@@ -528,26 +468,11 @@ extern "C" {
         moe_chunk_bytes: usize,
         h_rdma_slab: *mut std::ffi::c_void,
     ) -> i32;
-    pub fn nr_engine_sp4_layer_w2_band(
-        handle: *mut std::ffi::c_void,
-        layer_id: i32,
-        m_full: i32,
-        sb: i32,
-        rdma_byte_off: usize,
-        h_rdma_slab: *mut std::ffi::c_void,
-    ) -> i32;
     pub fn nr_engine_sp4_layer_w2_wait_copy(
         handle: *mut std::ffi::c_void,
         layer_id: i32,
         m_full: i32,
         sb: i32,
-    ) -> i32;
-    pub fn nr_engine_sp4_layer_w2_band_scatter(
-        handle: *mut std::ffi::c_void,
-        m_full: i32,
-        sb: i32,
-        rdma_byte_off: usize,
-        h_rdma_slab: *const std::ffi::c_void,
     ) -> i32;
     pub fn nr_engine_sp4_layer_w2_mxfp8_band(
         handle: *mut std::ffi::c_void,
@@ -557,14 +482,6 @@ extern "C" {
         rdma_byte_off: usize,
         chunk_bytes: usize,
         h_rdma_slab: *mut std::ffi::c_void,
-    ) -> i32;
-    pub fn nr_engine_sp4_layer_w2_mxfp8_reduce4(
-        handle: *mut std::ffi::c_void,
-        m_full: i32,
-        sb: i32,
-        rdma_byte_off: usize,
-        chunk_bytes: usize,
-        h_rdma_slab: *const std::ffi::c_void,
     ) -> i32;
     pub fn nr_engine_sp4_layer_w2_mxfp8_reduce4_all(
         handle: *mut std::ffi::c_void,
@@ -629,13 +546,6 @@ extern "C" {
         moe_off: usize,
         w2_num_bands: i32,
     ) -> i32;
-    pub fn nr_engine_sp4_ab_embed_batch(
-        handle: *mut std::ffi::c_void,
-        h_toks_all: *const i32,
-        h_slots_all: *const i32,
-        h_pos_all: *const i32,
-        m_full: i32,
-    ) -> i32;
     pub fn nr_engine_ced_slice_to_sp4(handle: *mut std::ffi::c_void, keep_sp: i32) -> i32;
     pub fn nr_engine_sp4_ced_finalize_gather(handle: *mut std::ffi::c_void, off_l20: i32, keep_l20: i32) -> i32;
     pub fn nr_engine_ced_shift_rows(handle: *mut std::ffi::c_void, cur_m: i32, delta: i32) -> i32;
@@ -646,7 +556,6 @@ extern "C" {
         n_vis: i32,
         m_limit: i32,
     ) -> i32;
-    pub fn nr_vision_load(bin_path: *const std::ffi::c_char) -> *mut std::ffi::c_void;
     pub fn nr_vision_load_from_mem(data: *const u8, nbytes: usize) -> *mut std::ffi::c_void;
     pub fn nr_vision_free(handle: *mut std::ffi::c_void);
     pub fn nr_vision_encode_span_bf16(

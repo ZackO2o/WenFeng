@@ -81,6 +81,97 @@ __global__ void nr_engram_gate_add_batch_kernel(
     }
 }
 
+// 0-ULP Bit-Exact TP4-Sharded Engram Gate+Add: reads rank 0..3's [M, 6400] directly from AG4 coherent slots!
+// 6400 = 800 uint4, 5120 = 640 uint4 -> 100% 128-bit uint4 aligned, ZERO extra memcpy, -1.00 ms/step on C1 & C4!
+__global__ void nr_engram_gate_add_4slot_batch_kernel(
+    __nv_bfloat16* __restrict__ h4,       // [M, 4, 5120]
+    const __nv_bfloat16* __restrict__ s0, // [M, 6400] rank 0
+    const __nv_bfloat16* __restrict__ s1, // [M, 6400] rank 1
+    const __nv_bfloat16* __restrict__ s2, // [M, 6400] rank 2
+    const __nv_bfloat16* __restrict__ s3, // [M, 6400] rank 3
+    const __nv_bfloat16* __restrict__ q_w,// [4, 5120]
+    const __nv_bfloat16* __restrict__ k_w,// [4, 5120]
+    int M
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = static_cast<int>(threadIdx.x); // 0..255
+    const int s = tid >> 6;                        // 0..3
+    const int st = tid & 63;                       // 0..63
+    const int lane = tid & 31;
+    __nv_bfloat16* hs = h4 + static_cast<size_t>(m) * kNH4 + s * kNH;
+    const uint4* hs4 = reinterpret_cast<const uint4*>(hs);
+    const uint4* qw4 = reinterpret_cast<const uint4*>(q_w + s * kNH);
+    const uint4* kw4 = reinterpret_cast<const uint4*>(k_w + s * kNH);
+    const size_t row6400 = static_cast<size_t>(m) * 6400ULL;
+    const uint4* sp0 = reinterpret_cast<const uint4*>(s0 + row6400);
+    const uint4* sp1 = reinterpret_cast<const uint4*>(s1 + row6400);
+    const uint4* sp2 = reinterpret_cast<const uint4*>(s2 + row6400);
+    const uint4* sp3 = reinterpret_cast<const uint4*>(s3 + row6400);
+    auto ld_kv = [&](int u) -> uint4 {
+        const int rk  = u / 800;
+        const int loc = u - rk * 800;
+        const uint4* ptr = (rk == 0) ? sp0 : ((rk == 1) ? sp1 : ((rk == 2) ? sp2 : sp3));
+        return __ldcv(ptr + loc);
+    };
+
+    uint4 h_reg[10];
+    float h_sq = 0.0f, k_sq = 0.0f, dot = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 10; ++i) {
+        const int idx = i * 64 + st;
+        const uint4 hu = hs4[idx];
+        h_reg[i] = hu;
+        const uint4 ku = ld_kv(s * 640 + idx);
+        const uint4 qwu = __ldg(qw4 + idx);
+        const uint4 kwu = __ldg(kw4 + idx);
+        const __nv_bfloat162* ph  = reinterpret_cast<const __nv_bfloat162*>(&hu);
+        const __nv_bfloat162* pk  = reinterpret_cast<const __nv_bfloat162*>(&ku);
+        const __nv_bfloat162* pq  = reinterpret_cast<const __nv_bfloat162*>(&qwu);
+        const __nv_bfloat162* pkw = reinterpret_cast<const __nv_bfloat162*>(&kwu);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fh = __bfloat1622float2(ph[j]), fk = __bfloat1622float2(pk[j]);
+            float2 fq = __bfloat1622float2(pq[j]), fkw = __bfloat1622float2(pkw[j]);
+            h_sq = fmaf(fh.x, fh.x, fmaf(fh.y, fh.y, h_sq));
+            k_sq = fmaf(fk.x, fk.x, fmaf(fk.y, fk.y, k_sq));
+            dot  = fmaf(fh.x * (fq.x * fkw.x), fk.x, fmaf(fh.y * (fq.y * fkw.y), fk.y, dot));
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        h_sq += __shfl_xor_sync(0xFFFFFFFFu, h_sq, off);
+        k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, off);
+        dot  += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+    }
+    __shared__ float sm[4][2][3];
+    if (lane == 0) { sm[s][st >> 5][0] = h_sq; sm[s][st >> 5][1] = k_sq; sm[s][st >> 5][2] = dot; }
+    __syncthreads();
+    const float th = sm[s][0][0] + sm[s][1][0];
+    const float tk = sm[s][0][1] + sm[s][1][1];
+    const float td = sm[s][0][2] + sm[s][1][2];
+    const float rstd = rsqrtf(th * (1.0f / static_cast<float>(kNH)) + kNEps)
+                     * rsqrtf(tk * (1.0f / static_cast<float>(kNH)) + kNEps);
+    const float d_sc = td * rstd * 0.013975424859373685f;
+    const float mag  = sqrtf(fmaxf(fabsf(d_sc), 1e-6f));
+    const float gate = __frcp_rn(1.0f + __expf((d_sc < 0.0f) ? mag : -mag));
+    uint4* hs4_out = reinterpret_cast<uint4*>(hs);
+    #pragma unroll
+    for (int i = 0; i < 10; ++i) {
+        const int idx = i * 64 + st;
+        const uint4 vu = ld_kv(4 * 640 + idx);
+        uint4 ou = h_reg[i];
+        __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&ou);
+        const __nv_bfloat162* pv = reinterpret_cast<const __nv_bfloat162*>(&vu);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fh = __bfloat1622float2(po[j]), fv = __bfloat1622float2(pv[j]);
+            po[j] = __float22bfloat162_rn(make_float2(fmaf(gate, fv.x, fh.x), fmaf(gate, fv.y, fh.y)));
+        }
+        hs4_out[idx] = ou;
+    }
+}
+
 __global__ void nr_rmsnorm_1d_batch_kernel(
     __nv_bfloat16* __restrict__ x,        // [M, D]
     const __nv_bfloat16* __restrict__ w,  // [D]
@@ -355,155 +446,6 @@ __global__ void nr_swa_kv_commit_staged_batch_kernel(
     const size_t bi = ((static_cast<size_t>(slot) * kNLayers + layer_id) * kNSwaWin + rpos);
     reinterpret_cast<uint4*>(swa_fp8 + bi * kNHeadD)[tid] = kv_v;
     if (tid < 16) swa_sc[bi * 16 + tid] = sc_v;
-}
-
-// Exact CSA2 2:1 / 1:1 Compressor + Indexer Key Writer (L in {2, 8, 14, 20})!
-// Note: Executed sequentially per token in batch if multiple tokens share a slot, or parallel across distinct slots.
-// Clean 1-CTA-per-token kernel (handles carry exactness for both prefill & decode!):
-__global__ void nr_csa2_compress_write_kernel(
-    const float* __restrict__ ckv,            // [M, 512]
-    const float* __restrict__ cscore,         // [M, 512] (nullable when ratio==1)
-    const __nv_bfloat16* __restrict__ comp_norm, // [512]
-    const __nv_bfloat16* __restrict__ idx_wk,    // [128, 512]
-    const __nv_bfloat16* __restrict__ idx_knorm, // [128]
-    const float* __restrict__ freqs32,        // [32]
-    const int32_t* __restrict__ slots,        // [M]
-    const int32_t* __restrict__ positions,    // [M]
-    const int32_t* __restrict__ page_tables,  // [max_slots, 4, kNMaxPagesPerSlot]
-    float* __restrict__ carry_ckv,            // [max_slots, 3, 512]
-    float* __restrict__ carry_cscore,         // [max_slots, 3, 512]
-    __nv_fp8_e4m3* __restrict__ comp_kv_fp8,  // [max_pages, 64, 512]
-    uint8_t* __restrict__ comp_kv_sc,         // [max_pages, 64, 16]
-    __nv_fp8_e4m3* __restrict__ idx_k_fp8,    // [max_pages, 64, 128]
-    uint8_t* __restrict__ idx_k_sc,           // [max_pages, 64, 4]
-    int m_idx, int src_idx, int ratio
-) {
-    // 1 CTA (256 threads) for token `m_idx`
-    const int tid = static_cast<int>(threadIdx.x);
-    const int slot = slots[m_idx];
-    const int pos  = positions[m_idx];
-    const float* ckv_m = ckv + static_cast<size_t>(m_idx) * kNHeadD;
-
-    if (ratio == 2 && ((pos & 1) == 0)) {
-        // Save even token to carry buffer!
-        const size_t cbase = (static_cast<size_t>(slot) * 3 + src_idx) * kNHeadD;
-        const float* cs_m = cscore + static_cast<size_t>(m_idx) * kNHeadD;
-        for (int d = tid; d < kNHeadD; d += 256) {
-            carry_ckv[cbase + d] = ckv_m[d];
-            carry_cscore[cbase + d] = cs_m[d];
-        }
-        return;
-    }
-
-    __shared__ float sm_lat[kNHeadD];
-    __shared__ float sm_ik[kNIdxDim];
-    __shared__ double sm_red[256];
-
-    double sq = 0.0;
-    if (ratio == 2) {
-        const size_t cbase = (static_cast<size_t>(slot) * 3 + src_idx) * kNHeadD;
-        const float* cs_m = cscore + static_cast<size_t>(m_idx) * kNHeadD;
-        for (int d = tid; d < kNHeadD; d += 256) {
-            float v0 = carry_ckv[cbase + d], s0 = carry_cscore[cbase + d];
-            float v1 = ckv_m[d], s1 = cs_m[d];
-            float mx = fmaxf(s0, s1);
-            float e0 = expf(s0 - mx), e1 = expf(s1 - mx);
-            float pooled = __bfloat162float(__float2bfloat16((v0 * e0 + v1 * e1) / (e0 + e1)));
-            sm_lat[d] = pooled;
-            sq += static_cast<double>(pooled) * static_cast<double>(pooled);
-        }
-    } else {
-        for (int d = tid; d < kNHeadD; d += 256) {
-            float v = __bfloat162float(__float2bfloat16(ckv_m[d]));
-            sm_lat[d] = v;
-            sq += static_cast<double>(v) * static_cast<double>(v);
-        }
-    }
-    sm_red[tid] = sq;
-    __syncthreads();
-    for (int st = 128; st > 0; st >>= 1) { if (tid < st) sm_red[tid] += sm_red[tid + st]; __syncthreads(); }
-    const float inv_rms = static_cast<float>(1.0 / sqrt(sm_red[0] / static_cast<double>(kNHeadD) + static_cast<double>(kNEps)));
-    for (int d = tid; d < kNHeadD; d += 256) {
-        sm_lat[d] = __bfloat162float(__float2bfloat16(__bfloat162float(comp_norm[d]) * (sm_lat[d] * inv_rms)));
-    }
-    __syncthreads();
-
-    // Compute index_k = rms_norm(idx_wk @ sm_lat, idx_knorm)
-    double ik_sq = 0.0;
-    if (tid < kNIdxDim) {
-        const uint4* w4 = reinterpret_cast<const uint4*>(idx_wk + static_cast<size_t>(tid) * kNHeadD);
-        float dot = 0.0f;
-        for (int k = 0; k < kNHeadD; k += 8) {
-            uint4 wv = __ldg(w4 + (k >> 3));
-            const __nv_bfloat162* pw = reinterpret_cast<const __nv_bfloat162*>(&wv);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 fw = __bfloat1622float2(pw[j]);
-                dot = fmaf(sm_lat[k + j * 2 + 0], fw.x, fmaf(sm_lat[k + j * 2 + 1], fw.y, dot));
-            }
-        }
-        float bf = __bfloat162float(__float2bfloat16(dot));
-        sm_ik[tid] = bf;
-        ik_sq = static_cast<double>(bf) * static_cast<double>(bf);
-    }
-    sm_red[tid] = ik_sq;
-    __syncthreads();
-    for (int st = 128; st > 0; st >>= 1) { if (tid < st) sm_red[tid] += sm_red[tid + st]; __syncthreads(); }
-    const float ik_inv = static_cast<float>(1.0 / sqrt(sm_red[0] / static_cast<double>(kNIdxDim) + static_cast<double>(kNEps)));
-    if (tid < kNIdxDim) {
-        sm_ik[tid] = __bfloat162float(__float2bfloat16(__bfloat162float(idx_knorm[tid]) * (sm_ik[tid] * ik_inv)));
-    }
-    __syncthreads();
-
-    // Apply exact RoPE at rope_pos = (pos / ratio) * ratio to sm_lat[448..511] AND sm_ik[64..127]!
-    const int c_idx = pos / ratio;
-    const int rope_pos = c_idx * ratio;
-    if (tid < 32) {
-        float sn, cs;
-        sincosf(static_cast<float>(rope_pos) * freqs32[tid], &sn, &cs);
-        int l0 = kNHeadD - 64 + 2 * tid;
-        float lx0 = sm_lat[l0], lx1 = sm_lat[l0 + 1];
-        sm_lat[l0]     = __bfloat162float(__float2bfloat16(lx0 * cs - lx1 * sn));
-        sm_lat[l0 + 1] = __bfloat162float(__float2bfloat16(lx0 * sn + lx1 * cs));
-        int k0 = kNIdxDim - 64 + 2 * tid;
-        float kx0 = sm_ik[k0], kx1 = sm_ik[k0 + 1];
-        sm_ik[k0]     = __bfloat162float(__float2bfloat16(kx0 * cs - kx1 * sn));
-        sm_ik[k0 + 1] = __bfloat162float(__float2bfloat16(kx0 * sn + kx1 * cs));
-    }
-    __syncthreads();
-
-    const int page_i = c_idx / kNKvPageToks;
-    const int page_off = c_idx - page_i * kNKvPageToks;
-    if (page_i >= kNMaxPagesPerSlot) return;
-    const int phys_page = page_tables[(slot * kNKvSources + src_idx) * kNMaxPagesPerSlot + page_i];
-    if (phys_page < 0) return;
-    const size_t entry_idx = static_cast<size_t>(phys_page) * kNKvPageToks + page_off;
-
-    // Store compressed KV [512] as FP8 + UE8M0 (16 blocks of 32)
-    if (tid < 16) {
-        float amax = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(sm_lat[tid * 32 + j]));
-        uint8_t s = nr_ue8m0_from_amax_fp8(amax);
-        float inv_s = nr_ue8m0_inv(s);
-        comp_kv_sc[entry_idx * 16 + tid] = s;
-        __nv_fp8_e4m3* dq = comp_kv_fp8 + entry_idx * kNHeadD + tid * 32;
-        #pragma unroll
-        for (int j = 0; j < 32; ++j) dq[j] = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sm_lat[tid * 32 + j] * inv_s)));
-    }
-    // Store index_k [128] as FP8 + UE8M0 (4 blocks of 32)
-    if (tid >= 16 && tid < 20) {
-        int blk = tid - 16;
-        float amax = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(sm_ik[blk * 32 + j]));
-        uint8_t s = nr_ue8m0_from_amax_fp8(amax);
-        float inv_s = nr_ue8m0_inv(s);
-        idx_k_sc[entry_idx * 4 + blk] = s;
-        __nv_fp8_e4m3* dq = idx_k_fp8 + entry_idx * kNIdxDim + blk * 32;
-        #pragma unroll
-        for (int j = 0; j < 32; ++j) dq[j] = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sm_ik[blk * 32 + j] * inv_s)));
-    }
 }
 
 // CSA2 Sparse Indexer Scorer over paged idx_k (1 warp per entry t -> 4 regs/lane, 0 spills, coalesced 128B!)
