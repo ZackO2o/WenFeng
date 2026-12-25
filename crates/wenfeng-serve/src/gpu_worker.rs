@@ -2072,8 +2072,19 @@ pub fn spawn_gpu_coordinator(
                         Ok(()) => engine.forward_batch_head_masked(&slots, &toks, &poss, &et4, LM_HEAD_SLOT_ENDS, &scfgs),
                         Err(e) => Err(e),
                     };
-                    let _ = engine.set_vocab_mask_head(None);
-                    r
+                    if let Err(e) = engine.set_vocab_mask_head(None) {
+                        // A stale GPU vocab mask silently corrupts every later non-JSON request on
+                        // this worker, so check (aligning with the other mask-clear sites) instead
+                        // of swallowing the error, and propagate it to the batch as well.
+                        let msg = format!("clear vocab mask: {e}");
+                        exit_if_fatal_cluster_err("batched_short_prefill_clear_vocab_mask", &msg);
+                        match r {
+                            Err(prev) => Err(format!("{prev}; {msg}")),
+                            Ok(_) => Err(msg),
+                        }
+                    } else {
+                        r
+                    }
                 } else {
                     engine.forward_batch_head_sampled(&slots, &toks, &poss, &et4, LM_HEAD_SLOT_ENDS, &scfgs)
                 };
@@ -2096,8 +2107,14 @@ pub fn spawn_gpu_coordinator(
                                 let target_short = (j.prompt_len - 1) & !1;
                                 if prev_cur < target_short {
                                     if let Some((snap_id, pairs, n_pairs)) = j.lease.commit_short_prefix(&j.history[..j.prompt_len]) {
-                                        let _ = engine.copy_kv_pages_head(&pairs[..n_pairs]);
-                                        let _ = engine.save_swa_snap_head(j.slot_id, snap_id);
+                                        finish_prefix_snapshot_commit(
+                                            "batched_short_prefill_short_prefix",
+                                            &mut engine,
+                                            &kv_pool,
+                                            j.slot_id,
+                                            snap_id,
+                                            &pairs[..n_pairs],
+                                        );
                                     }
                                 }
                             }
@@ -2464,6 +2481,15 @@ pub fn spawn_gpu_coordinator(
                 if in_swa_bridge {
                     let _ = engine.set_kv_readonly_end_head(job_slot_id, 0, false);
                 }
+                if crossed_ckpt && fwd_res.is_err() {
+                    // Symmetric error-path cleanup: release the inline SWA-128 capture point set above
+                    // so `c->inline_snap_id` cannot stay sticky on this slot (a sticky capture point
+                    // disables the seg_graph fast path and can silently overwrite the snap slot on a
+                    // later unrelated request reusing this slot_id).
+                    if let Err(e) = engine.set_inline_swa_snap_head(job_slot_id, -1, 0) {
+                        exit_if_fatal_cluster_err("prefill_clear_inline_swa_snap", &e);
+                    }
+                }
                 let Some(pidx) = active.iter().position(|j| j.slot_id == job_slot_id) else {
                     continue;
                 };
@@ -2502,8 +2528,14 @@ pub fn spawn_gpu_coordinator(
                                 && end < job.prompt_len
                             {
                                 if let Some((tail_sid, pairs, n_pairs)) = job.lease.commit_tail_prefix(&job.history[..end]) {
-                                    let _ = engine.copy_kv_pages_head(&pairs[..n_pairs]);
-                                    let _ = engine.save_swa_snap_head(job.slot_id, tail_sid);
+                                    finish_prefix_snapshot_commit(
+                                        "prefill_crossed_ckpt_tail_prefix",
+                                        &mut engine,
+                                        &kv_pool,
+                                        job.slot_id,
+                                        tail_sid,
+                                        &pairs[..n_pairs],
+                                    );
                                 }
                             }
                         } else if hit_mid_swa_split {
@@ -2542,8 +2574,14 @@ pub fn spawn_gpu_coordinator(
                             // Capture exact SWA-128 + KV short-prefix snapshot right at `target_short = (prompt_len - 1) & !1`
                             // before the final `M = 1..=2` tail step advances SWA-128 (0-ULP identical to warm replay!).
                             if let Some((snap_id, pairs, n_pairs)) = job.lease.commit_short_prefix(&job.history[..job.prompt_len]) {
-                                let _ = engine.copy_kv_pages_head(&pairs[..n_pairs]);
-                                let _ = engine.save_swa_snap_head(job.slot_id, snap_id);
+                                finish_prefix_snapshot_commit(
+                                    "prefill_short_prefix",
+                                    &mut engine,
+                                    &kv_pool,
+                                    job.slot_id,
+                                    snap_id,
+                                    &pairs[..n_pairs],
+                                );
                             }
                         }
                         if is_last_chunk {
@@ -2552,8 +2590,14 @@ pub fn spawn_gpu_coordinator(
                                 let target_short = (job.prompt_len - 1) & !1;
                                 if start < target_short {
                                     if let Some((snap_id, pairs, n_pairs)) = job.lease.commit_short_prefix(&job.history[..job.prompt_len]) {
-                                        let _ = engine.copy_kv_pages_head(&pairs[..n_pairs]);
-                                        let _ = engine.save_swa_snap_head(job.slot_id, snap_id);
+                                        finish_prefix_snapshot_commit(
+                                            "prefill_last_chunk_short_prefix",
+                                            &mut engine,
+                                            &kv_pool,
+                                            job.slot_id,
+                                            snap_id,
+                                            &pairs[..n_pairs],
+                                        );
                                     }
                                 }
                             } else if !had_vision
@@ -2564,8 +2608,14 @@ pub fn spawn_gpu_coordinator(
                                 && start < job.prompt_len - 1
                             {
                                 if let Some((tail_sid, pairs, n_pairs)) = job.lease.commit_tail_prefix(&job.history[..job.prompt_len - 1]) {
-                                    let _ = engine.copy_kv_pages_head(&pairs[..n_pairs]);
-                                    let _ = engine.save_swa_snap_head(job.slot_id, tail_sid);
+                                    finish_prefix_snapshot_commit(
+                                        "prefill_last_chunk_tail_prefix",
+                                        &mut engine,
+                                        &kv_pool,
+                                        job.slot_id,
+                                        tail_sid,
+                                        &pairs[..n_pairs],
+                                    );
                                 }
                             }
                             let asalt = job.alias_salt();
@@ -4635,6 +4685,47 @@ fn is_fatal_cluster_err(err: &str) -> bool {
         || err.contains("alltoall")
         || err.contains("mailbox")
         || err.contains("CUDA error")
+        // Active v1.11.0 SP4/CED/Engram collective error strings that previously missed the
+        // classifier and let the process keep reusing a desynced Ring4 session.
+        || err.contains("A2A engram")
+        || err.contains("AG sp4 head")
+        || err.contains("AG ced head")
+        || err.contains("ced_sp4")
+        || err.contains("sp4_w2_wait_copy")
+}
+
+/// Finishes a freshly committed short/tail prefix snapshot: copies its KV pages D2D into the
+/// pool-allocated snapshot pages and saves the slot's exact SWA-128 ring into `snap_id`.
+/// On any failure the just-published pool entry is rolled back (pages + SWA snapshot id freed, or
+/// tainted if a reader already pinned it) so no future request can attach to uncopied/corrupt KV,
+/// and `exit_if_fatal_cluster_err` decides whether the fault must restart the cluster.
+/// Returns `true` iff both the KV page copy and the SWA snapshot save succeeded.
+fn finish_prefix_snapshot_commit(
+    ctx: &str,
+    engine: &mut ResidentClusterEngine,
+    kv_pool: &Arc<Mutex<PagedKvPool>>,
+    slot_id: i32,
+    snap_id: i32,
+    pairs: &[(i32, i32)],
+) -> bool {
+    let res = engine
+        .copy_kv_pages_head(pairs)
+        .and_then(|()| engine.save_swa_snap_head(slot_id, snap_id));
+    match res {
+        Ok(()) => true,
+        Err(e) => {
+            let rolled_back = kv_pool
+                .lock()
+                .map(|mut p| p.rollback_short_prefix(snap_id))
+                .unwrap_or(false);
+            let msg = format!("prefix snapshot commit failed snap={snap_id}: {e}");
+            eprintln!(
+                "[WenFeng GPU] {ctx}: {msg}; pool entry rolled_back={rolled_back}"
+            );
+            exit_if_fatal_cluster_err(ctx, &msg);
+            false
+        }
+    }
 }
 
 fn exit_if_fatal_cluster_err(ctx: &str, err: &str) {
@@ -5498,5 +5589,22 @@ mod fatal_tests {
         assert!(!is_fatal_cluster_err("vocab_mask_batch invalid rows=65 words=4040"));
         assert!(!is_fatal_cluster_err("context length exceeded"));
         assert!(!is_fatal_cluster_err("max_tokens is required"));
+    }
+
+    #[test]
+    fn test_fatal_cluster_err_covers_active_sp4_ced_and_engram_collective_errors() {
+        // Active v1.11.0 collective error strings emitted from the SP4/CED/Engram paths: an
+        // unrecognised fault would leave the process serving on a desynced Ring4 session.
+        assert!(is_fatal_cluster_err("A2A engram L3: -91"));
+        assert!(is_fatal_cluster_err("A2A engram(ilv) L0: rc=-5"));
+        assert!(is_fatal_cluster_err("AG sp4 head top64 rc=-3"));
+        assert!(is_fatal_cluster_err("AG sp4 head rc=-3"));
+        assert!(is_fatal_cluster_err("AG ced head top64 rc=-3"));
+        assert!(is_fatal_cluster_err("AG ced head rc=-3"));
+        assert!(is_fatal_cluster_err("ced_sp4 attn_kv L0 rc=-1"));
+        assert!(is_fatal_cluster_err("ced_sp4 w2w(sb=1) L17 rc=-1"));
+        assert!(is_fatal_cluster_err("ced_sp4 r4_all L19 rc=-4"));
+        assert!(is_fatal_cluster_err("sp4_w2_wait_copy L17 sb=1 rc=-1"));
+        assert!(is_fatal_cluster_err("sp4_w2_wait_copy(ilv) L3 sb=2 rc=-1"));
     }
 }

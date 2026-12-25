@@ -1113,7 +1113,8 @@ impl PagedKvPool {
             let parent_h = chain_hashes[best_snap_blocks - 1];
             for e in &self.short_prefixes {
                 let elen = e.tokens.len();
-                if e.parent_hash == parent_h
+                if !e.tainted
+                    && e.parent_hash == parent_h
                     && e.kv_salt == kv_salt
                     && e.swa_tag == swa_tag
                     && matched_tokens + elen < total
@@ -1797,6 +1798,31 @@ impl PagedKvPool {
         Some((swa_snap_id, pairs, n_pages))
     }
 
+    /// Rolls back a just-published short/tail prefix snapshot whose GPU-side KV page copy or
+    /// SWA-128 ring save failed (`copy_kv_pages_head` / `save_swa_snap_head`).
+    /// An unpinned entry is removed immediately and its snapshot pages + SWA snapshot id are
+    /// reclaimed, so no future request can ever attach to uncopied/corrupt KV. If a concurrent
+    /// reader already pinned it, the entry is marked `tainted` (lookups skip tainted entries) and
+    /// it is purged as soon as the last reader releases it.
+    /// Returns `true` iff an entry with `swa_snap_id` was found and invalidated.
+    pub fn rollback_short_prefix(&mut self, swa_snap_id: i32) -> bool {
+        let Some(pos) = self.short_prefixes.iter().position(|e| e.swa_snap_id == swa_snap_id) else {
+            return false;
+        };
+        if self.short_prefixes[pos].refcount == 0 {
+            let old = self.short_prefixes.swap_remove(pos);
+            for &pg in &old.pages {
+                if pg != u32::MAX {
+                    self.free_page(pg);
+                }
+            }
+            self.free_swa_snaps.push(old.swa_snap_id);
+        } else {
+            self.short_prefixes[pos].tainted = true;
+        }
+        true
+    }
+
     fn private_pages_needed(private_tokens: usize) -> usize {
         let mut needed_total = 0usize;
         for src in 0..NUM_KV_SOURCES {
@@ -2434,6 +2460,36 @@ mod tests {
         assert_eq!(pool.used_pages(), 0);
         assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
         assert!(pages_after_stock > 0);
+    }
+
+    #[test]
+    fn short_prefix_rollback_reclaims_pages_and_hides_entry() {
+        let mut pool = PagedKvPool::new(8, 2048);
+        let p50: Vec<i32> = (100..150).collect(); // 50 tokens -> L_short = 48 (4 pages)
+        let s0 = pool.alloc_slot().unwrap();
+        let m0 = pool.attach_prefix_and_reserve_tagged(s0, &p50, 0, 0).unwrap();
+        assert_eq!(m0.matched_tokens, 0);
+        let (snap0, _pairs0, n_pairs0) = pool.commit_short_prefix_tagged(s0, &p50, 0, 0).unwrap();
+        assert_eq!(n_pairs0, 4);
+        assert_eq!(pool.short_prefixes.len(), 1);
+        let pages_committed = pool.used_pages();
+        assert!(pages_committed > 0);
+
+        // Simulated `copy_kv_pages_head` failure: the entry must disappear and free its pages/snap.
+        assert!(pool.rollback_short_prefix(snap0));
+        assert!(pool.short_prefixes.is_empty());
+        assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
+        pool.free_slot(s0);
+        assert_eq!(pool.used_pages(), 0);
+        // Rolling back twice is a harmless no-op.
+        assert!(!pool.rollback_short_prefix(snap0));
+
+        // A request with the same prompt must NOT hit the rolled-back entry.
+        let s1 = pool.alloc_slot().unwrap();
+        let m1 = pool.attach_prefix_and_reserve_tagged(s1, &p50, 0, 0).unwrap();
+        assert_eq!(m1.matched_tokens, 0);
+        assert_eq!(m1.swa_snap_id, None);
+        pool.free_slot(s1);
     }
 
     #[test]

@@ -378,7 +378,9 @@ fn tpot_ms(st: &ChatStats) -> f64 {
     if st.completion_tokens > 1 {
         return ((st.total_s - st.ttft_s).max(1e-6) / (st.completion_tokens - 1) as f64) * 1000.0;
     }
-    0.0
+    // A 0/1-token response has no measurable decode latency: report +inf instead of 0.0 ms so a
+    // degenerate response can never satisfy a TPOT SLA (ramp/poisson fake green).
+    f64::INFINITY
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -496,10 +498,16 @@ fn http_post_chat(
             .and_then(|m| m.get("content"))
             .and_then(JsonVal::as_str)
             .unwrap_or("");
+        if ct == 0 {
+            return Err(format!(
+                "empty completion: non-stream response reported usage completion_tokens=0 (prompt={pt}, text_bytes={})",
+                content.len()
+            ));
+        }
         return Ok(ChatStats {
             prompt_tokens: pt,
             cached_tokens: cached,
-            completion_tokens: ct.max(1),
+            completion_tokens: ct,
             ttft_s: total_s,
             total_s,
             dec_tps: (ct as f64) / total_s.max(1e-6),
@@ -521,6 +529,8 @@ fn http_post_chat(
     let mut chunk_buf: Vec<u8> = Vec::new();
     let mut chunk_rem: usize = 0;
     let mut chunk_eof = false;
+    let mut saw_done = false;
+    let mut saw_finish_reason = false;
 
     loop {
         let mut line = String::new();
@@ -540,6 +550,7 @@ fn http_post_chat(
         }
         let payload = s.trim_start_matches("data:").trim();
         if payload == "[DONE]" {
+            saw_done = true;
             break;
         }
         if let Ok(val) = json::parse_json(payload) {
@@ -548,6 +559,11 @@ fn http_post_chat(
             if uct > 0 { ct = uct; }
             if ucached > 0 { cached = ucached; }
             if let Some(ch0) = val.get("choices").and_then(|c| c.as_arr()).and_then(|a| a.first()) {
+                if let Some(fr) = ch0.get("finish_reason").and_then(JsonVal::as_str) {
+                    if !fr.is_empty() {
+                        saw_finish_reason = true;
+                    }
+                }
                 if let Some(delta) = ch0.get("delta") {
                     let piece = delta
                         .get("content")
@@ -570,9 +586,28 @@ fn http_post_chat(
         }
     }
 
+    // Completeness gate: the server sends HTTP 200 before generation starts and on mid-stream
+    // GPU/cluster aborts simply closes the stream without a finish_reason chunk or `[DONE]`.
+    // Treat any such truncated stream (and any 0-token completion) as a hard request error.
+    if !saw_done {
+        return Err(format!(
+            "SSE stream truncated: ended before data: [DONE] (finish_reason_seen={saw_finish_reason}, text_chunks={chunks_seen}, usage_completion_tokens={ct})"
+        ));
+    }
+    if !saw_finish_reason {
+        return Err(format!(
+            "SSE stream incomplete: data: [DONE] arrived without any finish_reason chunk (text_chunks={chunks_seen}, usage_completion_tokens={ct})"
+        ));
+    }
+    let comp = if ct > 0 { ct } else { chunks_seen };
+    if comp == 0 {
+        return Err(format!(
+            "empty completion: SSE stream finished with 0 output tokens (finish_reason_seen={saw_finish_reason}, usage_completion_tokens={ct})"
+        ));
+    }
+
     let total_s = t0.elapsed().as_secs_f64();
     let ttft_s = first_tok_t.map(|t| t.duration_since(t0).as_secs_f64()).unwrap_or(total_s);
-    let comp = if ct > 0 { ct } else { chunks_seen };
     let dec_s = (total_s - ttft_s).max(1e-6);
     let dec_tps = if comp > 1 { ((comp - 1) as f64) / dec_s } else { (comp as f64) / total_s.max(1e-6) };
     let e2e_tps = (comp as f64) / total_s.max(1e-6);
@@ -1145,13 +1180,17 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
         let r2 = http_post_chat(&addr, &host, &dp, 128, 0.0, 1.0, 42, true, false, 120);
         match (r1, r2) {
             (Ok(a), Ok(b)) => {
-                let matched = a.text_hash == b.text_hash;
+                // 0-token / empty responses must never compare equal (two empty texts share the
+                // same FNV-1a hash, which used to make `det` report match=true on double failure).
+                let matched = a.completion_tokens > 0
+                    && b.completion_tokens > 0
+                    && a.text_hash == b.text_hash;
                 if !matched {
                     any_fail = true;
                 }
                 println!(
-                    "  T=0 C=1 repeat: match={matched} (hash={:016x} vs {:016x})",
-                    a.text_hash, b.text_hash
+                    "  T=0 C=1 repeat: match={matched} (hash={:016x} vs {:016x}, toks={} vs {})",
+                    a.text_hash, b.text_hash, a.completion_tokens, b.completion_tokens
                 );
             }
             _ => {
@@ -1229,7 +1268,11 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             } else {
                 tpots.iter().sum::<f64>() / tpots.len() as f64
             };
-            let pass = failed == 0 && p99_ms <= ramp_sla_p99_ms && tpot_mean_ms <= ramp_sla_tpot_ms;
+            let pass = failed == 0
+                && ok.len() == c
+                && ok.iter().all(|s| s.completion_tokens > 0)
+                && p99_ms <= ramp_sla_p99_ms
+                && tpot_mean_ms <= ramp_sla_tpot_ms;
             let agg_tps =
                 ok.iter().map(|s| s.completion_tokens).sum::<usize>() as f64 / wall_s.max(1e-6);
             let p99_str = if p99_ms.is_finite() {
@@ -1905,5 +1948,177 @@ mod bench_cli_unit_tests {
             /*17b0*/ @!P0 LDGSTS.E.BYPASS.128 [R69+UR4+0x13400], desc[UR5][R14.64] ;\n\
             /*17c0*/ LDGSTS.E.BYPASS.128 [R21+UR11], [R6.64] ;\n";
         assert_eq!(super::count_odd_ur_ldgsts(buggy), 3);
+    }
+
+    /// Reads one HTTP/1.1 request (headers + Content-Length body) from a mock client connection.
+    fn read_full_http_request(stream: &mut std::net::TcpStream) {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => return,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+        let cl = headers
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + cl {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Spawns a one-shot local mock HTTP server that answers with `response` and closes.
+    fn spawn_mock_http_once(response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+        let addr = listener.local_addr().expect("mock listener addr").to_string();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                read_full_http_request(&mut stream);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        (addr, handle)
+    }
+
+    fn sse_body(chunks: &[&str], include_done: bool) -> String {
+        let mut body = String::new();
+        for c in chunks {
+            body.push_str(&format!("data: {c}\n\n"));
+        }
+        if include_done {
+            body.push_str("data: [DONE]\n\n");
+        }
+        body
+    }
+
+    fn sse_http_response(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{body}"
+        )
+        .into_bytes()
+    }
+
+    fn chunked_http_response(body: &str) -> Vec<u8> {
+        let mut out = String::from(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        );
+        for part in body.split_inclusive('\n') {
+            out.push_str(&format!("{:x}\r\n{}\r\n", part.len(), part));
+        }
+        out.push_str("0\r\n\r\n");
+        out.into_bytes()
+    }
+
+    const SSE_DELTA_1: &str = "{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}";
+    const SSE_DELTA_2: &str = "{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"},\"finish_reason\":null}]}";
+    const SSE_FINISH_STOP: &str = "{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}";
+    const SSE_USAGE_2: &str = "{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9}}";
+    const SSE_USAGE_0: &str = "{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":0,\"total_tokens\":5}}";
+
+    #[test]
+    fn test_http_post_chat_rejects_truncated_sse_stream_without_done() {
+        // HTTP 200 + a couple of SSE chunks, then the peer closes without `data: [DONE]` — the
+        // exact shape a mid-stream GPU/cluster abort produces after headers were already sent.
+        let body = sse_body(&[SSE_DELTA_1, SSE_FINISH_STOP], false);
+        let (addr, h) = spawn_mock_http_once(sse_http_response(&body));
+        let res = http_post_chat(&addr, &addr, "ping", 16, 0.0, 1.0, 1, true, false, 5);
+        h.join().expect("mock server must exit cleanly");
+        let err = res.expect_err("truncated SSE stream without [DONE] must be an error");
+        assert!(
+            err.contains("truncated") && err.contains("[DONE]"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn test_http_post_chat_rejects_zero_token_sse_stream() {
+        // Complete-looking stream (finish_reason + [DONE]) that produced 0 output tokens.
+        let body = sse_body(&[SSE_FINISH_STOP, SSE_USAGE_0], true);
+        let (addr, h) = spawn_mock_http_once(sse_http_response(&body));
+        let res = http_post_chat(&addr, &addr, "ping", 16, 0.0, 1.0, 1, true, false, 5);
+        h.join().expect("mock server must exit cleanly");
+        let err = res.expect_err("0-token SSE response must be an error");
+        assert!(err.contains("empty completion"), "unexpected error message: {err}");
+    }
+
+    #[test]
+    fn test_http_post_chat_accepts_valid_sse_stream_with_done_and_chunked_framing() {
+        // 1. Plain `Connection: close` SSE stream (what the server emits by default).
+        let body = sse_body(&[SSE_DELTA_1, SSE_DELTA_2, SSE_FINISH_STOP, SSE_USAGE_2], true);
+        let (addr, h) = spawn_mock_http_once(sse_http_response(&body));
+        let st = http_post_chat(&addr, &addr, "ping", 16, 0.0, 1.0, 1, true, false, 5)
+            .expect("valid SSE stream must succeed");
+        h.join().expect("mock server must exit cleanly");
+        assert_eq!(st.prompt_tokens, 7);
+        assert_eq!(st.completion_tokens, 2);
+        assert_eq!(st.inter_token_s.len(), 1, "two content deltas must yield one inter-token gap");
+        assert_ne!(st.text_hash, 0);
+
+        // 2. Transfer-Encoding: chunked framing must pass the same completeness gate.
+        let (addr2, h2) = spawn_mock_http_once(chunked_http_response(&body));
+        let st2 = http_post_chat(&addr2, &addr2, "ping", 16, 0.0, 1.0, 1, true, false, 5)
+            .expect("valid chunked SSE stream must succeed");
+        h2.join().expect("mock server must exit cleanly");
+        assert_eq!(st2.completion_tokens, 2);
+        assert_eq!(st2.text_hash, st.text_hash);
+    }
+
+    #[test]
+    fn test_http_post_chat_rejects_zero_token_non_stream_response() {
+        let json = "{\"id\":\"x\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":0,\"total_tokens\":5}}";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        )
+        .into_bytes();
+        let (addr, h) = spawn_mock_http_once(resp);
+        let res = http_post_chat(&addr, &addr, "ping", 1, 0.0, 1.0, 1, false, false, 5);
+        h.join().expect("mock server must exit cleanly");
+        let err = res.expect_err("0-token non-stream response must be an error");
+        assert!(err.contains("empty completion"), "unexpected error message: {err}");
+    }
+
+    #[test]
+    fn test_tpot_ms_never_reports_zero_for_degenerate_completion() {
+        let base = super::ChatStats {
+            prompt_tokens: 1,
+            cached_tokens: 0,
+            completion_tokens: 1,
+            ttft_s: 0.01,
+            total_s: 0.02,
+            dec_tps: 50.0,
+            e2e_tps: 50.0,
+            text_hash: 1,
+            inter_token_s: Vec::new(),
+        };
+        assert!(super::tpot_ms(&base).is_infinite(), "1-token completion must not report 0.0 ms");
+        let zero = super::ChatStats { completion_tokens: 0, ..base.clone() };
+        assert!(super::tpot_ms(&zero).is_infinite(), "0-token completion must not report 0.0 ms");
+        assert_eq!(ramp_c_star(&[(4, 100.0, f64::INFINITY)], 5_000.0, 80.0), None);
+        let from_itl = super::ChatStats { completion_tokens: 3, inter_token_s: vec![0.02, 0.03], ..base.clone() };
+        assert!((super::tpot_ms(&from_itl) - 25.0).abs() < 1e-9);
+        let from_total = super::ChatStats {
+            completion_tokens: 2,
+            ttft_s: 0.1,
+            total_s: 0.3,
+            ..base.clone()
+        };
+        assert!((super::tpot_ms(&from_total) - 200.0).abs() < 1e-6);
     }
 }
