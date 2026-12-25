@@ -65,14 +65,11 @@ impl RequestThinkingGuard {
                 max_tokens.saturating_sub(1).max(1)
             };
             if let Some(eb) = explicit_budget {
-                // Never allow `budget_tokens == 0` or `>= max_tokens` to disable the budget guard (`budget == 0` = unlimited)!
-                if eb == 0 {
-                    budget = 1;
-                } else if eb >= max_tokens {
-                    budget = reserve_budget.min(max_tokens.saturating_sub(1).max(1));
-                } else {
-                    budget = eb;
-                }
+                // An explicit `thinking.budget_tokens` is authoritative for the thinking
+                // portion (it may intentionally exceed the effort default cap), but it must
+                // never disable the guard or eat into the answer reserve.
+                let bounded = if eb == 0 { 1 } else { eb.min(reserve_budget) };
+                budget = bounded.min(max_tokens.saturating_sub(1).max(1)).max(1);
             } else {
                 if cfg.answer_reserve_tokens > 0 {
                     budget = reserve_budget;
@@ -113,6 +110,11 @@ impl RequestThinkingGuard {
                         budget = if budget > 0 { budget.min(cap) } else { cap };
                     }
                 }
+            }
+            // Even with a non-default config that disables both the answer reserve and the
+            // default thinking cap, never fall back to budget == 0 ("unlimited").
+            if budget == 0 {
+                budget = max_tokens.saturating_sub(1).max(1);
             }
         }
         let loop_ngram = if (8..=128).contains(&cfg.loop_ngram) {
@@ -296,6 +298,40 @@ mod tests {
         let cfg = ThinkingGuardConfig::default();
         let g = RequestThinkingGuard::new(true, 256, 50, None, &cfg);
         assert_eq!(g.effective_budget(), 171); // 256 - 85 = 171
+    }
+
+    #[test]
+    fn test_explicit_budget_respects_answer_reserve() {
+        let cfg = ThinkingGuardConfig::default();
+        // max_tokens=128 => reserve_budget = 128 - 64 = 64.
+        assert_eq!(RequestThinkingGuard::new(true, 128, 50, Some(100), &cfg).effective_budget(), 64);
+        assert_eq!(RequestThinkingGuard::new(true, 128, 50, Some(40), &cfg).effective_budget(), 40);
+        assert_eq!(RequestThinkingGuard::new(true, 128, 50, Some(0), &cfg).effective_budget(), 1);
+        // Explicit budget remains an upper bound, never unlimited.
+        let g = RequestThinkingGuard::new(true, 128, 50, Some(128), &cfg);
+        assert!(g.effective_budget() > 0 && g.effective_budget() < 128);
+    }
+
+    #[test]
+    fn test_non_default_zero_caps_never_unlimited() {
+        let no_caps = ThinkingGuardConfig {
+            answer_reserve_tokens: 0,
+            max_thinking_tokens: 0,
+            ..Default::default()
+        };
+        let g = RequestThinkingGuard::new(true, 4096, 50, None, &no_caps);
+        assert!(g.effective_budget() > 0 && g.effective_budget() < 4096);
+
+        // answer_reserve=0 with a default cap that is >= max_tokens used to leave budget=0.
+        let no_reserve = ThinkingGuardConfig {
+            answer_reserve_tokens: 0,
+            max_thinking_tokens: 2048,
+            ..Default::default()
+        };
+        let g2 = RequestThinkingGuard::new(true, 4096, 100, None, &no_reserve);
+        assert!(g2.effective_budget() > 0 && g2.effective_budget() < 4096);
+        let g3 = RequestThinkingGuard::new(true, 2048, 50, None, &no_reserve);
+        assert!(g3.effective_budget() > 0 && g3.effective_budget() < 2048);
     }
 
     #[test]

@@ -1225,8 +1225,22 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, Result<&'sta
                 if trailer_bytes > MAX_HTTP_HEADER_BYTES {
                     return Err(Ok("chunked trailers exceed limit"));
                 }
-                if trail.trim().is_empty() {
+                let trail = trail.strip_suffix('\n').unwrap_or(&trail);
+                let trail = trail.strip_suffix('\r').unwrap_or(trail);
+                if trail.is_empty() {
                     return Ok(out);
+                }
+                if trail.starts_with(' ') || trail.starts_with('\t') {
+                    return Err(Ok("obs-fold / leading whitespace in chunked trailer"));
+                }
+                let Some(colon) = trail.find(':') else {
+                    return Err(Ok("malformed chunked trailer"));
+                };
+                let name = &trail[..colon];
+                if name.is_empty()
+                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                {
+                    return Err(Ok("invalid chunked trailer field name"));
                 }
             }
             return Err(Ok("too many chunked trailer lines"));
@@ -1280,16 +1294,30 @@ fn read_http_request<R: BufRead>(reader: &mut R) -> HttpReadResult {
         if total_hdr_bytes > MAX_HTTP_HEADER_BYTES {
             return HttpReadResult::BadRequest("HTTP headers exceed 64 KiB limit");
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() { break; }
+        // RFC 9112 §5.2: reject obs-fold / leading whitespace instead of trimming it into a
+        // normal header, and reject any field-name whitespace before ':' (e.g.
+        // `Content-Length : 5` / `Transfer-Encoding\t: chunked`). Such variants otherwise
+        // bypass the CL+TE / duplicate-header checks below and create a desync surface.
+        let line = line.strip_suffix('\n').unwrap_or(&line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() { break; }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return HttpReadResult::BadRequest("obs-fold / leading whitespace in HTTP header");
+        }
         hdr_count += 1;
         if hdr_count > MAX_HTTP_HEADERS {
             return HttpReadResult::BadRequest("too many HTTP headers");
         }
-        let Some((k, v)) = trimmed.split_once(':') else {
+        let Some(colon) = line.find(':') else {
             return HttpReadResult::BadRequest("malformed HTTP header");
         };
-        let v_trim = v.trim();
+        let k = &line[..colon];
+        if k.is_empty()
+            || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return HttpReadResult::BadRequest("invalid HTTP header field name");
+        }
+        let v_trim = line[colon + 1..].trim_matches(|c| c == ' ' || c == '\t');
         if k.eq_ignore_ascii_case("content-length") {
             if content_len.is_some() {
                 return HttpReadResult::BadRequest("duplicate Content-Length header");
@@ -4710,6 +4738,15 @@ mod tests {
         assert!(matches!(read_http_request(&mut std::io::Cursor::new(&dup_cl[..])), HttpReadResult::BadRequest(_)));
         let bad_cl = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: abc\r\n\r\n";
         assert!(matches!(read_http_request(&mut std::io::Cursor::new(&bad_cl[..])), HttpReadResult::BadRequest(_)));
+        // RFC 9112 field-name whitespace / obs-fold / trailing-garbage variants must not bypass CL+TE checks.
+        let ws_cl = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello";
+        assert!(matches!(read_http_request(&mut std::io::Cursor::new(&ws_cl[..])), HttpReadResult::BadRequest(_)));
+        let ws_te = b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        assert!(matches!(read_http_request(&mut std::io::Cursor::new(&ws_te[..])), HttpReadResult::BadRequest(_)));
+        let obs_fold = b"GET /v1/models HTTP/1.1\r\nX-A: 1\r\n Content-Length: 5\r\n\r\nhello";
+        assert!(matches!(read_http_request(&mut std::io::Cursor::new(&obs_fold[..])), HttpReadResult::BadRequest(_)));
+        let bad_trailer = b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nnot-a-header\r\n\r\n";
+        assert!(matches!(read_http_request(&mut std::io::Cursor::new(&bad_trailer[..])), HttpReadResult::BadRequest(_)));
         // Valid chunked with multiple trailers drains cleanly
         let chunked = b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Trailer-1: a\r\nX-Trailer-2: b\r\n\r\n";
         match read_http_request(&mut std::io::Cursor::new(&chunked[..])) {
