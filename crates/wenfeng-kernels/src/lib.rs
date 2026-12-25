@@ -634,6 +634,17 @@ extern "C" {
         k: i32,
         n: i32,
     ) -> i32;
+    pub fn nr_engine_lora_load_target_sp4(
+        handle: *mut std::ffi::c_void,
+        adapter_id: i32,
+        layer_id: i32,
+        tgt_id: i32,
+        rank: i32,
+        h_a_full: *const u16,
+        h_b_full: *const u16,
+        k_full: i32,
+        n_full: i32,
+    ) -> i32;
     pub fn nr_engine_glp_clear(handle: *mut std::ffi::c_void, profile_id: i32) -> i32;
     pub fn nr_engine_glp_load_layer(
         handle: *mut std::ffi::c_void,

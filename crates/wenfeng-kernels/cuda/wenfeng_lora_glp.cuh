@@ -21,10 +21,14 @@ static constexpr int kLoraTgtShW2    = 4; // K=576,  N=5120 (col-sharded A, repl
 static constexpr int kLoraNumTargets = 5;
 
 struct NrLoraTargetGpu {
-    __nv_bfloat16* A; // [r, K] row-major
-    __nv_bfloat16* B; // [r, N] row-major (coalesced across N threads)
+    __nv_bfloat16* A;      // [r, K_tp4] row-major (TP4 sharded)
+    __nv_bfloat16* B;      // [r, N_tp4] row-major (TP4 sharded, coalesced across N)
+    __nv_bfloat16* A_full; // [r, K_full] row-major (SP4 full; aliases A when K is replicated)
+    __nv_bfloat16* B_full; // [r, N_full] row-major (SP4 full; aliases B when N is replicated)
     int rank;
-    float scale;      // lora_alpha / r
+    float scale;           // lora_alpha / r
+    size_t tp_bytes;
+    size_t full_bytes;
 };
 
 struct NrLoraAdapterGpu {
@@ -73,9 +77,86 @@ struct NrGlpLayerPtrs {
 
 // Stage A: z[m, r] = sum_{k=0..K-1} x[m, k] * A[aid, r, k]  (grid: (max_r, M), block: 256)
 // Rows with aid==0 or !A[aid] write 0.0f immediately -> 0-ULP base isolation!
+// Optional x_grp_stride (>0, e.g. 1024 for SP4 group-major [8, M, 1024] d_o_mid) supports zero-copy group-major reads.
 __global__ __launch_bounds__(256, 4)
 void nr_lora_stage_a_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,      // [M, K]
+    const __nv_bfloat16* __restrict__ x,      // [M, K] or [K/x_grp_stride, M, x_grp_stride]
+    const int32_t* __restrict__ row_aid,      // [M]
+    const float* __restrict__ row_scale,      // [M]
+    NrLoraTargetPtrs ptrs,
+    float* __restrict__ z_out,                // [M, kNMaxLoraRank]
+    int M, int K, int x_grp_stride = 0
+) {
+    const int r = static_cast<int>(blockIdx.x);
+    const int m = static_cast<int>(blockIdx.y);
+    if (m >= M || r >= kNMaxLoraRank) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int aid = row_aid ? __ldg(row_aid + m) : 0;
+    if (aid <= 0 || aid >= kNMaxLoraAdapters || !ptrs.A[aid] || r >= ptrs.rank[aid]) {
+        if (tid == 0) z_out[static_cast<size_t>(m) * kNMaxLoraRank + r] = 0.0f;
+        return;
+    }
+    const float req_sc = row_scale ? __ldg(row_scale + m) : 1.0f;
+    if (req_sc == 0.0f) {
+        if (tid == 0) z_out[static_cast<size_t>(m) * kNMaxLoraRank + r] = 0.0f;
+        return;
+    }
+
+    const __nv_bfloat16* ar = ptrs.A[aid] + static_cast<size_t>(r) * K;
+    const int k8 = K >> 3;
+    const uint4* a8 = reinterpret_cast<const uint4*>(ar);
+    const uint4* x8_base = reinterpret_cast<const uint4*>(x);
+    const int grp8 = x_grp_stride >> 3;
+
+    float acc = 0.0f;
+    if (grp8 > 0) {
+        for (int i = tid; i < k8; i += 256) {
+            const int g = i / grp8;
+            const int il = i - g * grp8;
+            const size_t x_idx = (static_cast<size_t>(g) * static_cast<size_t>(M) + static_cast<size_t>(m)) * static_cast<size_t>(grp8) + static_cast<size_t>(il);
+            const uint4 xv = __ldg(x8_base + x_idx);
+            const uint4 av = __ldcs(a8 + i);
+            const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&av);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 fx = __bfloat1622float2(px[j]);
+                float2 fa = __bfloat1622float2(pa[j]);
+                acc = fmaf(fx.x, fa.x, fmaf(fx.y, fa.y, acc));
+            }
+        }
+    } else {
+        const uint4* x8 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K);
+        for (int i = tid; i < k8; i += 256) {
+            const uint4 xv = __ldg(x8 + i);
+            const uint4 av = __ldcs(a8 + i);
+            const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&av);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 fx = __bfloat1622float2(px[j]);
+                float2 fa = __bfloat1622float2(pa[j]);
+                acc = fmaf(fx.x, fa.x, fmaf(fx.y, fa.y, acc));
+            }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    __shared__ float sm[8];
+    const int wid = tid >> 5, lane = tid & 31;
+    if (lane == 0) sm[wid] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        const float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]) + (sm[4] + sm[5]) + (sm[6] + sm[7]);
+        z_out[static_cast<size_t>(m) * kNMaxLoraRank + r] = tot * (ptrs.scale[aid] * req_sc);
+    }
+}
+
+// Stage A (Fused BF16 Shared-Expert SwiGLU for SP4 d_sh_gu [M_sp, 2*K] where K=2304!)
+// Computes exact DeepSeek-V4.1 clamped BF16 SwiGLU on-the-fly with 0 extra DRAM buffers and 0-Spill SASS.
+__global__ __launch_bounds__(256, 4)
+void nr_lora_stage_a_sh_swiglu_bf16_kernel(
+    const __nv_bfloat16* __restrict__ sh_gu,  // [M, 2*K]: gate [0..K), up [K..2*K)
     const int32_t* __restrict__ row_aid,      // [M]
     const float* __restrict__ row_scale,      // [M]
     NrLoraTargetPtrs ptrs,
@@ -97,22 +178,31 @@ void nr_lora_stage_a_bf16_kernel(
         return;
     }
 
-    const __nv_bfloat16* xm = x + static_cast<size_t>(m) * K;
-    const __nv_bfloat16* ar = ptrs.A[aid] + static_cast<size_t>(r) * K;
+    const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(K) * 2ULL;
+    const uint4* g8 = reinterpret_cast<const uint4*>(sh_gu + row_off);
+    const uint4* u8 = reinterpret_cast<const uint4*>(sh_gu + row_off + static_cast<size_t>(K));
+    const uint4* a8 = reinterpret_cast<const uint4*>(ptrs.A[aid] + static_cast<size_t>(r) * K);
     const int k8 = K >> 3;
-    const uint4* x8 = reinterpret_cast<const uint4*>(xm);
-    const uint4* a8 = reinterpret_cast<const uint4*>(ar);
 
     float acc = 0.0f;
     for (int i = tid; i < k8; i += 256) {
-        const uint4 xv = __ldg(x8 + i);
+        const uint4 gv = __ldg(g8 + i);
+        const uint4 uv = __ldg(u8 + i);
         const uint4 av = __ldcs(a8 + i);
-        const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* pg = reinterpret_cast<const __nv_bfloat162*>(&gv);
+        const __nv_bfloat162* pu = reinterpret_cast<const __nv_bfloat162*>(&uv);
         const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&av);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            float2 fx = __bfloat1622float2(px[j]);
+            float2 fg = __bfloat1622float2(pg[j]);
+            float2 fu = __bfloat1622float2(pu[j]);
             float2 fa = __bfloat1622float2(pa[j]);
+            const float g0 = fminf(fg.x, 10.0f), u0 = fmaxf(-10.0f, fminf(fu.x, 10.0f));
+            const float g1 = fminf(fg.y, 10.0f), u1 = fmaxf(-10.0f, fminf(fu.y, 10.0f));
+            const __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(
+                (g0 * __frcp_rn(1.0f + __expf(-g0))) * u0,
+                (g1 * __frcp_rn(1.0f + __expf(-g1))) * u1));
+            float2 fx = __bfloat1622float2(b2);
             acc = fmaf(fx.x, fa.x, fmaf(fx.y, fa.y, acc));
         }
     }
@@ -180,7 +270,8 @@ void nr_lora_stage_a_mxfp8_kernel(
     }
 }
 
-// Stage B: y[m, n] += sum_{r=0..rank-1} z[m, r] * B[aid, n, r]  (grid: ((N+255)/256, M), block: 256)
+// Stage B: y[m, y_col_off + n] += sum_{r=0..rank-1} z[m, r] * B[aid, r, n]  (grid: ((N+255)/256, M), block: 256)
+// Supports BF16, FP32, and FP16 (for SP4 d_q_loc) outputs + optional strided row pitch `y_ld` (for fused d_qakv).
 // Rows with aid==0 return immediately without touching y -> 0-ULP bit-identical base output!
 __global__ __launch_bounds__(256, 4)
 void nr_lora_stage_b_add_bf16_kernel(
@@ -188,9 +279,11 @@ void nr_lora_stage_b_add_bf16_kernel(
     const int32_t* __restrict__ row_aid,      // [M]
     const float* __restrict__ row_scale,      // [M]
     NrLoraTargetPtrs ptrs,
-    __nv_bfloat16* __restrict__ y_bf16,       // [M, N] (nullable if y_f32 used)
-    float* __restrict__ y_f32,                // [M, N] (nullable if y_bf16 used)
-    int M, int N
+    __nv_bfloat16* __restrict__ y_bf16,       // [M, y_ld] (nullable)
+    float* __restrict__ y_f32,                // [M, y_ld] (nullable)
+    int M, int N,
+    __half* __restrict__ y_f16 = nullptr,     // [M, y_ld] (nullable, SP4 q_f16)
+    int y_ld = 0, int y_col_off = 0
 ) {
     const int n = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     const int m = static_cast<int>(blockIdx.y);
@@ -217,15 +310,20 @@ void nr_lora_stage_b_add_bf16_kernel(
     for (int r = 0; r < rank; ++r) {
         acc = fmaf(sm_z[r], __bfloat162float(__ldcs(B_base + static_cast<size_t>(r) * N + n)), acc);
     }
-    // Guard against runaway LoRA delta overflow (clamp finite delta to BF16 safe dynamic range)
+    // Guard against runaway LoRA delta overflow (clamp finite delta to safe FP16/BF16 dynamic range)
     if (isfinite(acc)) {
         acc = fmaxf(-65504.0f, fminf(65504.0f, acc));
     }
+    const size_t ld = static_cast<size_t>(y_ld > 0 ? y_ld : N);
+    const size_t y_idx = static_cast<size_t>(m) * ld + static_cast<size_t>(y_col_off + n);
     if (y_bf16) {
-        __nv_bfloat16* dst = y_bf16 + static_cast<size_t>(m) * N + n;
+        __nv_bfloat16* dst = y_bf16 + y_idx;
         *dst = __float2bfloat16(__bfloat162float(*dst) + acc);
+    } else if (y_f16) {
+        __half* dst = y_f16 + y_idx;
+        *dst = __float2half(__half2float(*dst) + acc);
     } else if (y_f32) {
-        y_f32[static_cast<size_t>(m) * N + n] += acc;
+        y_f32[y_idx] += acc;
     }
 }
 

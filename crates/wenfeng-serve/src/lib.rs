@@ -1812,6 +1812,19 @@ fn map_reasoning_effort(s: &str) -> u32 {
 
 /// Strict request-parameter validator shared across OpenAI & Anthropic endpoints.
 /// Returns `Err((param, msg))` so callers emit a standards-compliant HTTP 400 instead of silently clamping.
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 200_000;
+
+fn max_output_tokens_limit() -> u32 {
+    static LIM: OnceLock<u32> = OnceLock::new();
+    *LIM.get_or_init(|| {
+        std::env::var("WENFENG_MAX_OUTPUT_TOKENS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&v| v >= 1 && v <= MAX_MODEL_CONTEXT as u32)
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+    })
+}
+
 fn validate_sampling_request(val: &JsonVal, require_max_tokens: bool) -> Result<(), (&'static str, &'static str)> {
     if let Some(tv) = val.get("temperature") {
         if !matches!(tv, JsonVal::Null) {
@@ -1845,6 +1858,9 @@ fn validate_sampling_request(val: &JsonVal, require_max_tokens: bool) -> Result<
             };
             if !mf.is_finite() || mf.fract() != 0.0 || mf < 1.0 || mf > (u32::MAX as f64) {
                 return Err((pname, "max_tokens must be a positive integer >= 1"));
+            }
+            if mf > (max_output_tokens_limit() as f64) {
+                return Err((pname, "max_tokens exceeds maximum allowed output tokens"));
             }
         } else if require_max_tokens {
             return Err(("max_tokens", "max_tokens is required and must be a positive integer"));
@@ -2434,11 +2450,12 @@ fn handle_models(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
     let modalities = if state.has_vision { "[\"text\",\"image\"]" } else { "[\"text\"]" };
     let vis_flag = if state.has_vision { "true" } else { "false" };
     let ids = state.plugins.lock().unwrap().active_model_ids(&state.sched.cfg.model_name);
+    let max_out = max_output_tokens_limit();
     let items: Vec<String> = ids
         .iter()
         .map(|id| {
             format!(
-                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"max_output_tokens\":131072,\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"lora\":true,\"glp\":true}}}}",
+                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"lora\":true,\"glp\":true}}}}",
                 json_escape(id)
             )
         })
@@ -6096,7 +6113,13 @@ mod tests {
         assert!(validate_sampling_request(&missing_an_mt, true).is_err());
         let bad_rf = parse_json(r#"{"response_format": {"type": "xml"}}"#).unwrap();
         assert!(validate_sampling_request(&bad_rf, false).is_err());
-        let ok_req = parse_json(r#"{"temperature": 0.7, "top_p": 0.95, "max_tokens": 128}"#).unwrap();
+        let ok_req = parse_json(r#"{"temperature": 0.7, "top_p": 0.95, "max_tokens": 200000}"#).unwrap();
         assert!(validate_sampling_request(&ok_req, true).is_ok());
+        let over_mt = parse_json(r#"{"max_tokens": 200001}"#).unwrap();
+        assert!(validate_sampling_request(&over_mt, false).is_err());
+        let huge_mt = parse_json(r#"{"max_tokens": 999999}"#).unwrap();
+        assert!(validate_sampling_request(&huge_mt, false).is_err());
+        let over_mct = parse_json(r#"{"max_completion_tokens": 200001}"#).unwrap();
+        assert!(validate_sampling_request(&over_mct, false).is_err());
     }
 }

@@ -7013,7 +7013,8 @@ __global__ void np4_qnorm_quant_swz_kernel(
     int M_sp, int swz_sc,
     uint8_t* __restrict__ qa_nvf4 = nullptr,    // nullable [M_pad, 640]
     uint8_t* __restrict__ qa_nvf4_sc = nullptr, // nullable [M_pad/128, 20, 512]
-    int row_stride = 1280
+    int row_stride = 1280,
+    __nv_bfloat16* __restrict__ qa_bf16_out = nullptr // nullable [M_sp, 1280] for SP4 wq_b LoRA
 ) {
     const int m = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x), wid = tid >> 5, lane = tid & 31;
@@ -7064,7 +7065,11 @@ __global__ void np4_qnorm_quant_swz_kernel(
         const int col = b * 32 + lane;
         const float x = __bfloat162float(sm_x[col]);
         const float nw = __bfloat162float(__ldg(norm_w + col));
-        const float v = __bfloat162float(__float2bfloat16(nw * (x * inv_rms)));
+        const __nv_bfloat16 v_bf = __float2bfloat16(nw * (x * inv_rms));
+        if (qa_bf16_out) {
+            qa_bf16_out[static_cast<size_t>(m) * 1280ULL + static_cast<size_t>(col)] = v_bf;
+        }
+        const float v = __bfloat162float(v_bf);
         float am16 = fabsf(v);
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) am16 = fmaxf(am16, __shfl_xor_sync(0xFFFFFFFFu, am16, off));

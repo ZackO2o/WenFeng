@@ -1899,10 +1899,7 @@ pub fn spawn_gpu_coordinator(
                     && !in_swa_bridge
                     && !job_has_plugins
                     && rem_total >= sp4_interleave_min_rem;
-                let pchunk = if job_has_plugins {
-                    // Active LoRA/GLP prefill runs exact non-SP4 path (`M <= kNMaxSmallBatch = 1024`).
-                    base_chunk.min(1024)
-                } else if in_swa_bridge {
+                let pchunk = if in_swa_bridge {
                     base_chunk
                 } else if want_sp4_interleave {
                     base_chunk.min(sp4_interleave_chunk)
@@ -1914,6 +1911,7 @@ pub fn spawn_gpu_coordinator(
                         ic
                     }
                 } else {
+                    // Full 32K SP4 chunks now supported natively for BOTH base AND active LoRA/GLP plugins!
                     base_chunk
                 };
                 // Keep full 32K resonance chunks by default; optional WENFENG_BALANCED_32K=1 splits 33K..48K evenly

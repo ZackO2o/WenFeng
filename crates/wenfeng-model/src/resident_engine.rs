@@ -2395,6 +2395,22 @@ impl ResidentClusterEngine {
             if rc != 0 {
                 return Err(format!("lora_load_target L{} tgt={} rc={rc}", t.layer_id, t.tgt_id));
             }
+            let rc_sp4 = unsafe {
+                wenfeng_kernels::nr_engine_lora_load_target_sp4(
+                    self.gpu,
+                    adapter_id,
+                    t.layer_id,
+                    t.tgt_id,
+                    t.rank,
+                    t.a_bf16.as_ptr(),
+                    t.b_bf16.as_ptr(),
+                    t.k_full as i32,
+                    t.n_full as i32,
+                )
+            };
+            if rc_sp4 != 0 {
+                return Err(format!("lora_load_target_sp4 L{} tgt={} rc={rc_sp4}", t.layer_id, t.tgt_id));
+            }
             Ok(())
         }
     }
@@ -2473,23 +2489,42 @@ impl ResidentClusterEngine {
             return Ok(());
         }
         let m = if now_active { lora_ids.len() } else { 0 };
-        if m > 8192 {
-            return Err(format!("set_batch_plugins_head m={m} exceeds max plugin batch 8192"));
+        if m > 32768 {
+            return Err(format!("set_batch_plugins_head m={m} exceeds max SP4 plugin batch 32768"));
         }
+        let is_uniform = m > 0
+            && lora_ids.iter().all(|&x| x == lora_ids[0])
+            && lora_scales.iter().all(|&x| x.to_bits() == lora_scales[0].to_bits())
+            && glp_ids.iter().all(|&x| x == glp_ids[0])
+            && glp_alphas.iter().all(|&x| x.to_bits() == glp_alphas[0].to_bits());
+        if m > 8192 && !is_uniform {
+            return Err(format!("set_batch_plugins_head non-uniform m={m} exceeds max TP4 plugin batch 8192"));
+        }
+        let m_upload = if is_uniform { m.min(8192) } else { m };
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&CMD_OP_SET_BATCH_PLUGINS.to_le_bytes());
-        hdr[4..8].copy_from_slice(&(m as i32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&(m_upload as i32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&(if is_uniform { 1i32 } else { 0i32 }).to_le_bytes());
         self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd SET_BATCH_PLUGINS hdr rc={e}"))?;
-        if m > 0 {
-            let mut body = vec![0u8; m * 16];
-            for i in 0..m {
-                let o = i * 16;
-                body[o..o + 4].copy_from_slice(&lora_ids[i].to_le_bytes());
-                body[o + 4..o + 8].copy_from_slice(&lora_scales[i].to_bits().to_le_bytes());
-                body[o + 8..o + 12].copy_from_slice(&glp_ids[i].to_le_bytes());
-                body[o + 12..o + 16].copy_from_slice(&glp_alphas[i].to_bits().to_le_bytes());
+        if m_upload > 0 {
+            if is_uniform {
+                let mut body = [0u8; 16];
+                body[0..4].copy_from_slice(&lora_ids[0].to_le_bytes());
+                body[4..8].copy_from_slice(&lora_scales[0].to_bits().to_le_bytes());
+                body[8..12].copy_from_slice(&glp_ids[0].to_le_bytes());
+                body[12..16].copy_from_slice(&glp_alphas[0].to_bits().to_le_bytes());
+                self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd SET_BATCH_PLUGINS uniform rc={e}"))?;
+            } else {
+                let mut body = vec![0u8; m_upload * 16];
+                for i in 0..m_upload {
+                    let o = i * 16;
+                    body[o..o + 4].copy_from_slice(&lora_ids[i].to_le_bytes());
+                    body[o + 4..o + 8].copy_from_slice(&lora_scales[i].to_bits().to_le_bytes());
+                    body[o + 8..o + 12].copy_from_slice(&glp_ids[i].to_le_bytes());
+                    body[o + 12..o + 16].copy_from_slice(&glp_alphas[i].to_bits().to_le_bytes());
+                }
+                self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd SET_BATCH_PLUGINS body rc={e}"))?;
             }
-            self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd SET_BATCH_PLUGINS body rc={e}"))?;
             #[cfg(target_os = "linux")]
             unsafe {
                 let rc = wenfeng_kernels::nr_engine_set_batch_plugins(
@@ -2498,7 +2533,7 @@ impl ResidentClusterEngine {
                     lora_scales.as_ptr(),
                     glp_ids.as_ptr(),
                     glp_alphas.as_ptr(),
-                    m as i32,
+                    m_upload as i32,
                 );
                 if rc != 0 { return Err(format!("head set_batch_plugins rc={rc}")); }
             }
@@ -3348,20 +3383,32 @@ impl ResidentClusterEngine {
                 }
                 CMD_OP_SET_BATCH_PLUGINS => {
                     let m = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
+                    let is_uniform = i32::from_le_bytes(hdr[8..12].try_into().unwrap()) != 0;
                     if m > 0 {
-                        let mut body = vec![0u8; m * 16];
-                        self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv SET_BATCH_PLUGINS rc={e}"))?;
-                        let mut lora_ids = Vec::with_capacity(m);
-                        let mut lora_scales = Vec::with_capacity(m);
-                        let mut glp_ids = Vec::with_capacity(m);
-                        let mut glp_alphas = Vec::with_capacity(m);
-                        for i in 0..m {
-                            let o = i * 16;
-                            lora_ids.push(i32::from_le_bytes(body[o..o + 4].try_into().unwrap()));
-                            lora_scales.push(f32::from_bits(u32::from_le_bytes(body[o + 4..o + 8].try_into().unwrap())));
-                            glp_ids.push(i32::from_le_bytes(body[o + 8..o + 12].try_into().unwrap()));
-                            glp_alphas.push(f32::from_bits(u32::from_le_bytes(body[o + 12..o + 16].try_into().unwrap())));
-                        }
+                        let (lora_ids, lora_scales, glp_ids, glp_alphas) = if is_uniform {
+                            let mut body = [0u8; 16];
+                            self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv SET_BATCH_PLUGINS uniform rc={e}"))?;
+                            let lid = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                            let lsc = f32::from_bits(u32::from_le_bytes(body[4..8].try_into().unwrap()));
+                            let gid = i32::from_le_bytes(body[8..12].try_into().unwrap());
+                            let gal = f32::from_bits(u32::from_le_bytes(body[12..16].try_into().unwrap()));
+                            (vec![lid; m], vec![lsc; m], vec![gid; m], vec![gal; m])
+                        } else {
+                            let mut body = vec![0u8; m * 16];
+                            self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv SET_BATCH_PLUGINS rc={e}"))?;
+                            let mut lids = Vec::with_capacity(m);
+                            let mut lscs = Vec::with_capacity(m);
+                            let mut gids = Vec::with_capacity(m);
+                            let mut gals = Vec::with_capacity(m);
+                            for i in 0..m {
+                                let o = i * 16;
+                                lids.push(i32::from_le_bytes(body[o..o + 4].try_into().unwrap()));
+                                lscs.push(f32::from_bits(u32::from_le_bytes(body[o + 4..o + 8].try_into().unwrap())));
+                                gids.push(i32::from_le_bytes(body[o + 8..o + 12].try_into().unwrap()));
+                                gals.push(f32::from_bits(u32::from_le_bytes(body[o + 12..o + 16].try_into().unwrap())));
+                            }
+                            (lids, lscs, gids, gals)
+                        };
                         self.active_batch_has_plugins = true;
                         #[cfg(target_os = "linux")]
                         unsafe {
@@ -4182,7 +4229,7 @@ impl ResidentClusterEngine {
                 && lm_head_mode != LM_HEAD_SLOT_ENDS
                 && slots.iter().all(|&s| s == slots[0])
                 && positions.windows(2).all(|w| w[1] == w[0] + 1);
-            if self.sp4_enabled && is_same_slot && !self.active_batch_has_plugins {
+            if self.sp4_enabled && is_same_slot {
                 return self.execute_step_sp4_local(
                     slots, tokens, positions, engram_toks4, lm_head_mode, ced_target_pos, use_top64, sample_cfgs,
                     interleave_sp4, ilv_plan_code, on_boundary,
@@ -5043,7 +5090,7 @@ impl ResidentClusterEngine {
                 // to all 4 ranks in CMD_OP_STEP bits 20..21; strictly avoids L13/L14 Engram boundary).
                 slice_layers += 1;
                 let is_ilv_boundary = is_adaptive_ilv_boundary(lid, ilv_plan_code);
-                let must_flush_post = is_ilv_boundary || lid == 0 || lid == 13 || lid >= 36;
+                let must_flush_post = self.active_batch_has_plugins || is_ilv_boundary || lid == 0 || lid == 13 || lid >= 36;
                 if must_flush_post {
                     let rc = unsafe {
                         wenfeng_kernels::nr_engine_sp4_layer_w2_mxfp8_reduce4_all(
@@ -5351,7 +5398,7 @@ impl ResidentClusterEngine {
                     if let Some(t) = tp7 { prof_ms[7] += t.elapsed().as_secs_f64() * 1e3; }
 
                     let tp8 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
-                    let must_flush_post = lid == 0 || lid == 13 || lid >= 36;
+                    let must_flush_post = self.active_batch_has_plugins || lid == 0 || lid == 13 || lid >= 36;
                     if must_flush_post {
                         let rc = unsafe {
                             wenfeng_kernels::nr_engine_sp4_layer_w2_mxfp8_reduce4_all(
@@ -5442,6 +5489,7 @@ impl ResidentClusterEngine {
                 Ok(())
             };
 
+            let plugins_active = self.active_batch_has_plugins;
             let run_sp4_stage = |ring: &mut Ring4Session, gpu: *mut std::ffi::c_void, lid_beg: usize, lid_end: usize, cur_off: usize, cur_m: usize| -> Result<(), String> {
                 const CED_W2_NB: i32 = 2; // 2560 cols (<=13.7 MiB < 24 MiB L2) -> 2x fewer W2 bands & RDMA A2A barriers!
                 unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(gpu, 0, 0, 0, 0, CED_W2_NB); }
@@ -5499,7 +5547,7 @@ impl ResidentClusterEngine {
                             .map_err(|e| format!("ced_sp4 A2A({sb}) L{lid}: {e}"))?;
                     }
                     ring.async_wait().map_err(|e| format!("ced_sp4 wait A2A({}) L{lid}: {e}", CED_W2_NB - 1))?;
-                    if lid + 1 == lid_end {
+                    if plugins_active || lid + 1 == lid_end {
                         let rc = unsafe {
                             wenfeng_kernels::nr_engine_sp4_layer_w2_mxfp8_reduce4_all(
                                 gpu, cur_m as i32, chunk_b, stride_b, rdma_ptr,

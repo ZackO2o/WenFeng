@@ -97,9 +97,22 @@ impl RequestThinkingGuard {
                         // reasoning_effort="medium": at least cfg.max_thinking_tokens and never below low_cap
                         cfg.max_thinking_tokens.max(low_cap)
                     } else if effort <= 90 {
-                        // reasoning_effort="high": 1.5x default, monotonically >= medium
-                        (cfg.max_thinking_tokens.saturating_mul(3) / 2)
-                            .max(low_cap.saturating_mul(5) / 4)
+                        // reasoning_effort="high": 1.5x default, monotonically >= medium,
+                        // while protecting answer headroom on mid-window requests (e.g. 4096-token
+                        // SVG/code generations) so complex outputs finish cleanly without XML truncation.
+                        let raw_high = (cfg.max_thinking_tokens.saturating_mul(3) / 2)
+                            .max(low_cap.saturating_mul(5) / 4);
+                        if cfg.answer_reserve_tokens > 0 && max_tokens >= 3072 && max_tokens <= 8192 {
+                            let min_ans_res = std::env::var("WENFENG_HIGH_ANSWER_RESERVE")
+                                .ok()
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .unwrap_or(1920)
+                                .min(max_tokens / 2);
+                            let protected = max_tokens.saturating_sub(min_ans_res);
+                            raw_high.min(protected.max(cfg.max_thinking_tokens.max(low_cap)))
+                        } else {
+                            raw_high
+                        }
                     } else {
                         // reasoning_effort="max": 2x default, monotonically >= high
                         cfg.max_thinking_tokens
@@ -374,7 +387,8 @@ mod tests {
         let g_low_16k = RequestThinkingGuard::new(true, 16384, 25, None, &cfg);
         assert_eq!(g_low_16k.effective_budget(), 6144); // min(6144, 16384/2) = 6144
         let g_high = RequestThinkingGuard::new(true, 4096, 85, None, &cfg);
-        assert_eq!(g_high.effective_budget(), 3072); // 1.5x default
+        assert_eq!(g_high.effective_budget(), 2176); // preserves >= 1920 answer tokens for 4096-tok SVG/code
+        assert!(g_high.effective_budget() > g_low_big.effective_budget());
         let g_tiny = RequestThinkingGuard::new(true, 32, 50, None, &cfg);
         assert_eq!(g_tiny.effective_budget(), 16); // reserves half for final answer!
         // Tiny max_tokens (1..=3) must still respect reserve_budget (not fall back to unlimited).

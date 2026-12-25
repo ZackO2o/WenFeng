@@ -522,9 +522,24 @@ struct NrEngineCtx {
     float             *d_lora_z;          // [kNMaxSpBatch * kNMaxLoraRank]
     int                batch_has_lora;
     int                batch_has_glp;
+    int                skip_next_glp_l20;
 };
 
-static inline void nr_maybe_apply_glp(NrEngineCtx* c, int layer_id, int M, cudaStream_t stream) {
+static inline bool nr_has_lora_target_sp4(const NrEngineCtx* c, int layer_id, int tgt_id) {
+    if (!c->batch_has_lora) return false;
+    for (int a = 1; a < kNMaxLoraAdapters; ++a) {
+        if (!c->loras[a].active) continue;
+        const auto& t = c->loras[a].tgt[layer_id][tgt_id];
+        if (t.rank > 0 && t.A_full && t.B_full) return true;
+    }
+    return false;
+}
+
+static inline void nr_maybe_apply_glp_ptr(NrEngineCtx* c, int layer_id, __nv_bfloat16* h4_ptr, int M, cudaStream_t stream) {
+    if (layer_id == 20 && c->skip_next_glp_l20) {
+        c->skip_next_glp_l20 = 0;
+        return;
+    }
     if (!c->batch_has_glp) return;
     NrGlpLayerPtrs ptrs;
     std::memset(&ptrs, 0, sizeof(ptrs));
@@ -545,7 +560,65 @@ static inline void nr_maybe_apply_glp(NrEngineCtx* c, int layer_id, int M, cudaS
     }
     if (!any) return;
     nr_glp_steer_h4_kernel<<<dim3(4, M), 256, 0, stream>>>(
-        c->d_h4, c->d_row_glp_id, c->d_row_glp_alpha, ptrs, M);
+        h4_ptr, c->d_row_glp_id, c->d_row_glp_alpha, ptrs, M);
+}
+
+static inline void nr_maybe_apply_glp(NrEngineCtx* c, int layer_id, int M, cudaStream_t stream) {
+    nr_maybe_apply_glp_ptr(c, layer_id, c->d_h4, M, stream);
+}
+
+static inline void nr_maybe_apply_lora_sp4_bf16(
+    NrEngineCtx* c, int layer_id, int tgt_id,
+    const __nv_bfloat16* x_bf16, __nv_bfloat16* y_bf16, __half* y_f16,
+    int M, int K, int N, int y_ld, int y_col_off, int x_grp_stride, cudaStream_t stream
+) {
+    if (!c->batch_has_lora) return;
+    NrLoraTargetPtrs ptrs;
+    std::memset(&ptrs, 0, sizeof(ptrs));
+    int max_r = 0;
+    for (int a = 1; a < kNMaxLoraAdapters; ++a) {
+        if (!c->loras[a].active) continue;
+        const auto& t = c->loras[a].tgt[layer_id][tgt_id];
+        if (t.rank > 0 && t.A_full && t.B_full) {
+            ptrs.A[a] = t.A_full;
+            ptrs.B[a] = t.B_full;
+            ptrs.rank[a] = t.rank;
+            ptrs.scale[a] = t.scale;
+            if (t.rank > max_r) max_r = t.rank;
+        }
+    }
+    if (max_r == 0) return;
+    nr_lora_stage_a_bf16_kernel<<<dim3(max_r, M), 256, 0, stream>>>(
+        x_bf16, c->d_row_lora_id, c->d_row_lora_scale, ptrs, c->d_lora_z, M, K, x_grp_stride);
+    nr_lora_stage_b_add_bf16_kernel<<<dim3((N + 255) / 256, M), 256, 0, stream>>>(
+        c->d_lora_z, c->d_row_lora_id, c->d_row_lora_scale, ptrs, y_bf16, nullptr, M, N, y_f16, y_ld, y_col_off);
+}
+
+static inline void nr_maybe_apply_lora_sp4_sh_swiglu(
+    NrEngineCtx* c, int layer_id,
+    const __nv_bfloat16* sh_gu, __nv_bfloat16* y_bf16,
+    int M, int K, int N, cudaStream_t stream
+) {
+    if (!c->batch_has_lora) return;
+    NrLoraTargetPtrs ptrs;
+    std::memset(&ptrs, 0, sizeof(ptrs));
+    int max_r = 0;
+    for (int a = 1; a < kNMaxLoraAdapters; ++a) {
+        if (!c->loras[a].active) continue;
+        const auto& t = c->loras[a].tgt[layer_id][kLoraTgtShW2];
+        if (t.rank > 0 && t.A_full && t.B_full) {
+            ptrs.A[a] = t.A_full;
+            ptrs.B[a] = t.B_full;
+            ptrs.rank[a] = t.rank;
+            ptrs.scale[a] = t.scale;
+            if (t.rank > max_r) max_r = t.rank;
+        }
+    }
+    if (max_r == 0) return;
+    nr_lora_stage_a_sh_swiglu_bf16_kernel<<<dim3(max_r, M), 256, 0, stream>>>(
+        sh_gu, c->d_row_lora_id, c->d_row_lora_scale, ptrs, c->d_lora_z, M, K);
+    nr_lora_stage_b_add_bf16_kernel<<<dim3((N + 255) / 256, M), 256, 0, stream>>>(
+        c->d_lora_z, c->d_row_lora_id, c->d_row_lora_scale, ptrs, y_bf16, nullptr, M, N);
 }
 
 static inline void nr_maybe_apply_lora_bf16(
@@ -7410,16 +7483,21 @@ extern "C" int nr_engine_sp4_layer_attn_kv(
     uint8_t*       xsc_p = c->d_x_sc + static_cast<size_t>(sp_off) * (kNH / 16);
     const float* freqs = c->d_freqs + ((layer_id < 2) ? 0 : 32);
 
+    // 0a. Optional GLP v1-v4 hc_fold_pre_engram activation steering on finalized SP4 d_h4!
+    // (Caller enforces fuse_prev_ffn_post==0 when plugins are active so h4_p is always finalized.)
+    nr_maybe_apply_glp_ptr(c, layer_id, h4_p, M_sp, c->stream);
+
     // 1. + 1-Pass Fused mHC + Direct NVFP4 Quant (+ CED_STOP@L20 Zero-Dead-Work Fast-Path!)
     const int ratio = nr_compress_ratio_for_layer(layer_id);
     const bool has_comp = (nr_is_kv_source_layer(layer_id) && L.comp_wkv != nullptr && !c->skip_next_comp_write);
     const bool has_gate = (has_comp && ratio == 2 && L.comp_wgate != nullptr);
     const bool use_local_comp = has_comp && c->sp4_contig && (ratio == 1 || ((c->sp4_pos0 & 1) == 0 && (M_sp & 1) == 0));
-    const bool ced_comp_only = (fuse_prev_ffn_post == 3 && layer_id == 20 && use_local_comp && c->inline_snap_id < 0);
+    const bool ced_comp_only = (fuse_prev_ffn_post == 3 && layer_id == 20 && use_local_comp && c->inline_snap_id < 0 && !c->batch_has_lora && !c->batch_has_glp);
     const bool use_kv_nvf4 = (fuse_prev_ffn_post != 0 && !ced_comp_only && L.sp4_nvfp4 != 0 && L.wqakv_nvf4_w != nullptr && L.wqakv_nvf4_swz != nullptr);
     c->sp4_local_comp = use_local_comp ? 1 : 0;
     c->sp4_l20_comp_only = ced_comp_only ? 1 : 0;
-    const int need_xbf  = (has_comp || nr_is_idx_source_layer(layer_id)) ? 1 : 0;
+    const bool need_qakv_lora = nr_has_lora_target_sp4(c, layer_id, kLoraTgtWqA) || nr_has_lora_target_sp4(c, layer_id, kLoraTgtWkv);
+    const int need_xbf  = (has_comp || nr_is_idx_source_layer(layer_id) || need_qakv_lora) ? 1 : 0;
     if (fuse_prev_ffn_post) {
         const uint8_t* rdata = nullptr;
         const uint8_t* rrx   = nullptr;
@@ -7515,10 +7593,14 @@ extern "C" int nr_engine_sp4_layer_attn_kv(
             ntc_gemm_mxfp8_sm121_kernel<<<dim3((1280 + 127) / 128, (M_sp + 63) / 64, 1), 256, 0, c->stream>>>(
                 reinterpret_cast<const uint8_t*>(xf8_p), xsc_p, L.wqa_w, L.wqa_s, c->d_q_a, nullptr, M_sp, 1280, 5120, 0, 5120, 1280, 0, 0, 0);
         }
+        if (c->batch_has_lora) {
+            nr_maybe_apply_lora_sp4_bf16(c, layer_id, kLoraTgtWqA, xbf_p, c->d_q_a, nullptr, M_sp, kNH, kNQLora, kNQLora, 0, 0, c->stream);
+        }
         const int qnorm_grid = L.sp4_nvfp4 ? ((M_sp + 127) & ~127) : M_sp;
+        __nv_bfloat16* qa_bf_dst = nr_has_lora_target_sp4(c, layer_id, kLoraTgtWqB) ? c->d_q_a : nullptr;
         np4_qnorm_quant_swz_kernel<<<qnorm_grid, 256, 0, c->stream>>>(
             c->d_q_a, L.q_norm, c->d_qa_fp8, c->d_qa_sc, M_sp, swz_qa,
-            L.sp4_nvfp4 ? c->d_qa_nvf4 : nullptr, L.sp4_nvfp4 ? c->d_qa_nvf4_sc : nullptr);
+            L.sp4_nvfp4 ? c->d_qa_nvf4 : nullptr, L.sp4_nvfp4 ? c->d_qa_nvf4_sc : nullptr, 1280, qa_bf_dst);
 
         if (!np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
                 L.wkv_w, L.wkv_swz, reinterpret_cast<const uint8_t*>(xf8_p), xsc_p,
@@ -7527,6 +7609,13 @@ extern "C" int nr_engine_sp4_layer_attn_kv(
             ntc_gemm_mxfp8_sm121_kernel<<<dim3((512 + 127) / 128, (M_sp + 63) / 64, 1), 256, 0, c->stream>>>(
                 reinterpret_cast<const uint8_t*>(xf8_p), xsc_p, L.wkv_w, L.wkv_s, c->d_kv_cur, nullptr, M_sp, 512, 5120, 0, 5120, 512, 0, 0, 0);
         }
+        if (c->batch_has_lora) {
+            nr_maybe_apply_lora_sp4_bf16(c, layer_id, kLoraTgtWkv, xbf_p, c->d_kv_cur, nullptr, M_sp, kNH, kNHeadD, kNHeadD, 0, 0, c->stream);
+        }
+    }
+    if (qakv_fused && c->batch_has_lora) {
+        nr_maybe_apply_lora_sp4_bf16(c, layer_id, kLoraTgtWqA, xbf_p, c->d_qakv, nullptr, M_sp, kNH, kNQLora, 1792, 0, 0, c->stream);
+        nr_maybe_apply_lora_sp4_bf16(c, layer_id, kLoraTgtWkv, xbf_p, c->d_qakv, nullptr, M_sp, kNH, kNHeadD, 1792, 1280, 0, c->stream);
     }
 
     // 3. Optional CSA2 Compressor projections on ONLY M_sp rows (fused [1024, 5120] on ratio==2 layers!)
@@ -7657,8 +7746,10 @@ extern "C" int nr_engine_sp4_l20_kv_commit_only(
         nr_swa_kv_commit_staged_batch_kernel<<<M_full, 32, 0, c->stream>>>(
             c->d_kv_cur_fp8, c->d_kv_cur_sc, c->d_slots + tok_off, c->d_pos + tok_off, c->d_swa_fp8, c->d_swa_sc, M_full, 20, 1);
         c->skip_next_comp_write = 0;
+        c->skip_next_glp_l20 = 0;
     } else {
         c->skip_next_comp_write = 1;
+        c->skip_next_glp_l20 = 1;
     }
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
     return 0;
@@ -7771,9 +7862,10 @@ extern "C" int nr_engine_sp4_layer_wqb_rope(void* handle, int layer_id, int M_fu
     if (c->sp4_qnorm_pending != 0) {
         const bool need_nvf4 = (c->sp4_qnorm_pending == 2) || (L.sp4_nvfp4 != 0);
         const int qnorm_grid = need_nvf4 ? ((M_sp + 127) & ~127) : M_sp;
+        __nv_bfloat16* qa_bf_dst = nr_has_lora_target_sp4(c, layer_id, kLoraTgtWqB) ? c->d_q_a : nullptr;
         np4_qnorm_quant_swz_kernel<<<qnorm_grid, 256, 0, c->stream>>>(
             c->d_qakv, L.q_norm, c->d_qa_fp8, c->d_qa_sc, M_sp, swz_qa ? 1 : 0,
-            need_nvf4 ? c->d_qa_nvf4 : nullptr, need_nvf4 ? c->d_qa_nvf4_sc : nullptr, 1792);
+            need_nvf4 ? c->d_qa_nvf4 : nullptr, need_nvf4 ? c->d_qa_nvf4_sc : nullptr, 1792, qa_bf_dst);
         c->sp4_qnorm_pending = 0;
     }
     if (L.sp4_nvfp4) {
@@ -7794,6 +7886,9 @@ extern "C" int nr_engine_sp4_layer_wqb_rope(void* handle, int layer_id, int M_fu
             swz_qa ? c->d_qa_sc : c->d_lt_a_swz,
             q_f16, M_sp, 32768, 1280, 1280, 32768, 0, 0.0f, swz_qa)) {
         return -10;
+    }
+    if (c->batch_has_lora) {
+        nr_maybe_apply_lora_sp4_bf16(c, layer_id, kLoraTgtWqB, c->d_q_a, nullptr, q_f16, M_sp, kNQLora, 32768, 32768, 0, 0, c->stream);
     }
     (void)m_off; (void)tok_off;
     return 0;
@@ -8140,6 +8235,9 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
                 sub_p, M_sp, 5120, 8192, 8192, 5120, 0.0f)) {
             return -12;
         }
+        if (c->batch_has_lora) {
+            nr_maybe_apply_lora_sp4_bf16(c, layer_id, kLoraTgtWoB, c->d_o_mid, sub_p, nullptr, M_sp, 8192, kNH, kNH, 0, 0, c->stream);
+        }
     } else {
         if (!(swz_o_sc && np4_cublaslt_mxfp8_bf16_batched(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
                 L.woa_full_w, L.woa_full_swz[0], reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc,
@@ -8170,6 +8268,9 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
                 L.wob_full_w, L.wob_full_swz, reinterpret_cast<const uint8_t*>(c->d_omid_fp8), c->d_omid_sc, c->d_lt_a_swz,
                 sub_p, M_sp, 5120, 8192, 8192, 5120, 0, 0.0f, true)) {
             return -12;
+        }
+        if (c->batch_has_lora) {
+            nr_maybe_apply_lora_sp4_bf16(c, layer_id, kLoraTgtWoB, c->d_o_mid, sub_p, nullptr, M_sp, 8192, kNH, kNH, 0, swz_o_sc ? 1024 : 0, c->stream);
         }
         det_tick(4, det_t);
     }
@@ -8258,6 +8359,9 @@ extern "C" int nr_engine_sp4_layer_shared_expert(void* handle, int layer_id, int
         if (!np4_cublaslt_nvfp4_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
                 L.sh_w2_full, L.sh_s2_full_swz, reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_lt_a_swz,
                 sub_p, M_sp, kNH, kNShFull, kNShFull, kNH, 0.0f)) return -15;
+        if (c->batch_has_lora) {
+            nr_maybe_apply_lora_sp4_sh_swiglu(c, layer_id, c->d_sh_gu, sub_p, M_sp, kNShFull, kNH, c->stream);
+        }
         return 0;
     }
     np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
@@ -8269,6 +8373,9 @@ extern "C" int nr_engine_sp4_layer_shared_expert(void* handle, int layer_id, int
     np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
         L.sh_w2_full, L.sh_s2_full_swz, reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, c->d_lt_a_swz,
         sub_p, M_sp, kNH, kNShFull, kNShFull, kNH, 0, 0.0f, true);
+    if (c->batch_has_lora) {
+        nr_maybe_apply_lora_sp4_sh_swiglu(c, layer_id, c->d_sh_gu, sub_p, M_sp, kNShFull, kNH, c->stream);
+    }
     return 0;
 }
 
@@ -9136,8 +9243,11 @@ extern "C" void nr_engine_destroy(void* handle) {
     for (int a = 1; a < kNMaxLoraAdapters; ++a) {
         for (int l = 0; l < kNLayers; ++l) {
             for (int t = 0; t < kLoraNumTargets; ++t) {
-                cudaFree(c->loras[a].tgt[l][t].A);
-                cudaFree(c->loras[a].tgt[l][t].B);
+                auto& sl = c->loras[a].tgt[l][t];
+                if (sl.A_full && sl.A_full != sl.A) cudaFree(sl.A_full);
+                if (sl.B_full && sl.B_full != sl.B) cudaFree(sl.B_full);
+                cudaFree(sl.A);
+                cudaFree(sl.B);
             }
         }
     }
@@ -9210,10 +9320,17 @@ extern "C" int nr_engine_lora_clear(void* handle, int adapter_id) {
     auto& ad = c->loras[adapter_id];
     for (int l = 0; l < kNLayers; ++l) {
         for (int t = 0; t < kLoraNumTargets; ++t) {
-            if (ad.tgt[l][t].A) { cudaFree(ad.tgt[l][t].A); ad.tgt[l][t].A = nullptr; }
-            if (ad.tgt[l][t].B) { cudaFree(ad.tgt[l][t].B); ad.tgt[l][t].B = nullptr; }
-            ad.tgt[l][t].rank = 0;
-            ad.tgt[l][t].scale = 0.0f;
+            auto& sl = ad.tgt[l][t];
+            if (sl.A_full && sl.A_full != sl.A) { cudaFree(sl.A_full); }
+            if (sl.B_full && sl.B_full != sl.B) { cudaFree(sl.B_full); }
+            sl.A_full = nullptr;
+            sl.B_full = nullptr;
+            if (sl.A) { cudaFree(sl.A); sl.A = nullptr; }
+            if (sl.B) { cudaFree(sl.B); sl.B = nullptr; }
+            sl.rank = 0;
+            sl.scale = 0.0f;
+            sl.tp_bytes = 0;
+            sl.full_bytes = 0;
         }
     }
     if (c->total_gpu_bytes >= ad.gpu_bytes) c->total_gpu_bytes -= ad.gpu_bytes;
@@ -9235,15 +9352,21 @@ extern "C" int nr_engine_lora_load_target(
     }
     auto& ad = c->loras[adapter_id];
     auto& slot = ad.tgt[layer_id][tgt_id];
-    if (slot.A || slot.B) {
+    if (slot.A || slot.B || slot.A_full || slot.B_full) {
         WENFENG_CHECK(cudaStreamSynchronize(c->stream));
         nr_invalidate_spec_graphs(c);
-        const size_t old_bytes = static_cast<size_t>(slot.rank) * (static_cast<size_t>(K) + static_cast<size_t>(N)) * 2ULL;
+        const size_t old_bytes = slot.tp_bytes + slot.full_bytes;
         if (ad.gpu_bytes >= old_bytes) ad.gpu_bytes -= old_bytes;
         if (c->total_gpu_bytes >= old_bytes) c->total_gpu_bytes -= old_bytes;
+        if (slot.A_full && slot.A_full != slot.A) { cudaFree(slot.A_full); }
+        if (slot.B_full && slot.B_full != slot.B) { cudaFree(slot.B_full); }
+        slot.A_full = nullptr;
+        slot.B_full = nullptr;
         if (slot.A) { cudaFree(slot.A); slot.A = nullptr; }
         if (slot.B) { cudaFree(slot.B); slot.B = nullptr; }
         slot.rank = 0;
+        slot.tp_bytes = 0;
+        slot.full_bytes = 0;
     }
     const size_t ba = static_cast<size_t>(rank) * static_cast<size_t>(K) * 2ULL;
     const size_t bb = static_cast<size_t>(rank) * static_cast<size_t>(N) * 2ULL;
@@ -9259,6 +9382,12 @@ extern "C" int nr_engine_lora_load_target(
     }
     slot.rank = rank;
     slot.scale = scale;
+    slot.tp_bytes = ba + bb;
+    // Replicated targets (WqA, Wkv) alias A_full/B_full directly with 0 extra GPU bytes!
+    if (tgt_id == kLoraTgtWqA || tgt_id == kLoraTgtWkv) {
+        slot.A_full = slot.A;
+        slot.B_full = slot.B;
+    }
     if (!ad.active) {
         ad.first_layer = layer_id;
         ad.last_layer = layer_id;
@@ -9269,6 +9398,64 @@ extern "C" int nr_engine_lora_load_target(
     }
     ad.gpu_bytes += ba + bb;
     c->total_gpu_bytes += ba + bb;
+    return 0;
+}
+
+// Uploads unsharded full-dim A_full or B_full side for native SP4 32K LoRA prefill
+// (only allocates the sharded side — aliases the replicated side to save 50% VRAM!).
+extern "C" int nr_engine_lora_load_target_sp4(
+    void* handle, int adapter_id, int layer_id, int tgt_id, int rank,
+    const uint16_t* h_a_full, const uint16_t* h_b_full, int k_full, int n_full
+) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c || adapter_id <= 0 || adapter_id >= kNMaxLoraAdapters || layer_id < 0 || layer_id >= kNLayers ||
+        tgt_id < 0 || tgt_id >= kLoraNumTargets || rank <= 0 || rank > kNMaxLoraRank) {
+        return -1;
+    }
+    auto& ad = c->loras[adapter_id];
+    auto& slot = ad.tgt[layer_id][tgt_id];
+    if (!slot.A || !slot.B || slot.rank != rank) return -2;
+    if (tgt_id == kLoraTgtWqA || tgt_id == kLoraTgtWkv) {
+        slot.A_full = slot.A;
+        slot.B_full = slot.B;
+        return 0;
+    }
+    if (slot.full_bytes > 0) {
+        if (slot.A_full && slot.A_full != slot.A) cudaFree(slot.A_full);
+        if (slot.B_full && slot.B_full != slot.B) cudaFree(slot.B_full);
+        if (ad.gpu_bytes >= slot.full_bytes) ad.gpu_bytes -= slot.full_bytes;
+        if (c->total_gpu_bytes >= slot.full_bytes) c->total_gpu_bytes -= slot.full_bytes;
+        slot.A_full = nullptr;
+        slot.B_full = nullptr;
+        slot.full_bytes = 0;
+    }
+    if (tgt_id == kLoraTgtWqB) {
+        // K=1280 is replicated (alias A), N=32768 is full (upload B_full)
+        if (!h_b_full || n_full <= 0) return -3;
+        const size_t bb = static_cast<size_t>(rank) * static_cast<size_t>(n_full) * 2ULL;
+        if (cudaMalloc(&slot.B_full, bb) != cudaSuccess) return -4;
+        if (cudaMemcpy(slot.B_full, h_b_full, bb, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(slot.B_full); slot.B_full = nullptr;
+            return -5;
+        }
+        slot.A_full = slot.A;
+        slot.full_bytes = bb;
+        ad.gpu_bytes += bb;
+        c->total_gpu_bytes += bb;
+    } else if (tgt_id == kLoraTgtWoB || tgt_id == kLoraTgtShW2) {
+        // K=8192/2304 is full (upload A_full), N=5120 is replicated (alias B)
+        if (!h_a_full || k_full <= 0) return -3;
+        const size_t ba = static_cast<size_t>(rank) * static_cast<size_t>(k_full) * 2ULL;
+        if (cudaMalloc(&slot.A_full, ba) != cudaSuccess) return -4;
+        if (cudaMemcpy(slot.A_full, h_a_full, ba, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(slot.A_full); slot.A_full = nullptr;
+            return -5;
+        }
+        slot.B_full = slot.B;
+        slot.full_bytes = ba;
+        ad.gpu_bytes += ba;
+        c->total_gpu_bytes += ba;
+    }
     return 0;
 }
 
