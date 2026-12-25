@@ -790,6 +790,8 @@ pub enum AcquireError {
         max_context: usize,
     },
     Overloaded(&'static str),
+    /// Selective per-request memory admission rejection -> maps to HTTP 503 (`Retry-After: 2`).
+    MemoryUnavailable(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -1158,6 +1160,9 @@ pub struct BatchScheduler {
     state_seq: AtomicU64,
     baseline_swap_mib: AtomicU64,
     mem_guard_last_log_s: AtomicU64,
+    /// Optional waker invoked when MemGuard triggers VMM reclamation so an idle GPU coordinator
+    /// wakes immediately instead of sleeping through its 15 s idle timeout.
+    reclaim_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1232,6 +1237,72 @@ impl BatchScheduler {
             state_seq: AtomicU64::new(1),
             baseline_swap_mib: AtomicU64::new(init_swap),
             mem_guard_last_log_s: AtomicU64::new(0),
+            reclaim_waker: Mutex::new(None),
+        }
+    }
+
+    /// Registers a non-blocking callback that wakes the GPU coordinator to execute VMM reclamation.
+    pub fn set_reclaim_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut w) = self.reclaim_waker.lock() {
+            *w = Some(waker);
+        }
+    }
+
+    fn wake_gpu_reclaim(&self) {
+        self.metrics.mem_reclaim_requested.store(true, Ordering::Release);
+        if let Ok(guard) = self.reclaim_waker.lock() {
+            if let Some(ref cb) = *guard {
+                cb();
+            }
+        }
+    }
+
+    /// Estimates additional per-node UMA KV slab footprint (MiB) required by an incoming prompt.
+    /// Small prompts (`<= 4,096` tokens) fit inside already-mapped VMM slabs (`0 MiB` incremental).
+    #[inline]
+    pub(crate) fn estimate_incremental_kv_mib(prompt_tokens: usize) -> u64 {
+        if prompt_tokens <= 4096 {
+            0
+        } else {
+            ((prompt_tokens as u64).saturating_mul(5)) / 4096
+        }
+    }
+
+    /// Per-request selective memory admission check after reclamation:
+    /// - Always rejects if Linux swap growth exceeds `max_swap_growth_mib` or `avail_mib < 256 MiB`.
+    /// - Small requests (`est_needed_mib == 0`) are admitted as long as `avail_mib >= 384 MiB` (when
+    ///   `min_avail_mib > 0`), preventing oversized prompts from blocking lightweight interactive chats.
+    /// - Larger requests must leave at least `eff_min_avail` headroom AFTER accounting for `est_needed_mib`.
+    #[inline]
+    pub(crate) fn mem_admission_exceeded(
+        avail_mib: u64,
+        swap_mib: u64,
+        baseline_swap_mib: u64,
+        active_slots: usize,
+        min_avail_mib: u64,
+        max_swap_growth_mib: u64,
+        est_needed_mib: u64,
+    ) -> bool {
+        if avail_mib == 0 {
+            return false;
+        }
+        let swap_growth_bad = max_swap_growth_mib > 0
+            && swap_mib > baseline_swap_mib.saturating_add(max_swap_growth_mib);
+        if swap_growth_bad {
+            return true;
+        }
+        if min_avail_mib == 0 {
+            return false;
+        }
+        let eff_min_avail = if active_slots == 0 {
+            min_avail_mib.min(512)
+        } else {
+            min_avail_mib
+        };
+        if est_needed_mib == 0 {
+            avail_mib < eff_min_avail.min(384).max(256)
+        } else {
+            avail_mib < eff_min_avail.saturating_add(est_needed_mib)
         }
     }
 
@@ -1645,38 +1716,65 @@ impl BatchScheduler {
 
     /// Emergency Linux host RAM / Swap safety check before admitting a new concurrent agent.
     /// Uses configurable `WENFENG_MIN_AVAIL_MIB` (default 768 MiB; <=512 MiB when idle) and
-    /// relative swap growth `WENFENG_MAX_SWAP_GROWTH_MIB` (default +1024 MiB over post-boot baseline),
-    /// calling `malloc_trim(0)` first so stale glibc arenas or pre-existing OS swap never cause 429 loops.
+    /// relative swap growth `WENFENG_MAX_SWAP_GROWTH_MIB` (default +1024 MiB over post-boot baseline).
+    /// Performs 2-stage progressive reclamation (vision cache + `malloc_trim(0)` + high-tail & LRU
+    /// unpinned KV eviction + immediate GPU VMM reclaim wake) and only rejects the specific request
+    /// with selective HTTP 503 if its estimated UMA footprint still cannot safely fit.
     pub fn check_host_mem_safe(&self) -> Result<(), &'static str> {
+        self.check_host_mem_safe_for_prompt(0)
+    }
+
+    pub fn check_host_mem_safe_for_prompt(&self, prompt_tokens: usize) -> Result<(), &'static str> {
         let min_avail = Self::mem_min_avail_mib();
         let max_swap_growth = Self::mem_max_swap_growth_mib();
         let base_swap = self.baseline_swap_mib.load(Ordering::Relaxed);
+        let est_needed = Self::estimate_incremental_kv_mib(prompt_tokens);
         let active = self.kv_pool.lock().map(|p| p.active_slots()).unwrap_or(0);
         let (avail_mib, swap_mib) = Self::host_mem_mib();
-        if Self::mem_pressure_exceeded(avail_mib, swap_mib, base_swap, active, min_avail, max_swap_growth) {
-            crate::vision::clear_prep_image_cache();
-            trim_host_heap();
-            if let Ok(mut p) = self.kv_pool.lock() {
-                p.evict_lru_unpinned(8192);
+        let need_reclaim = Self::mem_pressure_exceeded(avail_mib, swap_mib, base_swap, active, min_avail, max_swap_growth)
+            || Self::mem_admission_exceeded(avail_mib, swap_mib, base_swap, active, min_avail, max_swap_growth, est_needed);
+        if !need_reclaim {
+            return Ok(());
+        }
+        // Attempt 1: clear vision cache, trim glibc heap, evict high-tail + LRU unpinned KV pages, wake GPU VMM reclaim.
+        crate::vision::clear_prep_image_cache();
+        trim_host_heap();
+        if let Ok(mut p) = self.kv_pool.lock() {
+            let _ = p.evict_high_tail_unpinned(4096);
+            let _ = p.evict_lru_unpinned(8192);
+        }
+        self.wake_gpu_reclaim();
+        std::thread::sleep(Duration::from_millis(120));
+        let active1 = self.kv_pool.lock().map(|p| p.active_slots()).unwrap_or(0);
+        let (avail1, swap1) = Self::host_mem_mib();
+        if !Self::mem_admission_exceeded(avail1, swap1, base_swap, active1, min_avail, max_swap_growth, est_needed) {
+            return Ok(());
+        }
+        // Attempt 2: deeper unpinned KV eviction + second VMM reclaim wake before selective HTTP 503 rejection.
+        crate::vision::clear_prep_image_cache();
+        if let Ok(mut p) = self.kv_pool.lock() {
+            let _ = p.evict_high_tail_unpinned(8192);
+            let _ = p.evict_lru_unpinned(16384);
+        }
+        trim_host_heap();
+        self.wake_gpu_reclaim();
+        std::thread::sleep(Duration::from_millis(200));
+        let active2 = self.kv_pool.lock().map(|p| p.active_slots()).unwrap_or(0);
+        let (avail2, swap2) = Self::host_mem_mib();
+        if Self::mem_admission_exceeded(avail2, swap2, base_swap, active2, min_avail, max_swap_growth, est_needed) {
+            let now_s = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let prev = self.mem_guard_last_log_s.load(Ordering::Relaxed);
+            if now_s >= prev.saturating_add(10)
+                && self.mem_guard_last_log_s.compare_exchange(prev, now_s, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            {
+                eprintln!(
+                    "[WenFeng MemGuard] 503 selective admission reject: avail={avail2} MiB (floor={min_avail} + est_need={est_needed} MiB, prompt_toks={prompt_tokens}, active={active2}), swap={swap2} MiB (baseline={base_swap} + max_growth={max_swap_growth} MiB)"
+                );
             }
-            // Signal GPU coordinator to unmap unused VMM physical KV slabs & trim GPU scratch across all 4 ranks.
-            self.metrics.mem_reclaim_requested.store(true, Ordering::Release);
-            let (avail2, swap2) = Self::host_mem_mib();
-            if Self::mem_pressure_exceeded(avail2, swap2, base_swap, active, min_avail, max_swap_growth) {
-                let now_s = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let prev = self.mem_guard_last_log_s.load(Ordering::Relaxed);
-                if now_s >= prev.saturating_add(10)
-                    && self.mem_guard_last_log_s.compare_exchange(prev, now_s, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-                {
-                    eprintln!(
-                        "[WenFeng MemGuard] 429 backpressure: avail={avail2} MiB (floor={min_avail} MiB, active={active}), swap={swap2} MiB (baseline={base_swap} + max_growth={max_swap_growth} MiB)"
-                    );
-                }
-                return Err("host memory/swap safety floor active (try again shortly)");
-            }
+            return Err("insufficient host memory for request context after reclamation (try again shortly)");
         }
         Ok(())
     }
@@ -1719,9 +1817,9 @@ impl BatchScheduler {
                 max_context: MAX_MODEL_CONTEXT,
             });
         }
-        if let Err(e) = self.check_host_mem_safe() {
+        if let Err(e) = self.check_host_mem_safe_for_prompt(prompt_tokens.len()) {
             self.metrics.requests_backpressured.fetch_add(1, Ordering::Relaxed);
-            return Err(AcquireError::Overloaded(e));
+            return Err(AcquireError::MemoryUnavailable(e));
         }
         let q_secs: u64 = std::env::var("WENFENG_QUEUE_TIMEOUT_SECS")
             .ok()
@@ -1975,6 +2073,13 @@ mod tests {
         assert!(BatchScheduler::mem_pressure_exceeded(4096, 1700, 600, 1, 768, 1024));
         // Explicit 0 disables guards cleanly.
         assert!(!BatchScheduler::mem_pressure_exceeded(256, 8000, 0, 8, 0, 0));
+        // Selective per-request memory admission: small requests (<=4K, 0 MiB incremental) still pass
+        // at 500 MiB avail while a 256K request (~320 MiB incremental) is selectively rejected with 503.
+        assert_eq!(BatchScheduler::estimate_incremental_kv_mib(2048), 0);
+        assert!(BatchScheduler::estimate_incremental_kv_mib(262_144) >= 300);
+        assert!(!BatchScheduler::mem_admission_exceeded(500, 600, 600, 2, 768, 1024, 0));
+        assert!(BatchScheduler::mem_admission_exceeded(500, 600, 600, 2, 768, 1024, 320));
+        assert!(BatchScheduler::mem_admission_exceeded(240, 600, 600, 0, 768, 1024, 0));
     }
 
     fn state_entry<'a>(state_id: &'a str, created_ts: u64, hashes: &'a [u64]) -> StateBudgetEntry<'a> {

@@ -1492,7 +1492,11 @@ impl ResidentClusterEngine {
                 emb_bytes,
             );
         }
-        self.ring.bcast_cmd(&mut payload).map_err(|e| format!("bcast_cmd VISION_INJECT body rc={e}"))?;
+        if payload.len() > 65_536 {
+            self.ring.bcast_bytes(&mut payload).map_err(|e| format!("bcast_bytes VISION_INJECT body rc={e}"))?;
+        } else {
+            self.ring.bcast_cmd(&mut payload).map_err(|e| format!("bcast_cmd VISION_INJECT body rc={e}"))?;
+        }
         self.pending_vis_rows.clear();
         self.pending_vis_rows.extend_from_slice(rows);
         self.pending_vis_bf16.clear();
@@ -2177,7 +2181,11 @@ impl ResidentClusterEngine {
                 body[off + 12 + k * 4..off + 16 + k * 4].copy_from_slice(&engram_toks4[i][k].to_le_bytes());
             }
         }
-        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd STEP body rc={e}"))?;
+        if body.len() > 65_536 {
+            self.ring.bcast_bytes(&mut body).map_err(|e| format!("bcast_bytes STEP body rc={e}"))?;
+        } else {
+            self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd STEP body rc={e}"))?;
+        }
         if use_gpu_gumbel {
             let cfgs = sample_cfgs.unwrap();
             let mut gbuf = vec![0u8; est_out_m * 12];
@@ -2216,7 +2224,11 @@ impl ResidentClusterEngine {
             let off = (3 + i) * 4;
             body[off..off + 4].copy_from_slice(&t.to_le_bytes());
         }
-        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd PREFETCH_L1 body rc={e}"))?;
+        if body.len() > 65_536 {
+            self.ring.bcast_bytes(&mut body).map_err(|e| format!("bcast_bytes PREFETCH_L1 body rc={e}"))?;
+        } else {
+            self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd PREFETCH_L1 body rc={e}"))?;
+        }
         let key = engram_chunk_key(slot, start_pos, tokens);
         self.pending_next_l1 = Some(PendingNextL1 { key, prev3, tokens: tokens.to_vec() });
         Ok(())
@@ -2737,13 +2749,13 @@ impl ResidentClusterEngine {
         Ok(())
     }
 
-    /// Exact 129,280-vocab FP64 LogSumExp + Target NLL + Global Argmax across all 4 TP4 ranks.
+    /// Exact 129,280-vocab FP64 LogSumExp + Target NLL + Global Argmax + Argmax Logprob across all 4 TP4 ranks.
     pub fn lm_head_nll_head(
         &mut self,
         m: i32,
         last_only: bool,
         targets: &[i32],
-    ) -> Result<Vec<(f64, i32)>, String> {
+    ) -> Result<Vec<(f64, i32, f64)>, String> {
         let out_m = if last_only { 1usize } else { m as usize };
         if out_m == 0 || targets.len() != out_m {
             return Err(format!("lm_head_nll_head invalid out_m={out_m} targets={}", targets.len()));
@@ -2821,7 +2833,7 @@ impl ResidentClusterEngine {
         m: i32,
         last_only: bool,
         targets: &[i32],
-    ) -> Result<Vec<(f64, i32)>, String> {
+    ) -> Result<Vec<(f64, i32, f64)>, String> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (m, last_only, targets);
@@ -2879,7 +2891,8 @@ impl ResidentClusterEngine {
                 }
                 let owner = (targets[row] as usize) / VOCAB_LOCAL;
                 let nll = (lse_global - tgt_r[owner]).max(0.0);
-                res.push((nll, best_id));
+                let best_lp = -(lse_global - best_lg).max(0.0);
+                res.push((nll, best_id, best_lp));
             }
             Ok(res)
         }
@@ -2994,22 +3007,25 @@ impl ResidentClusterEngine {
 
     /// Evaluates exact 129,280-vocab FP64 per-token prompt logprobs for OpenAI `/v1/completions`
     /// (`echo: true, logprobs: 1` / `prompt_logprobs`).
-    /// Uses full TP4 causal chunking (`chunk_m <= 958`, never triggering SP4) so every rank holds
-    /// all `chunk_m` hidden states and computes exact distributed FP64 LogSumExp in one batched LM-head pass.
-    /// Returns `(token_logprobs, greedy_next_token)` where `token_logprobs.len() == prompt_ids.len()`
-    /// with `token_logprobs[0] == None` and `token_logprobs[t] == Some(log P(p_t | p_0..p_{t-1}))`.
+    /// - For `plen <= 256` (classic lm-eval & short-prompt logprob benchmarks), chunks in strict `BINV=1`
+    ///   `<= 16`-token steps so every prefix length `L = 1..256` achieves `0.000000` exact length-invariant
+    ///   parity against `GOLD M=1` AND avoids `SEG_GRAPH` cache thrashing on variable lengths.
+    /// - For `plen > 256`, uses full TP4 causal chunking (`chunk_m <= 958`, never triggering SP4).
+    /// Returns `(token_logprobs, greedy_next_token, greedy_next_logprob)`.
     pub fn eval_prompt_logprobs_head(
         &mut self,
         slot: i32,
         prompt_ids: &[i32],
-    ) -> Result<(Vec<Option<f64>>, i32), String> {
+        plugin: Option<(i32, f32, i32, f32)>,
+    ) -> Result<(Vec<Option<f64>>, i32, f64), String> {
         let plen = prompt_ids.len();
         if plen == 0 {
             return Err("prompt_ids must be non-empty".into());
         }
         const PAD: i32 = 2;
-        const CHUNK_CAP: usize = 958; // 958 % 4 == 2 (>512 avoids SEG_GRAPH capture, %4!=0 stays full TP4, 123.8 MiB < 128 MiB d_sub_f32)
-        let _ = self.set_batch_plugins_head(&[], &[], &[], &[]);
+        const BINV_CHUNK_CAP: usize = 16;
+        const LONG_CHUNK_CAP: usize = 958; // 958 % 4 == 2 (>512 avoids SEG_GRAPH capture, %4!=0 stays full TP4, 123.8 MiB < 128 MiB d_sub_f32)
+        let exact_short = plen <= 256;
         let etok_at = |idx: usize| -> [i32; 4] {
             let t0 = prompt_ids[idx];
             let t1 = if idx >= 1 { prompt_ids[idx - 1] } else { PAD };
@@ -3019,16 +3035,28 @@ impl ResidentClusterEngine {
         };
         let mut lps: Vec<Option<f64>> = vec![None; plen];
         let mut next_tok: i32 = 0;
+        let mut next_tok_lp: f64 = 0.0;
         let mut off = 0usize;
         while off < plen {
             let rem = plen - off;
-            let chunk_m = if rem > CHUNK_CAP {
-                CHUNK_CAP
+            let chunk_m = if exact_short {
+                rem.min(BINV_CHUNK_CAP)
+            } else if rem > LONG_CHUNK_CAP {
+                LONG_CHUNK_CAP
             } else if rem >= 512 && (rem & 3) == 0 {
                 rem - 2
             } else {
                 rem
             };
+            if let Some((lid, lsc, gid, gal)) = plugin {
+                let lids = vec![lid; chunk_m];
+                let lscs = vec![lsc; chunk_m];
+                let gids = vec![gid; chunk_m];
+                let gals = vec![gal; chunk_m];
+                let _ = self.set_batch_plugins_head(&lids, &lscs, &gids, &gals);
+            } else {
+                let _ = self.set_batch_plugins_head(&[], &[], &[], &[]);
+            }
             let end = off + chunk_m;
             let slots_v = vec![slot; chunk_m];
             let pos_v: Vec<i32> = (off..end).map(|i| i as i32).collect();
@@ -3053,11 +3081,12 @@ impl ResidentClusterEngine {
                     lps[next_idx] = Some(-rows[i].0);
                 } else {
                     next_tok = rows[i].1;
+                    next_tok_lp = rows[i].2;
                 }
             }
             off = end;
         }
-        Ok((lps, next_tok))
+        Ok((lps, next_tok, next_tok_lp))
     }
 
     /// Runs the zero-CPU-waste worker loop on Ranks 1, 2, 3 until Rank 0 sends `CMD_OP_SHUTDOWN`.
@@ -3118,7 +3147,11 @@ impl ResidentClusterEngine {
                     let ilv_plan_code = ((mode_flags >> 20) & 0x3) as u8;
                     let ced_target_pos = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
                     let mut body = vec![0u8; m * 28];
-                    self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv STEP rc={e}"))?;
+                    if body.len() > 65_536 {
+                        self.ring.bcast_bytes(&mut body).map_err(|e| format!("worker recv STEP bulk rc={e}"))?;
+                    } else {
+                        self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv STEP rc={e}"))?;
+                    }
                     let mut slots = Vec::with_capacity(m);
                     let mut tokens = Vec::with_capacity(m);
                     let mut positions = Vec::with_capacity(m);
@@ -3374,7 +3407,11 @@ impl ResidentClusterEngine {
                         let rows_bytes = n_vis * 4;
                         let emb_bytes = n_vis * HIDDEN_SIZE * 2;
                         let mut payload = vec![0u8; rows_bytes + emb_bytes];
-                        self.ring.bcast_cmd(&mut payload).map_err(|e| format!("worker recv VISION_INJECT rc={e}"))?;
+                        if payload.len() > 65_536 {
+                            self.ring.bcast_bytes(&mut payload).map_err(|e| format!("worker recv VISION_INJECT bulk rc={e}"))?;
+                        } else {
+                            self.ring.bcast_cmd(&mut payload).map_err(|e| format!("worker recv VISION_INJECT rc={e}"))?;
+                        }
                         self.pending_vis_rows.clear();
                         self.pending_vis_rows.reserve(n_vis);
                         for i in 0..n_vis {
@@ -3459,7 +3496,11 @@ impl ResidentClusterEngine {
                     let start_pos = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
                     let m = i32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
                     let mut body = vec![0u8; (3 + m) * 4];
-                    self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv PREFETCH_L1 rc={e}"))?;
+                    if body.len() > 65_536 {
+                        self.ring.bcast_bytes(&mut body).map_err(|e| format!("worker recv PREFETCH_L1 bulk rc={e}"))?;
+                    } else {
+                        self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv PREFETCH_L1 rc={e}"))?;
+                    }
                     let mut prev3 = [2i32; 3];
                     for k in 0..3 {
                         prev3[k] = i32::from_le_bytes(body[k * 4..(k + 1) * 4].try_into().unwrap());

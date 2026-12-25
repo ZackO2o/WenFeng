@@ -224,6 +224,9 @@ impl<'a> Parser<'a> {
                 self.i = p + 1;
                 return Ok(s.to_owned());
             }
+            if b < 0x20 {
+                return Err("unescaped control character in JSON string".into());
+            }
             if b == b'\\' {
                 break;
             }
@@ -244,6 +247,9 @@ impl<'a> Parser<'a> {
                 let b = bytes[self.i];
                 if b == b'"' || b == b'\\' {
                     break;
+                }
+                if b < 0x20 {
+                    return Err("unescaped control character in JSON string".into());
                 }
                 self.i += 1;
             }
@@ -299,12 +305,57 @@ impl<'a> Parser<'a> {
 
     fn parse_num(&mut self) -> Result<JsonVal, String> {
         let start = self.i;
-        if self.peek() == Some(b'-') { self.i += 1; }
-        while self.i < self.b.len() && matches!(self.b[self.i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+        let bytes = self.b;
+        let n = bytes.len();
+        if self.i < n && bytes[self.i] == b'-' {
             self.i += 1;
         }
-        let s = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "bad num")?;
+        if self.i >= n {
+            return Err("invalid num".into());
+        }
+        // RFC 8259 integer part: '0' (not followed by digit) OR [1-9][0-9]*
+        if bytes[self.i] == b'0' {
+            self.i += 1;
+            if self.i < n && bytes[self.i].is_ascii_digit() {
+                return Err("leading zero in JSON number".into());
+            }
+        } else if matches!(bytes[self.i], b'1'..=b'9') {
+            while self.i < n && bytes[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        } else {
+            return Err("invalid num".into());
+        }
+        // Optional fractional part: '.' followed by >= 1 digit
+        if self.i < n && bytes[self.i] == b'.' {
+            self.i += 1;
+            let frac_start = self.i;
+            while self.i < n && bytes[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+            if self.i == frac_start {
+                return Err("trailing dot in JSON number".into());
+            }
+        }
+        // Optional exponent part: [eE][+-]?[0-9]+
+        if self.i < n && matches!(bytes[self.i], b'e' | b'E') {
+            self.i += 1;
+            if self.i < n && matches!(bytes[self.i], b'+' | b'-') {
+                self.i += 1;
+            }
+            let exp_start = self.i;
+            while self.i < n && bytes[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+            if self.i == exp_start {
+                return Err("incomplete exponent in JSON number".into());
+            }
+        }
+        let s = std::str::from_utf8(&bytes[start..self.i]).map_err(|_| "bad num")?;
         let v: f64 = s.parse().map_err(|_| format!("invalid num '{s}'"))?;
+        if !v.is_finite() {
+            return Err(format!("non-finite num '{s}'"));
+        }
         Ok(JsonVal::Num(v))
     }
 

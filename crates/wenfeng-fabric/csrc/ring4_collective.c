@@ -1739,6 +1739,7 @@ int wenfeng_run_ring4_bench(
     all_prev[rank][1] = prev_r[1].local_info;
 
     int bench_rc = 0;
+    const uint32_t HANDSHAKE_MAGIC = 0x57465234u;
 #define BENCH_FAIL(code) do { bench_rc = (code); goto bench_cleanup; } while (0)
 
     if (rank == 0) {
@@ -1754,22 +1755,39 @@ int wenfeng_run_ring4_bench(
         if (bind(listen_fd, (struct sockaddr*)&sa, sizeof(sa)) != 0 || listen(listen_fd, 8) != 0) {
             BENCH_FAIL(-12);
         }
-        for (int c = 0; c < 3; ++c) {
+        int connected_bench = 0;
+        while (connected_bench < 3) {
+            struct pollfd lpfd;
+            lpfd.fd = listen_fd;
+            lpfd.events = POLLIN;
+            lpfd.revents = 0;
+            int prc = poll(&lpfd, 1, 30000);
+            if (prc <= 0) BENCH_FAIL(-13);
             int cfd = accept(listen_fd, NULL, NULL);
-            if (cfd < 0) BENCH_FAIL(-13);
+            if (cfd < 0) {
+                if (errno == EINTR || errno == EAGAIN) continue;
+                BENCH_FAIL(-13);
+            }
             int one2 = 1;
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one2, sizeof(one2));
+            set_sock_timeout_sec(cfd, 10);
+            uint32_t magic = 0;
             int32_t wrank = -1;
             QpWireInfo wn[2], wp[2];
-            if (recv_all(cfd, &wrank, 4) != 0 || wrank < 1 || wrank > 3 ||
+            if (recv_all(cfd, &magic, 4) != 0 || magic != HANDSHAKE_MAGIC ||
+                recv_all(cfd, &wrank, 4) != 0 || wrank < 1 || wrank > 3 ||
+                peer_fds[wrank] >= 0 ||
                 recv_all(cfd, wn, sizeof(wn)) != 0 || recv_all(cfd, wp, sizeof(wp)) != 0) {
                 close(cfd);
-                BENCH_FAIL(-14);
+                continue;
             }
             peer_fds[wrank] = cfd;
             all_next[wrank][0] = wn[0]; all_next[wrank][1] = wn[1];
             all_prev[wrank][0] = wp[0]; all_prev[wrank][1] = wp[1];
+            connected_bench++;
         }
+        close(listen_fd);
+        listen_fd = -1;
         for (int r = 1; r < 4; ++r) {
             if (send_all(peer_fds[r], all_next, sizeof(all_next)) != 0 ||
                 send_all(peer_fds[r], all_prev, sizeof(all_prev)) != 0)
@@ -1801,8 +1819,11 @@ int wenfeng_run_ring4_bench(
         int one2 = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one2, sizeof(one2));
         peer_fds[0] = cfd;
+        set_sock_timeout_sec(cfd, 10);
+        uint32_t magic = HANDSHAKE_MAGIC;
         int32_t wrank = rank;
-        if (send_all(cfd, &wrank, 4) != 0 ||
+        if (send_all(cfd, &magic, 4) != 0 ||
+            send_all(cfd, &wrank, 4) != 0 ||
             send_all(cfd, all_next[rank], sizeof(all_next[rank])) != 0 ||
             send_all(cfd, all_prev[rank], sizeof(all_prev[rank])) != 0 ||
             recv_all(cfd, all_next, sizeof(all_next)) != 0 ||
@@ -1845,7 +1866,7 @@ int wenfeng_run_ring4_bench(
             for (int i = 0; i < 2560; ++i) fdata[i] = (float)(rank + 1) + bias + (float)(i & 15) * 0.25f;
             if (ring4_allreduce_bidir_2hop_f32(rank, next_r, prev_r, slab, 10240, NULL, NULL,
                                                DATA_OFF, RX_OFF, FLAG_OFF, &epoch, &bidir_seq, mode) != 0)
-                return -21 - mode;
+                BENCH_FAIL(-21 - mode);
             for (int i = 0; i < 2560; ++i) {
                 float expect = 10.0f + 4.0f * (bias + (float)(i & 15) * 0.25f);
                 if (fdata[i] != expect) { out->verified = 0; break; }
@@ -2149,14 +2170,20 @@ void* wenfeng_ring4_open(
             if (recv_all(cfd, &wrank, 4) != 0 || wrank < 1 || wrank > 3 ||
                 h->peer_fds[wrank] >= 0 ||
                 recv_all(cfd, wn, sizeof(wn)) != 0 || recv_all(cfd, wp, sizeof(wp)) != 0) {
-                fprintf(stderr, "[WenFeng Ring4 rank=0] ERROR: TCP handshake recv failed for peer wrank=%d on port %d (errno=%d)\n",
+                fprintf(stderr, "[WenFeng Ring4 rank=0] WARN: ignoring duplicate/truncated peer handshake (wrank=%d, port=%d, errno=%d)\n",
                         wrank, port, errno);
-                close(cfd); goto fail;
+                close(cfd);
+                continue;
             }
             h->peer_fds[wrank] = cfd;
             all_next[wrank][0] = wn[0]; all_next[wrank][1] = wn[1];
             all_prev[wrank][0] = wp[0]; all_prev[wrank][1] = wp[1];
             connected_peers++;
+        }
+        /* Close bootstrap listening socket immediately so foreign probes cannot queue on port during serving. */
+        if (h->listen_fd >= 0) {
+            close(h->listen_fd);
+            h->listen_fd = -1;
         }
         for (int r = 1; r < 4; ++r) {
             if (send_all(h->peer_fds[r], all_next, sizeof(all_next)) != 0 ||

@@ -159,6 +159,9 @@ pub struct CachedPrefixBlock {
     /// Redis-inspired 8-bit logarithmic Morris LFU counter (initial 5, max 255) + decay tick
     pub lfu_counter: u8,
     pub lfu_decay_tick: u64,
+    /// Quarantined due to a numerical fault on a slot that used/shared this block:
+    /// excluded from all future prefix matches and freed immediately when `refcount == 0 && child_count == 0`.
+    pub tainted: bool,
 }
 
 /// Short `< 128` token 0-ULP Prefix Snapshot (`16..=126` even tokens) using 4–5 private snapshot pages + 1 SWA-128 snap.
@@ -183,6 +186,7 @@ pub struct ShortPrefixEntry {
     pub last_used_tick: u64,
     pub lfu_counter: u8,
     pub lfu_decay_tick: u64,
+    pub tainted: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -632,9 +636,12 @@ impl PagedKvPool {
                     }
                 }
             }
-            // Also check unpinned short-prefix entries holding high pages
+            // Also check unpinned short-prefix entries holding high pages (NEVER evict refcount > 0!)
             let mut best_short: Option<(u32, usize)> = None;
             for (i, e) in self.short_prefixes.iter().enumerate() {
+                if e.refcount != 0 {
+                    continue;
+                }
                 let hi = e.pages.iter().copied().filter(|&p| p != u32::MAX).max().unwrap_or(0);
                 if best_short.map_or(true, |(bh, _)| hi > bh) {
                     best_short = Some((hi, i));
@@ -796,7 +803,7 @@ impl PagedKvPool {
             let mm_h = block_mm_hash(b, image_spans);
             let h = hash_prefix_block_mm(parent_h, &chunk, mm_h);
             if let Some(entry) = self.prefix_cache.get(&h) {
-                if entry.tokens == chunk && entry.mm_hash == mm_h {
+                if !entry.tainted && entry.tokens == chunk && entry.mm_hash == mm_h {
                     chain_hashes.push(h);
                     if let Some(sid) = Self::block_snap_for_tag(entry, swa_tag) {
                         best_snap_blocks = b + 1;
@@ -860,7 +867,8 @@ impl PagedKvPool {
             let mut best_short: Option<(usize, usize)> = None;
             for (i, e) in self.short_prefixes.iter().enumerate() {
                 let elen = e.tokens.len();
-                if e.parent_hash == 0
+                if !e.tainted
+                    && e.parent_hash == 0
                     && e.kv_salt == kv_salt
                     && e.swa_tag == swa_tag
                     && elen < prompt_tokens.len()
@@ -945,7 +953,8 @@ impl PagedKvPool {
             let mut best_tail: Option<(usize, usize)> = None;
             for (i, e) in self.short_prefixes.iter().enumerate() {
                 let elen = e.tokens.len();
-                if e.parent_hash == parent_h
+                if !e.tainted
+                    && e.parent_hash == parent_h
                     && e.kv_salt == kv_salt
                     && e.swa_tag == swa_tag
                     && matched_tokens + elen < total
@@ -1171,15 +1180,31 @@ impl PagedKvPool {
                 self.free_page(pg);
             }
         }
+        let mut saw_tainted = false;
         for h in self.slot_pinned_prefixes[slot].drain(..) {
             if let Some(entry) = self.prefix_cache.get_mut(&h) {
                 entry.refcount = entry.refcount.saturating_sub(1);
+                if entry.tainted && entry.refcount == 0 {
+                    saw_tainted = true;
+                }
             }
         }
         if let Some(sk) = self.slot_pinned_short[slot].take() {
-            if let Some(entry) = self.short_prefixes.iter_mut().find(|e| e.key == sk) {
-                entry.refcount = entry.refcount.saturating_sub(1);
+            if let Some(pos) = self.short_prefixes.iter().position(|e| e.key == sk) {
+                self.short_prefixes[pos].refcount = self.short_prefixes[pos].refcount.saturating_sub(1);
+                if self.short_prefixes[pos].tainted && self.short_prefixes[pos].refcount == 0 {
+                    let old = self.short_prefixes.swap_remove(pos);
+                    for &pg in &old.pages {
+                        if pg != u32::MAX {
+                            self.free_page(pg);
+                        }
+                    }
+                    self.free_swa_snaps.push(old.swa_snap_id);
+                }
             }
+        }
+        if saw_tainted {
+            self.reclaim_tainted_unpinned_leaves();
         }
         let attach_res = self.attach_prefix_and_reserve_tagged_mm(slot, prompt_tokens, kv_salt, swa_tag, image_spans);
         for h in temp_pinned {
@@ -1197,8 +1222,9 @@ impl PagedKvPool {
     }
 
     /// Numerical-Fault Prefix Quarantine: if a slot encounters a non-finite logit or invalid token,
-    /// purge all unpinned Radix leaves (`refcount == 0 && child_count == 0`) among this slot's pinned
-    /// blocks, plus any unpinned short/tail snapshots anchored to them, so future requests never inherit tainted KV.
+    /// mark all pinned Radix blocks, their descendants, and any anchored short/tail snapshots as `tainted`
+    /// so NO future request can ever attach to tainted KV (even if sibling slots still hold `refcount > 0`),
+    /// and immediately purge every tainted leaf/snapshot whose `refcount == 0`.
     pub fn taint_and_purge_slot_prefixes(&mut self, slot: usize) -> usize {
         if slot >= self.slot_active.len() || !self.slot_active[slot] {
             return 0;
@@ -1206,6 +1232,7 @@ impl PagedKvPool {
         let mut purged = 0usize;
         if let Some(sk) = self.slot_pinned_short[slot].take() {
             if let Some(pos) = self.short_prefixes.iter().position(|e| e.key == sk) {
+                self.short_prefixes[pos].tainted = true;
                 self.short_prefixes[pos].refcount = self.short_prefixes[pos].refcount.saturating_sub(1);
                 if self.short_prefixes[pos].refcount == 0 {
                     let old = self.short_prefixes.swap_remove(pos);
@@ -1220,57 +1247,94 @@ impl PagedKvPool {
             }
         }
         let pinned: Vec<u64> = self.slot_pinned_prefixes[slot].drain(..).collect();
+        let mut tainted_set: std::collections::HashSet<u64> = std::collections::HashSet::with_capacity(pinned.len() * 2);
         for &h in &pinned {
             if let Some(entry) = self.prefix_cache.get_mut(&h) {
                 entry.refcount = entry.refcount.saturating_sub(1);
+                entry.tainted = true;
+                tainted_set.insert(h);
             }
         }
-        // Purge leaves bottom-up for every hash pinned by this slot that is now unpinned (`refcount == 0`).
-        for &h in pinned.iter().rev() {
-            let can_drop = self
-                .prefix_cache
-                .get(&h)
-                .map(|e| e.refcount == 0 && e.child_count == 0)
-                .unwrap_or(false);
-            if can_drop {
-                if let Some(old) = self.prefix_cache.remove(&h) {
-                    self.remove_leaf(h);
-                    self.remove_snap_owner(h);
-                    for pg in old.pages {
-                        self.free_page(pg);
-                    }
-                    if let Some(sid) = old.swa_snap_id {
-                        self.free_swa_snaps.push(sid);
-                    }
-                    for &(_, sid) in &old.alt_swa_snaps {
-                        self.free_swa_snaps.push(sid);
-                    }
-                    if old.parent_hash != 0 {
-                        if let Some(p) = self.prefix_cache.get_mut(&old.parent_hash) {
-                            p.child_count = p.child_count.saturating_sub(1);
-                            if p.child_count == 0 {
-                                self.add_leaf(old.parent_hash);
+        // Propagate `tainted = true` to ALL descendants of any tainted Radix block so no cached child
+        // derived from damaged KV can ever be matched by a future request.
+        if !tainted_set.is_empty() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                let keys: Vec<u64> = self.prefix_cache.keys().copied().collect();
+                for kh in keys {
+                    if !tainted_set.contains(&kh) {
+                        let parent = self.prefix_cache.get(&kh).map(|e| e.parent_hash).unwrap_or(0);
+                        if parent != 0 && tainted_set.contains(&parent) {
+                            if let Some(e) = self.prefix_cache.get_mut(&kh) {
+                                e.tainted = true;
                             }
+                            tainted_set.insert(kh);
+                            changed = true;
                         }
                     }
-                    // Also purge any unpinned tail snapshots anchored to this purged Radix block.
-                    let mut idx = 0usize;
-                    while idx < self.short_prefixes.len() {
-                        if self.short_prefixes[idx].parent_hash == h && self.short_prefixes[idx].refcount == 0 {
-                            let tail_old = self.short_prefixes.swap_remove(idx);
-                            for &pg in &tail_old.pages {
-                                if pg != u32::MAX {
-                                    self.free_page(pg);
-                                }
-                            }
-                            self.free_swa_snaps.push(tail_old.swa_snap_id);
-                            purged += 1;
-                        } else {
-                            idx += 1;
-                        }
-                    }
-                    purged += 1;
                 }
+            }
+            // Mark/purge all short/tail snapshots anchored to any tainted Radix block.
+            let mut idx = 0usize;
+            while idx < self.short_prefixes.len() {
+                if tainted_set.contains(&self.short_prefixes[idx].parent_hash) {
+                    self.short_prefixes[idx].tainted = true;
+                    if self.short_prefixes[idx].refcount == 0 {
+                        let tail_old = self.short_prefixes.swap_remove(idx);
+                        for &pg in &tail_old.pages {
+                            if pg != u32::MAX {
+                                self.free_page(pg);
+                            }
+                        }
+                        self.free_swa_snaps.push(tail_old.swa_snap_id);
+                        purged += 1;
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+        }
+        purged += self.reclaim_tainted_unpinned_leaves();
+        purged
+    }
+
+    /// Bottom-up reclamation of any `tainted` Radix blocks that have `refcount == 0 && child_count == 0`.
+    fn reclaim_tainted_unpinned_leaves(&mut self) -> usize {
+        let mut purged = 0usize;
+        loop {
+            let victim = self
+                .leaves
+                .iter()
+                .copied()
+                .find(|h| {
+                    self.prefix_cache
+                        .get(h)
+                        .map(|e| e.tainted && e.refcount == 0 && e.child_count == 0)
+                        .unwrap_or(false)
+                });
+            let Some(vh) = victim else { break };
+            if let Some(old) = self.prefix_cache.remove(&vh) {
+                self.remove_leaf(vh);
+                self.remove_snap_owner(vh);
+                for pg in old.pages {
+                    self.free_page(pg);
+                }
+                if let Some(sid) = old.swa_snap_id {
+                    self.free_swa_snaps.push(sid);
+                }
+                for &(_, sid) in &old.alt_swa_snaps {
+                    self.free_swa_snaps.push(sid);
+                }
+                if old.parent_hash != 0 {
+                    if let Some(p) = self.prefix_cache.get_mut(&old.parent_hash) {
+                        p.child_count = p.child_count.saturating_sub(1);
+                        if p.child_count == 0 {
+                            self.add_leaf(old.parent_hash);
+                        }
+                    }
+                }
+                purged += 1;
             }
         }
         purged
@@ -1393,7 +1457,7 @@ impl PagedKvPool {
         let mut committed_k = 0usize;
         for k in 0..new_blocks {
             let (h, p_hash, chunk, mm_h) = hashes[already_pinned + k];
-            if let Some(existing_matches) = self.prefix_cache.get(&h).map(|e| e.tokens == chunk && e.mm_hash == mm_h) {
+            if let Some(existing_matches) = self.prefix_cache.get(&h).map(|e| !e.tainted && e.tokens == chunk && e.mm_hash == mm_h) {
                 if !existing_matches {
                     // Ultra-rare 64-bit hash collision: stop safely without touching remaining pages.
                     break;
@@ -1487,6 +1551,7 @@ impl PagedKvPool {
                     last_used_tick: tick,
                     lfu_counter: 5,
                     lfu_decay_tick: tick,
+                    tainted: false,
                 },
             );
             self.add_leaf(h);
@@ -1612,6 +1677,7 @@ impl PagedKvPool {
             last_used_tick: tick,
             lfu_counter: 5,
             lfu_decay_tick: tick,
+            tainted: false,
         });
         let mut pairs = [(0i32, 0i32); 5];
         for i in 0..n_pages {
@@ -1722,6 +1788,7 @@ impl PagedKvPool {
             last_used_tick: tick,
             lfu_counter: 5,
             lfu_decay_tick: tick,
+            tainted: false,
         });
         let mut pairs = [(0i32, 0i32); 5];
         for i in 0..n_pages {
@@ -1792,15 +1859,31 @@ impl PagedKvPool {
                 self.free_page(pg);
             }
         }
+        let mut saw_tainted = false;
         for h in self.slot_pinned_prefixes[slot].drain(..) {
             if let Some(entry) = self.prefix_cache.get_mut(&h) {
                 entry.refcount = entry.refcount.saturating_sub(1);
+                if entry.tainted && entry.refcount == 0 {
+                    saw_tainted = true;
+                }
             }
         }
         if let Some(sk) = self.slot_pinned_short[slot].take() {
-            if let Some(entry) = self.short_prefixes.iter_mut().find(|e| e.key == sk) {
-                entry.refcount = entry.refcount.saturating_sub(1);
+            if let Some(pos) = self.short_prefixes.iter().position(|e| e.key == sk) {
+                self.short_prefixes[pos].refcount = self.short_prefixes[pos].refcount.saturating_sub(1);
+                if self.short_prefixes[pos].tainted && self.short_prefixes[pos].refcount == 0 {
+                    let old = self.short_prefixes.swap_remove(pos);
+                    for &pg in &old.pages {
+                        if pg != u32::MAX {
+                            self.free_page(pg);
+                        }
+                    }
+                    self.free_swa_snaps.push(old.swa_snap_id);
+                }
             }
+        }
+        if saw_tainted {
+            self.reclaim_tainted_unpinned_leaves();
         }
         self.slot_tokens[slot] = 0;
         self.slot_active[slot] = false;
@@ -2074,6 +2157,7 @@ impl PagedKvPool {
                     last_used_tick: tick,
                     lfu_counter: 10,
                     lfu_decay_tick: tick,
+                    tainted: false,
                 },
             );
             self.add_leaf(h);
@@ -2967,5 +3051,33 @@ mod tests {
         assert!(evicted >= 2, "must evict unpinned high-tail blocks");
         assert!(after < before, "max_allocated_page must drop ({before} -> {after}) so VMM can shrink");
         pool.free_slot(s0);
+    }
+
+    #[test]
+    fn test_tainted_shared_prefix_unlinked_immediately_and_freed_on_sibling_release() {
+        let mut pool = PagedKvPool::new(4, 256);
+        let p: Vec<i32> = (10..=270).collect(); // 2 prefix blocks + tail
+        let s0 = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve(s0, &p).unwrap();
+        let _ = pool.commit_computed_prefix(s0, &p, 256);
+
+        // Sibling s1 attaches and shares the exact same 256-token prefix (refcount == 2).
+        let s1 = pool.alloc_slot().unwrap();
+        let m1 = pool.attach_prefix_and_reserve(s1, &p).unwrap();
+        assert_eq!(m1.matched_tokens, 256);
+
+        // s0 hits a numerical fault -> taint must hide shared blocks from s2 IMMEDIATELY!
+        let _ = pool.taint_and_purge_slot_prefixes(s0);
+        pool.free_slot(s0);
+
+        let s2 = pool.alloc_slot().unwrap();
+        let m2 = pool.attach_prefix_and_reserve(s2, &p).unwrap();
+        assert_eq!(m2.matched_tokens, 0, "new request must NEVER attach to a tainted shared block");
+        pool.free_slot(s2);
+
+        // Once sibling s1 finishes, tainted blocks must be reclaimed automatically (0 leaked pages!).
+        pool.free_slot(s1);
+        assert_eq!(pool.cached_prefix_blocks(), 0, "tainted blocks must auto-free when last sibling releases");
+        assert_eq!(pool.used_pages(), 0);
     }
 }

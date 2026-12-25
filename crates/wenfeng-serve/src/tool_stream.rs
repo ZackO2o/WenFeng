@@ -164,6 +164,7 @@ const MAX_TOOL_BLOCK_BUFFER_BYTES: usize = 256 * 1024;
 
 pub struct StreamToolParser {
     watch_json: bool,
+    suppress_mode: bool,
     valid_names: Vec<String>,
     buffering_tools: bool,
     eat_one_leading_nl: bool,
@@ -176,7 +177,24 @@ impl StreamToolParser {
     pub fn new(watch_json: bool, valid_names: Vec<String>) -> Self {
         Self {
             watch_json,
+            suppress_mode: false,
             valid_names,
+            buffering_tools: false,
+            eat_one_leading_nl: false,
+            pending: String::new(),
+            tool_buf: String::new(),
+            next_call_idx: 0,
+        }
+    }
+
+    /// Suppress-only mode for requests with NO declared tools (or `tool_choice: "none"`):
+    /// streams prose and normal ```json fences with zero delay while silently stripping
+    /// any hallucinated `<｜DSML｜ calls>` / `<｜DSML｜ invoke>` / `<tool_call>` markup.
+    pub fn new_suppress() -> Self {
+        Self {
+            watch_json: false,
+            suppress_mode: true,
+            valid_names: Vec::new(),
             buffering_tools: false,
             eat_one_leading_nl: false,
             pending: String::new(),
@@ -202,10 +220,19 @@ impl StreamToolParser {
                             if let Some(res) = parsed.residual_content {
                                 emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
                             }
-                            emit_calls.extend(parsed.calls);
+                            if !self.suppress_mode {
+                                emit_calls.extend(parsed.calls);
+                            }
                             self.tool_buf.drain(..seg_end);
                             continue;
                         }
+                    }
+                    if self.suppress_mode {
+                        if let Some(tc_pos) = seg.find("<tool_call>") {
+                            emit_text.push_str(&seg[..tc_pos]);
+                        }
+                        self.tool_buf.drain(..seg_end);
+                        continue;
                     }
                 }
             }
@@ -223,7 +250,44 @@ impl StreamToolParser {
                             if let Some(res) = parsed.residual_content {
                                 emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
                             }
-                            emit_calls.extend(parsed.calls);
+                            if !self.suppress_mode {
+                                emit_calls.extend(parsed.calls);
+                            }
+                            self.tool_buf.drain(..seg_end);
+                            continue;
+                        }
+                    }
+                    // Complete DSML invoke block rejected (e.g., unknown tool name or malformed args):
+                    // drop the DSML invoke markup cleanly instead of stalling up to 256 KiB!
+                    if let Some(inv_pos) = seg.find("<｜DSML｜").or_else(|| seg.find("<|DSML|")).or_else(|| seg.find("<dsml:")) {
+                        let pre = strip_leading_dsml_closing_wrappers(&seg[..inv_pos]);
+                        if !pre.is_empty() {
+                            emit_text.push_str(pre);
+                        }
+                    }
+                    self.tool_buf.drain(..seg_end);
+                    continue;
+                }
+            }
+            // 2b. Self-closing `<｜DSML｜ invoke name="..."/>` without a separate closing tag
+            if let Some(inv_start) = self.tool_buf.find("invoke") {
+                if let Some(rel_sc) = self.tool_buf[inv_start..].find("/>") {
+                    let seg_end = inv_start + rel_sc + 2;
+                    let seg = self.tool_buf[..seg_end].to_string();
+                    if seg.contains("name=") {
+                        if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
+                            if !parsed.calls.is_empty() {
+                                if let Some(res) = parsed.residual_content {
+                                    emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
+                                }
+                                if !self.suppress_mode {
+                                    emit_calls.extend(parsed.calls);
+                                }
+                                self.tool_buf.drain(..seg_end);
+                                continue;
+                            }
+                        }
+                        if self.suppress_mode {
                             self.tool_buf.drain(..seg_end);
                             continue;
                         }
@@ -389,7 +453,15 @@ impl StreamToolParser {
         if self.buffering_tools {
             self.buffering_tools = false;
             if !self.tool_buf.is_empty() {
-                out.push_str(&std::mem::take(&mut self.tool_buf));
+                let rem = std::mem::take(&mut self.tool_buf);
+                if self.suppress_mode {
+                    let cleaned = crate::strip_dsml_tool_blocks(&rem);
+                    if !cleaned.is_empty() {
+                        out.push_str(&cleaned);
+                    }
+                } else {
+                    out.push_str(&rem);
+                }
             }
         }
         if !self.pending.is_empty() {
@@ -404,12 +476,21 @@ impl StreamToolParser {
         let mut emit_text = String::new();
         let mut emit_calls = Vec::new();
         if !self.pending.is_empty() {
-            emit_text.push_str(&self.pending);
-            self.pending.clear();
+            let p = std::mem::take(&mut self.pending);
+            if self.suppress_mode {
+                emit_text.push_str(&crate::strip_dsml_tool_blocks(&p));
+            } else {
+                emit_text.push_str(&p);
+            }
         }
         if !self.tool_buf.is_empty() {
             let rem = std::mem::take(&mut self.tool_buf);
-            if let Some(parsed) = parse_model_tool_calls(&rem, &self.valid_names) {
+            if self.suppress_mode {
+                let cleaned = crate::strip_dsml_tool_blocks(&rem);
+                if !cleaned.is_empty() {
+                    emit_text.push_str(&cleaned);
+                }
+            } else if let Some(parsed) = parse_model_tool_calls(&rem, &self.valid_names) {
                 if let Some(res) = parsed.residual_content {
                     emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
                 }

@@ -481,7 +481,7 @@ impl SpecMem {
 
 const PLD_TABLE_LEN: usize = 16384;
 const PLD_TABLE_MASK: usize = PLD_TABLE_LEN - 1;
-const PLD_WINDOW: usize = 32_768; // Most-recent 32K tail indexed in <0.5 ms (never stalls coordinator on 131K-1M prompts!)
+const PLD_WINDOW: usize = 65_536; // Most-recent 64K tail indexed in <1 ms (covers full multi-file Agent diffs!)
 
 /// Ultra-lightweight O(1) 4-Way Online 32K Tail Multi-Order Suffix Lookup (`n = 12, 8, 6, 4`).
 /// Covers the active recent tail (up to 32K tokens) strictly scoped per request (0% cross-request leakage),
@@ -789,6 +789,7 @@ pub(crate) struct PrefillSchedCand {
     pub has_vision: bool,
     pub has_json_fsm: bool,
     pub prefill_only_state: bool,
+    pub needs_sys_split: bool,
     pub last_progress: Instant,
     pub srtf_wait_turns: u32,
     pub donor_waiters: usize,
@@ -934,6 +935,7 @@ pub(crate) fn is_packable_short_prefill(c: &PrefillSchedCand, max_pack_m: usize)
         && !c.has_vision
         && !c.has_json_fsm
         && !c.prefill_only_state
+        && !c.needs_sys_split
 }
 
 /// Decides whether a single newly-arrived packable short/medium prefill (`rem <= 1024`) should
@@ -1185,8 +1187,11 @@ pub enum GpuCommand {
     EvalPromptLogprobs {
         lease: SlotLease,
         prompt_ids: Vec<i32>,
-        reply_tx: Sender<Result<(Vec<Option<f64>>, i32), String>>,
+        plugin: PluginBinding,
+        reply_tx: Sender<Result<(Vec<Option<f64>>, i32, f64), String>>,
     },
+    /// Wakes an idle GPU coordinator immediately to run VMM physical-slab reclamation.
+    ReclaimMemory,
     /// Initiates graceful drain: finishes all currently active requests, flushes SpecMem,
     /// broadcasts cluster shutdown, and signals `ack_tx` before returning.
     GracefulShutdown(Sender<()>),
@@ -1375,6 +1380,9 @@ pub struct GpuJob {
     pub plugin: PluginBinding,
     pub has_tools: bool,
     pub ignore_eos: bool,
+    /// Optional 128-token-aligned leading system+tools prefix boundary to split & SWA-128 snapshot
+    /// on first cold pass so subsequent Agent turns / concurrent peers hit ~95–100% prefix cache.
+    pub sys_prefix_split_pos: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1419,6 +1427,7 @@ struct ActiveJob {
     plugin: PluginBinding,
     has_tools: bool,
     ignore_eos: bool,
+    sys_prefix_split_pos: usize,
     glp_shield_in_tag: bool,
     glp_json_depth: u16,
     runaway: RunawayDetector,
@@ -1674,7 +1683,7 @@ pub fn spawn_gpu_coordinator(
         let vmm_emergency_mib: u64 = std::env::var("WENFENG_VMM_EMERGENCY_MIB")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(512)
+            .unwrap_or(768)
             .clamp(128, 4096);
         let burst_hold_ms: u64 = std::env::var("WENFENG_BURST_HOLD_MS")
             .ok()
@@ -1689,8 +1698,14 @@ pub fn spawn_gpu_coordinator(
         let live_donor_min_tokens: usize = std::env::var("WENFENG_LIVE_DONOR_MIN_TOKENS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(4096);
-        let live_donor_max_wait = Duration::from_secs(90);
+            .unwrap_or(1024);
+        let live_donor_max_wait = Duration::from_secs(
+            std::env::var("WENFENG_LIVE_DONOR_MAX_WAIT_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(180)
+                .clamp(10, 600),
+        );
         let mut pending_vmm_reclaim = false;
         loop {
             wd_hb_ms.store(now_epoch_ms(), Ordering::Release);
@@ -1698,6 +1713,8 @@ pub fn spawn_gpu_coordinator(
             while let Some(cmd) = deferred_cmds.pop_front() {
                 if let GpuCommand::GracefulShutdown(ack) = cmd {
                     shutdown_ack = Some(ack);
+                } else if matches!(cmd, GpuCommand::ReclaimMemory) {
+                    pending_vmm_reclaim = true;
                 } else if let Err(e) = accept_job(&mut engine, &mut active, cmd) {
                     eprintln!("[WenFeng GPU] deferred accept_job error: {e}");
                     exit_if_fatal_cluster_err("deferred_accept_job", &e);
@@ -1758,6 +1775,10 @@ pub fn spawn_gpu_coordinator(
                         let _ = ack.send(());
                         return;
                     }
+                    Ok(GpuCommand::ReclaimMemory) => {
+                        pending_vmm_reclaim = true;
+                        continue;
+                    }
                     Ok(job) => {
                         idle_reclaimed = false;
                         wd_hb_ms.store(now_epoch_ms(), Ordering::Release);
@@ -1798,6 +1819,10 @@ pub fn spawn_gpu_coordinator(
             while let Ok(job) = rx.try_recv() {
                 if let GpuCommand::GracefulShutdown(ack) = job {
                     shutdown_ack = Some(ack);
+                    continue;
+                }
+                if matches!(job, GpuCommand::ReclaimMemory) {
+                    pending_vmm_reclaim = true;
                     continue;
                 }
                 if let Err(e) = accept_job(&mut engine, &mut active, job) {
@@ -1935,6 +1960,9 @@ pub fn spawn_gpu_coordinator(
                         has_vision: !j.vision_spans.is_empty(),
                         has_json_fsm: j.json_fsm.is_some(),
                         prefill_only_state: j.prefill_only_state,
+                        needs_sys_split: j.sys_prefix_split_pos >= PREFIX_BLOCK_TOKENS
+                            && j.sys_prefix_split_pos < j.prefix_target
+                            && j.prefill_cursor < j.sys_prefix_split_pos,
                         last_progress: j.last_prefill_progress,
                         srtf_wait_turns: j.srtf_wait_turns,
                         donor_waiters: waiters,
@@ -2137,6 +2165,16 @@ pub fn spawn_gpu_coordinator(
                     }
                 }
                 let base_chunk = base_prefill_chunk;
+                let selected_slot_id = active[pidx].slot_id;
+                let min_donor_split: Option<usize> = active
+                    .iter()
+                    .filter(|w| {
+                        w.donor_leader_slot == Some(selected_slot_id)
+                            && w.donor_target_pos >= PREFIX_BLOCK_TOKENS
+                            && (w.donor_target_pos % PREFIX_BLOCK_TOKENS) == 0
+                    })
+                    .map(|w| w.donor_target_pos)
+                    .min();
                 let job = &mut active[pidx];
                 // Pass 2: lazily upgrade ONLY the ONE selected prefill job into SWA-Bridge
                 // so it promotes the permanent fork snapshot ONCE for all other waiting agents!
@@ -2215,10 +2253,40 @@ pub fn spawn_gpu_coordinator(
                 if !in_swa_bridge && start < job.prefix_target && end > job.prefix_target && job.prompt_len - start > pchunk {
                     end = job.prefix_target;
                 }
+                // Shared System+Tools Prefix Split + Live-Donor SWA Fork:
+                // When a 128-token-aligned system+tools boundary or parked follower `donor_target_pos`
+                // falls strictly inside this chunk (with `start` 4-aligned), split right at that boundary
+                // and save a 0-ULP SWA-128 snapshot so sequential Agent turns AND concurrent bursts get
+                // ~95-100% prefix cache reuse even below 5,760 tokens!
+                let mut hit_mid_swa_split = false;
+                if !in_swa_bridge
+                    && !job.prefill_only_state
+                    && job.vision_spans.is_empty()
+                    && (start & 3) == 0
+                {
+                    let mut best_split: Option<usize> = None;
+                    for cand in [
+                        (job.sys_prefix_split_pos >= PREFIX_BLOCK_TOKENS
+                            && (job.sys_prefix_split_pos % PREFIX_BLOCK_TOKENS) == 0)
+                            .then_some(job.sys_prefix_split_pos),
+                        min_donor_split,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if cand > start && cand < job.prefix_target && cand < end && cand - start >= PREFIX_BLOCK_TOKENS {
+                            best_split = Some(best_split.map_or(cand, |b| b.min(cand)));
+                        }
+                    }
+                    if let Some(split_pos) = best_split {
+                        end = split_pos;
+                        hit_mid_swa_split = true;
+                    }
+                }
                 // Keep large SP=4 prefill chunks (>= 1024) a multiple of 4 so M_sp = m / 4 hits Replicated-Dense SP=4;
                 // for 512..1023 non-multiple-of-4 prompts (e.g. 509t / 755t), finish in ONE TP4 MXFP4-dbuf32 pass
                 // instead of splitting off a slow 1..3-token remainder pass!
-                if end - start >= 1024 && ((end - start) & 3) != 0 {
+                if !hit_mid_swa_split && end - start >= 1024 && ((end - start) & 3) != 0 {
                     end = start + ((end - start) & !3);
                 }
                 // For long prompts (`>= 2048`) whose final chunk lands exactly on `prompt_len` with a non-zero
@@ -2269,6 +2337,8 @@ pub fn spawn_gpu_coordinator(
                 // or [prefix_target - 2541 .. end) when crossing prefix_target inline!
                 let ced_target = if in_swa_bridge {
                     job.fork_snap_pos as i32
+                } else if hit_mid_swa_split {
+                    end as i32
                 } else if crossed_ckpt || (end <= job.prefix_target && job.prefix_target > 0) {
                     job.prefix_target as i32
                 } else {
@@ -2435,6 +2505,20 @@ pub fn spawn_gpu_coordinator(
                                     let _ = engine.copy_kv_pages_head(&pairs[..n_pairs]);
                                     let _ = engine.save_swa_snap_head(job.slot_id, tail_sid);
                                 }
+                            }
+                        } else if hit_mid_swa_split {
+                            // Commit Radix CSA2 blocks AND save an exact 0-ULP SWA-128 snapshot right at
+                            // `sys_prefix_split_pos` / `donor_target_pos` so sequential Agent turns & parked
+                            // Live-Donor peers attach instantly with zero redundant prefill!
+                            let (snap_opt, pt_swapped) =
+                                job.lease.commit_computed_prefix(&job.history[..job.prompt_len], end);
+                            if pt_swapped {
+                                let pt = job.lease.snapshot_page_tables();
+                                let _ = engine.sync_slot_page_tables_head(job.slot_id, &pt);
+                                job.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                            }
+                            if let Some(snap_id) = snap_opt {
+                                let _ = engine.save_swa_snap_head(job.slot_id, snap_id);
                             }
                         } else if !in_swa_bridge && end >= PREFIX_BLOCK_TOKENS && (end % PREFIX_BLOCK_TOKENS) == 0 && end < job.prefix_target {
                             // Partial-Chunk CSA2 Commit: publish L0..L20 CSA2 blocks immediately after each 24K chunk
@@ -2909,10 +2993,16 @@ pub fn spawn_gpu_coordinator(
                                                 let mut emitted = Vec::with_capacity(6);
                                                 let mut win_rows: Vec<i32> = Vec::with_capacity(6);
                                                 let mut finished = false;
+                                                let mut corrupt_raw: Option<i32> = None;
                                                 let mut won_alt = false;
                                                 let mut cur_row = 0usize;
                                                 loop {
                                                     let raw_y = target_toks[cur_row];
+                                                    if !(0..VALID_VOCAB_LIMIT).contains(&raw_y) {
+                                                        corrupt_raw = Some(raw_y);
+                                                        finished = true;
+                                                        break;
+                                                    }
                                                     let mut tok = raw_y;
                                                     j.lease.filter_committed_token(&mut tok, &metrics);
                                                     win_rows.push(cur_row as i32);
@@ -2968,14 +3058,19 @@ pub fn spawn_gpu_coordinator(
                                                 let _ = engine.tree_commit_head(slot_id, base_pos as i32, &win_rows, a_end as i32, won_alt);
                                                 let mut send_closed = false;
                                                 let mut bad_tok = false;
-                                                for &tok in &emitted {
-                                                    if quarantine_if_corrupt_token(j, tok, "spec_tree") {
-                                                        bad_tok = true;
-                                                        break;
-                                                    }
-                                                    if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
-                                                        send_closed = true;
-                                                        break;
+                                                if let Some(bad_raw) = corrupt_raw {
+                                                    let _ = quarantine_if_corrupt_token(j, bad_raw, "spec_tree");
+                                                    bad_tok = true;
+                                                } else {
+                                                    for &tok in &emitted {
+                                                        if quarantine_if_corrupt_token(j, tok, "spec_tree") {
+                                                            bad_tok = true;
+                                                            break;
+                                                        }
+                                                        if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
+                                                            send_closed = true;
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                                 if bad_tok {
@@ -3138,8 +3233,14 @@ pub fn spawn_gpu_coordinator(
                                             let j = &mut active[idx];
                                             let mut emitted = Vec::with_capacity(verify_len);
                                             let mut finished = false;
+                                            let mut corrupt_raw: Option<i32> = None;
                                             for k in 0..verify_len {
                                                 let raw_y = target_toks[k];
+                                                if !(0..VALID_VOCAB_LIMIT).contains(&raw_y) {
+                                                    corrupt_raw = Some(raw_y);
+                                                    finished = true;
+                                                    break;
+                                                }
                                                 let mut tok = raw_y;
                                                 j.lease.filter_committed_token(&mut tok, &metrics);
                                                 if !j.ignore_eos && tok == TOKEN_EOS {
@@ -3161,14 +3262,19 @@ pub fn spawn_gpu_coordinator(
                                             // Overlap SSE channel delivery + SpecMem bookkeeping behind async GPU commit!
                                             let mut send_closed = false;
                                             let mut bad_tok = false;
-                                            for &tok in &emitted {
-                                                if quarantine_if_corrupt_token(j, tok, "spec_c1") {
-                                                    bad_tok = true;
-                                                    break;
-                                                }
-                                                if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
-                                                    send_closed = true;
-                                                    break;
+                                            if let Some(bad_raw) = corrupt_raw {
+                                                let _ = quarantine_if_corrupt_token(j, bad_raw, "spec_c1");
+                                                bad_tok = true;
+                                            } else {
+                                                for &tok in &emitted {
+                                                    if quarantine_if_corrupt_token(j, tok, "spec_c1") {
+                                                        bad_tok = true;
+                                                        break;
+                                                    }
+                                                    if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
+                                                        send_closed = true;
+                                                        break;
+                                                    }
                                                 }
                                             }
                                             if bad_tok {
@@ -3192,7 +3298,7 @@ pub fn spawn_gpu_coordinator(
                                             }
                                             if used_ngram_skip && k_draft > 0 {
                                                 if emitted.len() < 4 {
-                                                    j.ngram_skip_cooldown = 4;
+                                                    j.ngram_skip_cooldown = 1;
                                                 }
                                             } else if j.ngram_skip_cooldown > 0 {
                                                 j.ngram_skip_cooldown -= 1;
@@ -3632,6 +3738,7 @@ pub fn spawn_gpu_coordinator(
                                         let mut b_n_keep = Vec::with_capacity(b_dec);
                                         let mut per_slot_emitted: Vec<Vec<i32>> = Vec::with_capacity(b_dec);
                                         let mut per_slot_finished: Vec<bool> = Vec::with_capacity(b_dec);
+                                        let mut per_slot_corrupt: Vec<Option<i32>> = Vec::with_capacity(b_dec);
                                         let mut row_off = 0usize;
                                         for (bi, &idx) in dec_indices.iter().enumerate() {
                                             let vl = b_verify_len[bi] as usize;
@@ -3639,8 +3746,14 @@ pub fn spawn_gpu_coordinator(
                                             let j = &mut active[idx];
                                             let mut emitted = Vec::with_capacity(vl);
                                             let mut finished = false;
+                                            let mut corrupt_raw: Option<i32> = None;
                                             for k in 0..vl {
                                                 let raw_y = target_toks[row_off + k];
+                                                if !(0..VALID_VOCAB_LIMIT).contains(&raw_y) {
+                                                    corrupt_raw = Some(raw_y);
+                                                    finished = true;
+                                                    break;
+                                                }
                                                 let mut tok = raw_y;
                                                 j.lease.filter_committed_token(&mut tok, &metrics);
                                                 if !j.ignore_eos && tok == TOKEN_EOS {
@@ -3661,6 +3774,7 @@ pub fn spawn_gpu_coordinator(
                                             b_n_keep.push(emitted.len().max(1) as i32);
                                             per_slot_emitted.push(emitted);
                                             per_slot_finished.push(finished);
+                                            per_slot_corrupt.push(corrupt_raw);
                                         }
                                         // Dispatch async GPU commit BEFORE CPU wakes HTTP SSE threads & updates SpecMem!
                                         let _ = engine.spec_commit_multi_head(&b_slots, &b_base_pos, &b_n_keep, &b_verify_len);
@@ -3673,14 +3787,19 @@ pub fn spawn_gpu_coordinator(
                                             let j = &mut active[idx];
                                             let mut send_closed = false;
                                             let mut bad_tok = false;
-                                            for &tok in emitted {
-                                                if quarantine_if_corrupt_token(j, tok, "spec_multi") {
-                                                    bad_tok = true;
-                                                    break;
-                                                }
-                                                if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
-                                                    send_closed = true;
-                                                    break;
+                                            if let Some(bad_raw) = per_slot_corrupt[bi] {
+                                                let _ = quarantine_if_corrupt_token(j, bad_raw, "spec_multi");
+                                                bad_tok = true;
+                                            } else {
+                                                for &tok in emitted {
+                                                    if quarantine_if_corrupt_token(j, tok, "spec_multi") {
+                                                        bad_tok = true;
+                                                        break;
+                                                    }
+                                                    if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
+                                                        send_closed = true;
+                                                        break;
+                                                    }
                                                 }
                                             }
                                             if bad_tok {
@@ -3706,7 +3825,7 @@ pub fn spawn_gpu_coordinator(
                                             }
                                             if used_pre[bi] && k_draft > 0 {
                                                 if emitted.len() < 3 {
-                                                    j.ngram_skip_cooldown = 2;
+                                                    j.ngram_skip_cooldown = 1;
                                                 }
                                             } else if j.ngram_skip_cooldown > 0 {
                                                 j.ngram_skip_cooldown -= 1;
@@ -4494,6 +4613,7 @@ fn is_fatal_cluster_err(err: &str) -> bool {
         || err.contains("bcast")
         || err.contains("ced_gather")
         || err.contains("set_vocab_mask_batch")
+        || err.contains("set_page_table")
         || err.contains("clear_vocab_mask")
         || err.contains("clear vocab mask")
         || err.contains("AG kv")
@@ -4643,18 +4763,24 @@ fn accept_job(
         GpuCommand::EvalPromptLogprobs {
             lease,
             prompt_ids,
+            plugin,
             reply_tx,
         } => {
             let slot_id = lease.slot_id as i32;
             let pt = lease.snapshot_page_tables();
+            let plugin_tuple = if plugin.has_active() {
+                Some((plugin.lora_id, plugin.lora_scale, plugin.glp_id, plugin.glp_alpha))
+            } else {
+                None
+            };
             let res = engine
                 .sync_slot_page_tables_head(slot_id, &pt)
-                .and_then(|()| engine.eval_prompt_logprobs_head(slot_id, &prompt_ids));
+                .and_then(|()| engine.eval_prompt_logprobs_head(slot_id, &prompt_ids, plugin_tuple));
             drop(lease);
             let _ = reply_tx.send(res);
             return Ok(());
         }
-        GpuCommand::GracefulShutdown(_) => {
+        GpuCommand::ReclaimMemory | GpuCommand::GracefulShutdown(_) => {
             return Ok(());
         }
     };
@@ -4751,6 +4877,7 @@ fn accept_job(
         plugin: job.plugin,
         has_tools: job.has_tools,
         ignore_eos: job.ignore_eos,
+        sys_prefix_split_pos: job.sys_prefix_split_pos,
         glp_shield_in_tag: false,
         glp_json_depth: 0,
         runaway: RunawayDetector::default(),
@@ -4879,6 +5006,7 @@ mod pld_tests {
                 has_vision: false,
                 has_json_fsm: false,
                 prefill_only_state: false,
+                needs_sys_split: false,
                 last_progress: now,
                 srtf_wait_turns: 0,
                 donor_waiters: 0,
@@ -4890,6 +5018,7 @@ mod pld_tests {
                 has_vision: false,
                 has_json_fsm: false,
                 prefill_only_state: false,
+                needs_sys_split: false,
                 last_progress: old,
                 srtf_wait_turns: 0,
                 donor_waiters: 0,
@@ -4901,6 +5030,7 @@ mod pld_tests {
                 has_vision: false,
                 has_json_fsm: false,
                 prefill_only_state: false,
+                needs_sys_split: false,
                 last_progress: now,
                 srtf_wait_turns: 0,
                 donor_waiters: 0,
@@ -4942,6 +5072,7 @@ mod pld_tests {
                 has_vision: false,
                 has_json_fsm: false,
                 prefill_only_state: false,
+                needs_sys_split: false,
                 last_progress: now,
                 srtf_wait_turns: 1,
                 donor_waiters: 0,
@@ -4953,6 +5084,7 @@ mod pld_tests {
                 has_vision: false,
                 has_json_fsm: false,
                 prefill_only_state: false,
+                needs_sys_split: false,
                 last_progress: now,
                 srtf_wait_turns: 24,
                 donor_waiters: 0,
@@ -4970,6 +5102,7 @@ mod pld_tests {
                 has_vision: false,
                 has_json_fsm: false,
                 prefill_only_state: false,
+                needs_sys_split: false,
                 last_progress: now,
                 srtf_wait_turns: 0,
                 donor_waiters: 0,
@@ -4981,6 +5114,7 @@ mod pld_tests {
                 has_vision: false,
                 has_json_fsm: false,
                 prefill_only_state: false,
+                needs_sys_split: false,
                 last_progress: now,
                 srtf_wait_turns: 0,
                 donor_waiters: 3,
@@ -5093,6 +5227,7 @@ mod pld_tests {
             plugin: PluginBinding::default(),
             has_tools: false,
             ignore_eos: false,
+            sys_prefix_split_pos: 0,
             glp_shield_in_tag: false,
             glp_json_depth: 0,
             runaway: RunawayDetector::default(),
@@ -5297,6 +5432,7 @@ mod pld_tests {
                 plugin,
                 has_tools: false,
                 ignore_eos: false,
+                sys_prefix_split_pos: 0,
                 glp_shield_in_tag: false,
                 glp_json_depth: 0,
                 runaway: RunawayDetector::default(),
@@ -5354,6 +5490,7 @@ mod fatal_tests {
         assert!(is_fatal_cluster_err("AG wqb rc=-3"));
         // Mask batch failures must restart the cluster instead of leaving workers desynced.
         assert!(is_fatal_cluster_err("worker set_vocab_mask_batch rc=-1"));
+        assert!(is_fatal_cluster_err("head set_page_table rc=-1"));
         assert!(is_fatal_cluster_err("head set_vocab_mask_batch rc=-1"));
         assert!(is_fatal_cluster_err("bcast_bytes VOCAB_MASK body rc=-2"));
         assert!(is_fatal_cluster_err("clear vocab mask: head clear_vocab_mask rc=-1"));

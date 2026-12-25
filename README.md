@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.10.0</h1>
+<h1 align="center">WenFeng v1.11.0</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -13,40 +13,61 @@
 
 <p align="center">
   <strong>Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Direct Hugging Face Safetensors Inference Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% True Native <code>--mode lossless</code> &middot; <strong>Reads a 100-Page Codebase in <code>4.3 s</code> &middot; 4 Agents Simultaneously in <code>4.95 s</code></strong> &middot; <code>266/266</code> 0-Spill &amp; <code>0/589</code> Odd-UR <code>LDGSTS</code> &middot; <code>139/139</code> Tests &middot; <code>0</code> Crates &middot; <code>0</code> Python</em>
+  <em>100% True Native <code>--mode lossless</code> &middot; <strong><code>96.4%</code> Agent Prefix Reuse &middot; <code>0.000000</code> Exact Echo-Logprobs &middot; <code>4×138K</code> Cold @ <code>15,068 tok/s</code></strong> &middot; <code>266/266</code> 0-Spill &amp; <code>0/589</code> Odd-UR <code>LDGSTS</code> &middot; <code>141/141</code> Tests &middot; <code>0</code> Crates &middot; <code>0</code> Python</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.10.0-10b981?style=flat-square" alt="Release v1.10.0" />
+  <img src="https://img.shields.io/badge/release-v1.11.0-10b981?style=flat-square" alt="Release v1.11.0" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-266%2F266_0--Spill_%C2%B7_0%2F589_Odd--UR_LDGSTS-06b6d4?style=flat-square" alt="266/266 0-Spill 0-Odd-UR LDGSTS" />
-  <img src="https://img.shields.io/badge/Live--Donor_4x65K-4.95s_(144K_Saved)_%C2%B7_4%2F4_NIAH-059669?style=flat-square" alt="Live-Donor 4x65K 4.95s" />
-  <img src="https://img.shields.io/badge/Cold_Lossless_Prefill-131K_15.07K_%C2%B7_262K_14.76K_%C2%B7_1M_71.2s-14b8a6?style=flat-square" alt="Cold Lossless Prefill" />
-  <img src="https://img.shields.io/badge/6--Tenant_Storm-137ms_TTFT_%C2%B7_38.8ms_p95_Gap_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="6-Tenant Storm 137ms TTFT" />
-  <img src="https://img.shields.io/badge/Cluster_Hygiene-WFC2_%C2%B7_Ring4_CAS_%C2%B7_SSD--TRIM_%2B1.8GiB_UMA-8b5cf6?style=flat-square" alt="Cluster Hygiene" />
-  <img src="https://img.shields.io/badge/Tests-139%2F139_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="139/139 Tests PASS" />
+  <img src="https://img.shields.io/badge/Agent_Prefix_Reuse-96.4%25_Hit_(3.15x)_%C2%B7_0%2F7_DSML_Leaks-059669?style=flat-square" alt="Agent Prefix Reuse 96.4%" />
+  <img src="https://img.shields.io/badge/Echo_Logprobs-0.000000_Exact_L100..256_%C2%B7_max__tokens%3D0-14b8a6?style=flat-square" alt="Echo Logprobs 0.000000" />
+  <img src="https://img.shields.io/badge/4x138K_Cold_Prefill-15%2C068_tok%2Fs_%C2%B7_4%2F4_NIAH_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="4x138K Cold Prefill" />
+  <img src="https://img.shields.io/badge/File--Edit_PLD-174.6_tok%2Fs_%C2%B7_0.225s_Disconnect_Cancel-8b5cf6?style=flat-square" alt="File-Edit PLD 174.6 tok/s" />
+  <img src="https://img.shields.io/badge/Tests-141%2F141_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="141/141 Tests PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python-6366f1?style=flat-square" alt="0 Crates 0 Python" />
   <img src="https://img.shields.io/badge/ClockGuard-%3C%3D2200_MHz_Safe-0ea5e9?style=flat-square" alt="ClockGuard 2200 MHz" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0 License" />
 </p>
 
-![WenFeng v1.10.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
+![WenFeng v1.11.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
 
 ---
 
 ## At a Glance — What These Numbers Mean in Plain English
 
-You don't need to be a CUDA engineer to understand what WenFeng v1.10.0 delivers on **4&times; NVIDIA DGX Spark (GB10)** running the unmodified **552B `DeepSeek-V4.1-Flash-1214`** model:
+You don't need to be a CUDA engineer to understand what WenFeng v1.11.0 delivers on **4&times; NVIDIA DGX Spark (GB10)** running the unmodified **552B `DeepSeek-V4.1-Flash-1214`** model:
 
 | Everyday Scenario | Real-Silicon Result (`--mode lossless`) | What It Feels Like |
 |---|---:|---|
-| **📖 Reading a large codebase (`65K` / `131K` / `1M` tokens)** | **`4.3 s`** / **`8.7 s`** / **`71.2 s`** (`15,066 tok/s`) | Reads a ~100-page repository in 4 seconds and an entire **1-million-token** project in ~71 seconds — with **zero lossy quantization**. |
-| **🤝 4 AI agents opening the same 65K repo at once** | **`4.95 s` total** (`144,128` tokens saved, `4/4` exact) | Instead of waiting ~18 seconds for 4 redundant reads, Live-Donor shares the computation in flight (`~39.2K tok/s` effective). |
-| **⚡ Follow-up question on the same context (`32K` / `256K`)** | **`0.036 s`** (`63.5×`) / **`0.028 s`** (`8.59M tok/s`) | Instantaneous multi-turn coding &amp; chat — cached context resumes in milliseconds with bit-identical `T=0` output. |
-| **✍️ Writing code, math, or prose (1 user vs 32 users)** | **`118.1`** (Math) · **`116.3`** (Code) · **`375.8 tok/s`** (`C=32`) | Streams code at ~85–90 words/sec for one user, and cleanly serves 32 simultaneous users without dropping a single request. |
-| **🌊 Heavy multi-tenant office workload (6 workloads at once)** | **`137 ms` TTFT** · **`38.8 ms` p95 gap** · **`0` errors** | Interactive chat stays buttery-smooth even while 2&times;50K docs, 4 LoRA/GLP adapters, Vision, strict JSON, and client aborts run concurrently. |
-| **🧩 Simplicity &amp; trustworthiness** | **`0` Python · `0` crates · `0` disk on Workers** | Single pure-Rust + CUDA binary loads official Hugging Face `*.safetensors` directly — **`266/266`** 0-spill &amp; `0/589` odd-UR `LDGSTS` verified. |
+| **🤖 Autonomous coding agents reusing a `3.5K` system+tools prompt** | **`96.4%` cache hit** (`680 ms → 216 ms`, **`3.15×` faster**) + **`174.6 tok/s`** file edits | Every new Agent turn &amp; parallel subagent skips ~96% of system+tools prefill, streams file edits at 174+ tok/s, and leaks **`0/7`** raw DSML tags. |
+| **📖 4 simultaneous cold `138K` docs (`554K` unique tokens) / TRUE `1M`** | **`15,068 tok/s`** (`36.8 s`, `4/4` exact) / **`74.1 s`** (`976K`, exact NIAH) | Swallows 4 completely distinct 200-page codebases simultaneously with zero OOM, zero stalls, and zero lossy quantization. |
+| **🔬 Exact perplexity &amp; eval scoring (`echo: true, logprobs: 1, max_tokens: 0`)** | **`0.000000` diff** across `L = 100..256` (`0.000000` repeat) | Bit-exact length-invariant OpenAI `logprobs` schema (`tokens`, `token_logprobs`, `top_logprobs`, `text_offset`) with full LoRA/GLP plugin support. |
+| **⚡ Follow-up question on cached context (`32K` / `256K`)** | **`0.033 s`** / **`0.028 s`** (`8.59M tok/s`) | Instantaneous multi-turn coding &amp; chat — cached context resumes in milliseconds with bit-identical `T=0` output. |
+| **✍️ Writing math, code, or prose (1 user vs 32 users)** | **`121.0`** (Math) · **`117.3`** (Code) · **`378.7 tok/s`** (`C=32`) | Streams code/math at ~90 words/sec for one user, passes `ramp C=8` (`4.22 s`), and serves 32 simultaneous users cleanly (`32/32`). |
+| **🛡️ Production resilience (disconnects, memory pressure, 6-tenant storm)** | **`0.225 s`** disconnect cancel · **`7.50 s`** 6-tenant storm · **`0` new Xids** | Disconnected clients free GPU slots in 225 ms even mid-`<think>`; oversized requests under RAM pressure get selective HTTP `503` without killing healthy chat. |
 
 ---
+
+## What's New in WenFeng v1.11.0 (5 Production Stability, Agent Parity &amp; Exact Echo-Logprobs Pillars)
+
+1. **📡 200GbE RDMA Bulk Control Offload &amp; Hardened Ring4 Rendezvous (`resident_engine.rs`, `ring4_collective.c`)**:
+   - **Zero Management-TCP Stalls Under `4×138K`–`4×154K` Prefills**: Automatically routes `> 64 KiB` payloads of `CMD_OP_STEP`, `CMD_OP_PREFETCH_L1`, and `CMD_OP_VISION_INJECT` over `ring.bcast_bytes()` (200GbE CX-7 RDMA) instead of serial management TCP, eliminating multi-rank `wait_flag` skew during heavy concurrent prefills (**`4×138K = 553,996` distinct cold tokens in `36.77 s`**, **`15,068 tok/s`**, `4/4` exact NIAH, `0` new Xids).
+   - **Hardened Ring4 Bootstrap &amp; Bench**: `wenfeng_ring4_open` and `wenfeng_run_ring4_bench` tolerate duplicate/invalid `wrank` probes and truncated handshakes after `"WFR4"` magic, enforce `10 s` `SO_RCVTIMEO` + `poll()` deadlines, close `listen_fd` immediately after all 3 workers join, and clean up all fds/rails/slabs on error paths.
+2. **🛡️ Immediate Taint-Bit Prefix Quarantine, Pre-Guard NaN Ordering &amp; Selective HTTP `503` Memory Admission (`resident.rs`, `scheduler.rs`, `gpu_worker.rs`)**:
+   - **Refcount-Safe Tail Eviction + Immediate Taint Propagation**: Fixes a refcount guard in `evict_high_tail_unpinned()` for `short_prefixes`, adds `tainted: bool` to both `CachedPrefixBlock` and `ShortPrefixEntry`, marks all pinned blocks + Radix descendants + anchored short prefixes as `tainted` immediately on fault (even while sibling `refcount > 0`), excludes tainted entries from all probes/attaches/commits, and auto-reclaims them in `free_slot()` once the last sibling releases.
+   - **Pre-`ThinkingGuard` Corrupt-Token Isolation**: Moves `quarantine_if_corrupt_token()` strictly BEFORE `ThinkingGuard` rewriting on all 3 speculative decode paths (`spec_tree`, `spec_c1`, `spec_multi`), adds `"set_page_table"` to `is_fatal_cluster_err`, and fixes the latent `65 <= M <= 128` Engram fallback in `wenfeng_resident_fwd.cu` (`else if (M > 1)`).
+   - **2-Stage Progressive Reclamation &amp; Selective Per-Request HTTP `503`**: Aligns `WENFENG_VMM_EMERGENCY_MIB=768` with `WENFENG_MIN_AVAIL_MIB=768` (eliminating `[512, 768) MiB` deferral deadlocks), adds `GpuCommand::ReclaimMemory` to wake an idle GPU coordinator immediately instead of waiting 15 s, runs 2-stage vision/glibc/high-tail/LRU/VMM reclamation, and selectively returns HTTP `503 Service Unavailable` (`Retry-After: 2`) ONLY to oversized requests that still cannot fit while allowing lightweight interactive queries to proceed safely.
+3. **🔬 Exact `0.000000` Length-Invariant `/v1/completions` `echo: true, logprobs: 1, max_tokens: 0` (`resident_engine.rs`, `lib.rs`)**:
+   - Supports `max_tokens: 0` when `echo: true` (or `prompt_logprobs`), preserves active LoRA/GLP plugins through `EvalPromptLogprobs`, removes `+16` cold-lease padding, and uses strict `BINV=1` `chunk_m <= 16` stepping for `plen <= 256` — achieving **`0.000000` max diff** across `L = 100, 104, 128, 129, 140, 160, 192, 193, 256` and **`0.000000` repeat diff**, with complete OpenAI `logprobs` schema (`tokens`, `token_logprobs`, `top_logprobs`, `text_offset`) and detokenized echo text for token-ID prompts.
+4. **🤖 Zero-Leak Multi-Endpoint Agent Parity &amp; RFC 8259 Strict JSON (`lib.rs`, `tool_stream.rs`, `json.rs`)**:
+   - **Zero DSML Leaks Across ALL 6 No-Tools / `tool_choice: "none"` Paths**: Introduces `StreamToolParser::new_suppress()` (streaming) and `strip_dsml_tool_blocks()` (non-streaming) across OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, and `/v1/responses`, plus always-on `tool_choice: "none"` directives even without a `tools` array, self-closing DSML invoke/parameter support, valid-tool-name filtering, trailing-prose preservation, and strict RFC 8259 control-char &amp; number validation in `json.rs` (**`0/7` DSML leaks** certified live).
+   - **Full Anthropic &amp; OpenAI `/v1/responses` Agent Completeness**: Maps Anthropic `input_schema → parameters`, supports multimodal images &amp; `is_error: true` inside `tool_result`, adds `cache_read_input_tokens` and accurate `/v1/messages/count_tokens` (`336 == 336`), fixes Anthropic EOS-in-think &amp; `signature_delta` ordering, guarantees JSON object `tool_use.input`, merges consecutive `/v1/responses` `function_call` items into a single `<｜DSML｜ calls>` container attached to the preceding assistant turn, preserves non-string JSON `function_call_output`, emits `response.function_call_arguments.delta` + exact `output_index` order, wires `text.format` `json_schema`, and emits OpenAI SSE `"role": "assistant"` once on the first delta chunk only.
+5. **⚡ Agent System+Tools Prefix Splitting (`96.4%` Hit), `64K` File-Edit PLD (`174.6 tok/s`) &amp; `0.225 s` Universal Disconnect Cancel (`gpu_worker.rs`, `lib.rs`)**:
+   - **Zero-Cost `TOK_USER` System+Tools Boundary Snapshotting**: Automatically detects the 128-token-aligned leading system+tools boundary (`sys_prefix_split_pos`) and splits+snapshots a 0-ULP SWA-128 checkpoint on the first cold pass (plus lowers `WENFENG_LIVE_DONOR_MIN_TOKENS=1024`), raising sequential Agent prefix reuse on `< 5,760`-token prompts from **`0% → 96.4%`** (`3,456/3,585` tokens, `680 ms → 216 ms`, `3.15×` faster) while sharing 4× simultaneous cold bursts via Live-Donor.
+   - **64K Agent File-Edit PLD &amp; Universal `250 ms` / `500 ms` Disconnect Cancellation**: Doubles `PLD_WINDOW` to `65,536` with `ngram_skip_cooldown = 1` (**`174.6 tok/s`** end-to-end file-edit decode), and runs non-blocking `peer_socket_alive` checks across ALL streaming and non-streaming paths so clients disconnecting mid-`<think>` or mid-tool-buffering free GPU slots in **`0.225 s`**. All **`141/141`** workspace unit tests pass with `0` warnings.
+
+<details>
+<summary>Previous Release Highlights (WenFeng v1.10.0 — Hardware/Runtime Hardening, Live-Donor &amp; SSD-Principle Hygiene)</summary>
 
 ## What's New in WenFeng v1.10.0 (Hardware/Runtime Hardening + Live-Donor &amp; Pack-4K SRTF + SSD-Principle Hygiene)
 
@@ -67,6 +88,8 @@ You don't need to be a CUDA engineer to understand what WenFeng v1.10.0 delivers
 5. **🔬 Full Real-World Production Stress Certification on `0912` (`4× GB10`, `2184 MHz` Stock Lossless + 4 LoRAs + 1 GLP)**:
    - **`wenfeng bench`**: Single-stream `C=1` Math **`118.1`** / Code **`116.3`** / Prose **`77.9–84.9 tok/s`**; cold lossless prefill `pp65K` **`15,003`**, `pp131K` **`15,066`**, `pp262K` **`14,762 tok/s`**; `32K` prefix cache `2.287 s → 0.036 s` (`63.5×`); `C=32` **`375.8 tok/s`** (`32/32` PASS); `T=0` cold=warm hash **`match=true`** (`68c2a957b752ebb9`); `stall-3` `131K` under active decode `dec_mean=0.041 s` / `p90=0.073 s` / `probe_p50=0.180 s`.
    - **6-Tenant Simultaneous Production Storm (`15.03 s` wall)**: `2×50K` Live-Donor (`2/2` PASS) + 6 continuous SSE chats (**`137 ms` TTFT p50, `38.8 ms` p95 gap**) + 4 live plugins (`NearCyber`, `Warmind`, `TinyERC3`, `DeriskedLora`, `4/4`) + Native 32L Vision (`0.33 s` solo / `2.51 s` storm) + strict `json_schema` + `/v1/responses` `previous_response_id` chain + Anthropic `/v1/messages` + **8 mid-flight `350 ms` TCP aborts** → `0` errors, `active_slots=0`, `0` new Xids across all 4 nodes, **`139/139`** workspace unit tests PASS.
+
+</details>
 
 <details>
 <summary>Previous Release Highlights (WenFeng v1.9.4–v1.9.0 Production Hardening)</summary>
