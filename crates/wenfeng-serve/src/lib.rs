@@ -32,7 +32,7 @@ use grammar::{JsonGrammarFsm, JsonVocabTable};
 use json::{json_escape, parse_json, JsonObj, JsonVal};
 use scheduler::{
     probe_gpu_telemetry_once, AcquireError, BatchScheduler, GpuTelemetry, PluginBinding, PluginRegistry,
-    SamplingParams, ServerConfig, SlotLease, MAX_MODEL_CONTEXT,
+    SamplingParams, ServerConfig, SlotLease, StatePinError, MAX_MODEL_CONTEXT,
 };
 use tokenizer::{BpeTokenizer, ChatMessage, Utf8StreamDecoder, IMG_SENTINEL};
 use tool_stream::{strip_leading_dsml_closing_wrappers, StreamToolParser};
@@ -4549,6 +4549,26 @@ fn handle_nll(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::
     }
 }
 
+/// Maps state-pin admission errors to clean HTTP statuses:
+/// malformed requests -> 400, unknown state -> 404, pinned-state budget / handle-cap / KV
+/// capacity rejection -> 503 (never 500 or a panic for budget exhaustion).
+fn state_pin_http_status(err: &StatePinError) -> &'static str {
+    match err {
+        StatePinError::InvalidRequest(_) => "400 Bad Request",
+        StatePinError::NotFound(_) => "404 Not Found",
+        StatePinError::StateExceedsBudget { .. }
+        | StatePinError::BudgetExhausted { .. }
+        | StatePinError::TooManyHandles { .. }
+        | StatePinError::KvPool(_) => "503 Service Unavailable",
+    }
+}
+
+fn send_state_pin_error(stream: &mut TcpStream, err: &StatePinError) -> std::io::Result<()> {
+    let status = state_pin_http_status(err);
+    let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err.to_string()));
+    send_http(stream, status, "application/json", &msg)
+}
+
 /// `POST /v1/state/snapshot` — prefills prompt (aligned to 128-tok prefix blocks),
 /// commits GPU KV + SWA-128 into `prefix_cache` (`share_to_prefix_cache` dual-write!),
 /// pins a resident `state_id`, and optionally persists immediately to 4-node parallel NVMe.
@@ -4582,6 +4602,11 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
     }
     let aligned_len = n_blocks * PREFIX_BLOCK_TOKENS;
     let aligned_tokens = prompt_ids[..aligned_len].to_vec();
+    // Fail fast before acquiring a slot / running prefill if this single state can never fit the
+    // pinned-state budget (budget rejection -> clean 503, no GPU work or pin leak).
+    if let Err(e) = state.sched.precheck_state_pin_budget(aligned_len) {
+        return send_state_pin_error(stream, &e);
+    }
     // Trim cleanly to `aligned_len + 1` so `prefix_target == aligned_len` with zero wasted tail tokens!
     if prompt_ids.len() > aligned_len {
         prompt_ids.truncate(aligned_len + 1);
@@ -4628,10 +4653,7 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
     };
     let (state_id, n_toks, swa_snap_id) = match state.sched.register_state_from_prefix(prefix_hashes, aligned_tokens) {
         Ok(x) => x,
-        Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            return send_http(stream, "500 Internal Server Error", "application/json", &msg);
-        }
+        Err(e) => return send_state_pin_error(stream, &e),
     };
     let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
     let mut persisted_bytes = 0u64;
@@ -4782,6 +4804,11 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
         .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     let n_blocks = tokens.len() / PREFIX_BLOCK_TOKENS;
+    // Budget pre-flight: reject a single over-budget snapshot with a clean 503 *before*
+    // allocating imported pages or interrupting the GPU cluster with a state load.
+    if let Err(e) = state.sched.precheck_state_pin_budget(tokens.len()) {
+        return send_state_pin_error(stream, &e);
+    }
     let (pts, snap_id) = match state.sched.alloc_import_state_pages(n_blocks) {
         Ok(x) => x,
         Err(e) => {
@@ -4828,10 +4855,9 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
     };
     let (state_id, n_toks) = match state.sched.commit_imported_state(tokens, &pts, snap_id, true) {
         Ok(x) => x,
-        Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            return send_http(stream, "500 Internal Server Error", "application/json", &msg);
-        }
+        // `commit_imported_state` reclaims imported pages/snap on budget/handle rejection, so a
+        // clean 503 is returned with zero leaked pinned or imported KV pages.
+        Err(e) => return send_state_pin_error(stream, &e),
     };
     let reload_ms = t0.elapsed().as_secs_f64() * 1e3;
     let resp = format!(
@@ -4880,8 +4906,7 @@ fn handle_state_fork(stream: &mut TcpStream, state: &AppState, body: &str) -> st
             send_http(stream, "200 OK", "application/json", &resp)
         }
         Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            send_http(stream, "404 Not Found", "application/json", &msg)
+            send_state_pin_error(stream, &e)
         }
     }
 }
@@ -6098,5 +6123,44 @@ mod tests {
         assert!(validate_sampling_request(&bad_rf, false).is_err());
         let ok_req = parse_json(r#"{"temperature": 0.7, "top_p": 0.95, "max_tokens": 128}"#).unwrap();
         assert!(validate_sampling_request(&ok_req, true).is_ok());
+    }
+
+    #[test]
+    fn test_state_pin_error_http_mapping_never_500_on_budget_rejection() {
+        // `/v1/state/load` (and snapshot/fork) map admission rejections to clean 4xx/503,
+        // never 500 or a panic.
+        assert_eq!(
+            state_pin_http_status(&StatePinError::InvalidRequest("bad".into())),
+            "400 Bad Request"
+        );
+        assert_eq!(
+            state_pin_http_status(&StatePinError::NotFound("st_missing".into())),
+            "404 Not Found"
+        );
+        for err in [
+            StatePinError::StateExceedsBudget { requested_tokens: 1_048_576, budget_tokens: 524_288 },
+            StatePinError::BudgetExhausted {
+                requested_tokens: 128,
+                projected_tokens: 256,
+                budget_tokens: 128,
+                protected_states: 2,
+                evicted_states: 0,
+            },
+            StatePinError::TooManyHandles { max_handles: 64, protected_states: 64 },
+            StatePinError::KvPool("KV pool capacity reached during snapshot import".into()),
+        ] {
+            assert_eq!(
+                state_pin_http_status(&err),
+                "503 Service Unavailable",
+                "budget/capacity rejection must be a clean 503, got: {err}"
+            );
+        }
+        let msg = StatePinError::StateExceedsBudget {
+            requested_tokens: 1_048_576,
+            budget_tokens: 524_288,
+        }
+        .to_string();
+        assert!(msg.contains("1048576") && msg.contains("524288"));
+        assert!(msg.contains("WENFENG_MAX_STATE_PIN_TOKENS"));
     }
 }
