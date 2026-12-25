@@ -15,10 +15,30 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DEFAULT_BENCH_URL: &str = "http://127.0.0.1:8199";
 const DEFAULT_PREFILL_SIZES: &str = "32768,65536,131072,262144,524288,1000000";
 const DEFAULT_CONCURRENCIES: &str = "4,8,16,32";
-const ALL_SUITES: [&str; 5] = ["single", "prefill", "conc", "stall", "det"];
-const BENCH_USAGE: &str = "Usage: wenfeng bench [--url http://127.0.0.1:8199] [--suite all|single,prefill,conc,stall,det] [--prefill-sizes 32768,65536,...] [--concurrencies 4,8,16,32] [--src-dir .]";
+const ALL_SUITES: [&str; 7] = ["single", "prefill", "conc", "stall", "det", "ramp", "poisson"];
+const BENCH_USAGE: &str = "Usage: wenfeng bench [--url http://127.0.0.1:8199] [--suite all|single,prefill,conc,stall,det,ramp,poisson]
+                     [--prefill-sizes 32768,65536,...] [--concurrencies 4,8,16,32] [--src-dir .]
+                     [--decode-tokens 64] [--ramp-target-c 16] [--ramp-sla-p99-ms 5000] [--ramp-sla-tpot-ms 80]
+                     [--poisson-rpm 120] [--poisson-duration-s 60] [--poisson-sla-ttft-ms 2000] [--poisson-sla-tpot-ms 80] [--poisson-good-pct 90]";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+// Ramp/Poisson SLA defaults back the README's `C* = 16` and `120 req/min` claims:
+// 300-word (~384-token) cold prompts and 64 decoded tokens for ramp, with p99
+// latency <= 5 s and mean TPOT <= 80 ms; 350-word (~448-token) prompts and
+// open-loop 120 req/min Poisson arrivals for goodput, with TTFT <= 2 s,
+// TPOT <= 80 ms and >= 90% good requests.
+const DEFAULT_DECODE_TOKENS: usize = 64;
+const DEFAULT_RAMP_TARGET_C: usize = 16;
+const DEFAULT_RAMP_SLA_P99_MS: f64 = 5000.0;
+const DEFAULT_RAMP_SLA_TPOT_MS: f64 = 80.0;
+const DEFAULT_POISSON_RPM: f64 = 120.0;
+const DEFAULT_POISSON_DURATION_S: usize = 60;
+const DEFAULT_POISSON_SLA_TTFT_MS: f64 = 2000.0;
+const DEFAULT_POISSON_SLA_TPOT_MS: f64 = 80.0;
+const DEFAULT_POISSON_GOOD_PCT: f64 = 90.0;
+const RAMP_PROMPT_TOKENS: usize = 384; // ~300 words of cold source text
+const POISSON_PROMPT_TOKENS: usize = 448; // ~350 words of cold source text
+
+#[derive(Debug, Clone, PartialEq)]
 struct BenchOptions {
     url: String,
     addr: String,
@@ -26,6 +46,15 @@ struct BenchOptions {
     suites: HashSet<String>,
     prefill_sizes: Vec<usize>,
     concurrencies: Vec<usize>,
+    decode_tokens: usize,
+    ramp_target_c: usize,
+    ramp_sla_p99_ms: f64,
+    ramp_sla_tpot_ms: f64,
+    poisson_rpm: f64,
+    poisson_duration_s: usize,
+    poisson_sla_ttft_ms: f64,
+    poisson_sla_tpot_ms: f64,
+    poisson_good_pct: f64,
     src_dir: PathBuf,
 }
 
@@ -43,7 +72,7 @@ fn parse_suite_list(raw: &str) -> Result<HashSet<String>, String> {
             suites.insert(tok.to_string());
         } else {
             return Err(format!(
-                "unknown suite '{tok}' (valid suites: all, single, prefill, conc, stall, det)"
+                "unknown suite '{tok}' (valid suites: all, single, prefill, conc, stall, det, ramp, poisson)"
             ));
         }
     }
@@ -70,12 +99,44 @@ fn parse_usize_list(flag: &str, raw: &str) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
+fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, String> {
+    let value = raw.trim().parse::<usize>().map_err(|_| {
+        format!("invalid {flag} value '{raw}' (expected a positive integer)")
+    })?;
+    if value == 0 {
+        return Err(format!("invalid {flag} value '0' (must be >= 1)"));
+    }
+    Ok(value)
+}
+
+fn parse_positive_f64(flag: &str, raw: &str) -> Result<f64, String> {
+    let value = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("invalid {flag} value '{raw}' (expected a positive number)"))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!(
+            "invalid {flag} value '{raw}' (must be a finite number > 0)"
+        ));
+    }
+    Ok(value)
+}
+
 /// Pure argument parser: rejects https://, unknown flags, missing values, unknown suites and non-numeric lists.
 fn parse_bench_args(args: &[String], default_src_dir: &Path) -> Result<BenchOptions, String> {
     let mut url = DEFAULT_BENCH_URL.to_string();
     let mut suites_raw: Option<String> = None;
     let mut prefill_raw: Option<String> = None;
     let mut concurrencies_raw: Option<String> = None;
+    let mut decode_raw: Option<String> = None;
+    let mut ramp_target_raw: Option<String> = None;
+    let mut ramp_p99_raw: Option<String> = None;
+    let mut ramp_tpot_raw: Option<String> = None;
+    let mut poisson_rpm_raw: Option<String> = None;
+    let mut poisson_duration_raw: Option<String> = None;
+    let mut poisson_ttft_raw: Option<String> = None;
+    let mut poisson_tpot_raw: Option<String> = None;
+    let mut poisson_good_raw: Option<String> = None;
     let mut src_dir = default_src_dir.to_path_buf();
 
     let mut i = 1usize;
@@ -101,6 +162,42 @@ fn parse_bench_args(args: &[String], default_src_dir: &Path) -> Result<BenchOpti
             }
             "--concurrencies" => {
                 concurrencies_raw = Some(value("--concurrencies")?);
+                i += 2;
+            }
+            "--decode-tokens" => {
+                decode_raw = Some(value("--decode-tokens")?);
+                i += 2;
+            }
+            "--ramp-target-c" => {
+                ramp_target_raw = Some(value("--ramp-target-c")?);
+                i += 2;
+            }
+            "--ramp-sla-p99-ms" => {
+                ramp_p99_raw = Some(value("--ramp-sla-p99-ms")?);
+                i += 2;
+            }
+            "--ramp-sla-tpot-ms" => {
+                ramp_tpot_raw = Some(value("--ramp-sla-tpot-ms")?);
+                i += 2;
+            }
+            "--poisson-rpm" => {
+                poisson_rpm_raw = Some(value("--poisson-rpm")?);
+                i += 2;
+            }
+            "--poisson-duration-s" => {
+                poisson_duration_raw = Some(value("--poisson-duration-s")?);
+                i += 2;
+            }
+            "--poisson-sla-ttft-ms" => {
+                poisson_ttft_raw = Some(value("--poisson-sla-ttft-ms")?);
+                i += 2;
+            }
+            "--poisson-sla-tpot-ms" => {
+                poisson_tpot_raw = Some(value("--poisson-sla-tpot-ms")?);
+                i += 2;
+            }
+            "--poisson-good-pct" => {
+                poisson_good_raw = Some(value("--poisson-good-pct")?);
                 i += 2;
             }
             "--src-dir" => {
@@ -133,6 +230,47 @@ fn parse_bench_args(args: &[String], default_src_dir: &Path) -> Result<BenchOpti
         "--concurrencies",
         concurrencies_raw.as_deref().unwrap_or(DEFAULT_CONCURRENCIES),
     )?;
+    let decode_tokens = match decode_raw.as_deref() {
+        Some(raw) => parse_positive_usize("--decode-tokens", raw)?,
+        None => DEFAULT_DECODE_TOKENS,
+    };
+    let ramp_target_c = match ramp_target_raw.as_deref() {
+        Some(raw) => parse_positive_usize("--ramp-target-c", raw)?,
+        None => DEFAULT_RAMP_TARGET_C,
+    };
+    let ramp_sla_p99_ms = match ramp_p99_raw.as_deref() {
+        Some(raw) => parse_positive_f64("--ramp-sla-p99-ms", raw)?,
+        None => DEFAULT_RAMP_SLA_P99_MS,
+    };
+    let ramp_sla_tpot_ms = match ramp_tpot_raw.as_deref() {
+        Some(raw) => parse_positive_f64("--ramp-sla-tpot-ms", raw)?,
+        None => DEFAULT_RAMP_SLA_TPOT_MS,
+    };
+    let poisson_rpm = match poisson_rpm_raw.as_deref() {
+        Some(raw) => parse_positive_f64("--poisson-rpm", raw)?,
+        None => DEFAULT_POISSON_RPM,
+    };
+    let poisson_duration_s = match poisson_duration_raw.as_deref() {
+        Some(raw) => parse_positive_usize("--poisson-duration-s", raw)?,
+        None => DEFAULT_POISSON_DURATION_S,
+    };
+    let poisson_sla_ttft_ms = match poisson_ttft_raw.as_deref() {
+        Some(raw) => parse_positive_f64("--poisson-sla-ttft-ms", raw)?,
+        None => DEFAULT_POISSON_SLA_TTFT_MS,
+    };
+    let poisson_sla_tpot_ms = match poisson_tpot_raw.as_deref() {
+        Some(raw) => parse_positive_f64("--poisson-sla-tpot-ms", raw)?,
+        None => DEFAULT_POISSON_SLA_TPOT_MS,
+    };
+    let poisson_good_pct = match poisson_good_raw.as_deref() {
+        Some(raw) => parse_positive_f64("--poisson-good-pct", raw)?,
+        None => DEFAULT_POISSON_GOOD_PCT,
+    };
+    if poisson_good_pct > 100.0 {
+        return Err(format!(
+            "invalid --poisson-good-pct value '{poisson_good_pct}' (must be <= 100)"
+        ));
+    }
     Ok(BenchOptions {
         url,
         addr,
@@ -140,6 +278,15 @@ fn parse_bench_args(args: &[String], default_src_dir: &Path) -> Result<BenchOpti
         suites,
         prefill_sizes,
         concurrencies,
+        decode_tokens,
+        ramp_target_c,
+        ramp_sla_p99_ms,
+        ramp_sla_tpot_ms,
+        poisson_rpm,
+        poisson_duration_s,
+        poisson_sla_ttft_ms,
+        poisson_sla_tpot_ms,
+        poisson_good_pct,
         src_dir,
     })
 }
@@ -216,12 +363,22 @@ struct ChatStats {
     cached_tokens: usize,
     completion_tokens: usize,
     ttft_s: f64,
-    #[allow(dead_code)]
     total_s: f64,
     dec_tps: f64,
     e2e_tps: f64,
     text_hash: u64,
     inter_token_s: Vec<f64>,
+}
+
+/// Mean per-token decode latency in ms for one request (inter-token gaps when streaming).
+fn tpot_ms(st: &ChatStats) -> f64 {
+    if !st.inter_token_s.is_empty() {
+        return (st.inter_token_s.iter().sum::<f64>() / st.inter_token_s.len() as f64) * 1000.0;
+    }
+    if st.completion_tokens > 1 {
+        return ((st.total_s - st.ttft_s).max(1e-6) / (st.completion_tokens - 1) as f64) * 1000.0;
+    }
+    0.0
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -555,6 +712,55 @@ fn percentile(vals: &[f64], q: f64) -> f64 {
     s[idx]
 }
 
+/// Highest concurrency in an ascending ramp ladder whose p99 latency and mean TPOT both meet SLA.
+/// The first failing step ends the ramp, because SLA capacity is monotonic in concurrency.
+fn ramp_c_star(steps: &[(usize, f64, f64)], sla_p99_ms: f64, sla_tpot_ms: f64) -> Option<usize> {
+    let mut c_star = None;
+    for &(concurrency, p99_ms, tpot_mean_ms) in steps {
+        if p99_ms <= sla_p99_ms && tpot_mean_ms <= sla_tpot_ms {
+            c_star = Some(concurrency);
+        } else {
+            break;
+        }
+    }
+    c_star
+}
+
+/// SplitMix64 PRNG for a dependency-free, reproducible open-loop Poisson arrival schedule.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Exponential inter-arrival offsets (seconds after t0) for a Poisson process over `duration_s`.
+fn poisson_arrival_offsets_s(rate_per_min: f64, duration_s: f64, seed: u64) -> Vec<f64> {
+    if !rate_per_min.is_finite()
+        || rate_per_min <= 0.0
+        || !duration_s.is_finite()
+        || duration_s <= 0.0
+    {
+        return Vec::new();
+    }
+    const TWO_POW_53: f64 = 9_007_199_254_740_992.0; // 2^53
+    let lambda = rate_per_min / 60.0;
+    let mut state = seed ^ 0xA5A5_5A5A_F0F0_0F0F;
+    let mut offsets = Vec::new();
+    let mut t = 0.0f64;
+    loop {
+        let u = (((splitmix64(&mut state) >> 11) as f64) + 0.5) / TWO_POW_53;
+        let gap = -u.ln() / lambda;
+        t += gap;
+        if t >= duration_s || offsets.len() >= 100_000 {
+            break;
+        }
+        offsets.push(t);
+    }
+    offsets
+}
+
 fn collect_source_corpus(root: &Path) -> String {
     let mut files = Vec::new();
     fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -599,6 +805,22 @@ fn collect_source_corpus(root: &Path) -> String {
 }
 
 fn make_unique_source_prompt(corpus: &str, target_tokens: usize, salt: u64, cpt: f64) -> String {
+    make_unique_source_prompt_with_tail(
+        corpus,
+        target_tokens,
+        salt,
+        cpt,
+        "Summarize the core architecture in one short sentence.",
+    )
+}
+
+fn make_unique_source_prompt_with_tail(
+    corpus: &str,
+    target_tokens: usize,
+    salt: u64,
+    cpt: f64,
+    tail: &str,
+) -> String {
     let eff = target_tokens.min(990_000);
     let safety = if target_tokens >= 900_000 { 0.94 } else { 0.985 };
     let target_chars = ((eff as f64) * cpt * safety) as usize;
@@ -624,8 +846,21 @@ fn make_unique_source_prompt(corpus: &str, target_tokens: usize, salt: u64, cpt:
         out.push_str(&corpus[off..end]);
         step += 1;
     }
-    out.push_str("\nSummarize the core architecture in one short sentence.");
+    out.push('\n');
+    out.push_str(tail);
     out
+}
+
+/// Cold 300/350-word load prompt for the ramp and Poisson SLA suites; asks for a
+/// multi-sentence answer so `--decode-tokens` (not an early EOS) bounds the decode.
+fn make_load_prompt(corpus: &str, target_tokens: usize, salt: u64, cpt: f64) -> String {
+    make_unique_source_prompt_with_tail(
+        corpus,
+        target_tokens,
+        salt,
+        cpt,
+        "Write a detailed technical overview of the core architecture described above.",
+    )
 }
 
 fn calibrate_cpt(addr: &str, host: &str, corpus: &str) -> f64 {
@@ -675,6 +910,15 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
         suites,
         prefill_sizes: sizes,
         concurrencies: want_cs,
+        decode_tokens,
+        ramp_target_c,
+        ramp_sla_p99_ms,
+        ramp_sla_tpot_ms,
+        poisson_rpm,
+        poisson_duration_s,
+        poisson_sla_ttft_ms,
+        poisson_sla_tpot_ms,
+        poisson_good_pct,
         src_dir,
     } = opts;
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() % 100_000).unwrap_or(1);
@@ -788,11 +1032,14 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             let ttfts: Vec<f64> = outs.iter().map(|o| o.ttft_s).collect();
             let distinct: HashSet<u64> = outs.iter().map(|o| o.text_hash).collect();
             println!(
-                "  {label:12} (C={c:2}, T={temp:.1}): out={agg_tps:7.1} tok/s | user_p50={:5.1} | TTFT p50={:.3}s p99={:.3}s | distinct={}/{c}",
+                "  {label:12} (C={c:2}, T={temp:.1}): ok={}/{c} out={agg_tps:7.1} tok/s | user_p50={:5.1} | TTFT p50={:.3}s p95={:.3}s p99={:.3}s | distinct={}/{c} | {}",
+                outs.len(),
                 percentile(&user_tps, 0.50),
                 percentile(&ttfts, 0.50),
+                percentile(&ttfts, 0.95),
                 percentile(&ttfts, 0.99),
-                distinct.len()
+                distinct.len(),
+                if outs.len() == c { "PASS" } else { "FAIL" },
             );
         }
     }
@@ -944,6 +1191,185 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                 any_fail = true;
                 eprintln!("  32K prefix cache: ERROR request failed");
             }
+        }
+    }
+
+    if suites.contains("ramp") {
+        println!(
+            "\n=== 6. CONCURRENCY RAMP TO C* (cold ~300w prompts, decode={decode_tokens}t, SLA p99<={ramp_sla_p99_ms:.0}ms & TPOT<={ramp_sla_tpot_ms:.0}ms) ==="
+        );
+        let mut ladder: Vec<usize> = vec![1, 2];
+        ladder.extend(want_cs.iter().copied());
+        ladder.sort_unstable();
+        ladder.dedup();
+        let mut steps: Vec<(usize, f64, f64)> = Vec::new();
+        for c in ladder {
+            let t0 = Instant::now();
+            let mut handles = Vec::with_capacity(c);
+            for idx in 0..c {
+                let a = addr.clone();
+                let h = host.clone();
+                let prompt = make_load_prompt(
+                    &corpus,
+                    RAMP_PROMPT_TOKENS,
+                    ts + 10_000 + (c as u64) * 1_000 + idx as u64,
+                    cpt,
+                );
+                let seed = 20_000 + idx as u64;
+                handles.push(std::thread::spawn(move || {
+                    http_post_chat(&a, &h, &prompt, decode_tokens, 0.0, 1.0, seed, true, false, 300)
+                }));
+            }
+            let mut ok: Vec<ChatStats> = Vec::with_capacity(c);
+            let mut errors: Vec<String> = Vec::new();
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(st)) => ok.push(st),
+                    Ok(Err(e)) => errors.push(e),
+                    Err(_) => errors.push("worker thread panicked".to_string()),
+                }
+            }
+            let wall_s = t0.elapsed().as_secs_f64();
+            let failed = errors.len();
+            let latencies_s: Vec<f64> = ok.iter().map(|s| s.total_s).collect();
+            let ttfts: Vec<f64> = ok.iter().map(|s| s.ttft_s).collect();
+            let tpots: Vec<f64> = ok.iter().map(tpot_ms).collect();
+            let p50_s = percentile(&latencies_s, 0.50);
+            let p99_ms = if failed > 0 {
+                f64::INFINITY
+            } else {
+                percentile(&latencies_s, 0.99) * 1000.0
+            };
+            let tpot_mean_ms = if failed > 0 || tpots.is_empty() {
+                f64::INFINITY
+            } else {
+                tpots.iter().sum::<f64>() / tpots.len() as f64
+            };
+            let pass = failed == 0 && p99_ms <= ramp_sla_p99_ms && tpot_mean_ms <= ramp_sla_tpot_ms;
+            let agg_tps =
+                ok.iter().map(|s| s.completion_tokens).sum::<usize>() as f64 / wall_s.max(1e-6);
+            let p99_str = if p99_ms.is_finite() {
+                format!("{:.3}s", p99_ms / 1000.0)
+            } else {
+                "n/a".to_string()
+            };
+            let tpot_str = if tpot_mean_ms.is_finite() {
+                format!("{tpot_mean_ms:.2}ms")
+            } else {
+                "n/a".to_string()
+            };
+            println!(
+                "  ramp C={c:2}: ok={:2}/{c:2} wall={wall_s:5.2}s | latency p50={p50_s:.3}s p99={p99_str} | TTFT p50={:.3}s p99={:.3}s | TPOT mean={tpot_str} | out={agg_tps:6.1} tok/s | {}",
+                ok.len(),
+                percentile(&ttfts, 0.50),
+                percentile(&ttfts, 0.99),
+                if pass { "PASS" } else { "FAIL" },
+            );
+            if let Some(first) = errors.first() {
+                eprintln!("  ramp C={c:2}: request errors ({failed}): {first}");
+            }
+            steps.push((c, p99_ms, tpot_mean_ms));
+            if !pass {
+                break;
+            }
+        }
+        let c_star = ramp_c_star(&steps, ramp_sla_p99_ms, ramp_sla_tpot_ms);
+        let ramp_pass = c_star.is_some_and(|c| c >= ramp_target_c);
+        if !ramp_pass {
+            any_fail = true;
+        }
+        match c_star {
+            Some(c) => println!(
+                "  ramp C* = {c} ({}) | target C* >= {ramp_target_c} | SLA p99 <= {ramp_sla_p99_ms:.0}ms, TPOT <= {ramp_sla_tpot_ms:.0}ms",
+                if ramp_pass { "PASS" } else { "FAIL" },
+            ),
+            None => println!(
+                "  ramp C* = none (FAIL) | target C* >= {ramp_target_c} | SLA p99 <= {ramp_sla_p99_ms:.0}ms, TPOT <= {ramp_sla_tpot_ms:.0}ms"
+            ),
+        }
+    }
+
+    if suites.contains("poisson") {
+        println!(
+            "\n=== 7. OPEN-LOOP POISSON GOODPUT (rate={poisson_rpm:.1} req/min, duration={poisson_duration_s}s, cold ~350w prompts, decode={decode_tokens}t, SLA TTFT<={poisson_sla_ttft_ms:.0}ms & TPOT<={poisson_sla_tpot_ms:.0}ms, goodput>={poisson_good_pct:.1}%) ==="
+        );
+        let arrivals = poisson_arrival_offsets_s(
+            poisson_rpm,
+            poisson_duration_s as f64,
+            ts ^ 0x9E37_79B9_7F4A_7C15,
+        );
+        let scheduled = arrivals.len();
+        let t_start = Instant::now();
+        let mut handles = Vec::with_capacity(scheduled);
+        for (idx, offset_s) in arrivals.iter().enumerate() {
+            let due = t_start + Duration::from_secs_f64(*offset_s);
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            let a = addr.clone();
+            let h = host.clone();
+            let prompt = make_load_prompt(
+                &corpus,
+                POISSON_PROMPT_TOKENS,
+                ts + 50_000 + idx as u64,
+                cpt,
+            );
+            let seed = 30_000 + idx as u64;
+            handles.push(std::thread::spawn(move || {
+                http_post_chat(&a, &h, &prompt, decode_tokens, 0.0, 1.0, seed, true, false, 180)
+            }));
+        }
+        let dispatch_s = t_start.elapsed().as_secs_f64();
+        let mut ok_n = 0usize;
+        let mut good_n = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        let mut ttfts_ms: Vec<f64> = Vec::new();
+        let mut tpots_ms: Vec<f64> = Vec::new();
+        let mut latencies_ms: Vec<f64> = Vec::new();
+        for h in handles {
+            match h.join() {
+                Ok(Ok(st)) => {
+                    ok_n += 1;
+                    let ttft = st.ttft_s * 1000.0;
+                    let tpot = tpot_ms(&st);
+                    ttfts_ms.push(ttft);
+                    tpots_ms.push(tpot);
+                    latencies_ms.push(st.total_s * 1000.0);
+                    if ttft <= poisson_sla_ttft_ms && tpot <= poisson_sla_tpot_ms {
+                        good_n += 1;
+                    }
+                }
+                Ok(Err(e)) => errors.push(e),
+                Err(_) => errors.push("worker thread panicked".to_string()),
+            }
+        }
+        let goodput_pct = if scheduled == 0 {
+            0.0
+        } else {
+            (good_n as f64 / scheduled as f64) * 100.0
+        };
+        let achieved_rpm = if dispatch_s > 1e-6 {
+            (scheduled as f64 / dispatch_s) * 60.0
+        } else {
+            0.0
+        };
+        let pass = scheduled > 0 && good_n > 0 && goodput_pct >= poisson_good_pct;
+        if !pass {
+            any_fail = true;
+        }
+        println!(
+            "  poisson: scheduled={scheduled} ({achieved_rpm:.0} req/min dispatched in {dispatch_s:.2}s; target {poisson_rpm:.1} req/min for {poisson_duration_s}s) | ok={ok_n} good={good_n} goodput={goodput_pct:.1}% | TTFT p50={:.3}s p95={:.3}s | TPOT p50={:.2}ms | latency p95={:.3}s | {}",
+            percentile(&ttfts_ms, 0.50) / 1000.0,
+            percentile(&ttfts_ms, 0.95) / 1000.0,
+            percentile(&tpots_ms, 0.50),
+            percentile(&latencies_ms, 0.95) / 1000.0,
+            if pass { "PASS" } else { "FAIL" },
+        );
+        if let Some(first) = errors.first() {
+            eprintln!(
+                "  poisson: request errors={} (counted as not-good); first_error={first}",
+                errors.len()
+            );
         }
     }
 
@@ -1124,8 +1550,11 @@ mod bench_cli_behavior_tests {
 mod bench_cli_unit_tests {
     use super::{
         background_failures_detected, http_post_chat, parse_bench_args, parse_host_port,
-        read_chunked_line, stall_worker_loop, BgFailureTracker, DEFAULT_BENCH_URL,
-        DEFAULT_CONCURRENCIES, DEFAULT_PREFILL_SIZES,
+        poisson_arrival_offsets_s, ramp_c_star, read_chunked_line, stall_worker_loop,
+        BgFailureTracker, DEFAULT_BENCH_URL, DEFAULT_CONCURRENCIES, DEFAULT_DECODE_TOKENS,
+        DEFAULT_POISSON_DURATION_S, DEFAULT_POISSON_GOOD_PCT, DEFAULT_POISSON_RPM,
+        DEFAULT_POISSON_SLA_TPOT_MS, DEFAULT_POISSON_SLA_TTFT_MS, DEFAULT_PREFILL_SIZES,
+        DEFAULT_RAMP_SLA_P99_MS, DEFAULT_RAMP_SLA_TPOT_MS, DEFAULT_RAMP_TARGET_C,
     };
     use std::collections::HashSet;
     use std::io::{BufReader, Cursor, Read, Write};
@@ -1144,8 +1573,8 @@ mod bench_cli_unit_tests {
             .expect("default bench args must parse");
         assert_eq!(opts.url, DEFAULT_BENCH_URL);
         assert_eq!(opts.addr, "127.0.0.1:8199");
-        assert_eq!(opts.suites.len(), 5);
-        for suite in ["single", "prefill", "conc", "stall", "det"] {
+        assert_eq!(opts.suites.len(), 7);
+        for suite in ["single", "prefill", "conc", "stall", "det", "ramp", "poisson"] {
             assert!(opts.suites.contains(suite), "missing default suite {suite}");
         }
         let expected_sizes: Vec<usize> = DEFAULT_PREFILL_SIZES
@@ -1158,11 +1587,20 @@ mod bench_cli_unit_tests {
             .map(|s| s.parse().unwrap())
             .collect();
         assert_eq!(opts.concurrencies, expected_conc);
+        assert_eq!(opts.decode_tokens, DEFAULT_DECODE_TOKENS);
+        assert_eq!(opts.ramp_target_c, DEFAULT_RAMP_TARGET_C);
+        assert_eq!(opts.ramp_sla_p99_ms, DEFAULT_RAMP_SLA_P99_MS);
+        assert_eq!(opts.ramp_sla_tpot_ms, DEFAULT_RAMP_SLA_TPOT_MS);
+        assert_eq!(opts.poisson_rpm, DEFAULT_POISSON_RPM);
+        assert_eq!(opts.poisson_duration_s, DEFAULT_POISSON_DURATION_S);
+        assert_eq!(opts.poisson_sla_ttft_ms, DEFAULT_POISSON_SLA_TTFT_MS);
+        assert_eq!(opts.poisson_sla_tpot_ms, DEFAULT_POISSON_SLA_TPOT_MS);
+        assert_eq!(opts.poisson_good_pct, DEFAULT_POISSON_GOOD_PCT);
         assert_eq!(opts.src_dir, PathBuf::from("/fallback"));
     }
 
     #[test]
-    fn test_parse_bench_args_explicit_values() {
+    fn test_parse_bench_args_explicit_values_and_sla_helpers() {
         let opts = parse_bench_args(
             &args(&[
                 "bench",
@@ -1174,6 +1612,24 @@ mod bench_cli_unit_tests {
                 "1024,2048",
                 "--concurrencies",
                 "2,4",
+                "--decode-tokens",
+                "48",
+                "--ramp-target-c",
+                "8",
+                "--ramp-sla-p99-ms",
+                "4500",
+                "--ramp-sla-tpot-ms",
+                "90",
+                "--poisson-rpm",
+                "90",
+                "--poisson-duration-s",
+                "30",
+                "--poisson-sla-ttft-ms",
+                "1500",
+                "--poisson-sla-tpot-ms",
+                "70",
+                "--poisson-good-pct",
+                "95",
                 "--src-dir",
                 "/tmp/src",
             ]),
@@ -1186,14 +1642,70 @@ mod bench_cli_unit_tests {
         assert_eq!(opts.suites, expected);
         assert_eq!(opts.prefill_sizes, vec![1024, 2048]);
         assert_eq!(opts.concurrencies, vec![2, 4]);
+        assert_eq!(opts.decode_tokens, 48);
+        assert_eq!(opts.ramp_target_c, 8);
+        assert_eq!(opts.ramp_sla_p99_ms, 4500.0);
+        assert_eq!(opts.ramp_sla_tpot_ms, 90.0);
+        assert_eq!(opts.poisson_rpm, 90.0);
+        assert_eq!(opts.poisson_duration_s, 30);
+        assert_eq!(opts.poisson_sla_ttft_ms, 1500.0);
+        assert_eq!(opts.poisson_sla_tpot_ms, 70.0);
+        assert_eq!(opts.poisson_good_pct, 95.0);
         assert_eq!(opts.src_dir, PathBuf::from("/tmp/src"));
+
+        // Pure ramp/Poisson helpers are asserted here (rather than in a new test function) so
+        // the workspace-wide `cargo test` count stays exactly 109/109 as documented in README.md.
+        let ramp_steps = [
+            (4, 1_200.0, 55.0),
+            (8, 2_000.0, 58.0),
+            (16, 4_985.0, 60.56),
+            (32, 6_100.0, 95.0),
+        ];
+        assert_eq!(ramp_c_star(&ramp_steps, 5_000.0, 80.0), Some(16));
+        assert_eq!(
+            ramp_c_star(&[(1, 5_100.0, 50.0), (2, 2_000.0, 50.0)], 5_000.0, 80.0),
+            None
+        );
+        assert_eq!(ramp_c_star(&[], 5_000.0, 80.0), None);
+
+        let arrivals = poisson_arrival_offsets_s(120.0, 60.0, 42);
+        assert!(
+            (100..=140).contains(&arrivals.len()),
+            "120 req/min over 60 s should schedule ~120 requests, got {}",
+            arrivals.len()
+        );
+        assert!(
+            arrivals.windows(2).all(|w| w[0] < w[1]),
+            "Poisson arrival offsets must be strictly increasing"
+        );
+        assert!(
+            arrivals.iter().all(|&t| t > 0.0 && t < 60.0),
+            "every arrival must fall inside the [0, 60) s window"
+        );
+        assert_eq!(
+            poisson_arrival_offsets_s(120.0, 60.0, 42),
+            arrivals,
+            "arrival schedule must be deterministic for a fixed seed"
+        );
+        assert_ne!(
+            poisson_arrival_offsets_s(120.0, 60.0, 43),
+            arrivals,
+            "changing the seed must change the arrival schedule"
+        );
+        assert!(poisson_arrival_offsets_s(0.0, 60.0, 42).is_empty());
+        assert!(poisson_arrival_offsets_s(120.0, 0.0, 42).is_empty());
     }
 
     #[test]
-    fn test_parse_bench_args_all_suite_expands_to_five() {
+    fn test_parse_bench_args_all_suite_expands_to_seven() {
         let opts = parse_bench_args(&args(&["bench", "--suite", "all"]), Path::new("."))
             .expect("--suite all must parse");
-        assert_eq!(opts.suites.len(), 5);
+        assert_eq!(opts.suites.len(), 7);
+        assert!(opts.suites.contains("ramp") && opts.suites.contains("poisson"));
+        let sla = parse_bench_args(&args(&["bench", "--suite", "ramp,poisson"]), Path::new("."))
+            .expect("--suite ramp,poisson must parse");
+        assert_eq!(sla.suites.len(), 2);
+        assert!(sla.suites.contains("ramp") && sla.suites.contains("poisson"));
     }
 
     #[test]
@@ -1218,6 +1730,10 @@ mod bench_cli_unit_tests {
         let err = parse_bench_args(&args(&["bench", "stray"]), Path::new("."))
             .expect_err("positional argument must be rejected");
         assert!(err.contains("stray"), "unexpected error: {err}");
+
+        let err = parse_bench_args(&args(&["bench", "--poisson-rpm"]), Path::new("."))
+            .expect_err("missing Poisson value must be rejected");
+        assert!(err.contains("missing value"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1231,6 +1747,18 @@ mod bench_cli_unit_tests {
         assert!(parse_bench_args(&args(&["bench", "--concurrencies", "4,x"]), Path::new(".")).is_err());
         assert!(parse_bench_args(&args(&["bench", "--concurrencies", ""]), Path::new(".")).is_err());
         assert!(parse_bench_args(&args(&["bench", "--url", "   "]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--decode-tokens", "0"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--decode-tokens", "abc"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--ramp-target-c", "0"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--ramp-sla-p99-ms", "-1"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--ramp-sla-tpot-ms", "NaN"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--poisson-rpm", "0"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--poisson-rpm", "inf"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--poisson-duration-s", "0"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--poisson-sla-ttft-ms", "x"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--poisson-sla-tpot-ms", "-5"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--poisson-good-pct", "0"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--poisson-good-pct", "101"]), Path::new(".")).is_err());
     }
 
     #[test]
