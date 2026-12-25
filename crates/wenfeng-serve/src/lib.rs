@@ -293,7 +293,7 @@ struct AppState {
 fn cors_headers() -> String {
     match std::env::var("WENFENG_CORS_ORIGIN") {
         Ok(origin) if !origin.trim().is_empty() => format!(
-            "Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key\r\n",
+            "Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, openai-beta, x-stainless-lang, x-stainless-package-version, x-stainless-os, x-stainless-arch, x-stainless-runtime, x-stainless-runtime-version\r\n",
             origin.trim().replace(['\r', '\n'], "")
         ),
         _ => String::new(),
@@ -374,6 +374,9 @@ fn unix_ts() -> u64 {
 }
 
 fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
+    if status.starts_with('5') {
+        CONN_KEEP_ALIVE.with(|c| c.set(false));
+    }
     let ka = CONN_KEEP_ALIVE.with(|c| c.get());
     let conn_hdr = if ka {
         format!("Connection: keep-alive\r\nKeep-Alive: timeout={KEEP_ALIVE_IDLE_SECS}, max={KEEP_ALIVE_MAX_REQS}")
@@ -381,10 +384,28 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &st
         "Connection: close".to_string()
     };
     let cors = cors_headers();
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{conn_hdr}\r\n{cors}\r\n{body}",
-        body.len()
-    );
+    let resp = if status.starts_with("204") {
+        // RFC 9110 §8.6 / §15.3.5: 204 No Content must not include Content-Length or message body.
+        format!("HTTP/1.1 {status}\r\n{conn_hdr}\r\n{cors}\r\n")
+    } else {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{conn_hdr}\r\n{cors}\r\n{body}",
+            body.len()
+        )
+    };
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()
+}
+
+fn send_http_head_only(stream: &mut TcpStream, status: &str, content_type: &str) -> std::io::Result<()> {
+    let ka = CONN_KEEP_ALIVE.with(|c| c.get());
+    let conn_hdr = if ka {
+        format!("Connection: keep-alive\r\nKeep-Alive: timeout={KEEP_ALIVE_IDLE_SECS}, max={KEEP_ALIVE_MAX_REQS}")
+    } else {
+        "Connection: close".to_string()
+    };
+    let cors = cors_headers();
+    let resp = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{conn_hdr}\r\n{cors}\r\n");
     stream.write_all(resp.as_bytes())?;
     stream.flush()
 }
@@ -1789,6 +1810,71 @@ fn map_reasoning_effort(s: &str) -> u32 {
     }
 }
 
+/// Strict request-parameter validator shared across OpenAI & Anthropic endpoints.
+/// Returns `Err((param, msg))` so callers emit a standards-compliant HTTP 400 instead of silently clamping.
+fn validate_sampling_request(val: &JsonVal, require_max_tokens: bool) -> Result<(), (&'static str, &'static str)> {
+    if let Some(tv) = val.get("temperature") {
+        if !matches!(tv, JsonVal::Null) {
+            let Some(t) = tv.as_f64() else {
+                return Err(("temperature", "temperature must be a number between 0.0 and 2.0"));
+            };
+            if !t.is_finite() || !(0.0..=2.0).contains(&t) {
+                return Err(("temperature", "temperature must be a finite number between 0.0 and 2.0"));
+            }
+        }
+    }
+    if let Some(pv) = val.get("top_p") {
+        if !matches!(pv, JsonVal::Null) {
+            let Some(p) = pv.as_f64() else {
+                return Err(("top_p", "top_p must be a number in (0.0, 1.0]"));
+            };
+            if !p.is_finite() || p <= 0.0 || p > 1.0 {
+                return Err(("top_p", "top_p must be a finite number in (0.0, 1.0]"));
+            }
+        }
+    }
+    let mt_field = val
+        .get("max_tokens")
+        .map(|v| ("max_tokens", v))
+        .or_else(|| val.get("max_completion_tokens").map(|v| ("max_completion_tokens", v)))
+        .or_else(|| val.get("max_output_tokens").map(|v| ("max_output_tokens", v)));
+    if let Some((pname, mv)) = mt_field {
+        if !matches!(mv, JsonVal::Null) {
+            let Some(mf) = mv.as_f64() else {
+                return Err((pname, "max_tokens must be a positive integer"));
+            };
+            if !mf.is_finite() || mf.fract() != 0.0 || mf < 1.0 || mf > (u32::MAX as f64) {
+                return Err((pname, "max_tokens must be a positive integer >= 1"));
+            }
+        } else if require_max_tokens {
+            return Err(("max_tokens", "max_tokens is required and must be a positive integer"));
+        }
+    } else if require_max_tokens {
+        return Err(("max_tokens", "max_tokens is required and must be a positive integer"));
+    }
+    if let Some(rf) = val.get("response_format") {
+        if !matches!(rf, JsonVal::Null) {
+            let Some(rft) = rf.get("type").and_then(|v| v.as_str()) else {
+                return Err(("response_format", "response_format must be an object with string 'type'"));
+            };
+            if !matches!(rft, "text" | "json_object" | "json_schema") {
+                return Err(("response_format", "unsupported response_format.type (expected text, json_object, or json_schema)"));
+            }
+            if rft == "json_schema"
+                && rf.get("json_schema").and_then(|js| js.get("schema")).or_else(|| rf.get("schema")).is_none()
+            {
+                return Err(("response_format", "response_format type 'json_schema' requires a schema object"));
+            }
+        }
+    }
+    if let Some(tv) = val.get("tools") {
+        if !matches!(tv, JsonVal::Null) && tv.as_arr().is_none() {
+            return Err(("tools", "tools must be an array"));
+        }
+    }
+    Ok(())
+}
+
 fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> (SamplingParams, Option<String>) {
     let temp = val.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
     let top_p = val.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
@@ -2003,6 +2089,7 @@ fn extract_multimodal_content(
 }
 
 fn send_http_retry(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
+    CONN_KEEP_ALIVE.with(|c| c.set(false));
     let cors = cors_headers();
     let resp = format!(
         "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{body}",
@@ -2125,18 +2212,25 @@ where
         if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
             return (0, true);
         }
+        let pace_ms: u64 = std::env::var("WENFENG_SSE_PACE_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(4)
+            .min(50);
         let mut pending_burst: std::collections::VecDeque<GpuTokenEvent> = std::collections::VecDeque::new();
+        let mut last_alive_chk = Instant::now();
         loop {
             let ev = if let Some(queued) = pending_burst.pop_front() {
                 // Smooth SSE Token Pacer: only active when a long prefill is concurrently running
                 // (`active_prefills > 0`, 0 ns overhead when 0). Token 0 of the burst already
-                // emitted with 0 delay, so each follow-up burst token drips evenly at 4 ms intervals
+                // emitted with 0 delay, so each follow-up burst token drips evenly at `pace_ms` intervals
                 // while Done/Error events still pass through immediately.
                 if pace_sse
+                    && pace_ms > 0
                     && matches!(queued, GpuTokenEvent::Token(_))
                     && state.sched.metrics.active_prefills.load(Ordering::Relaxed) > 0
                 {
-                    thread::sleep(Duration::from_millis(4));
+                    thread::sleep(Duration::from_millis(pace_ms));
                 }
                 Ok(queued)
             } else {
@@ -2145,8 +2239,9 @@ where
             match ev {
                 Ok(GpuTokenEvent::Token(tok)) => {
                     // Drain any already-queued speculative burst tokens on SSE streams while a long
-                    // prefill is active so tokens drip evenly at 4 ms intervals instead of bunching.
+                    // prefill is active so tokens drip evenly instead of bunching.
                     if pace_sse
+                        && pace_ms > 0
                         && pending_burst.is_empty()
                         && state.sched.metrics.active_prefills.load(Ordering::Relaxed) > 0
                     {
@@ -2161,6 +2256,14 @@ where
                                 }
                                 Err(_) => break,
                             }
+                        }
+                    }
+                    // For non-streaming requests, periodically check TCP peer liveness during active
+                    // decode (~every 250 ms) so disconnected clients immediately free GPU slots.
+                    if !pace_sse && last_alive_chk.elapsed() >= Duration::from_millis(250) {
+                        last_alive_chk = Instant::now();
+                        if !on_idle() {
+                            return (comp_toks, true);
                         }
                     }
                     comp_toks += 1;
@@ -2448,6 +2551,12 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         .and_then(|so| so.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if let Err((param, msg)) = validate_sampling_request(&val, false) {
+        let err_body = format!(
+            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"invalid_parameter\"}}}}"
+        );
+        return send_http(stream, "400 Bad Request", "application/json", &err_body);
+    }
     let (mut params, effort_str) = extract_sampling(&val, state, default_chat_thinking());
     params.has_tools = has_tools;
     // Parse OpenAI `response_format` (`json_object` / `json_schema`) and align to official `## Response Format:` section!
@@ -2890,17 +2999,26 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
         .get("stream_options")
         .and_then(|o| o.get("include_usage"))
         .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+        .unwrap_or(false);
     let want_echo = val.get("echo").and_then(|v| v.as_bool()).unwrap_or(false);
     let want_logprobs = val
         .get("logprobs")
         .and_then(|v| v.as_i64().map(|n| n > 0).or_else(|| v.as_bool()))
         .unwrap_or(false);
-    let want_prompt_lp = val.get("prompt_logprobs").is_some();
+    let want_prompt_lp = val
+        .get("prompt_logprobs")
+        .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n > 0)))
+        .unwrap_or(false);
     let add_special = val
         .get("add_special_tokens")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if let Err((param, msg)) = validate_sampling_request(&val, false) {
+        let err_body = format!(
+            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"invalid_parameter\"}}}}"
+        );
+        return send_http(stream, "400 Bad Request", "application/json", &err_body);
+    }
     let (params, _) = extract_sampling(&val, state, false);
     let (prompt_ids, raw_prompt_text) = if let Some(arr) = val.get("prompt").and_then(|v| v.as_arr()) {
         if let Some(first) = arr.first() {
@@ -3285,6 +3403,12 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             "application/json",
             "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages: must be a non-empty array\"}}",
         );
+    }
+    if let Err((_param, msg)) = validate_sampling_request(&val, true) {
+        let err_body = format!(
+            "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"{msg}\"}}}}"
+        );
+        return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -3825,14 +3949,24 @@ fn append_responses_input_messages(
                             arguments_json: args,
                         };
                         let dsml = format_dsml_parsed_calls(&[pc]);
-                        let mut m = ChatMessage::text("assistant", "");
                         if !dsml.is_empty() {
-                            m.dsml_calls = Some(dsml);
-                            if !call_id.is_empty() {
-                                m.tool_call_ids.push(call_id);
+                            // Merge consecutive `function_call` items into one assistant turn for clean template fidelity.
+                            if let Some(prev) = messages.last_mut().filter(|m| m.role == "assistant" && m.dsml_calls.is_some()) {
+                                if let Some(ref mut existing) = prev.dsml_calls {
+                                    existing.push_str(&dsml);
+                                }
+                                if !call_id.is_empty() {
+                                    prev.tool_call_ids.push(call_id);
+                                }
+                            } else {
+                                let mut m = ChatMessage::text("assistant", "");
+                                m.dsml_calls = Some(dsml);
+                                if !call_id.is_empty() {
+                                    m.tool_call_ids.push(call_id);
+                                }
+                                messages.push(m);
                             }
                         }
-                        messages.push(m);
                     }
                 } else {
                     let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
@@ -3917,7 +4051,19 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             "{\"error\":{\"message\":\"input must be non-empty\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":\"empty_input\"}}",
         );
     }
+    if let Err((param, msg)) = validate_sampling_request(&val, false) {
+        let err_body = format!(
+            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"invalid_parameter\"}}}}"
+        );
+        return send_http(stream, "400 Bad Request", "application/json", &err_body);
+    }
     let clean_messages = if should_store { Some(messages.clone()) } else { None };
+    if let Err((_param, msg)) = validate_sampling_request(&val, true) {
+        let err_body = format!(
+            "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"{msg}\"}}}}"
+        );
+        return send_http(stream, "400 Bad Request", "application/json", &err_body);
+    }
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let (mut params, effort_str) = extract_sampling(&val, state, false);
@@ -3968,6 +4114,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let mut think_dec = Utf8StreamDecoder::default();
+        let mut think_text = String::new();
         let mut ans_dec = Utf8StreamDecoder::default();
         let mut stop_flt = StopFilter::new(&params.stop);
         let mut hit_stop = false;
@@ -3986,13 +4134,15 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             false,
             |tok| {
                 if tok == TOKEN_THINK_END {
+                    think_text.push_str(&think_dec.finish());
                     in_think = false;
                     return true;
                 }
+                let raw_b = state.tok.decode_token_bytes(tok);
                 if in_think {
+                    think_text.push_str(&think_dec.push_bytes(&raw_b));
                     return true;
                 }
-                let raw_b = state.tok.decode_token_bytes(tok);
                 let piece = ans_dec.push_bytes(&raw_b);
                 if piece.is_empty() { return true; }
                 let (emit, stopped) = stop_flt.push(&piece);
@@ -4002,11 +4152,23 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     for c in calls {
                         let cid = tool_parser.next_call_idx;
                         tool_parser.next_call_idx += 1;
+                        let added_ev = format!(
+                            "{{\"type\":\"response.output_item.added\",\"output_index\":{cid},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"\",\"status\":\"in_progress\"}}}}",
+                            json_escape(&c.name)
+                        );
                         let fc_ev = format!(
-                            "{{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"{}\"}}",
+                            "{{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"{call_prefix}_{cid}\",\"call_id\":\"{call_prefix}_{cid}\",\"output_index\":{cid},\"name\":\"{}\",\"arguments\":\"{}\"}}",
                             json_escape(&c.name), json_escape(&c.arguments_json)
                         );
-                        if write_anthropic_sse(&mut stream_cell.borrow_mut(), "response.function_call_arguments.done", &fc_ev).is_err() {
+                        let done_ev = format!(
+                            "{{\"type\":\"response.output_item.done\",\"output_index\":{cid},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"{}\",\"status\":\"completed\"}}}}",
+                            json_escape(&c.name), json_escape(&c.arguments_json)
+                        );
+                        let mut s_ref = stream_cell.borrow_mut();
+                        if write_anthropic_sse(&mut s_ref, "response.output_item.added", &added_ev).is_err()
+                            || write_anthropic_sse(&mut s_ref, "response.function_call_arguments.done", &fc_ev).is_err()
+                            || write_anthropic_sse(&mut s_ref, "response.output_item.done", &done_ev).is_err()
+                        {
                             io_failed.set(true);
                             return false;
                         }
@@ -4042,10 +4204,12 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        think_text.push_str(&think_dec.finish());
         let mut tail = String::new();
         let dec_tail = ans_dec.finish();
         if !dec_tail.is_empty() && !hit_stop {
-            let (e1, _) = stop_flt.push(&dec_tail);
+            let (e1, st1) = stop_flt.push(&dec_tail);
+            if st1 { hit_stop = true; }
             tail.push_str(&e1);
         }
         tail.push_str(&stop_flt.finish());
@@ -4109,6 +4273,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         );
         if let Some(mut stored_msgs) = clean_messages {
             let mut asst = ChatMessage::text("assistant", &full_text);
+            if !think_text.is_empty() {
+                asst.reasoning_content = Some(think_text);
+            }
             if !emitted_calls.is_empty() {
                 let dsml = format_dsml_parsed_calls(&emitted_calls);
                 if !dsml.is_empty() {
@@ -4161,7 +4328,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     think_text.push_str(&think_dec.finish());
     let dec_tail = ans_dec.finish();
     if !dec_tail.is_empty() && !hit_stop {
-        let (e1, _) = stop_flt.push(&dec_tail);
+        let (e1, st1) = stop_flt.push(&dec_tail);
+        if st1 { hit_stop = true; }
         out_text.push_str(&e1);
     }
     out_text.push_str(&stop_flt.finish());
@@ -5013,6 +5181,8 @@ fn dispatch_http_request(
         );
     }
     match (method, path) {
+        ("HEAD", "/health") | ("HEAD", "/v1/models") => send_http_head_only(write_stream, "200 OK", "application/json"),
+        ("HEAD", "/metrics") => send_http_head_only(write_stream, "200 OK", "text/plain; version=0.0.4"),
         ("GET", "/health") => handle_health(write_stream, state),
         ("GET", "/metrics") => handle_metrics(write_stream, state),
         ("GET", "/v1/models") => handle_models(write_stream, state),
@@ -5914,5 +6084,19 @@ mod tests {
         assert_eq!(msgs[2].role, "tool");
         assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_99"));
         assert_eq!(msgs[2].content, "Sunny 24C");
+
+        // Strict sampling validation rejects out-of-range / wrong-type params cleanly
+        let bad_temp = parse_json(r#"{"temperature": 2.5}"#).unwrap();
+        assert!(validate_sampling_request(&bad_temp, false).is_err());
+        let bad_top_p = parse_json(r#"{"top_p": 0.0}"#).unwrap();
+        assert!(validate_sampling_request(&bad_top_p, false).is_err());
+        let bad_mt = parse_json(r#"{"max_tokens": 0}"#).unwrap();
+        assert!(validate_sampling_request(&bad_mt, false).is_err());
+        let missing_an_mt = parse_json(r#"{"messages": [{"role":"user","content":"hi"}]}"#).unwrap();
+        assert!(validate_sampling_request(&missing_an_mt, true).is_err());
+        let bad_rf = parse_json(r#"{"response_format": {"type": "xml"}}"#).unwrap();
+        assert!(validate_sampling_request(&bad_rf, false).is_err());
+        let ok_req = parse_json(r#"{"temperature": 0.7, "top_p": 0.95, "max_tokens": 128}"#).unwrap();
+        assert!(validate_sampling_request(&ok_req, true).is_ok());
     }
 }

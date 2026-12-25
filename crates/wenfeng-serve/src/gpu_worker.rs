@@ -86,7 +86,7 @@ impl GlpShieldVocab {
 const ENGRAM_PAD_TOK: i32 = 2;
 const DEFAULT_PREFILL_CHUNK: usize = 32768;
 const INTERACTIVE_PREFILL_CHUNK: usize = 16384;
-const INTERACTIVE_DECODE_BURST: usize = 1;
+const INTERACTIVE_DECODE_BURST: usize = 2;
 const MAX_SPEC_EXTEND_K: usize = 15; // C=1: D-Spark blk=5 (3.08ms) + SpecMem/SelfHist/Corpus up to K=15 (M<=16: 1-pass m16 TC + CUDA Graph!)
 const MAX_SPEC_MULTI_K: usize = 15; // C>=2: D-Spark (blk=5/7) + 4-Way LFU SpecMem/Corpus -> verify_len <= 16 (B<=5 capped at 7 -> M<=40 BINV=1!)
 const SPECMEM_SETS: usize = 1 << 15; // 32,768 sets x 4 ways x 4 orders {3,5,8,12} = 524,288 entries (~32 MiB RAM, zero C=8/C=32 collision!)
@@ -784,15 +784,15 @@ pub(crate) fn should_attach_json_vocab_mask(
     !prefill_only_state && json_fsm.map_or(false, JsonGrammarFsm::has_vocab_mask)
 }
 
-/// Resolves the packed GPU vocabulary mask words for a job when masking is required.
+/// Resolves the Arc-cached GPU vocabulary mask words for a job when masking is required.
 #[inline]
 pub(crate) fn resolve_job_vocab_mask(
     prefill_only_state: bool,
     json_fsm: Option<&JsonGrammarFsm>,
     vocab: &JsonVocabTable,
-) -> Option<Vec<u32>> {
+) -> Option<Arc<Vec<u32>>> {
     if should_attach_json_vocab_mask(prefill_only_state, json_fsm) {
-        json_fsm.map(|f| f.build_mask_words(vocab))
+        json_fsm.map(|f| f.build_mask_words_arc(vocab))
     } else {
         None
     }
@@ -1471,7 +1471,7 @@ pub fn spawn_gpu_coordinator(
         let max_pack_m: usize = std::env::var("WENFENG_MAX_PACK_M")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(if engine.is_lossless() { 256 } else { 1024 })
+            .unwrap_or(if engine.is_lossless() { 512 } else { 1024 })
             .clamp(64, 8192);
         let bal_max_extra: usize = if std::env::var("WENFENG_BALANCED_32K").as_deref() == Ok("1") { 16384 } else { 0 };
         let c1_max_k: usize = std::env::var("WENFENG_C1_SLOT_CAP")
@@ -1493,7 +1493,7 @@ pub fn spawn_gpu_coordinator(
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| v.clamp(4096, 65536))
-            .unwrap_or(18432);
+            .unwrap_or(8192);
         let sp4_interleave_chunk: usize = std::env::var("WENFENG_INTERLEAVE_CHUNK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -1689,17 +1689,63 @@ pub fn spawn_gpu_coordinator(
                 .collect();
             let (packed_jobs, packed_total_m, starved_pidx) =
                 plan_short_pack_and_starvation(&sched_cands, max_pack_m, now);
-            if starved_pidx.is_none() && packed_jobs.len() >= 2 {
-                let mut slots = Vec::with_capacity(packed_total_m);
-                let mut toks = Vec::with_capacity(packed_total_m);
-                let mut poss = Vec::with_capacity(packed_total_m);
-                let mut et4 = Vec::with_capacity(packed_total_m);
-                let mut row_lid = Vec::with_capacity(packed_total_m);
-                let mut row_lsc = Vec::with_capacity(packed_total_m);
-                let mut row_gid = Vec::with_capacity(packed_total_m);
-                let mut row_gal = Vec::with_capacity(packed_total_m);
-                let mut scfgs = Vec::with_capacity(packed_jobs.len());
-                for &idx in &packed_jobs {
+            // Also allow packing >=2 concurrent short GPU-masked `json_schema`/`json_object` prefills
+            // into ONE batched `LM_HEAD_SLOT_ENDS` masked forward pass (eliminates 6x serial prefill ramp!).
+            let (json_packed_jobs, json_packed_m) = if starved_pidx.is_none() && packed_jobs.len() < 2 {
+                let mut jc: Vec<(Instant, usize, usize)> = sched_cands
+                    .iter()
+                    .filter(|c| {
+                        c.has_json_fsm
+                            && c.rem > 0
+                            && c.rem <= max_pack_m.min(1024)
+                            && c.fork_snap_pos == 0
+                            && !c.has_vision
+                            && !c.prefill_only_state
+                    })
+                    .map(|c| (c.last_progress, c.rem, c.idx))
+                    .collect();
+                jc.sort_by_key(|&(ts, rem, _)| (ts, rem));
+                let mut pj = Vec::new();
+                let mut pm = 0usize;
+                for (_, rem, idx) in jc {
+                    if pm + rem <= max_pack_m.max(1024) && pj.len() < 64 {
+                        pj.push(idx);
+                        pm += rem;
+                    }
+                }
+                (pj, pm)
+            } else {
+                (Vec::new(), 0)
+            };
+            if starved_pidx.is_none() && (packed_jobs.len() >= 2 || json_packed_jobs.len() >= 2) {
+                let is_json_pack = packed_jobs.len() < 2;
+                let batch_jobs = if is_json_pack { json_packed_jobs } else { packed_jobs };
+                let batch_m = if is_json_pack { json_packed_m } else { packed_total_m };
+                let mut slots = Vec::with_capacity(batch_m);
+                let mut toks = Vec::with_capacity(batch_m);
+                let mut poss = Vec::with_capacity(batch_m);
+                let mut et4 = Vec::with_capacity(batch_m);
+                let mut row_lid = Vec::with_capacity(batch_m);
+                let mut row_lsc = Vec::with_capacity(batch_m);
+                let mut row_gid = Vec::with_capacity(batch_m);
+                let mut row_gal = Vec::with_capacity(batch_m);
+                let mut scfgs = Vec::with_capacity(batch_jobs.len());
+                let mut row_words = 0usize;
+                let mut packed_masks: Vec<u32> = Vec::new();
+                for &idx in &batch_jobs {
+                    if is_json_pack {
+                        let mask_arc = active[idx]
+                            .json_fsm
+                            .as_ref()
+                            .map(|f| f.build_mask_words_arc(&json_vocab));
+                        if let Some(m) = mask_arc {
+                            if row_words == 0 {
+                                row_words = m.len();
+                                packed_masks.reserve(batch_jobs.len() * row_words);
+                            }
+                            packed_masks.extend_from_slice(&m);
+                        }
+                    }
                     let j = &mut active[idx];
                     let (egid, egal) = j.effective_glp();
                     scfgs.push(j.next_sample_cfg());
@@ -1715,10 +1761,21 @@ pub fn spawn_gpu_coordinator(
                     }
                 }
                 let _ = engine.set_batch_plugins_head(&row_lid, &row_lsc, &row_gid, &row_gal);
-                match engine.forward_batch_head_sampled(&slots, &toks, &poss, &et4, LM_HEAD_SLOT_ENDS, &scfgs) {
+                let fwd_res = if is_json_pack && row_words > 0 {
+                    let mrc = engine.set_vocab_mask_batch_head(&packed_masks, batch_jobs.len(), row_words);
+                    let r = match mrc {
+                        Ok(()) => engine.forward_batch_head_masked(&slots, &toks, &poss, &et4, LM_HEAD_SLOT_ENDS, &scfgs),
+                        Err(e) => Err(e),
+                    };
+                    let _ = engine.set_vocab_mask_head(None);
+                    r
+                } else {
+                    engine.forward_batch_head_sampled(&slots, &toks, &poss, &et4, LM_HEAD_SLOT_ENDS, &scfgs)
+                };
+                match fwd_res {
                     Ok(first_toks) => {
                         let mut to_remove = Vec::new();
-                        for (bi, &idx) in packed_jobs.iter().enumerate() {
+                        for (bi, &idx) in batch_jobs.iter().enumerate() {
                             let j = &mut active[idx];
                             let prev_cur = j.prefill_cursor;
                             j.prefill_cursor = j.prompt_len;
@@ -1753,6 +1810,9 @@ pub fn spawn_gpu_coordinator(
                             }
                             j.lease.filter_committed_token(&mut first_tok, &metrics);
                             j.observe_shield_token(first_tok, &shield_vocab);
+                            if let Some(ref mut fsm) = j.json_fsm {
+                                fsm.advance_committed(first_tok, &json_vocab);
+                            }
                             if (!j.ignore_eos && first_tok == TOKEN_EOS) || j.max_tokens == 0 {
                                 let _ = j.out_tx.send(GpuTokenEvent::Done);
                                 to_remove.push(idx);
@@ -1779,7 +1839,7 @@ pub fn spawn_gpu_coordinator(
                     }
                     Err(e) => {
                         eprintln!("[WenFeng GPU] batched short prefill error: {e}");
-                        let mut to_remove = packed_jobs;
+                        let mut to_remove = batch_jobs;
                         to_remove.sort_unstable();
                         for &idx in to_remove.iter().rev() {
                             let _ = active[idx].out_tx.send(GpuTokenEvent::Error);
@@ -1902,6 +1962,7 @@ pub fn spawn_gpu_coordinator(
                 // bit-identical Run 1 == Run 2 == Run 3 at T=0 with zero effect on C=4..32 decode throughput!).
                 if !in_swa_bridge
                     && !job.prefill_only_state
+                    && job.json_fsm.is_none()
                     && job.vision_spans.is_empty()
                     && job.prompt_len > 16
                     && job.prompt_len <= PREFIX_BLOCK_TOKENS
@@ -2907,8 +2968,9 @@ pub fn spawn_gpu_coordinator(
                         }
                     }
                 } else if can_spec && b_dec >= 2 {
-                    // Multi-Slot Batched D-Spark + Cross-Request SpecMem Speculative Decode (B = 2..32)!
-                    let max_verify_len = MAX_SPEC_MULTI_K + 1;
+                    // Multi-Slot Batched D-Spark + Cross-Request SpecMem Speculative Decode (B = 2..64)!
+                    let est_k_cap = (max_verify_rows / b_dec).saturating_sub(1).clamp(1, multi_max_k);
+                    let max_verify_len = (est_k_cap + 1).min(MAX_SPEC_MULTI_K + 1);
                     let mut all_ready = true;
                     for &idx in &dec_indices {
                         let base_pos = active[idx].history.len() - 1;
@@ -2966,9 +3028,9 @@ pub fn spawn_gpu_coordinator(
                         let slot_k_cap = if c4_long_cap {
                             c4_prose_k.min(multi_max_k)
                         } else if c4_m16_cap {
-                            (16 / b_dec).saturating_sub(1).clamp(2, multi_max_k)
+                            (16 / b_dec).saturating_sub(1).clamp(1, multi_max_k)
                         } else {
-                            (max_verify_rows / b_dec).saturating_sub(1).clamp(2, multi_max_k)
+                            (max_verify_rows / b_dec).saturating_sub(1).clamp(1, multi_max_k)
                         };
                         let high_acc_batch = if b_dec >= 16 {
                             avg_acc_ema >= 2.8 || max_acc_ema >= 3.6
@@ -3566,17 +3628,24 @@ fn run_batched_masked_decode_step(
     let mut row_gal = Vec::with_capacity(n);
 
     for &idx in json_dec {
-        let mask = resolve_job_vocab_mask(
+        let mask_arc = resolve_job_vocab_mask(
             active[idx].prefill_only_state,
             active[idx].json_fsm.as_ref(),
             json_vocab,
-        )
-        .unwrap_or_else(|| vec![u32::MAX; row_words.max(default_words)]);
+        );
+        let fallback_mask;
+        let mask_slice: &[u32] = match mask_arc.as_deref() {
+            Some(m) => m,
+            None => {
+                fallback_mask = vec![u32::MAX; row_words.max(default_words)];
+                &fallback_mask
+            }
+        };
         if row_words == 0 {
-            row_words = mask.len();
+            row_words = mask_slice.len();
             packed_masks.reserve(n * row_words);
         }
-        packed_masks.extend_from_slice(&mask);
+        packed_masks.extend_from_slice(mask_slice);
         let j = &mut active[idx];
         let (egid, egal) = j.effective_glp();
         scfgs.push(j.next_sample_cfg());

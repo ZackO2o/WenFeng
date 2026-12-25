@@ -93,7 +93,7 @@ static RoceLinkConfig load_roce_link_config(int shared_hca) {
     cfg.traffic_class = parse_env_int_clamped("WENFENG_ROCE_TC", 0, 0, 255);
     cfg.sl            = parse_env_int_clamped("WENFENG_ROCE_SL", 0, 0, 7);
     cfg.hop_limit     = parse_env_int_clamped("WENFENG_ROCE_HOP_LIMIT", 64, 1, 255);
-    cfg.timeout       = parse_env_int_clamped("WENFENG_ROCE_TIMEOUT", shared_hca ? 14 : 12, 0, 31);
+    cfg.timeout       = parse_env_int_clamped("WENFENG_ROCE_TIMEOUT", shared_hca ? 16 : 16, 0, 31);
     cfg.retry_cnt     = parse_env_int_clamped("WENFENG_ROCE_RETRY_CNT", 7, 0, 7);
     cfg.rnr_retry     = 7;
     return cfg;
@@ -818,8 +818,9 @@ static void reduce_pool_exec_slice(int tid) {
 static void* reduce_worker_main(void* arg) {
     int tid = (int)(intptr_t)arg;
 #ifdef __linux__
-    /* Disjoint cores from hot loop (core 9) and async RDMA worker (core 8)! */
-    static const int kRedCores[11] = {6, 7, 15, 16, 17, 18, 19, 1, 2, 3, 4};
+    /* Disjoint cores from hot loop (core 9), async RDMA worker (core 8),
+     * Engram io_uring workers (cores 12..18), and PersistentEngramWorker (core 19)! */
+    static const int kRedCores[11] = {1, 2, 3, 4, 6, 7, 10, 11, 5, 0, 1};
     long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
     int c = (tid >= 1 && tid <= 11) ? kRedCores[tid - 1] : 1;
     if (nprocs > c) {
@@ -833,7 +834,7 @@ static void* reduce_worker_main(void* arg) {
     while (!__atomic_load_n(&g_red_pool.stop, __ATOMIC_ACQUIRE)) {
         uint64_t g = __atomic_load_n(&g_red_pool.gen, __ATOMIC_ACQUIRE);
         if (g == my_gen) {
-            for (int sp = 0; sp < 524288 && g == my_gen; ++sp) {
+            for (int sp = 0; sp < 65536 && g == my_gen; ++sp) {
                 g = __atomic_load_n(&g_red_pool.gen, __ATOMIC_ACQUIRE);
             }
             if (g == my_gen) { usleep(100); continue; }
@@ -2059,7 +2060,11 @@ static void ring4_async_ensure(WenfengRing4Handle* h) {
     if (h->async_started) return;
     pthread_mutex_init(&h->async_mu, NULL);
     pthread_cond_init(&h->async_cv_go, NULL);
-    pthread_cond_init(&h->async_cv_done, NULL);
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&h->async_cv_done, &cattr);
+    pthread_condattr_destroy(&cattr);
     h->async_started = 1;
     pthread_create(&h->async_thr, NULL, ring4_async_worker, h);
 }
@@ -2583,7 +2588,9 @@ int wenfeng_ring4_bcast_cmd(void* handle, void* buf, size_t nbytes) {
                                     CMD_CCW_OFF + slot * 8ULL, &tx_f[1], ep) != 0) { h->peer_faulted = 1; return -2; }
             if (drain_one_cq(&h->next_r[0]) != 0 || drain_one_cq(&h->prev_r[0]) != 0) { h->peer_faulted = 1; return -2; }
             if ((ep & 31ULL) == 0ULL) {
-                if (wait_flag(f_ack, ep) != 0) { h->peer_faulted = 1; return -2; }
+                /* Workers may legitimately be busy >5s on 1M state save/load or large vision encode;
+                 * use TCP-liveness-checked idle wait instead of hardcoded 5s spin timeout. */
+                if (wait_flag_cmd_idle(f_ack, ep, h->peer_fds[3]) != 0) { h->peer_faulted = 1; return -2; }
             }
         } else if (h->rank == 1) {
             if (wait_flag_cmd_idle(f_cw, ep, h->peer_fds[0]) != 0) { h->peer_faulted = 1; return -3; }
@@ -2600,7 +2607,7 @@ int wenfeng_ring4_bcast_cmd(void* handle, void* buf, size_t nbytes) {
             if (wait_flag_cmd_idle(f_cw, ep, h->peer_fds[0]) != 0) { h->peer_faulted = 1; return -3; }
             memcpy(buf, h->slab + slot_off, nbytes);
             if ((ep & 31ULL) == 0ULL) {
-                if (wait_flag(f_ack, ep) != 0) { h->peer_faulted = 1; return -3; }
+                if (wait_flag_cmd_idle(f_ack, ep, h->peer_fds[0]) != 0) { h->peer_faulted = 1; return -3; }
                 if (post_write_and_flag(&h->next_r[0], h->slab, 0, 0, 0,
                                         CMD_ACK_OFF, &tx_f[2], ep) != 0) { h->peer_faulted = 1; return -3; }
                 if (drain_one_cq(&h->next_r[0]) != 0) { h->peer_faulted = 1; return -3; }
@@ -2609,7 +2616,7 @@ int wenfeng_ring4_bcast_cmd(void* handle, void* buf, size_t nbytes) {
             if (wait_flag_cmd_idle(f_ccw, ep, h->peer_fds[0]) != 0) { h->peer_faulted = 1; return -3; }
             memcpy(buf, h->slab + slot_off, nbytes);
             if ((ep & 31ULL) == 0ULL) {
-                if (wait_flag(f_ack, ep) != 0) { h->peer_faulted = 1; return -3; }
+                if (wait_flag_cmd_idle(f_ack, ep, h->peer_fds[0]) != 0) { h->peer_faulted = 1; return -3; }
                 if (post_write_and_flag(&h->next_r[0], h->slab, 0, 0, 0,
                                         CMD_ACK_OFF, &tx_f[2], ep) != 0) { h->peer_faulted = 1; return -3; }
                 if (drain_one_cq(&h->next_r[0]) != 0) { h->peer_faulted = 1; return -3; }
@@ -2785,9 +2792,15 @@ int wenfeng_ring4_bcast_from_rank_inplace(void* handle, int src_rank, size_t byt
     if (!h || src_rank < 0 || src_rank > 3 || nbytes == 0) return -1;
     const size_t pad_bytes = (nbytes + 127ULL) & ~127ULL;
     if (byte_off + pad_bytes > LIVE_MAILBOX_OFF) return -2;
-    return ring4_bcast_2hop_from(
+    /* 2-way RTR handshake prevents src_rank from overwriting LIVE_DATA_OFF on peers
+     * that are still unpacking the previous rank's broadcast slice. */
+    int rtr_rc = ring4_rtr_sync_2way(h->next_r, h->prev_r, h->slab, LIVE_FLAG_OFF, &h->epoch);
+    if (rtr_rc != 0) { h->peer_faulted = 1; return rtr_rc; }
+    int rc = ring4_bcast_2hop_from(
         h->rank, src_rank, h->next_r, h->prev_r, h->slab, pad_bytes,
         LIVE_DATA_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch);
+    if (rc != 0) h->peer_faulted = 1;
+    return rc;
 }
 
 int wenfeng_ring4_allgather_bytes(void* handle, const void* send_ptr, void* recv_4x_ptr, size_t chunk_bytes) {
@@ -2860,7 +2873,7 @@ int wenfeng_ring4_async_wait(void* handle) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
     if (!h || !h->async_started) return 0;
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     ts.tv_sec += 30;
     pthread_mutex_lock(&h->async_mu);
     int timed_out = 0;
@@ -2887,7 +2900,7 @@ void wenfeng_ring4_close(void* handle) {
     if (!h) return;
     if (h->async_started) {
         struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
+        clock_gettime(CLOCK_MONOTONIC, &ts);
         ts.tv_sec += 2;
         pthread_mutex_lock(&h->async_mu);
         while (h->async_busy) {

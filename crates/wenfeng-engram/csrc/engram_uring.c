@@ -69,6 +69,7 @@ typedef struct {
     uint32_t* cq_tail;
     uint32_t* cq_mask;
     struct io_uring_cqe* cqes;
+    uint64_t batch_gen;
 } UringCtx;
 
 static int uring_init(UringCtx* u, unsigned entries) {
@@ -144,6 +145,7 @@ static double bench_batch(UringCtx* u, int file_fd, uint8_t* slab, uint64_t tota
         if (it == WARMUP) t0 = now_us();
         uint32_t tail = *u->sq_tail;
         uint32_t mask = *u->sq_mask;
+        uint64_t bgen = ++u->batch_gen;
         for (int b = 0; b < batch; ++b) {
             rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
             uint64_t pg = (rng * 0x2545F4914F6CDD1DULL) % total_pages;
@@ -155,7 +157,7 @@ static double bench_batch(UringCtx* u, int file_fd, uint8_t* slab, uint64_t tota
             sqe->off = pg * 4096ULL;
             sqe->addr = (uint64_t)(uintptr_t)(slab + (size_t)b * 4096ULL);
             sqe->len = 4096;
-            sqe->user_data = (uint64_t)b;
+            sqe->user_data = (bgen << 16) | (uint64_t)b;
             u->sq_array[idx] = idx;
             tail++;
         }
@@ -514,6 +516,7 @@ static int engram_run_weight_slice(WenfengEngramReader* r, int qid) {
         size_t n_sqes = 0;
         uint32_t tail = *u->sq_tail;
         uint32_t mask = *u->sq_mask;
+        uint64_t bgen = ++u->batch_gen;
         while (u_pos < u_end && n_sqes < (size_t)ENGRAM_Q_QD) {
             uint64_t g0 = sorted[r->miss_idx[u_pos]].page;
             uint64_t a0 = w_base + g0 * 256ULL;
@@ -546,7 +549,7 @@ static int engram_run_weight_slice(WenfengEngramReader* r, int qid) {
             sqe->addr = (uint64_t)(uintptr_t)(q->slab + n_sqes * 8192ULL);
             sqe->len = len;
             sqe->buf_index = 0;
-            sqe->user_data = (uint64_t)n_sqes;
+            sqe->user_data = (bgen << 16) | (uint64_t)n_sqes;
             u->sq_array[idx] = idx;
             tail++;
             n_sqes++;
@@ -606,12 +609,13 @@ static void* engram_pool_worker_main(void* arg) {
         if (__atomic_load_n(&r->pool_stop, __ATOMIC_ACQUIRE)) break;
         if (ep == local_ep) {
             pthread_mutex_lock(&r->pool_mu);
-            __atomic_fetch_add(&r->pool_sleepers, 1, __ATOMIC_ACQ_REL);
-            while ((ep = __atomic_load_n(&r->pool_epoch, __ATOMIC_ACQUIRE)) == local_ep &&
+            /* C11 Dekker SEQ_CST pair prevents lost-wakeup deadlock with main thread. */
+            __atomic_fetch_add(&r->pool_sleepers, 1, __ATOMIC_SEQ_CST);
+            while ((ep = __atomic_load_n(&r->pool_epoch, __ATOMIC_SEQ_CST)) == local_ep &&
                    !__atomic_load_n(&r->pool_stop, __ATOMIC_ACQUIRE)) {
                 pthread_cond_wait(&r->pool_cv, &r->pool_mu);
             }
-            __atomic_fetch_sub(&r->pool_sleepers, 1, __ATOMIC_ACQ_REL);
+            __atomic_fetch_sub(&r->pool_sleepers, 1, __ATOMIC_SEQ_CST);
             pthread_mutex_unlock(&r->pool_mu);
             if (__atomic_load_n(&r->pool_stop, __ATOMIC_ACQUIRE)) break;
         }
@@ -667,12 +671,13 @@ static void* engram_scale_loader_main(void* arg) {
             }
         } else {
             size_t chunk_src_b = CHUNK_ROWS * (size_t)s_row_bytes;
-            raw_buf = (uint8_t*)realloc(raw_buf, chunk_src_b);
-            if (!raw_buf) {
+            uint8_t* tmp_buf = (uint8_t*)realloc(raw_buf, chunk_src_b);
+            if (!tmp_buf) {
                 close(fd);
                 all_ok = 0;
                 break;
             }
+            raw_buf = tmp_buf;
             uint64_t row_off = 0;
             while (row_off < nrows) {
                 uint64_t take = (nrows - row_off > CHUNK_ROWS) ? CHUNK_ROWS : (nrows - row_off);
@@ -1063,6 +1068,7 @@ static void engram_uring_cancel_and_drain(UringCtx* u, uint32_t* chead_io, size_
 static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_res) {
     if (n_sqes == 0) return 0;
     const uint64_t deadline_ms = now_ms_u64() + 15000ULL;
+    const uint64_t expect_gen = u->batch_gen;
     size_t submitted = 0;
     size_t done = 0;
     int err = 0;
@@ -1090,9 +1096,10 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
         while (chead != ctail && done < submitted) {
             struct io_uring_cqe* cqe = &u->cqes[chead & cmask];
             int res = cqe->res;
-            size_t tag = (size_t)cqe->user_data;
+            uint64_t ud = cqe->user_data;
             chead++;
-            if (cqe->user_data == UINT64_MAX) continue;
+            if (ud == UINT64_MAX || (ud >> 16) != expect_gen) continue;
+            size_t tag = (size_t)(ud & 0xFFFFULL);
             done++;
             reaped++;
             if (tag >= n_sqes || res < min_res[tag]) {
@@ -1123,6 +1130,10 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
         err = -3;
         break;
     }
+    if (submitted < n_sqes) {
+        /* Discard unsubmitted SQEs so the next batch cannot submit stale slab pointers. */
+        __atomic_store_n(u->sq_tail, __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    }
 
     while (done < submitted) {
         uint32_t ctail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
@@ -1151,9 +1162,10 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
         while (chead != ctail && done < submitted) {
             struct io_uring_cqe* cqe = &u->cqes[chead & cmask];
             int res = cqe->res;
-            size_t tag = (size_t)cqe->user_data;
+            uint64_t ud = cqe->user_data;
             chead++;
-            if (cqe->user_data == UINT64_MAX) continue;
+            if (ud == UINT64_MAX || (ud >> 16) != expect_gen) continue;
+            size_t tag = (size_t)(ud & 0xFFFFULL);
             done++;
             if (tag >= n_sqes || res < min_res[tag]) {
                 err = -5;
@@ -1230,7 +1242,8 @@ static int engram_hf_read_rows_uring(
     /* 3. Phase A: Parallel 4-Queue Coalesced Weight Reads (+ instant RAM-scale assembly when use_fs==1!) */
     int n_active = 1;
     if (r->n_queues > 1) {
-        if (n_uniq >= 16) n_active = r->n_queues;
+        if (n_uniq >= 32) n_active = r->n_queues;
+        else if (n_uniq >= 16) n_active = (r->n_queues >= 4) ? 4 : r->n_queues;
         else if (n_uniq >= 6) n_active = (r->n_queues >= 2) ? 2 : 1;
     }
     r->job_li = li;
@@ -1251,8 +1264,9 @@ static int engram_hf_read_rows_uring(
     int rc = 0;
     if (n_active > 1) {
         uint64_t ep = r->pool_epoch + 1ULL;
-        __atomic_store_n(&r->pool_epoch, ep, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&r->pool_sleepers, __ATOMIC_ACQUIRE) > 0) {
+        /* C11 Dekker SEQ_CST pair prevents lost-wakeup deadlock with sleeping workers. */
+        __atomic_store_n(&r->pool_epoch, ep, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&r->pool_sleepers, __ATOMIC_SEQ_CST) > 0) {
             pthread_mutex_lock(&r->pool_mu);
             pthread_cond_broadcast(&r->pool_cv);
             pthread_mutex_unlock(&r->pool_mu);
@@ -1297,6 +1311,7 @@ static int engram_hf_read_rows_uring(
         size_t n_sqes = 0;
         uint32_t tail = *u->sq_tail;
         uint32_t mask = *u->sq_mask;
+        uint64_t bgen = ++u->batch_gen;
         while (u_pos < n_uniq && n_sqes < (size_t)ENGRAM_Q_QD) {
             size_t beg0 = (size_t)r->miss_idx[u_pos];
             uint64_t g0 = sorted[beg0].page;
@@ -1352,7 +1367,7 @@ static int engram_hf_read_rows_uring(
             sqe->addr = (uint64_t)(uintptr_t)(q0->slab + n_sqes * 8192ULL);
             sqe->len = len;
             sqe->buf_index = 0;
-            sqe->user_data = (uint64_t)n_sqes;
+            sqe->user_data = (bgen << 16) | (uint64_t)n_sqes;
             u->sq_array[idx] = idx;
             tail++;
             n_sqes++;
@@ -1370,6 +1385,12 @@ static int engram_hf_read_rows_uring(
                 size_t ph0 = engram_sc_pg_hash(pg0);
                 memcpy(spdata + ph0 * 4096ULL, win, 4096);
                 sptags[ph0] = pg0;
+                if (s_win_len[s] == 8192u) {
+                    uint64_t pg1 = pg0 + 4096ULL;
+                    size_t ph1 = engram_sc_pg_hash(pg1);
+                    memcpy(spdata + ph1 * 4096ULL, win + 4096, 4096);
+                    sptags[ph1] = pg1;
+                }
             }
             for (size_t ui = s_u_beg[s]; ui < s_u_end[s]; ++ui) {
                 size_t beg = (size_t)r->miss_idx[ui];

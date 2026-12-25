@@ -506,6 +506,7 @@ pub struct ResidentClusterEngine {
     tiered_kv: TieredKvStore,
     tree_active: bool,
     active_batch_has_plugins: bool,
+    vocab_mask_set: bool,
     last_lm_head_m: i32,
 }
 
@@ -1142,6 +1143,7 @@ impl ResidentClusterEngine {
                 },
                 tree_active: false,
                 active_batch_has_plugins: false,
+                vocab_mask_set: false,
                 last_lm_head_m: 1,
             })
         }
@@ -1426,12 +1428,19 @@ impl ResidentClusterEngine {
     pub fn set_vocab_mask_head(&mut self, mask_words: Option<&[u32]>) -> Result<(), String> {
         match mask_words {
             Some(words) if !words.is_empty() => self.set_vocab_mask_batch_head(words, 1, words.len()),
-            _ => self.set_vocab_mask_batch_head(&[], 0, 0),
+            _ => {
+                if !self.vocab_mask_set {
+                    return Ok(());
+                }
+                self.set_vocab_mask_batch_head(&[], 0, 0)
+            }
         }
     }
 
     /// Broadcasts `n_rows` per-slot `[n_words]` GPU grammar bitmasks (`n_rows <= 64`) packed contiguously
     /// across all 4 TP4 ranks so concurrent structured-output slots execute in a single batched forward pass.
+    /// Automatically deduplicates identical rows (`n_rows -> 1`, 16 KiB on 3.5 us RDMA) and routes `>64 KiB`
+    /// multi-row payloads over RDMA `bcast_bytes` instead of serial TCP fallback.
     pub fn set_vocab_mask_batch_head(
         &mut self,
         packed_words: &[u32],
@@ -1439,30 +1448,47 @@ impl ResidentClusterEngine {
         n_words: usize,
     ) -> Result<(), String> {
         let active = n_rows > 0 && n_words > 0 && packed_words.len() >= n_rows * n_words;
+        let eff_rows = if active && n_rows > 1 {
+            let row0 = &packed_words[..n_words];
+            let all_same = (1..n_rows).all(|r| &packed_words[r * n_words..(r + 1) * n_words] == row0);
+            if all_same { 1 } else { n_rows }
+        } else if active {
+            n_rows
+        } else {
+            0
+        };
+        let total_bytes = eff_rows * n_words * 4;
+        let use_rdma_bulk = active && total_bytes > 65_536;
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&CMD_OP_VOCAB_MASK.to_le_bytes());
         hdr[4..8].copy_from_slice(&(if active { n_words as i32 } else { 0 }).to_le_bytes());
-        hdr[8..12].copy_from_slice(&(if active { n_rows as i32 } else { 0 }).to_le_bytes());
+        hdr[8..12].copy_from_slice(&(eff_rows as i32).to_le_bytes());
+        hdr[12..16].copy_from_slice(&(if use_rdma_bulk { 1i32 } else { 0i32 }).to_le_bytes());
         self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd VOCAB_MASK hdr rc={e}"))?;
         if active {
-            let total_words = n_rows * n_words;
+            let total_words = eff_rows * n_words;
             let mut payload = vec![0u8; total_words * 4];
             for (i, &w) in packed_words[..total_words].iter().enumerate() {
                 payload[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
             }
-            self.ring.bcast_cmd(&mut payload).map_err(|e| format!("bcast_cmd VOCAB_MASK body rc={e}"))?;
+            if use_rdma_bulk {
+                self.ring.bcast_bytes(&mut payload).map_err(|e| format!("bcast_bytes VOCAB_MASK body rc={e}"))?;
+            } else {
+                self.ring.bcast_cmd(&mut payload).map_err(|e| format!("bcast_cmd VOCAB_MASK body rc={e}"))?;
+            }
             #[cfg(target_os = "linux")]
             unsafe {
                 let rc = wenfeng_kernels::nr_engine_set_vocab_mask_batch(
                     self.gpu,
                     packed_words.as_ptr(),
-                    n_rows as i32,
+                    eff_rows as i32,
                     n_words as i32,
                 );
                 if rc != 0 {
                     return Err(format!("head set_vocab_mask_batch rc={rc}"));
                 }
             }
+            self.vocab_mask_set = true;
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -1470,6 +1496,7 @@ impl ResidentClusterEngine {
             let rc = wenfeng_kernels::nr_engine_clear_vocab_mask(self.gpu);
             if rc != 0 { return Err(format!("head clear_vocab_mask rc={rc}")); }
         }
+        self.vocab_mask_set = false;
         Ok(())
     }
 
@@ -2548,6 +2575,7 @@ impl ResidentClusterEngine {
                 freed_mib += vmm_rc;
             }
             if tight {
+                freed_mib += self.tiered_kv.clear_l2_ram() as i32;
                 let sc_rc = unsafe { wenfeng_kernels::nr_engine_trim_scratch(self.gpu) };
                 if sc_rc > 0 {
                     freed_mib += sc_rc;
@@ -3143,11 +3171,16 @@ impl ResidentClusterEngine {
                 CMD_OP_VOCAB_MASK => {
                     let n_words = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
                     let n_rows_raw = i32::from_le_bytes(hdr[8..12].try_into().unwrap()).max(0) as usize;
+                    let use_rdma_bulk = i32::from_le_bytes(hdr[12..16].try_into().unwrap()) != 0;
                     let n_rows = if n_words > 0 { n_rows_raw.max(1) } else { 0 };
                     if n_words > 0 && n_rows > 0 {
                         let total_words = n_rows.saturating_mul(n_words);
                         let mut payload = vec![0u8; total_words * 4];
-                        self.ring.bcast_cmd(&mut payload).map_err(|e| format!("worker recv VOCAB_MASK rc={e}"))?;
+                        if use_rdma_bulk {
+                            self.ring.bcast_bytes(&mut payload).map_err(|e| format!("worker recv VOCAB_MASK bulk rc={e}"))?;
+                        } else {
+                            self.ring.bcast_cmd(&mut payload).map_err(|e| format!("worker recv VOCAB_MASK rc={e}"))?;
+                        }
                         let words: Vec<u32> = payload.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
                         #[cfg(target_os = "linux")]
                         unsafe {

@@ -497,6 +497,20 @@ impl TieredKvStore {
         key.owner_rank(self.world_size) == self.rank
     }
 
+    /// Releases all L2 RAM slab buffers under urgent MemGuard pressure (retaining L3 NVMe entries),
+    /// returning the number of MiB reclaimed back to the OS allocator.
+    pub fn clear_l2_ram(&mut self) -> usize {
+        let mut freed_bytes = 0usize;
+        self.entries.retain(|_, meta| meta.tier != KvTier::L2RamSlab);
+        for page in &mut self.l2_pages {
+            freed_bytes += page.capacity();
+            *page = Vec::new();
+        }
+        self.l2_pages.clear();
+        self.l2_free = (0..self.l2_capacity_pages).rev().collect();
+        freed_bytes / (1024 * 1024)
+    }
+
     fn pick_victim(&self, tier: KvTier) -> Option<PrefixHash128> {
         let cur = now_mins();
         let mut best: Option<(u8, usize, PrefixHash128)> = None;
