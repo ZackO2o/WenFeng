@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,16 +38,66 @@ use tokenizer::{BpeTokenizer, ChatMessage, Utf8StreamDecoder, IMG_SENTINEL};
 use tool_stream::{strip_leading_dsml_closing_wrappers, StreamToolParser};
 use vision::{prepare_image, ImageSource, PreparedImage, VisionConfig};
 
-const MAX_HTTP_BODY: usize = 64 * 1024 * 1024; // 64 MiB hard guard (covers 1M+ prompts & multi-image payloads safely)
+const DEFAULT_HTTP_BODY_MIB: usize = 256; // 256 MiB default (covers 1M+ prompts & 67-image multimodal payloads cleanly)
 const MAX_HTTP_LINE_BYTES: usize = 8192;
 const MAX_HTTP_HEADERS: usize = 128;
 const MAX_HTTP_HEADER_BYTES: usize = 65536;
 const HTTP_HEADER_TIMEOUT_SECS: u64 = 15;
+const HTTP_BODY_TIMEOUT_SECS: u64 = 120;
 const KEEP_ALIVE_MAX_REQS: usize = 128;
 const KEEP_ALIVE_IDLE_SECS: u64 = 15;
 
+fn http_max_body_bytes() -> usize {
+    static LIM: OnceLock<usize> = OnceLock::new();
+    *LIM.get_or_init(|| {
+        let mib = std::env::var("WENFENG_MAX_HTTP_BODY_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v.clamp(16, 1024))
+            .unwrap_or(DEFAULT_HTTP_BODY_MIB);
+        mib * 1024 * 1024
+    })
+}
+
+/// Non-blocking TCP peer liveness probe used during non-streaming generation so disconnected
+/// clients cancel GPU work promptly instead of burning full prefill + decode compute.
+fn peer_socket_alive(stream: &TcpStream) -> bool {
+    let _ = stream.set_nonblocking(true);
+    let mut probe = [0u8; 1];
+    let alive = match stream.peek(&mut probe) {
+        Ok(0) => false, // peer closed (TCP FIN)
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => true,
+        Err(_) => false, // RST / EPIPE / ECONNRESET
+    };
+    let _ = stream.set_nonblocking(false);
+    alive
+}
+
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_HTTP_CONNS: AtomicUsize = AtomicUsize::new(0);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn install_shutdown_signal_handlers() {
+    extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    unsafe {
+        let _ = signal(SIGINT, handle_shutdown_signal);
+        let _ = signal(SIGTERM, handle_shutdown_signal);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_signal_handlers() {}
 
 thread_local! {
     static CONN_KEEP_ALIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1264,6 +1314,45 @@ fn format_dsml_assistant_calls(tc_arr: &[JsonVal]) -> (String, Vec<String>) {
     }
 }
 
+/// Renders already-parsed tool calls into native `<｜DSML｜ calls>` for multi-turn state retention.
+fn format_dsml_parsed_calls(calls: &[ParsedToolCall]) -> String {
+    let mut blocks = Vec::with_capacity(calls.len());
+    for c in calls {
+        let mut params = Vec::new();
+        if let Ok(parsed) = parse_json(&c.arguments_json) {
+            match parsed {
+                JsonVal::Obj(map) => {
+                    for (k, v) in map.iter() {
+                        let (is_str, rendered) = match v {
+                            JsonVal::Str(s) => ("true", s.clone()),
+                            other => ("false", other.to_python_json_string()),
+                        };
+                        params.push(format!(
+                            "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
+                        ));
+                    }
+                }
+                other => {
+                    let rendered = other.to_python_json_string();
+                    params.push(format!(
+                        "<｜DSML｜ parameter name=\"arguments\" string=\"true\">{rendered}</｜DSML｜ parameter>"
+                    ));
+                }
+            }
+        }
+        blocks.push(format!(
+            "<｜DSML｜ invoke name=\"{}\">\n{}\n</｜DSML｜ invoke>",
+            c.name,
+            params.join("\n")
+        ));
+    }
+    if blocks.is_empty() {
+        String::new()
+    } else {
+        format!("<｜DSML｜ calls>\n{}\n</｜DSML｜ calls>", blocks.join("\n"))
+    }
+}
+
 fn configure_tools_for_request(
     val: &JsonVal,
     messages: &mut Vec<ChatMessage>,
@@ -1387,9 +1476,21 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Opt
     }
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, Result<&'static str, bool>> {
+fn read_chunked_body_bounded<R: BufRead, F: FnMut(Duration)>(
+    reader: &mut R,
+    max_body: usize,
+    body_deadline: Option<Instant>,
+    set_timeout: &mut F,
+) -> Result<Vec<u8>, Result<&'static str, bool>> {
     let mut out = Vec::new();
     loop {
+        if let Some(dl) = body_deadline {
+            let now = Instant::now();
+            if now >= dl {
+                return Err(Err(false));
+            }
+            set_timeout(dl.saturating_duration_since(now).max(Duration::from_millis(1)));
+        }
         let sz_line = match read_line_bounded(reader, MAX_HTTP_LINE_BYTES) {
             Ok(Some(l)) => l,
             Ok(None) => return Err(Err(false)),
@@ -1405,6 +1506,13 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, Result<&'sta
             // Drain all optional chunk trailers until empty CRLF line (bounded).
             let mut trailer_bytes = 0usize;
             for _ in 0..MAX_HTTP_HEADERS {
+                if let Some(dl) = body_deadline {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(Err(false));
+                    }
+                    set_timeout(dl.saturating_duration_since(now).max(Duration::from_millis(1)));
+                }
                 let trail = match read_line_bounded(reader, MAX_HTTP_LINE_BYTES) {
                     Ok(Some(l)) => l,
                     Ok(None) => return Err(Err(false)),
@@ -1435,12 +1543,27 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, Result<&'sta
             }
             return Err(Ok("too many chunked trailer lines"));
         }
-        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY {
+        if out.len().saturating_add(chunk_len) > max_body {
             return Err(Err(true));
         }
         let start = out.len();
         out.resize(start + chunk_len, 0);
-        reader.read_exact(&mut out[start..]).map_err(|_| Err(false))?;
+        let mut got = 0usize;
+        while got < chunk_len {
+            if let Some(dl) = body_deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(Err(false));
+                }
+                set_timeout(dl.saturating_duration_since(now).max(Duration::from_millis(1)));
+            }
+            match reader.read(&mut out[start + got..start + chunk_len]) {
+                Ok(0) => return Err(Err(false)),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Err(false)),
+            }
+        }
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf).map_err(|_| Err(false))?;
         if crlf != [b'\r', b'\n'] {
@@ -1449,7 +1572,31 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, Result<&'sta
     }
 }
 
+#[cfg(test)]
 fn read_http_request<R: BufRead>(reader: &mut R) -> HttpReadResult {
+    read_http_request_bounded(reader, http_max_body_bytes(), None, None, &mut |_| {}, &mut || Ok(()))
+}
+
+fn read_http_request_bounded<R, F, C>(
+    reader: &mut R,
+    max_body: usize,
+    header_deadline: Option<Instant>,
+    body_timeout: Option<Duration>,
+    set_timeout: &mut F,
+    on_expect_continue: &mut C,
+) -> HttpReadResult
+where
+    R: BufRead,
+    F: FnMut(Duration),
+    C: FnMut() -> std::io::Result<()>,
+{
+    if let Some(dl) = header_deadline {
+        let now = Instant::now();
+        if now >= dl {
+            return HttpReadResult::Closed;
+        }
+        set_timeout(dl.saturating_duration_since(now).max(Duration::from_millis(1)));
+    }
     let req_line = match read_line_bounded(reader, MAX_HTTP_LINE_BYTES) {
         Ok(Some(l)) => l,
         Ok(None) => return HttpReadResult::Closed,
@@ -1470,10 +1617,18 @@ fn read_http_request<R: BufRead>(reader: &mut R) -> HttpReadResult {
     let mut content_len: Option<usize> = None;
     let mut has_te = false;
     let mut is_chunked = false;
+    let mut expect_continue = false;
     let mut auth_token: Option<String> = None;
     let mut total_hdr_bytes = req_line.len();
     let mut hdr_count = 0usize;
     loop {
+        if let Some(dl) = header_deadline {
+            let now = Instant::now();
+            if now >= dl {
+                return HttpReadResult::Closed;
+            }
+            set_timeout(dl.saturating_duration_since(now).max(Duration::from_millis(1)));
+        }
         let line = match read_line_bounded(reader, MAX_HTTP_LINE_BYTES) {
             Ok(Some(l)) => l,
             Ok(None) => return HttpReadResult::Closed,
@@ -1529,6 +1684,10 @@ fn read_http_request<R: BufRead>(reader: &mut R) -> HttpReadResult {
             } else {
                 return HttpReadResult::BadRequest("unsupported Transfer-Encoding");
             }
+        } else if k.eq_ignore_ascii_case("expect") {
+            if v_trim.eq_ignore_ascii_case("100-continue") {
+                expect_continue = true;
+            }
         } else if k.eq_ignore_ascii_case("connection") {
             let vl = v_trim.to_ascii_lowercase();
             if vl.contains("close") {
@@ -1550,8 +1709,20 @@ fn read_http_request<R: BufRead>(reader: &mut R) -> HttpReadResult {
     if has_te && content_len.is_some() {
         return HttpReadResult::BadRequest("Content-Length and Transfer-Encoding cannot coexist");
     }
+    if !is_chunked {
+        let cl = content_len.unwrap_or(0);
+        if cl > max_body {
+            return HttpReadResult::TooLarge;
+        }
+    }
+    if expect_continue && (is_chunked || content_len.unwrap_or(0) > 0) {
+        if on_expect_continue().is_err() {
+            return HttpReadResult::Closed;
+        }
+    }
+    let body_deadline = body_timeout.map(|d| Instant::now() + d);
     if is_chunked {
-        return match read_chunked_body(reader) {
+        return match read_chunked_body_bounded(reader, max_body, body_deadline, set_timeout) {
             Ok(body) => HttpReadResult::Ok(ParsedHttpRequest {
                 method,
                 path,
@@ -1565,12 +1736,22 @@ fn read_http_request<R: BufRead>(reader: &mut R) -> HttpReadResult {
         };
     }
     let cl = content_len.unwrap_or(0);
-    if cl > MAX_HTTP_BODY {
-        return HttpReadResult::TooLarge;
-    }
     let mut body = vec![0u8; cl];
-    if cl > 0 && reader.read_exact(&mut body).is_err() {
-        return HttpReadResult::Closed;
+    let mut got = 0usize;
+    while got < cl {
+        if let Some(dl) = body_deadline {
+            let now = Instant::now();
+            if now >= dl {
+                return HttpReadResult::Closed;
+            }
+            set_timeout(dl.saturating_duration_since(now).max(Duration::from_millis(1)));
+        }
+        match reader.read(&mut body[got..cl]) {
+            Ok(0) => return HttpReadResult::Closed,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return HttpReadResult::Closed,
+        }
     }
     HttpReadResult::Ok(ParsedHttpRequest {
         method,
@@ -1761,9 +1942,11 @@ fn extract_image_source_from_part(part: &JsonVal) -> Option<ImageSource> {
     None
 }
 
-/// Extracts interleaved text + images from an OpenAI or Responses content value.
+/// Rejects only spoofed internal `IMG_SENTINEL` markers; ordinary user text containing literal
+/// `"[图像]"` or `"<｜deepseek_image｜>"` is tokenized strictly as literal BPE text and never produces
+/// `TOK_DEEPSEEK_IMAGE` (`129_264`).
 fn has_image_special_token(s: &str) -> bool {
-    s.contains("[图像]") || s.contains("<｜deepseek_image｜>")
+    s.contains(IMG_SENTINEL)
 }
 
 fn extract_multimodal_content(
@@ -2021,6 +2204,7 @@ where
 }
 
 fn run_generation<F>(
+    stream: &TcpStream,
     state: &AppState,
     lease: SlotLease,
     prompt_ids: Vec<i32>,
@@ -2032,7 +2216,17 @@ fn run_generation<F>(
 where
     F: FnMut(i32) -> bool,
 {
-    run_generation_with_idle_paced(state, lease, prompt_ids, vision_images, params, loop_test, false, on_tok, || true)
+    run_generation_with_idle_paced(
+        state,
+        lease,
+        prompt_ids,
+        vision_images,
+        params,
+        loop_test,
+        false,
+        on_tok,
+        || peer_socket_alive(stream),
+    )
 }
 
 fn handle_health(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
@@ -2562,7 +2756,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         let mut hit_stop = false;
         let mut reasoning = String::new();
         let mut content = String::new();
-        let (comp_toks, aborted) = run_generation(state, lease, prompt_ids, vision_images, &params, loop_test, |tok| {
+        let (comp_toks, aborted) = run_generation(stream, state, lease, prompt_ids, vision_images, &params, loop_test, |tok| {
             if tok == TOKEN_THINK_END {
                 reasoning.push_str(&think_dec.finish());
                 in_think = false;
@@ -2900,7 +3094,7 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
         let mut stop_flt = StopFilter::new(&params.stop);
         let mut hit_stop = false;
         let mut text = String::new();
-        let (comp_toks, aborted) = run_generation(state, lease, prompt_ids, Vec::new(), &params, false, |tok| {
+        let (comp_toks, aborted) = run_generation(stream, state, lease, prompt_ids, Vec::new(), &params, false, |tok| {
             if tok == TOKEN_THINK_END { return true; }
             let raw_b = state.tok.decode_token_bytes(tok);
             let piece = dec.push_bytes(&raw_b);
@@ -2969,6 +3163,10 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
             let mut content = String::new();
             let mut images: Vec<PreparedImage> = Vec::new();
+            let mut reasoning_parts: Vec<String> = Vec::new();
+            let mut tool_use_calls: Vec<ParsedToolCall> = Vec::new();
+            let mut tool_use_ids: Vec<String> = Vec::new();
+            let mut tool_result_msgs: Vec<ChatMessage> = Vec::new();
             if let Some(carr) = m.get("content").and_then(|v| v.as_arr()) {
                 for blk in carr {
                     let btype = blk.get("type").and_then(|v| v.as_str()).unwrap_or("text");
@@ -2991,36 +3189,83 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                             }
                         }
                     }
-                    let piece = match btype {
+                    match btype {
+                        "thinking" => {
+                            if let Some(t) = blk.get("thinking").and_then(|v| v.as_str()) {
+                                if !t.is_empty() {
+                                    reasoning_parts.push(t.to_string());
+                                }
+                            }
+                        }
                         "tool_use" => {
-                            let id = blk.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                            let name = blk.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let id = blk.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let name = blk.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let inp = blk.get("input").map(|v| v.to_json_string()).unwrap_or_else(|| "{}".into());
-                            format!("{{\"tool_calls\":[{{\"id\":\"{}\",\"name\":\"{}\",\"arguments\":{inp}}}]}}", json_escape(id), json_escape(name))
+                            if !name.is_empty() {
+                                tool_use_ids.push(id);
+                                tool_use_calls.push(ParsedToolCall { name, arguments_json: inp });
+                            }
                         }
                         "tool_result" => {
-                            let tid = blk.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("");
+                            let tid = blk.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let body_txt = extract_content_text(blk.get("content"));
-                            format!("[tool_result id:{tid}]\n{body_txt}")
+                            let mut tm = ChatMessage::text("tool", body_txt);
+                            if !tid.is_empty() {
+                                tm.tool_call_id = Some(tid);
+                            }
+                            tool_result_msgs.push(tm);
                         }
-                        "text" => blk.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        _ => blk
-                            .get("text")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| extract_content_text(Some(blk))),
-                    };
-                    if !piece.is_empty() {
-                        if !content.is_empty() {
-                            content.push_str("\n\n");
+                        "text" => {
+                            let piece = blk.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            if !piece.is_empty() {
+                                if !content.is_empty() {
+                                    content.push_str("\n\n");
+                                }
+                                content.push_str(piece);
+                            }
                         }
-                        content.push_str(&piece);
+                        _ => {
+                            let piece = blk
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| extract_content_text(Some(blk)));
+                            if !piece.is_empty() {
+                                if !content.is_empty() {
+                                    content.push_str("\n\n");
+                                }
+                                content.push_str(&piece);
+                            }
+                        }
                     }
                 }
             } else {
                 content = extract_content_text(m.get("content"));
             }
-            messages.push(ChatMessage::multimodal(role, content, images));
+            let had_tool_results = !tool_result_msgs.is_empty();
+            if had_tool_results {
+                messages.extend(tool_result_msgs);
+            }
+            if !had_tool_results
+                || !content.is_empty()
+                || !images.is_empty()
+                || !reasoning_parts.is_empty()
+                || !tool_use_calls.is_empty()
+                || role != "user"
+            {
+                let mut msg = ChatMessage::multimodal(role, content, images);
+                if !reasoning_parts.is_empty() {
+                    msg.reasoning_content = Some(reasoning_parts.join("\n"));
+                }
+                if !tool_use_calls.is_empty() {
+                    let dsml = format_dsml_parsed_calls(&tool_use_calls);
+                    if !dsml.is_empty() {
+                        msg.dsml_calls = Some(dsml);
+                        msg.tool_call_ids = tool_use_ids;
+                    }
+                }
+                messages.push(msg);
+            }
         }
     }
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
@@ -3277,11 +3522,13 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         }
         if in_think {
             let mut think_tail = think_dec.finish();
+            let mut think_calls = Vec::new();
             if has_tools {
-                let rem = tool_parser.flush_reasoning_boundary();
-                if !rem.is_empty() {
-                    think_tail.push_str(&rem);
-                }
+                let (t_emit, calls) = tool_parser.push_reasoning(&think_tail);
+                let mut combined = t_emit;
+                combined.push_str(&tool_parser.flush_reasoning_boundary());
+                think_tail = combined;
+                think_calls = calls;
             }
             if !think_tail.is_empty() && !hit_stop {
                 if !block_open {
@@ -3295,11 +3542,18 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
             }
             if block_open {
+                let sig = format!("{sig_prefix}_{block_idx}");
                 let sig_ev = format!(
-                    "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"wenfeng-ds41-think-v1\"}}}}"
+                    "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"{sig}\"}}}}"
                 );
                 let _ = write_anthropic_sse(stream, "content_block_delta", &sig_ev);
                 let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
+                block_idx += 1;
+                block_open = false;
+            }
+            if !think_calls.is_empty() {
+                emitted_tool_use = true;
+                let _ = emit_anth_calls(stream, &think_calls, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
             }
         } else {
             let ans_tail = ans_dec.finish();
@@ -3400,7 +3654,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         let mut stop_flt = StopFilter::new(&params.stop);
         let mut hit_stop = false;
         let mut in_think = params.thinking;
-        let (comp_toks, aborted) = run_generation(state, lease, prompt_ids, vision_images, &params, false, |tok| {
+        let (comp_toks, aborted) = run_generation(stream, state, lease, prompt_ids, vision_images, &params, false, |tok| {
             if tok == TOKEN_THINK_END {
                 think_text.push_str(&think_dec.finish());
                 in_think = false;
@@ -3440,6 +3694,13 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         }
 
         let mut blocks = Vec::new();
+        let mut all_calls: Vec<ParsedToolCall> = Vec::new();
+        if has_tools && !think_text.is_empty() {
+            if let Some(rp) = parse_dsml_tool_calls(&think_text, &valid_tool_names) {
+                think_text = rp.residual_content.unwrap_or_default();
+                all_calls.extend(rp.calls);
+            }
+        }
         if !think_text.is_empty() {
             let sig = format!("{sig_prefix}_0");
             blocks.push(format!(
@@ -3452,14 +3713,19 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         } else {
             None
         };
-        let stop_reason = if let Some(ref parsed) = parsed_tools {
+        if let Some(ref parsed) = parsed_tools {
             if let Some(ref pre_txt) = parsed.residual_content {
                 let pre_clean = strip_leading_dsml_closing_wrappers(pre_txt);
                 if !pre_clean.is_empty() {
                     blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(pre_clean)));
                 }
             }
-            for (idx, c) in parsed.calls.iter().enumerate() {
+            all_calls.extend(parsed.calls.clone());
+        } else if !out_text.is_empty() || all_calls.is_empty() {
+            blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(&out_text)));
+        }
+        let stop_reason = if !all_calls.is_empty() {
+            for (idx, c) in all_calls.iter().enumerate() {
                 let tid = format!("{toolu_prefix}_{idx}");
                 blocks.push(format!(
                     "{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"{}\",\"input\":{}}}",
@@ -3467,9 +3733,12 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 ));
             }
             "tool_use"
+        } else if hit_stop {
+            "stop_sequence"
+        } else if comp_toks >= params.max_tokens {
+            "max_tokens"
         } else {
-            blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(&out_text)));
-            if hit_stop { "stop_sequence" } else if comp_toks >= params.max_tokens { "max_tokens" } else { "end_turn" }
+            "end_turn"
         };
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
         let stop_seq_json = match stop_flt.matched_stop() {
@@ -3752,31 +4021,54 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 json_escape(&c.name), json_escape(&c.arguments_json)
             ));
         }
+        let (status_str, incomplete_details) =
+            if !hit_stop && comp_toks >= params.max_tokens && emitted_calls.is_empty() {
+                ("incomplete", "{\"reason\":\"max_output_tokens\"}")
+            } else {
+                ("completed", "null")
+            };
         let resp_json = format!(
-            "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"completed\",\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}",
+            "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"{status_str}\",\"incomplete_details\":{incomplete_details},\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}",
             unix_ts(), out_items.join(","), json_escape(&full_text), prompt_len + comp_toks as usize
         );
         if let Some(mut stored_msgs) = clean_messages {
-            stored_msgs.push(ChatMessage::text("assistant", &full_text));
+            let mut asst = ChatMessage::text("assistant", &full_text);
+            if !emitted_calls.is_empty() {
+                let dsml = format_dsml_parsed_calls(&emitted_calls);
+                if !dsml.is_empty() {
+                    asst.dsml_calls = Some(dsml);
+                    asst.tool_call_ids = (0..emitted_calls.len()).map(|i| format!("{call_prefix}_{i}")).collect();
+                }
+            }
+            stored_msgs.push(asst);
             if let Ok(mut st) = state.response_store.lock() {
                 st.insert(resp_id.clone(), resp_json.clone(), stored_msgs);
             }
         }
-        let comp_ev = format!("{{\"type\":\"response.completed\",\"response\":{resp_json}}}");
-        let _ = write_anthropic_sse(stream, "response.completed", &comp_ev);
+        let done_ev_name = if status_str == "incomplete" { "response.incomplete" } else { "response.completed" };
+        let comp_ev = format!("{{\"type\":\"{done_ev_name}\",\"response\":{resp_json}}}");
+        let _ = write_anthropic_sse(stream, done_ev_name, &comp_ev);
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
 
+    let mut think_text = String::new();
     let mut out_text = String::new();
+    let mut think_dec = Utf8StreamDecoder::default();
     let mut ans_dec = Utf8StreamDecoder::default();
     let mut stop_flt = StopFilter::new(&params.stop);
     let mut hit_stop = false;
     let mut in_think = params.thinking;
-    let (comp_toks, aborted) = run_generation(state, lease, prompt_ids, vision_images, &params, false, |tok| {
-        if tok == TOKEN_THINK_END { in_think = false; return true; }
-        if !in_think {
-            let raw_b = state.tok.decode_token_bytes(tok);
+    let (comp_toks, aborted) = run_generation(stream, state, lease, prompt_ids, vision_images, &params, false, |tok| {
+        if tok == TOKEN_THINK_END {
+            think_text.push_str(&think_dec.finish());
+            in_think = false;
+            return true;
+        }
+        let raw_b = state.tok.decode_token_bytes(tok);
+        if in_think {
+            think_text.push_str(&think_dec.push_bytes(&raw_b));
+        } else {
             let piece = ans_dec.push_bytes(&raw_b);
             if !piece.is_empty() {
                 let (e, st) = stop_flt.push(&piece);
@@ -3790,6 +4082,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
         return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":{\"message\":\"inference aborted\",\"type\":\"server_error\"}}");
     }
+    think_text.push_str(&think_dec.finish());
     let dec_tail = ans_dec.finish();
     if !dec_tail.is_empty() && !hit_stop {
         let (e1, _) = stop_flt.push(&dec_tail);
@@ -3802,6 +4095,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     }
     state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
     let mut out_items = Vec::new();
+    let mut stored_calls: Vec<ParsedToolCall> = Vec::new();
     let final_txt;
     if has_tools {
         if let Some(parsed) = parse_model_tool_calls(&out_text, &valid_tool_names) {
@@ -3823,6 +4117,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     json_escape(&c.name), json_escape(&c.arguments_json)
                 ));
             }
+            stored_calls = parsed.calls;
         } else {
             final_txt = out_text;
             out_items.push(format!(
@@ -3837,12 +4132,29 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             json_escape(&final_txt)
         ));
     }
+    let (status_str, incomplete_details) =
+        if !hit_stop && comp_toks >= params.max_tokens && stored_calls.is_empty() {
+            ("incomplete", "{\"reason\":\"max_output_tokens\"}")
+        } else {
+            ("completed", "null")
+        };
     let resp = format!(
-        "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"completed\",\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}",
+        "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"{status_str}\",\"incomplete_details\":{incomplete_details},\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}",
         unix_ts(), out_items.join(","), json_escape(&final_txt), prompt_len + comp_toks as usize
     );
     if let Some(mut stored_msgs) = clean_messages {
-        stored_msgs.push(ChatMessage::text("assistant", &final_txt));
+        let mut asst = ChatMessage::text("assistant", &final_txt);
+        if !think_text.is_empty() {
+            asst.reasoning_content = Some(think_text);
+        }
+        if !stored_calls.is_empty() {
+            let dsml = format_dsml_parsed_calls(&stored_calls);
+            if !dsml.is_empty() {
+                asst.dsml_calls = Some(dsml);
+                asst.tool_call_ids = (0..stored_calls.len()).map(|i| format!("{call_prefix}_{i}")).collect();
+            }
+        }
+        stored_msgs.push(asst);
         if let Ok(mut st) = state.response_store.lock() {
             st.insert(resp_id, resp.clone(), stored_msgs);
         }
@@ -4690,10 +5002,31 @@ fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConn
         return;
     };
     let mut reader = BufReader::new(stream);
+    let max_body = http_max_body_bytes();
     for req_idx in 0..KEEP_ALIVE_MAX_REQS {
+        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            return;
+        }
         let idle_secs = if req_idx == 0 { HTTP_HEADER_TIMEOUT_SECS } else { KEEP_ALIVE_IDLE_SECS };
-        let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(idle_secs)));
-        let req = match read_http_request(&mut reader) {
+        let header_deadline = Instant::now() + Duration::from_secs(idle_secs);
+        let Ok(timeout_stream) = reader.get_ref().try_clone() else {
+            return;
+        };
+        let mut set_timeout = |dur: Duration| {
+            let _ = timeout_stream.set_read_timeout(Some(dur));
+        };
+        let mut send_continue = || -> std::io::Result<()> {
+            write_stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            write_stream.flush()
+        };
+        let req = match read_http_request_bounded(
+            &mut reader,
+            max_body,
+            Some(header_deadline),
+            Some(Duration::from_secs(HTTP_BODY_TIMEOUT_SECS)),
+            &mut set_timeout,
+            &mut send_continue,
+        ) {
             HttpReadResult::Ok(mut r) => {
                 r.keep_alive = r.keep_alive && (req_idx + 1 < KEEP_ALIVE_MAX_REQS);
                 r
@@ -4706,12 +5039,12 @@ fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConn
             }
             HttpReadResult::TooLarge => {
                 CONN_KEEP_ALIVE.with(|c| c.set(false));
-                let _ = send_http(&mut write_stream, "413 Payload Too Large", "application/json", "{\"error\":\"payload exceeds 64 MiB limit\"}");
+                let body = format!("{{\"error\":\"payload exceeds {} MiB limit\"}}", max_body / (1024 * 1024));
+                let _ = send_http(&mut write_stream, "413 Payload Too Large", "application/json", &body);
                 return;
             }
             HttpReadResult::Closed => return,
         };
-        let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(180)));
         CONN_KEEP_ALIVE.with(|c| c.set(req.keep_alive));
         let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             dispatch_http_request(&mut write_stream, &state, &req)
@@ -4759,6 +5092,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             (
                 Some(spawn_gpu_coordinator(
                     engine,
+                    Arc::clone(&sched.kv_pool),
                     Arc::clone(&sched.metrics),
                     Arc::clone(&json_vocab),
                     Arc::clone(&shield_vocab),
@@ -4839,14 +5173,35 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         .and_then(|v| v.parse::<usize>().ok())
         .map(|v| v.clamp(16, 4096))
         .unwrap_or(256);
+    SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+    install_shutdown_signal_handlers();
     let listener = TcpListener::bind(&bind).map_err(|e| format!("bind {bind}: {e}"))?;
+    let _ = listener.set_nonblocking(true);
     println!(
         "[WenFeng Serve] listening on http://{bind} | mode={mode_lbl} | max_concurrency={max_c} | max_http_conns={max_http_conns} | keep_alive=on | vocab={} | live_gpu={} | vision={} | dry_verify={dry}",
         state.tok.vocab_size(), state.gpu_tx.is_some(), state.has_vision
     );
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(mut stream) => {
+    loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            eprintln!("[WenFeng Serve] Shutdown signal received; stopping new accepts and draining active HTTP connections (up to 15s)...");
+            let drain_dl = Instant::now() + Duration::from_secs(15);
+            while ACTIVE_HTTP_CONNS.load(Ordering::Acquire) > 0 && Instant::now() < drain_dl {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if let Some(ref tx) = state.gpu_tx {
+                let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+                let _ = tx.send(GpuCommand::GracefulShutdown(ack_tx));
+                let _ = ack_rx.recv_timeout(Duration::from_secs(10));
+            }
+            eprintln!(
+                "[WenFeng Serve] Graceful drain finished (remaining_conns={}); exiting cleanly.",
+                ACTIVE_HTTP_CONNS.load(Ordering::Acquire)
+            );
+            break;
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
                 let prev = ACTIVE_HTTP_CONNS.fetch_add(1, Ordering::AcqRel);
                 if prev >= max_http_conns {
                     ACTIVE_HTTP_CONNS.fetch_sub(1, Ordering::AcqRel);
@@ -4864,6 +5219,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
                 {
                     eprintln!("[WenFeng Serve] thread spawn err: {e}");
                 }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
             }
             Err(e) => eprintln!("[WenFeng Serve] accept err: {e}"),
         }
@@ -5408,5 +5766,47 @@ mod tests {
             }
             let _ = crate::img_decode::decode_image_rgb8(&buf);
         }
+    }
+
+    #[test]
+    fn test_http_expect_continue_deadline_and_literal_image_text_allowed() {
+        // 1. Ordinary Chinese text mentioning `[图像]` or `<｜deepseek_image｜>` must NOT trigger 400!
+        assert!(!has_image_special_token("这是一个包含 [图像] 标签的中文技术文档"));
+        assert!(!has_image_special_token("code referencing <｜deepseek_image｜> literally"));
+        assert!(has_image_special_token(&format!("spoofed {IMG_SENTINEL} marker")));
+
+        // 2. Expect: 100-continue triggers callback before reading body
+        let raw = b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 11\r\n\r\n{\"a\":\"bcd\"}";
+        let mut cur = std::io::Cursor::new(&raw[..]);
+        let mut sent_100 = false;
+        let res = read_http_request_bounded(
+            &mut cur,
+            http_max_body_bytes(),
+            Some(Instant::now() + Duration::from_secs(5)),
+            Some(Duration::from_secs(5)),
+            &mut |_| {},
+            &mut || {
+                sent_100 = true;
+                Ok(())
+            },
+        );
+        assert!(sent_100, "Expect: 100-continue must invoke continuation callback");
+        match res {
+            HttpReadResult::Ok(req) => assert_eq!(req.body, "{\"a\":\"bcd\"}"),
+            _ => panic!("expected HttpReadResult::Ok"),
+        }
+
+        // 3. Expired Slowloris header wall-clock deadline closes immediately
+        let mut cur2 = std::io::Cursor::new(&raw[..]);
+        let expired = Instant::now() - Duration::from_millis(1);
+        let res2 = read_http_request_bounded(
+            &mut cur2,
+            http_max_body_bytes(),
+            Some(expired),
+            Some(Duration::from_secs(5)),
+            &mut |_| {},
+            &mut || Ok(()),
+        );
+        assert!(matches!(res2, HttpReadResult::Closed), "expired header deadline must fail closed");
     }
 }

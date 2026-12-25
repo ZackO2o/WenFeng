@@ -5,15 +5,16 @@
 //! - Dynamically reserves & syncs KV pages on decode growth, enforces `ThinkingGuard` anti-overthink,
 //! and reclaims slots + wakes queued client waiters within `< 10 ms` on client TCP abort!
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wenfeng_guard::TOKEN_EOS;
 use wenfeng_model::plugins::{LoadedGlpBundle, LoadedLoraBundle};
-use wenfeng_model::resident::{PrefixMatch, INLINE_SWA_SNAP_SLOT, NUM_KV_SOURCES, PREFIX_BLOCK_TOKENS};
+use wenfeng_model::resident::{PagedKvPool, PrefixMatch, INLINE_SWA_SNAP_SLOT, NUM_KV_SOURCES, PREFIX_BLOCK_TOKENS};
 use wenfeng_model::resident_engine::{
     NllEvalResult, ResidentClusterEngine, SlotSampleCfg, DSPARK_BLOCK_SIZE, LM_HEAD_ALL, LM_HEAD_LAST_ONLY,
     LM_HEAD_SKIP, LM_HEAD_SLOT_ENDS,
@@ -1024,6 +1025,179 @@ pub enum GpuCommand {
         prompt_ids: Vec<i32>,
         reply_tx: Sender<Result<(Vec<Option<f64>>, i32), String>>,
     },
+    /// Initiates graceful drain: finishes all currently active requests, flushes SpecMem,
+    /// broadcasts cluster shutdown, and signals `ack_tx` before returning.
+    GracefulShutdown(Sender<()>),
+}
+
+const VALID_VOCAB_LIMIT: i32 = 129_280;
+const RUNAWAY_SPEC_STREAK_LIMIT: u32 = 96;
+const RUNAWAY_NGRAM_LEN: usize = 16;
+const RUNAWAY_NGRAM_REPEAT_LIMIT: u16 = 48;
+
+static NUMERIC_INCIDENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_incident_hex() -> u64 {
+    let seq = NUMERIC_INCIDENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = ts ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Surgical per-request numerical fault isolation: if any decode/prefill/spec path emits an out-of-range
+/// sentinel token (`-1` from GPU NaN/Inf/residual blowup guard), quarantine ONLY that request and purge
+/// its shared prefix blocks without impacting other concurrent slots.
+fn quarantine_if_corrupt_token(job: &mut ActiveJob, tok: i32, phase: &str) -> bool {
+    if (0..VALID_VOCAB_LIMIT).contains(&tok) {
+        return false;
+    }
+    let incident = next_incident_hex();
+    let purged = job.lease.taint_and_purge_prefixes();
+    eprintln!(
+        "[WenFeng NumericGuard] incident={incident:016x} phase={phase} slot={} pos={} invalid_tok={tok}: quarantined request and purged {purged} prefix blocks",
+        job.slot_id,
+        job.history.len()
+    );
+    let _ = job.out_tx.send(GpuTokenEvent::Error);
+    true
+}
+
+/// Lightweight per-request runaway loop detector (zero hot-path heap allocations).
+/// Catches two degenerate generation loops before a single request pins a slot for hundreds of seconds:
+/// 1) Sustained full-width speculative lock-in (`>= 96` consecutive full-accept steps of `>= 8` tokens)
+///    unless the emitted tokens are a legitimate forward-only copy from the user's prompt.
+/// 2) Non-overlapping repetition of any 16-token fingerprint `>= 48` times (`>= 768` looped tokens).
+#[derive(Clone)]
+pub(crate) struct RunawayDetector {
+    full_spec_streak: u32,
+    prompt_copy_cursor: usize,
+    /// 32-set × 4-way associative heavy-hitter table `(fp, count, last_end_pos)` (2 KiB, zero heap).
+    /// Replacing only the lowest-count (oldest on tie) way prevents transient hashes from evicting loops.
+    ngram_table: [(u64, u16, u32); 128],
+}
+
+impl Default for RunawayDetector {
+    fn default() -> Self {
+        Self {
+            full_spec_streak: 0,
+            prompt_copy_cursor: 0,
+            ngram_table: [(0, 0, 0); 128],
+        }
+    }
+}
+
+impl RunawayDetector {
+    fn fingerprint_16(slice: &[i32]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &t in slice {
+            h ^= (t as u32) as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        h | 1 // keep non-zero so 0 denotes empty slot
+    }
+
+    /// Returns `true` if `needle` appears in `prompt[self.prompt_copy_cursor..]` and advances the monotonic cursor.
+    fn is_forward_prompt_copy(&mut self, prompt: &[i32], needle: &[i32]) -> bool {
+        if needle.len() < 4 || self.prompt_copy_cursor + needle.len() > prompt.len() {
+            return false;
+        }
+        let hay = &prompt[self.prompt_copy_cursor..];
+        let first = needle[0];
+        let limit = hay.len().saturating_sub(needle.len());
+        for i in 0..=limit {
+            if hay[i] == first && &hay[i..i + needle.len()] == needle {
+                self.prompt_copy_cursor += i + needle.len();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Observes a committed decode step (1 or more tokens). Returns `true` if a runaway loop is detected.
+    pub(crate) fn observe_step(
+        &mut self,
+        history: &[i32],
+        prompt_len: usize,
+        emitted_len: usize,
+        was_full_wide_spec: bool,
+    ) -> bool {
+        if was_full_wide_spec && emitted_len >= 8 {
+            let tail_start = history.len().saturating_sub(emitted_len);
+            let prompt = &history[..prompt_len.min(history.len())];
+            let needle = &history[tail_start..];
+            if self.is_forward_prompt_copy(prompt, needle) {
+                self.full_spec_streak = 0;
+            } else {
+                self.full_spec_streak = self.full_spec_streak.saturating_add(1);
+                if self.full_spec_streak >= RUNAWAY_SPEC_STREAK_LIMIT {
+                    return true;
+                }
+            }
+        } else {
+            self.full_spec_streak = 0;
+        }
+
+        let gen_len = history.len().saturating_sub(prompt_len);
+        if gen_len < RUNAWAY_NGRAM_LEN {
+            return false;
+        }
+        let step_end = history.len();
+        let step_start = step_end
+            .saturating_sub(emitted_len)
+            .saturating_add(1)
+            .max(prompt_len + RUNAWAY_NGRAM_LEN);
+        for end in step_start..=step_end {
+            if end < RUNAWAY_NGRAM_LEN {
+                continue;
+            }
+            let fp = Self::fingerprint_16(&history[end - RUNAWAY_NGRAM_LEN..end]);
+            let set_base = ((fp as usize) & 31) * 4;
+            let end_u32 = end.min(u32::MAX as usize) as u32;
+            let mut hit_idx: Option<usize> = None;
+            let mut victim_idx = set_base;
+            let mut victim_key = (u16::MAX, u32::MAX);
+            for w in 0..4 {
+                let idx = set_base + w;
+                let (cur_fp, cur_cnt, last_end) = self.ngram_table[idx];
+                if cur_fp == fp {
+                    hit_idx = Some(idx);
+                    break;
+                }
+                let key = if cur_fp == 0 { (0u16, 0u32) } else { (cur_cnt, last_end) };
+                if key < victim_key {
+                    victim_key = key;
+                    victim_idx = idx;
+                }
+            }
+            if let Some(idx) = hit_idx {
+                let (_, cur_cnt, last_end) = self.ngram_table[idx];
+                if end_u32 >= last_end.saturating_add(RUNAWAY_NGRAM_LEN as u32) {
+                    let next_cnt = cur_cnt.saturating_add(1);
+                    self.ngram_table[idx] = (fp, next_cnt, end_u32);
+                    if next_cnt >= RUNAWAY_NGRAM_REPEAT_LIMIT {
+                        return true;
+                    }
+                }
+            } else {
+                self.ngram_table[victim_idx] = (fp, 1, end_u32);
+            }
+        }
+        false
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub struct GpuJob {
@@ -1081,6 +1255,7 @@ struct ActiveJob {
     ignore_eos: bool,
     glp_shield_in_tag: bool,
     glp_json_depth: u16,
+    runaway: RunawayDetector,
     t_accept: Instant,
     t_first_tok: Option<Instant>,
     init_start_pos: usize,
@@ -1196,18 +1371,53 @@ impl ActiveJob {
 
 pub fn spawn_gpu_coordinator(
     mut engine: ResidentClusterEngine,
+    kv_pool: Arc<Mutex<PagedKvPool>>,
     metrics: Arc<ServerMetrics>,
     json_vocab: Arc<JsonVocabTable>,
     shield_vocab: Arc<GlpShieldVocab>,
     model_dir: String,
 ) -> Sender<GpuCommand> {
     let (tx, rx): (Sender<GpuCommand>, Receiver<GpuCommand>) = mpsc::channel();
+    let watchdog_secs: u64 = std::env::var("WENFENG_WATCHDOG_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(90);
+    let wd_busy = Arc::new(AtomicBool::new(false));
+    let wd_hb_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
+    if watchdog_secs > 0 {
+        let m_wd = Arc::clone(&metrics);
+        let b_wd = Arc::clone(&wd_busy);
+        let h_wd = Arc::clone(&wd_hb_ms);
+        let _ = thread::Builder::new().name("wenfeng-watchdog".into()).spawn(move || {
+            let limit_ms = watchdog_secs.saturating_mul(1000);
+            loop {
+                thread::sleep(Duration::from_secs(2));
+                if !b_wd.load(Ordering::Acquire) {
+                    continue;
+                }
+                let last = h_wd.load(Ordering::Acquire);
+                let now = now_epoch_ms();
+                if now.saturating_sub(last) > limit_ms {
+                    m_wd.watchdog_tripped.store(true, Ordering::Release);
+                    let trips = m_wd.watchdog_total_trips.fetch_add(1, Ordering::AcqRel) + 1;
+                    eprintln!(
+                        "[WenFeng Watchdog] FATAL: GPU coordinator stalled for >{}s (trips={trips}); exiting(3) for clean cluster recovery!",
+                        watchdog_secs
+                    );
+                    std::process::exit(3);
+                }
+            }
+        });
+    }
     thread::spawn(move || {
         let pinned = wenfeng_fabric::pin_fast_cpu(-1);
         if pinned >= 0 {
             eprintln!("[WenFeng GPU] Pinned coordinator hot loop to Cortex-X925 core {pinned}.");
         }
         let mut active: Vec<ActiveJob> = Vec::new();
+        let mut deferred_cmds: VecDeque<GpuCommand> = VecDeque::new();
+        let mut shutdown_ack: Option<Sender<()>> = None;
+        let mut idle_reclaimed = false;
         let mut spec_mem = SpecMem::load_default(&model_dir);
         let mut shared_pld = SharedBatchPld::new();
         let max_verify_rows: usize = std::env::var("WENFENG_MAX_VERIFY_ROWS")
@@ -1290,25 +1500,89 @@ pub fn spawn_gpu_coordinator(
             .map(|v| (v.clamp(8192, 32768)) & !3)
             .unwrap_or(16384);
         loop {
-            // 1. Wait cleanly when completely idle (0% CPU/GPU burn!) & persist learned SpecMem atomically!
+            wd_hb_ms.store(now_epoch_ms(), Ordering::Release);
+            // 0. Drain any commands deferred during an SP4 layer-boundary interleave (prevents re-entrancy!)
+            while let Some(cmd) = deferred_cmds.pop_front() {
+                if let GpuCommand::GracefulShutdown(ack) = cmd {
+                    shutdown_ack = Some(ack);
+                } else if let Err(e) = accept_job(&mut engine, &mut active, cmd) {
+                    eprintln!("[WenFeng GPU] deferred accept_job error: {e}");
+                    exit_if_fatal_cluster_err("deferred_accept_job", &e);
+                }
+            }
+            // 0b. Honor urgent MemGuard VMM physical-slab reclamation requests immediately between steps!
+            if metrics.mem_reclaim_requested.swap(false, Ordering::AcqRel) {
+                let mlp = kv_pool.lock().ok().and_then(|p| p.max_allocated_page());
+                wd_busy.store(true, Ordering::Release);
+                match engine.reclaim_memory_head(mlp, true) {
+                    Ok(freed) if freed > 0 => {
+                        eprintln!("[WenFeng VMM] Reclaimed {freed} MiB physical UMA slabs under MemGuard pressure (max_live_page={mlp:?})");
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("[WenFeng VMM] reclaim_memory_head error: {e}");
+                        exit_if_fatal_cluster_err("reclaim_memory", &e);
+                    }
+                }
+                wd_busy.store(false, Ordering::Release);
+            }
+            // 1. Wait cleanly when completely idle (0% CPU/GPU burn!), persist SpecMem, and lazily shrink VMM slabs!
             let was_empty = active.is_empty();
             if was_empty {
+                wd_busy.store(false, Ordering::Release);
+                if let Some(ack) = shutdown_ack.take() {
+                    spec_mem.save_if_dirty();
+                    engine.shutdown_head();
+                    let _ = ack.send(());
+                    return;
+                }
                 spec_mem.save_if_dirty();
-                match rx.recv() {
+                match rx.recv_timeout(Duration::from_secs(15)) {
+                    Ok(GpuCommand::GracefulShutdown(ack)) => {
+                        spec_mem.save_if_dirty();
+                        engine.shutdown_head();
+                        let _ = ack.send(());
+                        return;
+                    }
                     Ok(job) => {
+                        idle_reclaimed = false;
+                        wd_hb_ms.store(now_epoch_ms(), Ordering::Release);
+                        wd_busy.store(true, Ordering::Release);
                         if let Err(e) = accept_job(&mut engine, &mut active, job) {
                             eprintln!("[WenFeng GPU] accept_job error: {e}");
                             exit_if_fatal_cluster_err("accept_job", &e);
                         }
                     }
-                    Err(_) => {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if !idle_reclaimed {
+                            let mlp = kv_pool.lock().ok().and_then(|p| p.max_allocated_page());
+                            wd_hb_ms.store(now_epoch_ms(), Ordering::Release);
+                            wd_busy.store(true, Ordering::Release);
+                            if let Ok(freed) = engine.reclaim_memory_head(mlp, false) {
+                                if freed > 0 {
+                                    eprintln!("[WenFeng VMM] Idle trim reclaimed {freed} MiB physical UMA slabs (max_live_page={mlp:?})");
+                                }
+                            }
+                            wd_busy.store(false, Ordering::Release);
+                            idle_reclaimed = true;
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        spec_mem.save_if_dirty();
                         engine.shutdown_head();
                         return;
                     }
                 }
             }
+            wd_hb_ms.store(now_epoch_ms(), Ordering::Release);
+            wd_busy.store(true, Ordering::Release);
             // Drain any additional burst arrivals immediately!
             while let Ok(job) = rx.try_recv() {
+                if let GpuCommand::GracefulShutdown(ack) = job {
+                    shutdown_ack = Some(ack);
+                    continue;
+                }
                 if let Err(e) = accept_job(&mut engine, &mut active, job) {
                     eprintln!("[WenFeng GPU] accept_job error: {e}");
                     exit_if_fatal_cluster_err("accept_job", &e);
@@ -1323,6 +1597,10 @@ pub fn spawn_gpu_coordinator(
                     thread::sleep(Duration::from_millis(2));
                     total_ms += 2;
                     while let Ok(job) = rx.try_recv() {
+                        if let GpuCommand::GracefulShutdown(ack) = job {
+                            shutdown_ack = Some(ack);
+                            continue;
+                        }
                         if let Err(e) = accept_job(&mut engine, &mut active, job) {
                             eprintln!("[WenFeng GPU] accept_job error: {e}");
                             exit_if_fatal_cluster_err("coalesce_accept_job", &e);
@@ -1469,6 +1747,10 @@ pub fn spawn_gpu_coordinator(
                                 }
                             }
                             let mut first_tok = first_toks.get(bi).copied().unwrap_or(TOKEN_EOS);
+                            if quarantine_if_corrupt_token(j, first_tok, "batched_short_prefill") {
+                                to_remove.push(idx);
+                                continue;
+                            }
                             j.lease.filter_committed_token(&mut first_tok, &metrics);
                             j.observe_shield_token(first_tok, &shield_vocab);
                             if (!j.ignore_eos && first_tok == TOKEN_EOS) || j.max_tokens == 0 {
@@ -1614,6 +1896,21 @@ pub fn spawn_gpu_coordinator(
                 {
                     end -= 4;
                 }
+                // For short cold prompts (`17..=128` tokens, no vision/state), step in `<= 16`-token BINV=1
+                // micro-chunks stopping at `target_short = (prompt_len - 1) & !1`, so the final token runs at
+                // `M = 1..=2` through the exact same kernel family as warm `short_prefixes` cache hits (0-ULP
+                // bit-identical Run 1 == Run 2 == Run 3 at T=0 with zero effect on C=4..32 decode throughput!).
+                if !in_swa_bridge
+                    && !job.prefill_only_state
+                    && job.vision_spans.is_empty()
+                    && job.prompt_len > 16
+                    && job.prompt_len <= PREFIX_BLOCK_TOKENS
+                {
+                    let target_short = (job.prompt_len - 1) & !1;
+                    if start < target_short {
+                        end = (start + 16).min(target_short);
+                    }
+                }
                 let is_last_chunk = end == job.prompt_len;
                 let hit_fork_snap = in_swa_bridge && end == job.fork_snap_pos;
                 let crossed_ckpt = !in_swa_bridge && job.prefix_target > 0 && start < job.prefix_target && end > job.prefix_target;
@@ -1726,9 +2023,19 @@ pub fn spawn_gpu_coordinator(
                         engine.forward_batch_head_masked(&slots, &toks, &poss, &et4, lm_mode, &cfgs)
                     }
                     None if do_interleave => {
+                        let hb_ref = &wd_hb_ms;
                         let mut cb = |eng: &mut ResidentClusterEngine| -> Result<(), String> {
+                            hb_ref.store(now_epoch_ms(), Ordering::Release);
                             run_interleave_boundary_step(
-                                eng, &rx, &mut active, job_slot_id, &mut spec_mem, &metrics, &json_vocab, &shield_vocab,
+                                eng,
+                                &rx,
+                                &mut deferred_cmds,
+                                &mut active,
+                                job_slot_id,
+                                &mut spec_mem,
+                                &metrics,
+                                &json_vocab,
+                                &shield_vocab,
                             )
                         };
                         engine.forward_batch_head_ced_sampled_interleaved(
@@ -1795,6 +2102,21 @@ pub fn spawn_gpu_coordinator(
                                 let _ = engine.sync_slot_page_tables_head(job.slot_id, &pt);
                                 job.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
                             }
+                        } else if !in_swa_bridge
+                            && !is_last_chunk
+                            && !job.prefill_only_state
+                            && job.vision_spans.is_empty()
+                            && job.prefix_target == 0
+                            && job.prompt_len > 16
+                            && job.prompt_len <= PREFIX_BLOCK_TOKENS
+                            && end == ((job.prompt_len - 1) & !1)
+                        {
+                            // Capture exact SWA-128 + KV short-prefix snapshot right at `target_short = (prompt_len - 1) & !1`
+                            // before the final `M = 1..=2` tail step advances SWA-128 (0-ULP identical to warm replay!).
+                            if let Some((snap_id, pairs, n_pairs)) = job.lease.commit_short_prefix(&job.history[..job.prompt_len]) {
+                                let _ = engine.copy_kv_pages_head(&pairs[..n_pairs]);
+                                let _ = engine.save_swa_snap_head(job.slot_id, snap_id);
+                            }
                         }
                         if is_last_chunk {
                             let had_vision = !job.vision_spans.is_empty();
@@ -1832,6 +2154,10 @@ pub fn spawn_gpu_coordinator(
                                 active.remove(pidx);
                             } else {
                                 let mut first_tok = *out_toks.last().unwrap_or(&TOKEN_EOS);
+                                if quarantine_if_corrupt_token(job, first_tok, "chunked_prefill") {
+                                    active.remove(pidx);
+                                    continue;
+                                }
                                 job.lease.filter_committed_token(&mut first_tok, &metrics);
                                 job.observe_shield_token(first_tok, &shield_vocab);
                                 if let Some(ref mut fsm) = job.json_fsm {
@@ -1950,7 +2276,11 @@ pub fn spawn_gpu_coordinator(
             }
             if !kv_oom_indices.is_empty() {
                 for &idx in kv_oom_indices.iter().rev() {
-                    let _ = active[idx].out_tx.send(GpuTokenEvent::Done);
+                    eprintln!(
+                        "[WenFeng GPU] KV pool exhausted mid-decode slot={}; terminating request with Error (no silent truncation)",
+                        active[idx].slot_id
+                    );
+                    let _ = active[idx].out_tx.send(GpuTokenEvent::Error);
                     active.remove(idx);
                 }
                 continue;
@@ -2273,13 +2603,20 @@ pub fn spawn_gpu_coordinator(
                                                 }
                                                 let _ = engine.tree_commit_head(slot_id, base_pos as i32, &win_rows, a_end as i32, won_alt);
                                                 let mut send_closed = false;
+                                                let mut bad_tok = false;
                                                 for &tok in &emitted {
+                                                    if quarantine_if_corrupt_token(j, tok, "spec_tree") {
+                                                        bad_tok = true;
+                                                        break;
+                                                    }
                                                     if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
                                                         send_closed = true;
                                                         break;
                                                     }
                                                 }
-                                                if finished && !send_closed {
+                                                if bad_tok {
+                                                    finished = true;
+                                                } else if finished && !send_closed {
                                                     let _ = j.out_tx.send(GpuTokenEvent::Done);
                                                 }
                                                 if send_closed {
@@ -2324,12 +2661,20 @@ pub fn spawn_gpu_coordinator(
                                                         j.observe_shield_token(t, &shield_vocab);
                                                         j.history.push(t);
                                                     }
-                                                    let asalt = j.alias_salt();
-                                                    spec_mem.record_tail(asalt, &j.history, emitted.len());
-                                                    if !j.plugin.has_active() {
-                                                        shared_pld.record_tail(&j.history, emitted.len());
+                                                    if j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > len_a) {
+                                                        metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                                                        eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping tree-spec generation", j.slot_id, j.history.len());
+                                                        let _ = j.out_tx.send(GpuTokenEvent::Done);
+                                                        j.log_spec_stats(spec_stats_on);
+                                                        active.remove(idx);
+                                                    } else {
+                                                        let asalt = j.alias_salt();
+                                                        spec_mem.record_tail(asalt, &j.history, emitted.len());
+                                                        if !j.plugin.has_active() {
+                                                            shared_pld.record_tail(&j.history, emitted.len());
+                                                        }
+                                                        j.pending_next_tok = *emitted.last().unwrap();
                                                     }
-                                                    j.pending_next_tok = *emitted.last().unwrap();
                                                 }
                                             }
                                             Err(e) => {
@@ -2451,13 +2796,20 @@ pub fn spawn_gpu_coordinator(
                                             let _ = engine.spec_commit_head(slot_id, base_pos as i32, n_keep, verify_len as i32);
                                             // Overlap SSE channel delivery + SpecMem bookkeeping behind async GPU commit!
                                             let mut send_closed = false;
+                                            let mut bad_tok = false;
                                             for &tok in &emitted {
+                                                if quarantine_if_corrupt_token(j, tok, "spec_c1") {
+                                                    bad_tok = true;
+                                                    break;
+                                                }
                                                 if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
                                                     send_closed = true;
                                                     break;
                                                 }
                                             }
-                                            if finished && !send_closed {
+                                            if bad_tok {
+                                                finished = true;
+                                            } else if finished && !send_closed {
                                                 let _ = j.out_tx.send(GpuTokenEvent::Done);
                                             }
                                             if send_closed {
@@ -2508,12 +2860,20 @@ pub fn spawn_gpu_coordinator(
                                                     j.observe_shield_token(t, &shield_vocab);
                                                     j.history.push(t);
                                                 }
-                                                let asalt = j.alias_salt();
-                                                spec_mem.record_tail(asalt, &j.history, emitted.len());
-                                                if !j.plugin.has_active() {
-                                                    shared_pld.record_tail(&j.history, emitted.len());
+                                                if j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
+                                                    metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                                                    eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping spec generation", j.slot_id, j.history.len());
+                                                    let _ = j.out_tx.send(GpuTokenEvent::Done);
+                                                    j.log_spec_stats(spec_stats_on);
+                                                    active.remove(idx);
+                                                } else {
+                                                    let asalt = j.alias_salt();
+                                                    spec_mem.record_tail(asalt, &j.history, emitted.len());
+                                                    if !j.plugin.has_active() {
+                                                        shared_pld.record_tail(&j.history, emitted.len());
+                                                    }
+                                                    j.pending_next_tok = *emitted.last().unwrap();
                                                 }
-                                                j.pending_next_tok = *emitted.last().unwrap();
                                             }
                                         }
                                         Err(e) => {
@@ -2949,7 +3309,7 @@ pub fn spawn_gpu_coordinator(
                                             let mut send_closed = false;
                                             let mut bad_tok = false;
                                             for &tok in emitted {
-                                                if !(0..129_280).contains(&tok) {
+                                                if quarantine_if_corrupt_token(j, tok, "spec_multi") {
                                                     bad_tok = true;
                                                     break;
                                                 }
@@ -2959,9 +3319,6 @@ pub fn spawn_gpu_coordinator(
                                                 }
                                             }
                                             if bad_tok {
-                                                let purged = j.lease.taint_and_purge_prefixes();
-                                                eprintln!("[WenFeng GPU] numerical fault (invalid token id) slot={}: purged {purged} shared prefix blocks", j.slot_id);
-                                                let _ = j.out_tx.send(GpuTokenEvent::Error);
                                                 finished = true;
                                             } else if finished && !send_closed {
                                                 let _ = j.out_tx.send(GpuTokenEvent::Done);
@@ -3016,12 +3373,20 @@ pub fn spawn_gpu_coordinator(
                                                     j.observe_shield_token(t, &shield_vocab);
                                                     j.history.push(t);
                                                 }
-                                                let asalt = j.alias_salt();
-                                                spec_mem.record_tail(asalt, &j.history, emitted.len());
-                                                if !j.plugin.has_active() {
-                                                    shared_pld.record_tail(&j.history, emitted.len());
+                                                if j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
+                                                    metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                                                    eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping multi-spec generation", j.slot_id, j.history.len());
+                                                    let _ = j.out_tx.send(GpuTokenEvent::Done);
+                                                    j.log_spec_stats(spec_stats_on);
+                                                    finished_indices.push(idx);
+                                                } else {
+                                                    let asalt = j.alias_salt();
+                                                    spec_mem.record_tail(asalt, &j.history, emitted.len());
+                                                    if !j.plugin.has_active() {
+                                                        shared_pld.record_tail(&j.history, emitted.len());
+                                                    }
+                                                    j.pending_next_tok = *emitted.last().unwrap();
                                                 }
-                                                j.pending_next_tok = *emitted.last().unwrap();
                                             }
                                         }
                                         for &idx in finished_indices.iter().rev() {
@@ -3084,6 +3449,10 @@ pub fn spawn_gpu_coordinator(
                     match step_res {
                         Ok(next_toks) => {
                             let mut tok = next_toks[0];
+                            if quarantine_if_corrupt_token(j, tok, "masked_decode") {
+                                finished.push(idx);
+                                continue;
+                            }
                             j.lease.filter_committed_token(&mut tok, &metrics);
                             j.observe_shield_token(tok, &shield_vocab);
                             if let Some(ref mut fsm) = j.json_fsm {
@@ -3096,11 +3465,16 @@ pub fn spawn_gpu_coordinator(
                                 finished.push(idx);
                             } else {
                                 j.decoded += 1;
-                                if j.decoded >= j.max_tokens {
+                                j.history.push(tok);
+                                if j.decoded >= j.max_tokens
+                                    || j.runaway.observe_step(&j.history, j.prompt_len, 1, false)
+                                {
+                                    if j.decoded < j.max_tokens {
+                                        metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     let _ = j.out_tx.send(GpuTokenEvent::Done);
                                     finished.push(idx);
                                 } else {
-                                    j.history.push(tok);
                                     let asalt = j.alias_salt();
                                     spec_mem.record_tail(asalt, &j.history, 1);
                                     j.pending_next_tok = tok;
@@ -3150,6 +3524,10 @@ pub fn spawn_gpu_coordinator(
                         for (bi, &idx) in dec_indices.iter().enumerate() {
                             let j = &mut active[idx];
                             let mut tok = next_toks[bi];
+                            if quarantine_if_corrupt_token(j, tok, "batched_decode") {
+                                finished.push(idx);
+                                continue;
+                            }
                             j.lease.filter_committed_token(&mut tok, &metrics);
                             j.observe_shield_token(tok, &shield_vocab);
                             if !j.ignore_eos && tok == TOKEN_EOS {
@@ -3161,11 +3539,16 @@ pub fn spawn_gpu_coordinator(
                                     continue;
                                 }
                                 j.decoded += 1;
-                                if j.decoded >= j.max_tokens {
+                                j.history.push(tok);
+                                if j.decoded >= j.max_tokens
+                                    || j.runaway.observe_step(&j.history, j.prompt_len, 1, false)
+                                {
+                                    if j.decoded < j.max_tokens {
+                                        metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     let _ = j.out_tx.send(GpuTokenEvent::Done);
                                     finished.push(idx);
                                 } else {
-                                    j.history.push(tok);
                                     let asalt = j.alias_salt();
                                     spec_mem.record_tail(asalt, &j.history, 1);
                                     j.pending_next_tok = tok;
@@ -3201,6 +3584,7 @@ pub fn spawn_gpu_coordinator(
 fn run_interleave_boundary_step(
     engine: &mut ResidentClusterEngine,
     rx: &Receiver<GpuCommand>,
+    deferred_cmds: &mut VecDeque<GpuCommand>,
     active: &mut Vec<ActiveJob>,
     suspended_slot_id: i32,
     spec_mem: &mut SpecMem,
@@ -3208,10 +3592,17 @@ fn run_interleave_boundary_step(
     json_vocab: &Arc<JsonVocabTable>,
     shield_vocab: &Arc<GlpShieldVocab>,
 ) -> Result<(), String> {
-    // 1. Admit any newly arrived requests (including short probes during a 131K/256K cold prefill!)
+    // 1. Admit ONLY lightweight non-vision Infer requests during SP4 suspension!
+    // Defer synchronous control/eval/plugin/state/vision commands until the suspended SP4 chunk completes
+    // so they can never re-entrantly overwrite suspended GPU carry state (`d_h4`, `d_pre_mix`, CED SWA).
     while let Ok(cmd) = rx.try_recv() {
-        if let Err(e) = accept_job(engine, active, cmd) {
-            eprintln!("[WenFeng GPU] interleave accept_job error: {e}");
+        match cmd {
+            GpuCommand::Infer(j) if j.vision_images.is_empty() => {
+                if let Err(e) = accept_job(engine, active, GpuCommand::Infer(j)) {
+                    eprintln!("[WenFeng GPU] interleave accept_job error: {e}");
+                }
+            }
+            other => deferred_cmds.push_back(other),
         }
     }
     active.retain(|j| j.slot_id == suspended_slot_id || !j.cancel.load(Ordering::Acquire));
@@ -3277,6 +3668,10 @@ fn run_interleave_boundary_step(
                         spec_mem.record_slice(asalt, &job.history);
                     }
                     let mut first_tok = *out_toks.last().unwrap_or(&TOKEN_EOS);
+                    if quarantine_if_corrupt_token(job, first_tok, "interleave_probe") {
+                        active.remove(pidx);
+                        continue;
+                    }
                     job.lease.filter_committed_token(&mut first_tok, metrics);
                     job.observe_shield_token(first_tok, shield_vocab);
                     if let Some(ref mut fsm) = job.json_fsm {
@@ -3332,7 +3727,11 @@ fn run_interleave_boundary_step(
         dec_indices.push(idx);
     }
     for &idx in kv_oom_indices.iter().rev() {
-        let _ = active[idx].out_tx.send(GpuTokenEvent::Done);
+        eprintln!(
+            "[WenFeng GPU] KV pool exhausted during interleave decode slot={}; terminating request with Error",
+            active[idx].slot_id
+        );
+        let _ = active[idx].out_tx.send(GpuTokenEvent::Error);
         active.remove(idx);
     }
     if dec_indices.is_empty() {
@@ -3587,6 +3986,10 @@ fn run_interleave_boundary_step(
         for (bi, &idx) in dec_indices.iter().enumerate() {
             let j = &mut active[idx];
             let mut tok = next_toks[bi];
+            if quarantine_if_corrupt_token(j, tok, "interleave_decode") {
+                finished.push(idx);
+                continue;
+            }
             j.lease.filter_committed_token(&mut tok, metrics);
             j.observe_shield_token(tok, shield_vocab);
             if !j.ignore_eos && tok == TOKEN_EOS {
@@ -3596,11 +3999,16 @@ fn run_interleave_boundary_step(
                 finished.push(idx);
             } else {
                 j.decoded += 1;
-                if j.decoded >= j.max_tokens {
+                j.history.push(tok);
+                if j.decoded >= j.max_tokens
+                    || j.runaway.observe_step(&j.history, j.prompt_len, 1, false)
+                {
+                    if j.decoded < j.max_tokens {
+                        metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                    }
                     let _ = j.out_tx.send(GpuTokenEvent::Done);
                     finished.push(idx);
                 } else {
-                    j.history.push(tok);
                     let asalt = j.alias_salt();
                     spec_mem.record_tail(asalt, &j.history, 1);
                     j.pending_next_tok = tok;
@@ -3626,7 +4034,18 @@ fn exit_if_fatal_cluster_err(ctx: &str, err: &str) {
         || err.contains("wait A2A")
         || err.contains("async AG")
         || err.contains("async A2A")
-        || err.contains("ring4");
+        || err.contains("ring4")
+        || err.contains("MB seg=")
+        || err.contains("AG4 ")
+        || err.contains("AR ")
+        || err.contains("CED AG4")
+        || err.contains("CED AR")
+        || err.contains("dspark")
+        || err.contains("allgather")
+        || err.contains("allreduce")
+        || err.contains("alltoall")
+        || err.contains("mailbox")
+        || err.contains("CUDA error");
     if fatal {
         eprintln!(
             "[WenFeng FATAL] unrecoverable GPU/RDMA fault in {ctx}: {err}; exiting(2) so systemd cleanly restarts all 4 nodes!"
@@ -3762,6 +4181,9 @@ fn accept_job(
             let _ = reply_tx.send(res);
             return Ok(());
         }
+        GpuCommand::GracefulShutdown(_) => {
+            return Ok(());
+        }
     };
     if job.cancel.load(Ordering::Acquire) || job.prompt_ids.is_empty() {
         let _ = job.out_tx.send(GpuTokenEvent::Done);
@@ -3854,6 +4276,7 @@ fn accept_job(
         ignore_eos: job.ignore_eos,
         glp_shield_in_tag: false,
         glp_json_depth: 0,
+        runaway: RunawayDetector::default(),
         t_accept: Instant::now(),
         t_first_tok: None,
         init_start_pos: start_pos,
@@ -3877,7 +4300,7 @@ fn accept_job(
 
 #[cfg(test)]
 mod pld_tests {
-    use super::PldIndex;
+    use super::{PldIndex, RunawayDetector};
 
     #[test]
     fn test_pld_index_20k_longest_suffix_exact() {
@@ -4096,6 +4519,7 @@ mod pld_tests {
             ignore_eos: false,
             glp_shield_in_tag: false,
             glp_json_depth: 0,
+            runaway: RunawayDetector::default(),
             t_accept: Instant::now(),
             t_first_tok: None,
             init_start_pos: 0,
@@ -4186,6 +4610,38 @@ mod pld_tests {
         assert!(w[0] > w[2] && w[1] > w[3], "code slots must receive more drafts than prose slots: {:?}", w);
         for i in 0..4 {
             assert!(w[i] <= avail[i]);
+        }
+    }
+
+    #[test]
+    fn test_runaway_detector_catches_loop_and_exempts_forward_prompt_copy() {
+        use super::{RunawayDetector, RUNAWAY_NGRAM_REPEAT_LIMIT, RUNAWAY_SPEC_STREAK_LIMIT};
+
+        // 1. 16-token non-overlapping loop trips cleanly at limit
+        let mut det = RunawayDetector::default();
+        let mut hist: Vec<i32> = (1..=32).collect();
+        let prompt_len = hist.len();
+        let motif: Vec<i32> = (100..116).collect();
+        let mut tripped = false;
+        for _ in 0..(RUNAWAY_NGRAM_REPEAT_LIMIT + 2) {
+            hist.extend_from_slice(&motif);
+            if det.observe_step(&hist, prompt_len, motif.len(), false) {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(tripped, "repeated 16-token loop must trip RunawayDetector");
+
+        // 2. Forward-only prompt copy (e.g., long file echo/edit) must NOT false-trip full-spec lock-in!
+        let mut det_copy = RunawayDetector::default();
+        let prompt: Vec<i32> = (1000..3000).collect();
+        let mut hist_copy = prompt.clone();
+        for chunk in prompt.chunks(10).take((RUNAWAY_SPEC_STREAK_LIMIT as usize) + 10) {
+            hist_copy.extend_from_slice(chunk);
+            assert!(
+                !det_copy.observe_step(&hist_copy, prompt.len(), chunk.len(), true),
+                "forward prompt copy must be exempted"
+            );
         }
     }
 }

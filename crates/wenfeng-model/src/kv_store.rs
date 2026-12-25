@@ -141,10 +141,23 @@ pub struct KvStoreTelemetry {
     pub l3_evictions: u64,
 }
 
+const KV_INDEX_MAGIC: &[u8; 8] = b"WFPX0001";
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
 struct KvEntryMeta {
     tier: KvTier,
     seq_len: usize,
     byte_len: usize,
+    payload_csum: u64,
     pages: Vec<usize>,
     lfu: LfuState,
 }
@@ -177,6 +190,7 @@ impl AlignedPageBuf {
 
 struct NvmeL3Slab {
     path: PathBuf,
+    index_path: PathBuf,
     file: File,
     capacity_pages: usize,
     free_pages: Vec<usize>,
@@ -187,10 +201,12 @@ impl NvmeL3Slab {
     fn open(dir: &Path, rank: usize, capacity_pages: usize) -> Result<Self, String> {
         fs::create_dir_all(dir).map_err(|e| format!("mkdir L3 {}: {e}", dir.display()))?;
         let path = dir.join(format!("wenfeng_kv_l3_rank{rank}.slab"));
+        let index_path = dir.join(format!("wenfeng_kv_l3_rank{rank}.idx"));
         let file = open_direct_or_fallback(&path)?;
         let free_pages: Vec<usize> = (0..capacity_pages).rev().collect();
         Ok(Self {
             path,
+            index_path,
             file,
             capacity_pages,
             free_pages,
@@ -283,10 +299,13 @@ fn open_direct_or_fallback(path: &Path) -> Result<File, String> {
         .map_err(|e| format!("open L3 slab {}: {e}", path.display()))
 }
 
-/// 3-Tier Paged KV Pool (L2 Fixed 1 MiB RAM Slab + L3 `O_DIRECT` NVMe Spill) with LFU Demotion.
+/// 3-Tier Paged KV Pool (L2 Fixed 1 MiB RAM Slab + L3 `O_DIRECT` NVMe Spill) with LFU Demotion
+/// and crash-safe persistent L3 index recovery (`WFPX0001` hint file + 32B SHA-256 identity digest +
+/// per-entry FNV-1a payload integrity verification).
 pub struct TieredKvStore {
     rank: usize,
     world_size: usize,
+    identity_digest: [u8; 32],
     l2_pages: Vec<Vec<u8>>, // allocated lazily up to `l2_capacity_pages` (each 1 MiB)
     l2_free: Vec<usize>,
     l2_capacity_pages: usize,
@@ -303,6 +322,20 @@ impl TieredKvStore {
         l3_dir: Option<&Path>,
         l3_capacity_pages: usize,
     ) -> Self {
+        Self::new_with_identity(rank, world_size, l2_capacity_pages, l3_dir, l3_capacity_pages, [0u8; 32])
+    }
+
+    /// Creates a `TieredKvStore` keyed by a 32-byte cryptographic model/config `identity_digest`.
+    /// If a matching crash-safe L3 index (`WFPX0001`) exists on NVMe, valid L3 entries are restored
+    /// immediately after clean restarts or `SIGKILL`; any mismatch or corruption starts cleanly empty.
+    pub fn new_with_identity(
+        rank: usize,
+        world_size: usize,
+        l2_capacity_pages: usize,
+        l3_dir: Option<&Path>,
+        l3_capacity_pages: usize,
+        identity_digest: [u8; 32],
+    ) -> Self {
         let l3 = l3_dir.and_then(|d| {
             if l3_capacity_pages > 0 {
                 NvmeL3Slab::open(d, rank, l3_capacity_pages).ok()
@@ -313,9 +346,10 @@ impl TieredKvStore {
         let l3_cap = l3.as_ref().map_or(0, |s| s.capacity_pages);
         let l2_free: Vec<usize> = (0..l2_capacity_pages).rev().collect();
         let l2_pages = (0..l2_capacity_pages).map(|_| Vec::new()).collect();
-        Self {
+        let mut store = Self {
             rank,
             world_size: world_size.max(1),
+            identity_digest,
             l2_pages,
             l2_free,
             l2_capacity_pages,
@@ -326,6 +360,126 @@ impl TieredKvStore {
                 l3_capacity_pages: l3_cap,
                 ..Default::default()
             },
+        };
+        store.try_restore_l3_index();
+        store
+    }
+
+    /// Persists all L3 NVMe entries atomically (`tmp -> sync_all -> rename`) as a crash-safe hint file.
+    /// Any I/O error is non-fatal (the hint index is never authoritative over checksummed slab data).
+    fn persist_l3_index(&self) {
+        let Some(ref l3) = self.l3 else { return; };
+        let mut buf = Vec::with_capacity(64 + self.stats.l3_entries * 64);
+        buf.extend_from_slice(KV_INDEX_MAGIC);
+        buf.extend_from_slice(&(self.rank as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.world_size as u32).to_le_bytes());
+        buf.extend_from_slice(&(l3.capacity_pages as u64).to_le_bytes());
+        buf.extend_from_slice(&self.identity_digest);
+        let l3_count = self.entries.values().filter(|m| m.tier == KvTier::L3NvmeDirect).count() as u32;
+        buf.extend_from_slice(&l3_count.to_le_bytes());
+        for (&key, meta) in &self.entries {
+            if meta.tier != KvTier::L3NvmeDirect {
+                continue;
+            }
+            buf.extend_from_slice(&key.h1.to_le_bytes());
+            buf.extend_from_slice(&key.h2.to_le_bytes());
+            buf.extend_from_slice(&(meta.seq_len as u64).to_le_bytes());
+            buf.extend_from_slice(&(meta.byte_len as u64).to_le_bytes());
+            buf.extend_from_slice(&meta.payload_csum.to_le_bytes());
+            buf.extend_from_slice(&(meta.pages.len() as u32).to_le_bytes());
+            for &pg in &meta.pages {
+                buf.extend_from_slice(&(pg as u32).to_le_bytes());
+            }
+        }
+        let csum = fnv1a_64(&buf);
+        buf.extend_from_slice(&csum.to_le_bytes());
+        let tmp = l3.index_path.with_extension("idx.tmp");
+        if let Ok(mut f) = File::create(&tmp) {
+            if f.write_all(&buf).is_ok() && f.sync_all().is_ok() {
+                let _ = fs::rename(&tmp, &l3.index_path);
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    fn try_restore_l3_index(&mut self) {
+        let Some(ref mut l3) = self.l3 else { return; };
+        let Ok(raw) = fs::read(&l3.index_path) else { return; };
+        // Minimum header: 8 magic + 4 rank + 4 world + 8 cap + 32 digest + 4 count + 8 trailer = 68 bytes.
+        if raw.len() < 68 || &raw[0..8] != KV_INDEX_MAGIC {
+            return;
+        }
+        let body = &raw[..raw.len() - 8];
+        let want_csum = u64::from_le_bytes(raw[raw.len() - 8..].try_into().unwrap());
+        if fnv1a_64(body) != want_csum {
+            return;
+        }
+        let f_rank = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+        let f_world = u32::from_le_bytes(body[12..16].try_into().unwrap()) as usize;
+        let f_cap = u64::from_le_bytes(body[16..24].try_into().unwrap()) as usize;
+        if f_rank != self.rank || f_world != self.world_size || f_cap != l3.capacity_pages {
+            return;
+        }
+        if body[24..56] != self.identity_digest {
+            return;
+        }
+        let count = u32::from_le_bytes(body[56..60].try_into().unwrap()) as usize;
+        let mut off = 60usize;
+        let mut used = vec![false; l3.capacity_pages];
+        let mut restored: Vec<(PrefixHash128, KvEntryMeta)> = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            if off + 44 > body.len() {
+                return;
+            }
+            let h1 = u64::from_le_bytes(body[off..off + 8].try_into().unwrap());
+            let h2 = u64::from_le_bytes(body[off + 8..off + 16].try_into().unwrap());
+            let seq_len = u64::from_le_bytes(body[off + 16..off + 24].try_into().unwrap()) as usize;
+            let byte_len = u64::from_le_bytes(body[off + 24..off + 32].try_into().unwrap()) as usize;
+            let payload_csum = u64::from_le_bytes(body[off + 32..off + 40].try_into().unwrap());
+            let n_pages = u32::from_le_bytes(body[off + 40..off + 44].try_into().unwrap()) as usize;
+            off += 44;
+            if n_pages == 0
+                || off + n_pages * 4 > body.len()
+                || byte_len > n_pages.saturating_mul(KV_SLAB_PAGE_BYTES)
+            {
+                return;
+            }
+            let mut pages = Vec::with_capacity(n_pages);
+            for _ in 0..n_pages {
+                let pg = u32::from_le_bytes(body[off..off + 4].try_into().unwrap()) as usize;
+                off += 4;
+                if pg >= l3.capacity_pages || used[pg] {
+                    return;
+                }
+                used[pg] = true;
+                pages.push(pg);
+            }
+            let key = PrefixHash128 { h1, h2 };
+            restored.push((
+                key,
+                KvEntryMeta {
+                    tier: KvTier::L3NvmeDirect,
+                    seq_len,
+                    byte_len,
+                    payload_csum,
+                    pages,
+                    lfu: LfuState::new(h1 ^ h2),
+                },
+            ));
+        }
+        if off != body.len() {
+            return;
+        }
+        l3.free_pages.clear();
+        for pg in (0..l3.capacity_pages).rev() {
+            if !used[pg] {
+                l3.free_pages.push(pg);
+            }
+        }
+        for (k, m) in restored {
+            self.entries.insert(k, m);
+            self.stats.l3_entries += 1;
         }
     }
 
@@ -409,12 +563,14 @@ impl TieredKvStore {
                             tier: KvTier::L3NvmeDirect,
                             seq_len: meta.seq_len,
                             byte_len: meta.byte_len,
+                            payload_csum: meta.payload_csum,
                             pages: l3_pages,
                             lfu: meta.lfu,
                         },
                     );
                     self.stats.l3_entries += 1;
                     self.stats.l2_to_l3_demotions += 1;
+                    self.persist_l3_index();
                     return true;
                 } else {
                     self.l3.as_mut().unwrap().free_pages_back(&l3_pages);
@@ -446,6 +602,7 @@ impl TieredKvStore {
                 KvTier::L3NvmeDirect => {
                     if let Some(l3) = self.l3.as_mut() { l3.free_pages_back(&old.pages); }
                     self.stats.l3_entries = self.stats.l3_entries.saturating_sub(1);
+                    self.persist_l3_index();
                 }
             }
         }
@@ -467,12 +624,14 @@ impl TieredKvStore {
             self.l2_pages[pg][..take].copy_from_slice(&rem[..take]);
             rem = &rem[take..];
         }
+        let payload_csum = fnv1a_64(payload);
         self.entries.insert(
             key,
             KvEntryMeta {
                 tier: KvTier::L2RamSlab,
                 seq_len,
                 byte_len: payload.len(),
+                payload_csum,
                 pages: alloc,
                 lfu: LfuState::new(key.h1 ^ key.h2),
             },
@@ -482,6 +641,8 @@ impl TieredKvStore {
     }
 
     /// Looks up a KV snapshot across L2 RAM Slab and L3 `O_DIRECT` NVMe (updating LFU counters).
+    /// Verifies the stored FNV-1a payload checksum on L3 reads; any corrupt or torn slab fails closed
+    /// (evicts the bad hint entry and returns `None` so callers cleanly recompute).
     pub fn get(&mut self, key: PrefixHash128) -> Option<(KvTier, usize, Vec<u8>)> {
         let cur = now_mins();
         let meta = self.entries.get_mut(&key)?;
@@ -489,6 +650,7 @@ impl TieredKvStore {
         let tier = meta.tier;
         let seq_len = meta.seq_len;
         let byte_len = meta.byte_len;
+        let want_csum = meta.payload_csum;
         let pages = meta.pages.clone();
         match tier {
             KvTier::L2RamSlab => {
@@ -501,8 +663,18 @@ impl TieredKvStore {
                 Some((KvTier::L2RamSlab, seq_len, out))
             }
             KvTier::L3NvmeDirect => {
-                let l3 = self.l3.as_mut()?;
-                let data = l3.read_pages(&pages, byte_len).ok()?;
+                let data = self.l3.as_mut()?.read_pages(&pages, byte_len).ok()?;
+                if fnv1a_64(&data) != want_csum {
+                    // Fail-closed on corrupt/torn L3 slab: drop entry and persist clean index.
+                    if let Some(bad) = self.entries.remove(&key) {
+                        if let Some(l3) = self.l3.as_mut() {
+                            l3.free_pages_back(&bad.pages);
+                        }
+                        self.stats.l3_entries = self.stats.l3_entries.saturating_sub(1);
+                        self.persist_l3_index();
+                    }
+                    return None;
+                }
                 self.stats.l3_hits += 1;
                 Some((KvTier::L3NvmeDirect, seq_len, data))
             }
@@ -546,6 +718,56 @@ mod tests {
         assert_eq!((t1, s1), (KvTier::L3NvmeDirect, 1024));
         assert_eq!(d1, p1);
         assert_eq!(store.telemetry().l3_hits, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tiered_kv_l3_crash_recovery_identity_and_checksum_guard() {
+        let dir = std::env::temp_dir().join(format!("wenfeng_kv3_persist_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let id_a = [0x42u8; 32];
+        let id_b = [0x99u8; 32];
+        let k1 = PrefixHash128::from_tokens(&[10, 20, 30, 40]);
+        let k2 = PrefixHash128::from_tokens(&[50, 60, 70, 80]);
+        let p1 = vec![0x5Au8; 650_000];
+        let p2 = vec![0x6Bu8; 700_000];
+
+        // Boot 1: fill L2 (1 page) and force k1 onto L3 NVMe; drop without graceful flush (simulates SIGKILL).
+        {
+            let mut s1 = TieredKvStore::new_with_identity(0, 4, 1, Some(&dir), 4, id_a);
+            s1.put(k1, 2048, &p1).unwrap();
+            s1.put(k2, 4096, &p2).unwrap();
+            assert_eq!(s1.telemetry().l3_entries, 1);
+        }
+
+        // Boot 2 with DIFFERENT identity digest -> must reject stale index cleanly!
+        {
+            let mut s_diff = TieredKvStore::new_with_identity(0, 4, 1, Some(&dir), 4, id_b);
+            assert_eq!(s_diff.telemetry().l3_entries, 0);
+            assert!(s_diff.get(k1).is_none());
+        }
+
+        // Boot 3 with MATCHING identity digest -> restores k1 bit-identically from NVMe!
+        {
+            let mut s2 = TieredKvStore::new_with_identity(0, 4, 1, Some(&dir), 4, id_a);
+            assert_eq!(s2.telemetry().l3_entries, 1);
+            let (tier, seq, got) = s2.get(k1).expect("k1 must restore after restart");
+            assert_eq!(tier, KvTier::L3NvmeDirect);
+            assert_eq!(seq, 2048);
+            assert_eq!(got, p1);
+        }
+
+        // Corrupt the L3 slab on disk -> fail-closed checksum guard must drop entry and return None!
+        {
+            let slab_path = dir.join("wenfeng_kv_l3_rank0.slab");
+            let mut f = OpenOptions::new().read(true).write(true).open(&slab_path).unwrap();
+            f.seek(SeekFrom::Start(128)).unwrap();
+            f.write_all(&[0xFF, 0x00, 0xEE, 0x11]).unwrap();
+            let mut s3 = TieredKvStore::new_with_identity(0, 4, 1, Some(&dir), 4, id_a);
+            assert!(s3.get(k1).is_none(), "corrupted slab must fail closed");
+            assert_eq!(s3.telemetry().l3_entries, 0);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

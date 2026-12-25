@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WenFeng v1.8.0 — Effortless 1-Command 4x GB10 Cluster Launcher
+# WenFeng v1.9.0 — Effortless 1-Command 4x GB10 Cluster Launcher
 # Direct unmodified Hugging Face *.safetensors on Rank 0 + 200GbE zero-disk streaming to Workers (0 GiB disk on Ranks 1..3)!
 #
 # Quickstart:
@@ -93,7 +93,7 @@ case "$CMD" in
     ulimit -l unlimited 2>/dev/null || true
     ulimit -n 65536 2>/dev/null || true
     verify_model_dir "$MODEL_DIR"
-    echo "[WenFeng v1.8.0] Starting Rank 0 Head (model_dir=$MODEL_DIR, mode=$MODE, gid=$ROCE_GID)..."
+    echo "[WenFeng v1.9.0] Starting Rank 0 Head (model_dir=$MODEL_DIR, mode=$MODE, gid=$ROCE_GID)..."
     exec "$BIN" serve --cluster \
       --model-dir "$MODEL_DIR" \
       --head-ip "$HEAD_IP" \
@@ -118,7 +118,7 @@ case "$CMD" in
     pvar="RANK${RANK}_PREV"
     WNEXT="${!nvar:-rocep1s0f1,roceP2p1s0f1}"
     WPREV="${!pvar:-rocep1s0f0,roceP2p1s0f0}"
-    echo "[WenFeng v1.8.0] Starting Rank $RANK Worker (head=$HEAD_IP:$CTRL_PORT, gid=$ROCE_GID)..."
+    echo "[WenFeng v1.9.0] Starting Rank $RANK Worker (head=$HEAD_IP:$CTRL_PORT, gid=$ROCE_GID)..."
     exec "$BIN" worker \
       --rank "$RANK" \
       --head-ip "$HEAD_IP" \
@@ -138,7 +138,7 @@ case "$CMD" in
       exit 1
     fi
     verify_model_dir "$MODEL_DIR"
-    echo "[WenFeng v1.8.0] Launching 4-node cluster (model_dir=$MODEL_DIR, mode=$MODE, gid=$ROCE_GID, log_dir=$LOG_DIR)..."
+    echo "[WenFeng v1.9.0] Launching 4-node cluster (model_dir=$MODEL_DIR, mode=$MODE, gid=$ROCE_GID, log_dir=$LOG_DIR)..."
     printf -v q_log_dir '%q' "$LOG_DIR"
     printf -v q_bin '%q' "$BIN"
     printf -v q_head '%q' "$HEAD_IP"
@@ -192,8 +192,8 @@ case "$CMD" in
       --bind ${q_bind} --mode ${q_mode} --max-concurrency ${q_conc} --kv-pages ${q_kv} --gid ${q_gid} \
       --next ${q_r0n} --prev ${q_r0p} \
       >${q_log_dir}/rank0.log 2>&1 </dev/null &"
-    echo "[WenFeng v1.8.0] All 4 ranks spawned. Logs: $LOG_DIR/rank{0..3}.log"
-    echo "[WenFeng v1.8.0] Poll readiness: curl -s http://${NODE0}:${HTTP_PORT}/health"
+    echo "[WenFeng v1.9.0] All 4 ranks spawned. Logs: $LOG_DIR/rank{0..3}.log"
+    echo "[WenFeng v1.9.0] Poll readiness: curl -s http://${NODE0}:${HTTP_PORT}/health"
     ;;
 
   stop)
@@ -202,7 +202,7 @@ case "$CMD" in
       echo "  -> Stopping $host..."
       ssh_run "$host" "pkill -x wenfeng 2>/dev/null || true"
     done
-    echo "[WenFeng v1.8.0] Cluster stopped."
+    echo "[WenFeng v1.9.0] Cluster stopped."
     ;;
 
   status)
@@ -229,7 +229,7 @@ case "$CMD" in
     ;;
 
   check-fw)
-    echo "=== WenFeng v1.8.0 4-Node Firmware, Driver & NIC Parity Check ==="
+    echo "=== WenFeng v1.9.0 4-Node Firmware, Driver & NIC Parity Check ==="
     fw_mismatch=0
     checked_nodes=0
     ref_set=0
@@ -333,11 +333,11 @@ case "$CMD" in
     ;;
 
   build)
-    echo "[WenFeng v1.8.0] Building release binary (RUSTFLAGS=-D warnings) + 0-Spill SASS audit..."
+    echo "[WenFeng v1.9.0] Building release binary (RUSTFLAGS=-D warnings) + 0-Spill SASS audit..."
     (cd "$ROOT_DIR" && RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng)
     "$ROOT_DIR/target/release/wenfeng" audit-sass "$ROOT_DIR/target/release/wenfeng"
     sha=$(sha256sum "$ROOT_DIR/target/release/wenfeng" | awk '{print $1}')
-    echo "[WenFeng v1.8.0] Built $ROOT_DIR/target/release/wenfeng (sha256=$sha)"
+    echo "[WenFeng v1.9.0] Built $ROOT_DIR/target/release/wenfeng (sha256=$sha)"
     for host in "$NODE1" "$NODE2" "$NODE3"; do
       [[ -z "$host" ]] && continue
       echo "  -> Syncing binary to $host..."
@@ -349,7 +349,7 @@ case "$CMD" in
 
   *)
     cat <<EOF
-WenFeng v1.8.0 — Ultra-Lightweight 4x GB10 Cluster Launcher
+WenFeng v1.9.0 — Ultra-Lightweight 4x GB10 Cluster Launcher
 
 Usage:
   $0 up [model_dir]         Start all 4 nodes (direct HF *.safetensors, 0 GiB Worker disk, auto-GID!)

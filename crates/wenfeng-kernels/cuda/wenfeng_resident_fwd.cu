@@ -1024,9 +1024,10 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     cudaFuncSetAttribute(np4_idx_paged_mxfp8_top512_batch_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4IdxPagedFp8Smem)));
     cudaFuncSetAttribute(np4_moe_resw2_1shot_a_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4ResW2FullASmem)));
     cudaFuncSetAttribute(np4_moe_resw2_dbuf32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4ResW2Dbuf32Smem)));
-    // Optional L2 Persisting Cache reservation (env WENFENG_L2_PERSIST_MB, default 0 so MoE gets full 24 MiB L2!)
+    // Optional L2 Persisting Cache reservation (env WENFENG_L2_PERSIST_MB, default 0 so MoE gets full 24 MiB L2;
+    // capped at <= 12 MiB on GB10 to stay strictly below the 14 MiB L2 way-partition cliff).
     const char* l2p_env = std::getenv("WENFENG_L2_PERSIST_MB");
-    const size_t l2_persist_mb = (l2p_env && l2p_env[0]) ? static_cast<size_t>(std::max(0, std::min(16, std::atoi(l2p_env)))) : 0ULL;
+    const size_t l2_persist_mb = (l2p_env && l2p_env[0]) ? static_cast<size_t>(std::max(0, std::min(12, std::atoi(l2p_env)))) : 0ULL;
     if (l2_persist_mb > 0ULL) {
         if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, l2_persist_mb * 1024ULL * 1024ULL) != cudaSuccess) {
             cudaGetLastError();
@@ -4410,8 +4411,14 @@ static int nr_engine_lm_head_from_x_bf16(
         uint32_t raw_f = (ord_f & 0x80000000u) ? (ord_f ^ 0x80000000u) : (~ord_f);
         float lg = 0.0f;
         std::memcpy(&lg, &raw_f, 4);
-        h_out_top1_ids[m]    = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(h_pk[m] & 0xFFFFFFFFu));
-        h_out_top1_logits[m] = lg;
+        int32_t tid = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(h_pk[m] & 0xFFFFFFFFu));
+        if (h_pk[m] == 0ULL || !std::isfinite(lg) || std::fabs(lg) >= 1.0e6f || tid < 0 || tid >= kNVocabL) {
+            h_out_top1_ids[m]    = -1;
+            h_out_top1_logits[m] = -1.0e30f;
+        } else {
+            h_out_top1_ids[m]    = tid;
+            h_out_top1_logits[m] = lg;
+        }
     }
     return 0;
 }
@@ -4485,6 +4492,19 @@ static int nr_engine_lm_head_top64_from_x_bf16(
     WENFENG_CHECK(cudaMemcpyAsync(h_out_ids_64,    c->d_top64_ids,  n * 4ULL, cudaMemcpyDeviceToHost, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(h_out_logits_64, c->d_top64_vals, n * 4ULL, cudaMemcpyDeviceToHost, c->stream));
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    for (int m = 0; m < out_m; ++m) {
+        const float lg0 = h_out_logits_64[m * 64];
+        const int32_t id0 = h_out_ids_64[m * 64];
+        const bool row_bad = !std::isfinite(lg0) || std::fabs(lg0) >= 1.0e6f || id0 < 0 || id0 >= kNVocabL;
+        for (int k = 0; k < 64; ++k) {
+            const float lgk = h_out_logits_64[m * 64 + k];
+            const int32_t idk = h_out_ids_64[m * 64 + k];
+            if (row_bad || !std::isfinite(lgk) || std::fabs(lgk) >= 1.0e6f || idk < 0 || idk >= kNVocabL) {
+                h_out_ids_64[m * 64 + k] = -1;
+                h_out_logits_64[m * 64 + k] = -1.0e30f;
+            }
+        }
+    }
     return 0;
 }
 
@@ -4539,8 +4559,14 @@ static int nr_engine_lm_head_gumbel_from_x_bf16(
         uint32_t raw_f = (ord_f & 0x80000000u) ? (ord_f ^ 0x80000000u) : (~ord_f);
         float sc = 0.0f;
         std::memcpy(&sc, &raw_f, 4);
-        h_out_top1_ids[m]    = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(h_pk[m] & 0xFFFFFFFFu));
-        h_out_top1_scores[m] = sc;
+        int32_t tid = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(h_pk[m] & 0xFFFFFFFFu));
+        if (h_pk[m] == 0ULL || !std::isfinite(sc) || std::fabs(sc) >= 1.0e7f || tid < 0 || tid >= kNVocabL) {
+            h_out_top1_ids[m]    = -1;
+            h_out_top1_scores[m] = -1.0e30f;
+        } else {
+            h_out_top1_ids[m]    = tid;
+            h_out_top1_scores[m] = sc;
+        }
     }
     return 0;
 }
@@ -8854,6 +8880,87 @@ extern "C" int nr_engine_import_slot_swa_state(
 extern "C" uint64_t nr_engine_gpu_bytes(void* handle) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     return c ? c->total_gpu_bytes : 0ULL;
+}
+
+// Elastic VMM Physical Slab Reclamation: unmaps and releases tail physical KV slabs above `max_live_page`
+// back to OS UMA so MemGuard backpressure self-heals instead of stalling in a permanent 429 loop.
+// Keeps 1 hysteresis chunk above `max_live_page` during routine idle trims (`tight == 0`) to prevent
+// map/unmap churn, or trims down to the exact active ceiling when `tight != 0`.
+// Returns reclaimed MiB (>= 0) or negative error code.
+extern "C" int nr_engine_vmm_shrink(void* handle, int max_live_page, int tight) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c) return -1;
+    auto& api = nr_vmm_api();
+    if (!c->vmm_enabled || !api.ok || c->vmm_chunk_pages <= 0) return 0;
+
+    const size_t cp = static_cast<size_t>(c->vmm_chunk_pages);
+    const size_t active_chunks = (max_live_page < 0)
+        ? 1ULL
+        : (static_cast<size_t>(max_live_page) / cp + 1ULL);
+    const size_t keep_chunks = std::max<size_t>(1ULL, active_chunks + (tight ? 0ULL : 1ULL));
+    if (c->vmm_comp_h.size() <= keep_chunks) return 0;
+
+    // Ensure all queued GPU work on main/copy streams finishes before unmapping physical backing pages.
+    if (cudaStreamSynchronize(c->stream) != cudaSuccess ||
+        cudaStreamSynchronize(c->copy_stream) != cudaSuccess) {
+        return -2;
+    }
+
+    const size_t b_comp = cp * static_cast<size_t>(kNKvPageToks) * 288ULL;
+    const size_t b_idxk = cp * static_cast<size_t>(kNKvPageToks) * static_cast<size_t>(kNIdxDim);
+    const size_t b_idxs = cp * static_cast<size_t>(kNKvPageToks) * 4ULL;
+    const size_t chunk_bytes = b_comp + b_idxk + b_idxs;
+    size_t freed_bytes = 0ULL;
+
+    while (c->vmm_comp_h.size() > keep_chunks) {
+        const size_t idx = c->vmm_comp_h.size() - 1ULL;
+        const CUdeviceptr pc = reinterpret_cast<CUdeviceptr>(c->d_comp_fp4) + idx * b_comp;
+        const CUdeviceptr pk = reinterpret_cast<CUdeviceptr>(c->d_idxk_fp8) + idx * b_idxk;
+        const CUdeviceptr ps = reinterpret_cast<CUdeviceptr>(c->d_idxk_sc)  + idx * b_idxs;
+        (void)api.p_unmap(pc, b_comp);
+        (void)api.p_release(c->vmm_comp_h.back());
+        c->vmm_comp_h.pop_back();
+        (void)api.p_unmap(pk, b_idxk);
+        (void)api.p_release(c->vmm_idxk_h.back());
+        c->vmm_idxk_h.pop_back();
+        (void)api.p_unmap(ps, b_idxs);
+        (void)api.p_release(c->vmm_idxs_h.back());
+        c->vmm_idxs_h.pop_back();
+        c->vmm_mapped_pages -= c->vmm_chunk_pages;
+        c->total_gpu_bytes = (c->total_gpu_bytes >= chunk_bytes) ? (c->total_gpu_bytes - chunk_bytes) : 0ULL;
+        freed_bytes += chunk_bytes;
+    }
+    return static_cast<int>(freed_bytes >> 20);
+}
+
+// Frees idle high-water-mark temporary GPU staging buffers (vision injection & SP4 suspend scratch)
+// when called outside an active SP4/vision step under memory pressure.
+extern "C" int nr_engine_trim_scratch(void* handle) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c) return -1;
+    if (cudaStreamSynchronize(c->stream) != cudaSuccess) return -2;
+    size_t freed = 0ULL;
+    if (c->d_vis_rows) {
+        freed += c->vis_rows_cap * sizeof(int32_t);
+        cudaFree(c->d_vis_rows);
+        c->d_vis_rows = nullptr;
+        c->vis_rows_cap = 0;
+    }
+    if (c->d_vis_bf16) {
+        freed += c->vis_bf16_cap * sizeof(__nv_bfloat16);
+        cudaFree(c->d_vis_bf16);
+        c->d_vis_bf16 = nullptr;
+        c->vis_bf16_cap = 0;
+    }
+    if (c->d_h4_sp_save) {
+        freed += static_cast<size_t>(c->sp_save_cap_sp) * (kNH4 * 2ULL + 16ULL + 16ULL + 16ULL);
+        cudaFree(c->d_h4_sp_save);      c->d_h4_sp_save = nullptr;
+        cudaFree(c->d_pre_mix_sp_save); c->d_pre_mix_sp_save = nullptr;
+        cudaFree(c->d_slots_sp_save);   c->d_slots_sp_save = nullptr;
+        cudaFree(c->d_pos_sp_save);     c->d_pos_sp_save = nullptr;
+        c->sp_save_cap_sp = 0;
+    }
+    return static_cast<int>(freed >> 20);
 }
 
 extern "C" void nr_engine_destroy(void* handle) {

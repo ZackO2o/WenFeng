@@ -2,8 +2,10 @@
 //! Replaces external `python3` + PIL subprocesses completely with memory-safe, bounded pure-Rust decoding.
 
 pub const MAX_DECODE_DIM: usize = 16384;
-pub const MAX_DECODE_PIXELS: usize = 32 * 1024 * 1024;
-pub const MAX_DECODED_BYTES: usize = 128 * 1024 * 1024;
+/// Hard 16-megapixel ceiling enforced from image headers before pixel allocation (prevents multi-image
+/// decompression-bomb OOMs on unified memory while comfortably exceeding the ViT's <= 1.7 MP grid ceiling).
+pub const MAX_DECODE_PIXELS: usize = 16 * 1024 * 1024;
+pub const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Decodes PNG, JPEG (baseline SOF0 & progressive SOF2 + EXIF orientation), GIF (87a/89a LZW),
 /// BMP (24/32-bit), or binary PPM/PGM directly into tightly packed RGB8 `(width, height, rgb)`.

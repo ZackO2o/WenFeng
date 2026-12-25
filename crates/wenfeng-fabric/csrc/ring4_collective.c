@@ -129,6 +129,23 @@ static double now_us(void) {
     return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
 }
 
+static void enable_tcp_keepalive(int fd) {
+    int yes = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
+#ifdef TCP_KEEPIDLE
+    int idle = 10;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+    int intvl = 5;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+    int cnt = 3;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+}
+
 static int send_all(int fd, const void* buf, size_t len) {
     const uint8_t* p = (const uint8_t*)buf;
     size_t sent = 0;
@@ -1983,10 +2000,11 @@ typedef struct {
     int             async_started;
     int             async_stop;
     int             async_busy;
-    int             async_op;    /* 1 = allgather_inplace, 2 = reducescatter_bf16 */
+    int             async_op;    /* 1 = allgather_inplace, 2 = reducescatter_bf16, 3 = alltoall_zerocopy */
     size_t          async_off;
     size_t          async_arg;
     int             async_rc;
+    volatile int    peer_faulted; /* set non-zero on any RDMA/TCP peer fault so close() skips blocking barrier */
 } WenfengRing4Handle;
 
 int wenfeng_ring4_allgather_inplace_bytes(void* handle, size_t byte_off, size_t chunk_bytes);
@@ -2225,9 +2243,13 @@ void* wenfeng_ring4_open(
                 rank, errno);
         goto fail;
     }
-    /* Clear handshake socket timeouts once the 4-node ring is live so idle serving never falsely times out. */
+    /* Clear handshake socket timeouts once the 4-node ring is live so idle serving never falsely times out,
+     * and enable TCP keepalive (10s idle + 5s x 3 probes = ~25s silent peer power-loss detection). */
     for (int r = 0; r < 4; ++r) {
-        if (h->peer_fds[r] >= 0) set_sock_timeout_sec(h->peer_fds[r], 0);
+        if (h->peer_fds[r] >= 0) {
+            set_sock_timeout_sec(h->peer_fds[r], 0);
+            enable_tcp_keepalive(h->peer_fds[r]);
+        }
     }
     fprintf(
         stderr,
@@ -2423,19 +2445,22 @@ int wenfeng_ring4_allgather4_bf16(void* handle, size_t n_elems, int buf_idx) {
         if (!h2_cw || !h2_ccw) {
             if ((++spins & 4095u) == 0) {
                 if (deadline == 0.0) deadline = now_us() + 5000000.0;
-                else if (now_us() > deadline) return -9;
+                else if (now_us() > deadline) { h->peer_faulted = 1; return -9; }
             }
         }
     }
 
-    if (wait_flag(&f_cw[1],  ep1) != 0 || wait_flag(&f_ccw[0], ep1) != 0) return -10;
+    if (wait_flag(&f_cw[1],  ep1) != 0 || wait_flag(&f_ccw[0], ep1) != 0) { h->peer_faulted = 1; return -10; }
     if (wait_flag(&f_h2[0],  ep2) != 0 || wait_flag(&f_h2[1],  ep2) != 0 ||
-        wait_flag(&f_h2[2],  ep2) != 0 || wait_flag(&f_h2[3],  ep2) != 0) return -11;
+        wait_flag(&f_h2[2],  ep2) != 0 || wait_flag(&f_h2[3],  ep2) != 0) { h->peer_faulted = 1; return -11; }
 
     if ((sn0 && drain_one_cq(&h->next_r[0]) != 0) || (sn1 && drain_one_cq(&h->next_r[1]) != 0) ||
         (sp0 && drain_one_cq(&h->prev_r[0]) != 0) || (sp1 && drain_one_cq(&h->prev_r[1]) != 0) ||
         (sh0 && drain_one_cq(&h->next_r[0]) != 0) || (sh1 && drain_one_cq(&h->next_r[1]) != 0) ||
-        (sh2 && drain_one_cq(&h->prev_r[0]) != 0) || (sh3 && drain_one_cq(&h->prev_r[1]) != 0)) return -12;
+        (sh2 && drain_one_cq(&h->prev_r[0]) != 0) || (sh3 && drain_one_cq(&h->prev_r[1]) != 0)) {
+        h->peer_faulted = 1;
+        return -12;
+    }
     return 0;
 }
 
@@ -2454,7 +2479,11 @@ int wenfeng_ring4_mailbox_serve_ag4(void* handle, int n_ops) {
             if ((++spins & 4095u) == 0u) {
                 if (deadline == 0.0) deadline = now_us() + 8000000.0;
                 else if (now_us() > deadline) {
+                    h->peer_faulted = 1;
+                    /* Set abort_flag and advance cpu_ack_seq past any remaining ops in this segment
+                     * so the GPU never deadlocks waiting on a failed mailbox sequence. */
                     __atomic_store_n(&mb->abort_flag, 1u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&mb->cpu_ack_seq, want + (uint64_t)n_ops + 64ULL, __ATOMIC_RELEASE);
                     return -20;
                 }
             }
@@ -2463,7 +2492,9 @@ int wenfeng_ring4_mailbox_serve_ag4(void* handle, int n_ops) {
         const int buf_idx    = (int)__atomic_load_n(&mb->req_buf_idx, __ATOMIC_RELAXED);
         int rc = wenfeng_ring4_allgather4_bf16(handle, n_elems, buf_idx);
         if (rc != 0) {
+            h->peer_faulted = 1;
             __atomic_store_n(&mb->abort_flag, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&mb->cpu_ack_seq, want + (uint64_t)n_ops + 64ULL, __ATOMIC_RELEASE);
             return rc;
         }
         __atomic_store_n(&mb->cpu_ack_seq, want, __ATOMIC_RELEASE);
@@ -2493,7 +2524,8 @@ int wenfeng_ring4_allreduce_f32(void* handle, float* buf, size_t n_floats) {
 
 static int wait_flag_cmd_idle(volatile uint64_t* flag_ptr, uint64_t epoch, int tcp_fd) {
     /* Fast active spin (~25 ms) for 3.5 us decode/prefill wakeup, then 200 us sleep (0% idle CPU!)
-     * with periodic peer-alive TCP peek so workers exit cleanly if head terminates. */
+     * with periodic peer-alive TCP poll + peek so workers exit promptly on head disconnect or power loss
+     * (TCP_KEEPALIVE detects silent peer power-loss in ~25s and surfaces POLLERR/POLLHUP/ETIMEDOUT). */
     for (uint32_t sp = 0; sp < 400000u; ++sp) {
         if (__atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE) >= epoch) return 0;
     }
@@ -2502,6 +2534,14 @@ static int wait_flag_cmd_idle(volatile uint64_t* flag_ptr, uint64_t epoch, int t
         if (__atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE) >= epoch) return 0;
         usleep(200);
         if ((++sleeps & 511u) == 0 && tcp_fd >= 0) {
+            struct pollfd pfd;
+            pfd.fd = tcp_fd;
+            pfd.events = POLLIN | POLLERR | POLLHUP;
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1, 0);
+            if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                return -1;
+            }
             uint8_t probe = 0;
             ssize_t r = recv(tcp_fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
             if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
@@ -2538,51 +2578,65 @@ int wenfeng_ring4_bcast_cmd(void* handle, void* buf, size_t nbytes) {
         if (h->rank == 0) {
             memcpy(h->slab + slot_off, buf, nbytes);
             if (post_write_and_flag(&h->next_r[0], h->slab, slot_off, slot_off, nbytes,
-                                    CMD_CW_OFF + slot * 8ULL, &tx_f[0], ep) != 0) return -2;
+                                    CMD_CW_OFF + slot * 8ULL, &tx_f[0], ep) != 0) { h->peer_faulted = 1; return -2; }
             if (post_write_and_flag(&h->prev_r[0], h->slab, slot_off, slot_off, nbytes,
-                                    CMD_CCW_OFF + slot * 8ULL, &tx_f[1], ep) != 0) return -2;
-            if (drain_one_cq(&h->next_r[0]) != 0 || drain_one_cq(&h->prev_r[0]) != 0) return -2;
+                                    CMD_CCW_OFF + slot * 8ULL, &tx_f[1], ep) != 0) { h->peer_faulted = 1; return -2; }
+            if (drain_one_cq(&h->next_r[0]) != 0 || drain_one_cq(&h->prev_r[0]) != 0) { h->peer_faulted = 1; return -2; }
             if ((ep & 31ULL) == 0ULL) {
-                if (wait_flag(f_ack, ep) != 0) return -2;
+                if (wait_flag(f_ack, ep) != 0) { h->peer_faulted = 1; return -2; }
             }
         } else if (h->rank == 1) {
-            if (wait_flag_cmd_idle(f_cw, ep, h->peer_fds[0]) != 0) return -3;
+            if (wait_flag_cmd_idle(f_cw, ep, h->peer_fds[0]) != 0) { h->peer_faulted = 1; return -3; }
             if (post_write_and_flag(&h->next_r[0], h->slab, slot_off, slot_off, nbytes,
-                                    CMD_CW_OFF + slot * 8ULL, &tx_f[0], ep) != 0) return -3;
+                                    CMD_CW_OFF + slot * 8ULL, &tx_f[0], ep) != 0) { h->peer_faulted = 1; return -3; }
             memcpy(buf, h->slab + slot_off, nbytes);
-            if (drain_one_cq(&h->next_r[0]) != 0) return -3;
+            if (drain_one_cq(&h->next_r[0]) != 0) { h->peer_faulted = 1; return -3; }
             if ((ep & 31ULL) == 0ULL) {
                 if (post_write_and_flag(&h->next_r[0], h->slab, 0, 0, 0,
-                                        CMD_ACK_OFF, &tx_f[2], ep) != 0) return -3;
-                if (drain_one_cq(&h->next_r[0]) != 0) return -3;
+                                        CMD_ACK_OFF, &tx_f[2], ep) != 0) { h->peer_faulted = 1; return -3; }
+                if (drain_one_cq(&h->next_r[0]) != 0) { h->peer_faulted = 1; return -3; }
             }
         } else if (h->rank == 2) {
-            if (wait_flag_cmd_idle(f_cw, ep, h->peer_fds[0]) != 0) return -3;
+            if (wait_flag_cmd_idle(f_cw, ep, h->peer_fds[0]) != 0) { h->peer_faulted = 1; return -3; }
             memcpy(buf, h->slab + slot_off, nbytes);
             if ((ep & 31ULL) == 0ULL) {
-                if (wait_flag(f_ack, ep) != 0) return -3;
+                if (wait_flag(f_ack, ep) != 0) { h->peer_faulted = 1; return -3; }
                 if (post_write_and_flag(&h->next_r[0], h->slab, 0, 0, 0,
-                                        CMD_ACK_OFF, &tx_f[2], ep) != 0) return -3;
-                if (drain_one_cq(&h->next_r[0]) != 0) return -3;
+                                        CMD_ACK_OFF, &tx_f[2], ep) != 0) { h->peer_faulted = 1; return -3; }
+                if (drain_one_cq(&h->next_r[0]) != 0) { h->peer_faulted = 1; return -3; }
             }
         } else {
-            if (wait_flag_cmd_idle(f_ccw, ep, h->peer_fds[0]) != 0) return -3;
+            if (wait_flag_cmd_idle(f_ccw, ep, h->peer_fds[0]) != 0) { h->peer_faulted = 1; return -3; }
             memcpy(buf, h->slab + slot_off, nbytes);
             if ((ep & 31ULL) == 0ULL) {
-                if (wait_flag(f_ack, ep) != 0) return -3;
+                if (wait_flag(f_ack, ep) != 0) { h->peer_faulted = 1; return -3; }
                 if (post_write_and_flag(&h->next_r[0], h->slab, 0, 0, 0,
-                                        CMD_ACK_OFF, &tx_f[2], ep) != 0) return -3;
-                if (drain_one_cq(&h->next_r[0]) != 0) return -3;
+                                        CMD_ACK_OFF, &tx_f[2], ep) != 0) { h->peer_faulted = 1; return -3; }
+                if (drain_one_cq(&h->next_r[0]) != 0) { h->peer_faulted = 1; return -3; }
             }
         }
         return 0;
     }
+    /* Large command (>64 KiB: vision embeddings, LoRA bundles, >16K prompts): enforce a bounded 30s
+     * socket timeout during active transfer so silent peer failure cannot stall the cluster for 15+ min. */
     if (h->rank == 0) {
         for (int r = 1; r < 4; ++r) {
-            if (send_all(h->peer_fds[r], buf, nbytes) != 0) return -2;
+            set_sock_timeout_sec(h->peer_fds[r], 30);
+            int rc = send_all(h->peer_fds[r], buf, nbytes);
+            set_sock_timeout_sec(h->peer_fds[r], 0);
+            if (rc != 0) {
+                h->peer_faulted = 1;
+                return -2;
+            }
         }
     } else {
-        if (recv_all(h->peer_fds[0], buf, nbytes) != 0) return -3;
+        set_sock_timeout_sec(h->peer_fds[0], 30);
+        int rc = recv_all(h->peer_fds[0], buf, nbytes);
+        set_sock_timeout_sec(h->peer_fds[0], 0);
+        if (rc != 0) {
+            h->peer_faulted = 1;
+            return -3;
+        }
     }
     return 0;
 }
@@ -2805,9 +2859,19 @@ int wenfeng_ring4_async_alltoall_zerocopy(void* handle, size_t byte_off, size_t 
 int wenfeng_ring4_async_wait(void* handle) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
     if (!h || !h->async_started) return 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 30;
     pthread_mutex_lock(&h->async_mu);
-    while (h->async_busy) pthread_cond_wait(&h->async_cv_done, &h->async_mu);
-    int rc = h->async_rc;
+    int timed_out = 0;
+    while (h->async_busy) {
+        if (pthread_cond_timedwait(&h->async_cv_done, &h->async_mu, &ts) == ETIMEDOUT) {
+            timed_out = 1;
+            break;
+        }
+    }
+    int rc = timed_out ? -25 : h->async_rc;
+    if (rc != 0) h->peer_faulted = 1;
     pthread_mutex_unlock(&h->async_mu);
     return rc;
 }
@@ -2822,17 +2886,31 @@ void wenfeng_ring4_close(void* handle) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
     if (!h) return;
     if (h->async_started) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 2;
         pthread_mutex_lock(&h->async_mu);
-        while (h->async_busy) pthread_cond_wait(&h->async_cv_done, &h->async_mu);
+        while (h->async_busy) {
+            if (pthread_cond_timedwait(&h->async_cv_done, &h->async_mu, &ts) == ETIMEDOUT) break;
+        }
+        int still_busy = h->async_busy;
         h->async_stop = 1;
         pthread_cond_signal(&h->async_cv_go);
         pthread_mutex_unlock(&h->async_mu);
+        if (still_busy) {
+            /* Async RDMA thread is stuck on a dead peer; detach and skip freeing h/slab/rails
+             * during faulted process exit to avoid use-after-free SIGSEGV. */
+            pthread_detach(h->async_thr);
+            return;
+        }
         pthread_join(h->async_thr, NULL);
         pthread_cond_destroy(&h->async_cv_go);
         pthread_cond_destroy(&h->async_cv_done);
         pthread_mutex_destroy(&h->async_mu);
     }
-    tcp_barrier(h->rank, h->peer_fds);
+    if (!h->peer_faulted) {
+        tcp_barrier(h->rank, h->peer_fds);
+    }
     reduce_pool_shutdown_if_unused();
     for (int r = 0; r < 4; ++r) if (h->peer_fds[r] >= 0) close(h->peer_fds[r]);
     if (h->listen_fd >= 0) close(h->listen_fd);

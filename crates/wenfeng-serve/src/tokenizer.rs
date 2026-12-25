@@ -942,6 +942,35 @@ impl BpeTokenizer {
         out
     }
 
+    /// Finds a mathematically BPE-invariant split offset inside `[lo, hi)` for parallel tokenization:
+    /// 1) Preferred: newline `\n` followed by visible ASCII (`0x21..0x7F`).
+    /// 2) Long-line prose fallback: ASCII letter followed by `' '` + ASCII letter (`[A-Za-z] [A-Za-z]`),
+    ///    splitting right before `' '` (Stage-3 Rule 2 ends `[A-Za-z]+` at the letter and starts ` [A-Za-z]+` at `' '`).
+    /// 3) Minified JSON fallback: ASCII letter followed by `"` + JSON delimiter (`,`, `:`, `}`, `]`),
+    ///    splitting right before `"` (Stage-3 Rule 2 ends `[A-Za-z]+` and Rule 3 starts `"[punct]+`).
+    fn find_bpe_invariant_cut(bytes: &[u8], lo: usize, hi: usize) -> Option<usize> {
+        let lim = hi.min(bytes.len().saturating_sub(1));
+        for p in lo..lim {
+            if bytes[p] == b'\n' && (0x21..0x7F).contains(&bytes[p + 1]) {
+                return Some(p + 1);
+            }
+        }
+        let lim2 = hi.min(bytes.len().saturating_sub(2));
+        for p in lo..lim2 {
+            if bytes[p].is_ascii_alphabetic() {
+                let b1 = bytes[p + 1];
+                let b2 = bytes[p + 2];
+                if b1 == b' ' && b2.is_ascii_alphabetic() {
+                    return Some(p + 1);
+                }
+                if b1 == b'"' && matches!(b2, b',' | b':' | b'}' | b']') {
+                    return Some(p + 1);
+                }
+            }
+        }
+        None
+    }
+
     fn encode_literal_uncached(&self, text: &str) -> (Vec<i32>, Vec<(usize, usize)>) {
         let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
         if text.len() < 16_384 || n_threads <= 1 {
@@ -957,19 +986,7 @@ impl BpeTokenizer {
         cuts.push(0);
         let mut cur = target;
         while cur + 1024 < text.len() && cuts.len() < n_threads {
-            let mut found = None;
-            let mut p = cur;
-            let lim = (cur + 4096).min(text.len() - 1);
-            while p < lim {
-                if bytes[p] == b'\n' {
-                    let nxt = bytes[p + 1];
-                    if (0x21..0x7F).contains(&nxt) {
-                        found = Some(p + 1);
-                        break;
-                    }
-                }
-                p += 1;
-            }
+            let found = Self::find_bpe_invariant_cut(bytes, cur, cur + 4096);
             if let Some(pos) = found {
                 if pos > *cuts.last().unwrap() {
                     cuts.push(pos);
@@ -1355,6 +1372,7 @@ impl BpeTokenizer {
             return (ids, out_images);
         }
 
+        let mut think_open = false;
         for (idx, m) in merged.iter().enumerate() {
             match m {
                 MergedMsg::System(sm) => {
@@ -1406,13 +1424,14 @@ impl BpeTokenizer {
                     });
                 }
                 MergedMsg::Assistant(am) => {
-                    if thinking && (!effective_drop || (idx as isize) > last_user) {
+                    if think_open {
                         if let Some(ref rc) = am.reasoning_content {
                             if !rc.is_empty() {
                                 ids.extend(self.encode_assistant_text(rc, false));
                             }
                         }
                         ids.push(TOK_THINK_END);
+                        think_open = false;
                     }
                     // The official template renders assistant text and the blank line before
                     // `<｜DSML｜ calls>` as one text span (so BPE can merge e.g. `.\n\n`).  A
@@ -1451,8 +1470,10 @@ impl BpeTokenizer {
                 ids.push(TOK_ASSISTANT);
                 if thinking && (!effective_drop || (idx as isize) >= last_user) {
                     ids.push(TOK_THINK_START);
+                    think_open = true;
                 } else {
                     ids.push(TOK_THINK_END);
+                    think_open = false;
                 }
             }
         }
@@ -1757,5 +1778,67 @@ mod tests {
         }
         assert_eq!(hits, 8001);
         assert!(t0.elapsed().as_millis() < 500, "special trie scan must stay O(N), took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn test_parallel_bpe_long_single_line_and_minified_json_zero_diff() {
+        let (b2c, c2b) = build_byte_unicode_maps();
+        let mut vocab = HashMap::new();
+        for b in 0u8..=127u8 {
+            vocab.insert(b2c[b as usize].to_string(), b as i32);
+        }
+        let mut id_to_piece = vec![String::new(); 128];
+        for (k, &id) in &vocab {
+            id_to_piece[id as usize] = k.clone();
+        }
+        let tok = BpeTokenizer {
+            vocab,
+            id_to_piece,
+            merges: HashMap::new(),
+            added_tokens: Vec::new(),
+            added_trie: SpecialTokenTrie::from_pairs(std::iter::empty()),
+            grounding_tokens: Vec::new(),
+            byte_to_char: b2c,
+            char_to_byte: c2b,
+            global_chunk_cache: RwLock::new(HashMap::new()),
+            prefix_cache: Mutex::new(PrefixTokCache::default()),
+        };
+
+        // 1. 40 KiB single-line prose (zero newlines) must split on `[A-Za-z] [A-Za-z]` with 0 token diff.
+        let mut line = String::with_capacity(42_000);
+        for i in 0..1200 {
+            line.push_str("alpha beta gamma delta ");
+            if i % 10 == 0 {
+                line.push_str("epsilon123 ");
+            }
+        }
+        assert!(!line.contains('\n'));
+        assert!(BpeTokenizer::find_bpe_invariant_cut(line.as_bytes(), 8192, 12288).is_some());
+        assert_eq!(tok.encode_literal(&line), tok.encode_slice_literal_seq(&line));
+
+        // 2. 40 KiB minified JSON (zero newlines, zero spaces) must split on `[A-Za-z]"[,:}\]]` with 0 token diff.
+        let mut json = String::with_capacity(42_000);
+        json.push('[');
+        for i in 0..900 {
+            if i > 0 { json.push(','); }
+            json.push_str(&format!("{{\"key\":\"valuealpha\",\"num\":{i},\"tag\":\"beta\"}}"));
+        }
+        json.push(']');
+        assert!(!json.contains('\n') && !json.contains(' '));
+        assert!(BpeTokenizer::find_bpe_invariant_cut(json.as_bytes(), 8192, 12288).is_some());
+        assert_eq!(tok.encode_literal(&json), tok.encode_slice_literal_seq(&json));
+
+        // 3. Consecutive assistant messages with thinking=true must NOT emit an orphan `</think>`!
+        let mut asst1 = ChatMessage::text("assistant", "first reply");
+        asst1.reasoning_content = Some("step1".into());
+        asst1.dsml_calls = Some("<｜DSML｜ calls></｜DSML｜ calls>".into());
+        let asst2 = ChatMessage::text("assistant", "second reply");
+        let ids = tok.apply_chat_template(
+            &[ChatMessage::text("user", "hi"), asst1, asst2],
+            true,
+        );
+        let think_starts = ids.iter().filter(|&&t| t == TOK_THINK_START).count();
+        let think_ends = ids.iter().filter(|&&t| t == TOK_THINK_END).count();
+        assert_eq!(think_starts, think_ends, "orphan </think> emitted on consecutive assistant turns");
     }
 }

@@ -402,6 +402,25 @@ impl PagedKvPool {
         }
     }
 
+    /// Returns the highest currently allocated physical KV page index (`None` if pool is completely empty).
+    /// Used by Elastic CUDA VMM physical slab reclamation to safely unmap unused tail slabs.
+    pub fn max_allocated_page(&self) -> Option<usize> {
+        if self.free_count >= self.max_pages {
+            return None;
+        }
+        let n_words = self.free_bits.len();
+        for w in (0..n_words).rev() {
+            let valid_bits = (self.max_pages - (w << 6)).min(64);
+            let valid_mask = if valid_bits == 64 { u64::MAX } else { (1u64 << valid_bits) - 1 };
+            let used_mask = (!self.free_bits[w]) & valid_mask;
+            if used_mask != 0 {
+                let top_bit = 63 - used_mask.leading_zeros() as usize;
+                return Some((w << 6) + top_bit);
+            }
+        }
+        None
+    }
+
     #[inline]
     fn add_leaf(&mut self, h: u64) {
         if !self.leaf_pos.contains_key(&h) {

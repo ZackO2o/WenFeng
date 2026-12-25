@@ -167,6 +167,7 @@ pub const CMD_OP_GLP_LOAD_LAYER: u32 = 27;
 pub const CMD_OP_SET_BATCH_PLUGINS: u32 = 28;
 pub const CMD_OP_COPY_KV_PAGES: u32 = 29;
 pub const CMD_OP_LM_HEAD_NLL: u32 = 30;
+pub const CMD_OP_RECLAIM_MEMORY: u32 = 31;
 
 /// Exact 129,280-vocab FP64 NLL / Perplexity verification result (`POST /v1/nll`).
 #[derive(Debug, Clone)]
@@ -263,9 +264,12 @@ fn splitmix64_f32_u24(mut x: u64) -> f32 {
 /// Exact numerically stable Softmax + Top-K + Nucleus Top-P sampler over the merged global Top-256 logits.
 pub fn sample_top256_exact(cands: &mut [(i32, f32)], cfg: SlotSampleCfg) -> i32 {
     if cands.is_empty() {
-        return 0;
+        return -1;
     }
     cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if cands[0].0 < 0 || !cands[0].1.is_finite() {
+        return -1;
+    }
     if cfg.temperature <= 0.0 || !cfg.temperature.is_finite() {
         return cands[0].0;
     }
@@ -1121,7 +1125,20 @@ impl ResidentClusterEngine {
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(4096);
                     let l3_dir = std::path::PathBuf::from(format!("{}/tiered-l3", default_state_snapshot_dir()));
-                    TieredKvStore::new(cfg.rank as usize, 4, l2_mib, Some(&l3_dir), l3_mib)
+                    // Bind L3 NVMe KV index to a cryptographic SHA-256 digest of model identity, mode, and geometry.
+                    let mut id_buf = format!(
+                        "wenfeng-v1.9|{}|{}|{}|{}",
+                        cfg.model_dir,
+                        cfg.mode.label(),
+                        cfg.max_slots,
+                        cfg.max_kv_pages
+                    )
+                    .into_bytes();
+                    if let Ok(idx_bytes) = std::fs::read(format!("{}/model.safetensors.index.json", cfg.model_dir)) {
+                        id_buf.extend_from_slice(&wenfeng_pack::sha256_bytes(&idx_bytes));
+                    }
+                    let id_digest = wenfeng_pack::sha256_bytes(&id_buf);
+                    TieredKvStore::new_with_identity(cfg.rank as usize, 4, l2_mib, Some(&l3_dir), l3_mib, id_digest)
                 },
                 tree_active: false,
                 active_batch_has_plugins: false,
@@ -2475,6 +2492,59 @@ impl ResidentClusterEngine {
         self.execute_lm_head_nll_local(m, last_only, targets)
     }
 
+    /// Broadcasts an elastic memory reclamation command across all 4 ranks so unused VMM KV physical
+    /// slabs above `max_live_page`, idle vision/SP4 scratch buffers, and stale glibc arenas are
+    /// returned to OS UMA cleanly. Returns reclaimed MiB on Rank 0.
+    pub fn reclaim_memory_head(&mut self, max_live_page: Option<usize>, tight: bool) -> Result<i32, String> {
+        let mlp: i32 = match max_live_page {
+            Some(p) => p.min(i32::MAX as usize) as i32,
+            None => -1,
+        };
+        let tflag: i32 = if tight { 1 } else { 0 };
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_RECLAIM_MEMORY.to_le_bytes());
+        hdr[4..8].copy_from_slice(&mlp.to_le_bytes());
+        hdr[8..12].copy_from_slice(&tflag.to_le_bytes());
+        self.ring
+            .bcast_cmd(&mut hdr)
+            .map_err(|e| format!("bcast_cmd RECLAIM_MEMORY rc={e}"))?;
+        self.execute_reclaim_memory_local(mlp, tight)
+    }
+
+    fn execute_reclaim_memory_local(&mut self, max_live_page: i32, tight: bool) -> Result<i32, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (max_live_page, tight);
+            return Ok(0);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut freed_mib = 0i32;
+            let vmm_rc = unsafe {
+                wenfeng_kernels::nr_engine_vmm_shrink(self.gpu, max_live_page, if tight { 1 } else { 0 })
+            };
+            if vmm_rc > 0 {
+                freed_mib += vmm_rc;
+            }
+            if tight {
+                let sc_rc = unsafe { wenfeng_kernels::nr_engine_trim_scratch(self.gpu) };
+                if sc_rc > 0 {
+                    freed_mib += sc_rc;
+                }
+                if !self.vision_ctx.is_null() {
+                    unsafe { wenfeng_kernels::nr_vision_trim_scratch(self.vision_ctx) };
+                }
+            }
+            extern "C" {
+                fn malloc_trim(pad: usize) -> i32;
+            }
+            unsafe {
+                let _ = malloc_trim(0);
+            }
+            Ok(freed_mib)
+        }
+    }
+
     fn execute_lm_head_nll_local(
         &mut self,
         m: i32,
@@ -3001,6 +3071,11 @@ impl ResidentClusterEngine {
                             .collect();
                         let _ = self.execute_lm_head_nll_local(m, last_only, &targets)?;
                     }
+                }
+                CMD_OP_RECLAIM_MEMORY => {
+                    let max_live_page = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let tight = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let _ = self.execute_reclaim_memory_local(max_live_page, tight != 0);
                 }
                 CMD_OP_SET_INLINE_SNAP => {
                     let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
@@ -4425,7 +4500,7 @@ impl ResidentClusterEngine {
                     let chunk_bytes = out_m * 8;
                     let mut send_b = vec![0u8; chunk_bytes];
                     for i in 0..out_m {
-                        let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_ids[i];
+                        let global_id = if loc_ids[i] >= 0 { self.rank * (VOCAB_LOCAL as i32) + loc_ids[i] } else { -1 };
                         send_b[i * 8..i * 8 + 4].copy_from_slice(&global_id.to_le_bytes());
                         send_b[i * 8 + 4..i * 8 + 8].copy_from_slice(&loc_scores[i].to_le_bytes());
                     }
@@ -4433,18 +4508,23 @@ impl ResidentClusterEngine {
                     self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG head gumbel rc={e}"))?;
                     let mut best_tokens = Vec::with_capacity(out_m);
                     for i in 0..out_m {
-                        let mut best_id = 0i32;
+                        let mut best_id = -1i32;
                         let mut best_sc = f32::NEG_INFINITY;
+                        let mut any_bad = false;
                         for r in 0..4 {
                             let off = r * chunk_bytes + i * 8;
                             let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
                             let sc = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
-                            if sc > best_sc || (sc == best_sc && tid < best_id) {
+                            if tid < 0 || !sc.is_finite() {
+                                any_bad = true;
+                                continue;
+                            }
+                            if sc > best_sc || (sc == best_sc && (best_id < 0 || tid < best_id)) {
                                 best_sc = sc;
                                 best_id = tid;
                             }
                         }
-                        best_tokens.push(best_id);
+                        best_tokens.push(if any_bad { -1 } else { best_id });
                     }
                     return Ok(best_tokens);
                 }
@@ -4548,7 +4628,7 @@ impl ResidentClusterEngine {
             let chunk_bytes = out_m * 8;
             let mut send_b = vec![0u8; chunk_bytes];
             for i in 0..out_m {
-                let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_ids[i];
+                let global_id = if loc_ids[i] >= 0 { self.rank * (VOCAB_LOCAL as i32) + loc_ids[i] } else { -1 };
                 send_b[i * 8..i * 8 + 4].copy_from_slice(&global_id.to_le_bytes());
                 send_b[i * 8 + 4..i * 8 + 8].copy_from_slice(&loc_lgs[i].to_le_bytes());
             }
@@ -4564,18 +4644,23 @@ impl ResidentClusterEngine {
 
             let mut best_tokens = Vec::with_capacity(out_m);
             for i in 0..out_m {
-                let mut best_id = 0i32;
+                let mut best_id = -1i32;
                 let mut best_lg = f32::NEG_INFINITY;
+                let mut any_bad = false;
                 for r in 0..4 {
                     let off = r * chunk_bytes + i * 8;
                     let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
                     let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
-                    if lg > best_lg || (lg == best_lg && tid < best_id) {
+                    if tid < 0 || !lg.is_finite() {
+                        any_bad = true;
+                        continue;
+                    }
+                    if lg > best_lg || (lg == best_lg && (best_id < 0 || tid < best_id)) {
                         best_lg = lg;
                         best_id = tid;
                     }
                 }
-                best_tokens.push(best_id);
+                best_tokens.push(if any_bad { -1 } else { best_id });
             }
             Ok(best_tokens)
         }
@@ -5549,23 +5634,28 @@ impl ResidentClusterEngine {
             };
             if rc != 0 { return Err(format!("ced lm_head_batch rc={rc}")); }
             let mut send_b = [0u8; 8];
-            let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_ids[0];
+            let global_id = if loc_ids[0] >= 0 { self.rank * (VOCAB_LOCAL as i32) + loc_ids[0] } else { -1 };
             send_b[0..4].copy_from_slice(&global_id.to_le_bytes());
             send_b[4..8].copy_from_slice(&loc_lgs[0].to_le_bytes());
             let mut recv_4x = [0u8; 32];
             self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG ced head rc={e}"))?;
-            let mut best_id = 0i32;
+            let mut best_id = -1i32;
             let mut best_lg = f32::NEG_INFINITY;
+            let mut any_bad = false;
             for rr in 0..4 {
                 let off = rr * 8;
                 let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
                 let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
-                if lg > best_lg || (lg == best_lg && tid < best_id) {
+                if tid < 0 || !lg.is_finite() {
+                    any_bad = true;
+                    continue;
+                }
+                if lg > best_lg || (lg == best_lg && (best_id < 0 || tid < best_id)) {
                     best_lg = lg;
                     best_id = tid;
                 }
             }
-            return Ok(vec![best_id]);
+            return Ok(vec![if any_bad { -1 } else { best_id }]);
         }
 
         // Sync Rank 3's last token (h4 + pre_mix) & 128 tail D-Spark taps to all 4 ranks (~0.15 ms!)
@@ -5637,23 +5727,28 @@ impl ResidentClusterEngine {
         if rc != 0 { return Err(format!("sp4 lm_head_batch rc={rc}")); }
 
         let mut send_b = [0u8; 8];
-        let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_ids[0];
+        let global_id = if loc_ids[0] >= 0 { self.rank * (VOCAB_LOCAL as i32) + loc_ids[0] } else { -1 };
         send_b[0..4].copy_from_slice(&global_id.to_le_bytes());
         send_b[4..8].copy_from_slice(&loc_lgs[0].to_le_bytes());
         let mut recv_4x = [0u8; 32];
         self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG sp4 head rc={e}"))?;
-        let mut best_id = 0i32;
+        let mut best_id = -1i32;
         let mut best_lg = f32::NEG_INFINITY;
+        let mut any_bad = false;
         for rr in 0..4 {
             let off = rr * 8;
             let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
             let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
-            if lg > best_lg || (lg == best_lg && tid < best_id) {
+            if tid < 0 || !lg.is_finite() {
+                any_bad = true;
+                continue;
+            }
+            if lg > best_lg || (lg == best_lg && (best_id < 0 || tid < best_id)) {
                 best_lg = lg;
                 best_id = tid;
             }
         }
-        Ok(vec![best_id])
+        Ok(vec![if any_bad { -1 } else { best_id }])
     }
 }
 

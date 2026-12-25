@@ -46,12 +46,14 @@ for iface in $(ls /sys/class/net/ 2>/dev/null | grep -E '^en(p1s0f|P2p1s0f)' || 
   ip link set dev "$iface" mtu 9000 2>/dev/null || true
 done
 
-# 5. Hybrid Grace ARM CPU Governor: performance on hot HTTP/RDMA/Tok/CUDA cores (0..4, 9, 18, 19), powersave on idle cores
+# 5. Hybrid Grace ARM CPU Governor: performance on ALL active HTTP/RDMA/Engram/Tok/CUDA cores
+# (0..4 HTTP/Tok, 8 ring4_async_worker, 9 hot CUDA loop, 12..18 engram_uring workers, 19 helper);
+# park only truly idle cores (5..7, 10..11) in powersave to donate TDP headroom to GB10 GPU.
 for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
   cid=$(basename "$(dirname "$(dirname "$cpu")")" | sed 's/cpu//')
   case "$cid" in
-    0|1|2|3|4|9|18|19) echo performance > "$cpu" 2>/dev/null || true ;;
-    *)                 echo powersave > "$cpu" 2>/dev/null || true ;;
+    0|1|2|3|4|8|9|12|13|14|15|16|17|18|19) echo performance > "$cpu" 2>/dev/null || true ;;
+    *)                                     echo powersave > "$cpu" 2>/dev/null || true ;;
   esac
 done
 

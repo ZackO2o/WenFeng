@@ -892,7 +892,9 @@ __global__ void nr_gather_h4_pre_kernel(
     if (lane == 0) sm_sq[wid] = sq;
     __syncthreads();
     const float tot = (sm_sq[0] + sm_sq[1]) + (sm_sq[2] + sm_sq[3]) + (sm_sq[4] + sm_sq[5]) + (sm_sq[6] + sm_sq[7]);
-    const float inv_rms = rsqrtf(tot * (1.0f / static_cast<float>(kNH)) + kNEps);
+    const float inv_rms = (!isfinite(tot) || tot >= 1.0e16f)
+        ? __int_as_float(0x7fc00000)
+        : rsqrtf(tot * (1.0f / static_cast<float>(kNH)) + kNEps);
     uint4* xb8 = reinterpret_cast<uint4*>(x_bf16 + static_cast<size_t>(m) * kNH);
     const uint4* nw8 = reinterpret_cast<const uint4*>(norm_w);
     for (int d8 = tid; d8 < (kNH >> 3); d8 += 256) {

@@ -158,6 +158,10 @@ fn longest_trigger_suffix(s: &str, watch_json: bool) -> usize {
     best
 }
 
+/// Upper bounds preventing malformed or looping tool markup from holding an SSE stream silent indefinitely.
+const MAX_TOOL_HEADER_BUFFER_BYTES: usize = 16 * 1024;
+const MAX_TOOL_BLOCK_BUFFER_BYTES: usize = 256 * 1024;
+
 pub struct StreamToolParser {
     watch_json: bool,
     valid_names: Vec<String>,
@@ -287,6 +291,19 @@ impl StreamToolParser {
                     }
                     return;
                 }
+            }
+            // 5. Silent-buffer runaway cap: if buffered markup exceeds limits without closing cleanly,
+            // release buffered text and return to 0-delay streaming so SSE streams never appear frozen.
+            let has_known_open = self.tool_buf.contains("invoke")
+                || self.tool_buf.contains("<tool_call>")
+                || self.tool_buf.contains('{');
+            let over_header_cap = !has_known_open && self.tool_buf.len() > MAX_TOOL_HEADER_BUFFER_BYTES;
+            let over_block_cap = self.tool_buf.len() > MAX_TOOL_BLOCK_BUFFER_BYTES;
+            if over_header_cap || over_block_cap {
+                let raw = std::mem::take(&mut self.tool_buf);
+                emit_text.push_str(strip_leading_dsml_closing_wrappers(&raw));
+                self.buffering_tools = false;
+                return;
             }
             break;
         }
@@ -562,5 +579,17 @@ mod tests {
         let (t2, c2) = p.push_content("\nDone!");
         assert!(c2.is_empty());
         assert_eq!(t2, "\nDone!");
+    }
+
+    #[test]
+    fn test_stream_tool_parser_silent_buffer_cap_releases_malformed_markup() {
+        let mut p = StreamToolParser::new(true, vec!["run".into()]);
+        let big_bad = format!("<｜DSML｜{}", "x".repeat(MAX_TOOL_HEADER_BUFFER_BYTES + 256));
+        let (t1, c1) = p.push_content(&big_bad);
+        assert!(c1.is_empty());
+        assert!(t1.len() > MAX_TOOL_HEADER_BUFFER_BYTES, "oversized malformed tool tag must flush immediately");
+        let (t2, c2) = p.push_content(" normal text");
+        assert!(c2.is_empty());
+        assert_eq!(t2, " normal text");
     }
 }

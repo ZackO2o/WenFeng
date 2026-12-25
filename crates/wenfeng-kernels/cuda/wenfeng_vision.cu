@@ -574,6 +574,17 @@ extern "C" void* nr_vision_load_from_mem(const uint8_t* data, size_t nbytes) {
     return ctx;
 }
 
+extern "C" void nr_vision_trim_scratch(void* handle) {
+    auto* ctx = static_cast<NrVisionCtx*>(handle);
+    if (!ctx) return;
+    if (ctx->stream) cudaStreamSynchronize(ctx->stream);
+    if (ctx->d_scratch) {
+        cudaFree(ctx->d_scratch);
+        ctx->d_scratch = nullptr;
+        ctx->scratch_cap = 0;
+    }
+}
+
 extern "C" void nr_vision_free(void* handle) {
     auto* ctx = static_cast<NrVisionCtx*>(handle);
     if (!ctx) return;

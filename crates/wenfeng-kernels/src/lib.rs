@@ -565,6 +565,7 @@ extern "C" {
         m_limit: i32,
     ) -> i32;
     pub fn nr_vision_load_from_mem(data: *const u8, nbytes: usize) -> *mut std::ffi::c_void;
+    pub fn nr_vision_trim_scratch(handle: *mut std::ffi::c_void);
     pub fn nr_vision_free(handle: *mut std::ffi::c_void);
     pub fn nr_vision_encode_span_bf16(
         handle: *mut std::ffi::c_void,
@@ -610,6 +611,8 @@ extern "C" {
         has_dspark: i32,
     ) -> i32;
     pub fn nr_engine_gpu_bytes(handle: *mut std::ffi::c_void) -> u64;
+    pub fn nr_engine_vmm_shrink(handle: *mut std::ffi::c_void, max_live_page: i32, tight: i32) -> i32;
+    pub fn nr_engine_trim_scratch(handle: *mut std::ffi::c_void) -> i32;
     pub fn nr_engine_destroy(handle: *mut std::ffi::c_void);
     // WenFeng Hot-Plug PEFT LoRA & GLP v1-v4 C ABI
     pub fn nr_engine_lora_clear(handle: *mut std::ffi::c_void, adapter_id: i32) -> i32;

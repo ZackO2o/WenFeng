@@ -41,6 +41,20 @@ CUDA_LD=""
 mkdir -p "$LOG_DIR"
 ulimit -l unlimited || true
 ulimit -n 65536 || true
+# Fail-closed check: ensure MODEL_DIR resides on local NVMe (not NFS/CIFS/FUSE/overlayfs) for O_DIRECT Engram
+MODEL_FS="$(stat -f -c '%T' "$MODEL_DIR" 2>/dev/null || true)"
+case "$MODEL_FS" in
+  nfs*|cifs|smb*|ceph|lustre|fuse*|overlayfs)
+    echo "[wenfeng-start] ERROR: MODEL_DIR='${MODEL_DIR}' is on non-local filesystem '${MODEL_FS}'; local NVMe required for O_DIRECT" >&2
+    exit 1 ;;
+esac
+
+# Pre-start UMA page-cache drop & buddy compaction on Rank 0 (prevents long-run Order-13 bandwidth decay)
+if [ -w /proc/sys/vm/drop_caches ]; then
+  sync
+  echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+  [ -w /proc/sys/vm/compact_memory ] && echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
+fi
 # Disable NVMe APST (eliminates Samsung 100ms->PS3 8.5ms Engram wake cliff on every boot!)
 nvme set-feature /dev/nvme0 -f 0x0c -v 0 >/dev/null 2>&1 || true
 

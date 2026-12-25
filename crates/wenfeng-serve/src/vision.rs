@@ -43,7 +43,7 @@ impl Default for VisionConfig {
 
 #[derive(Debug, Clone)]
 pub struct PreparedImage {
-    pub patches_bf16: Vec<u16>, // [n_vit_h * n_vit_w * 3 * p * p]
+    pub patches_bf16: Arc<Vec<u16>>, // [n_vit_h * n_vit_w * 3 * p * p] (Arc-shared -> 0-copy template cloning!)
     pub n_vit_h: usize,
     pub n_vit_w: usize,
     pub n_llm_h: usize,
@@ -733,6 +733,14 @@ fn prep_image_cache() -> &'static Mutex<Vec<([u64; 3], PreparedImage)>> {
     CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
 }
 
+/// Drops all cached preprocessed BF16 image patches to immediately return host UMA memory under pressure.
+pub fn clear_prep_image_cache() {
+    if let Ok(mut guard) = prep_image_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
 /// Prepares one image source into exact BF16 ViT patches `[n_vit_h * n_vit_w, 3, p, p]`.
 /// Uses a bounded 64-entry content-addressed CPU cache for inline DataUrl/Base64 images so
 /// multi-turn multimodal conversations skip redundant Base64/PNG/JPEG decoding & resizing!
@@ -785,7 +793,7 @@ pub fn prepare_image(src: &ImageSource, vc: &VisionConfig) -> Result<PreparedIma
     }
 
     let prepared = PreparedImage {
-        patches_bf16,
+        patches_bf16: Arc::new(patches_bf16),
         n_vit_h,
         n_vit_w,
         n_llm_h,
@@ -884,7 +892,7 @@ mod tests {
     #[test]
     fn test_prepared_image_content_hash_sensitivity() {
         let img_a = PreparedImage {
-            patches_bf16: vec![0x3F80u16; 3 * 14 * 14],
+            patches_bf16: Arc::new(vec![0x3F80u16; 3 * 14 * 14]),
             n_vit_h: 3,
             n_vit_w: 3,
             n_llm_h: 1,
@@ -894,8 +902,12 @@ mod tests {
         assert_eq!(img_a.content_hash(), img_a_dup.content_hash());
 
         // Single 1-bit pixel flip must avalanche across both 64-bit lanes
-        let mut img_b = img_a.clone();
-        img_b.patches_bf16[17] ^= 1;
+        let mut flipped = (*img_a.patches_bf16).clone();
+        flipped[17] ^= 1;
+        let img_b = PreparedImage {
+            patches_bf16: Arc::new(flipped),
+            ..img_a.clone()
+        };
         let ha = img_a.content_hash();
         let hb = img_b.content_hash();
         assert_ne!(ha[0], hb[0]);
@@ -908,8 +920,8 @@ mod tests {
         assert_ne!(img_a.content_hash(), img_c.content_hash());
 
         // Exercise non-multiple-of-4 remainder tail path
-        let rem_a = PreparedImage { patches_bf16: vec![1, 2, 3, 4, 5, 6, 7], n_vit_h: 1, n_vit_w: 1, n_llm_h: 1, n_llm_w: 1 };
-        let rem_b = PreparedImage { patches_bf16: vec![1, 2, 3, 4, 5, 6, 8], n_vit_h: 1, n_vit_w: 1, n_llm_h: 1, n_llm_w: 1 };
+        let rem_a = PreparedImage { patches_bf16: Arc::new(vec![1, 2, 3, 4, 5, 6, 7]), n_vit_h: 1, n_vit_w: 1, n_llm_h: 1, n_llm_w: 1 };
+        let rem_b = PreparedImage { patches_bf16: Arc::new(vec![1, 2, 3, 4, 5, 6, 8]), n_vit_h: 1, n_vit_w: 1, n_llm_h: 1, n_llm_w: 1 };
         assert_ne!(rem_a.content_hash(), rem_b.content_hash());
 
         let spans = image_span_hashes(&[(128, img_a), (512, img_b)]);

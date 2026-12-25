@@ -158,10 +158,13 @@ void nr_lora_stage_a_mxfp8_kernel(
     const __nv_bfloat16* ar = ptrs.A[aid] + static_cast<size_t>(r) * K;
     float acc = 0.0f;
     for (int k = tid; k < K; k += 256) {
-        const float sc = nr_ue8m0_to_f32(__ldg(sm_x + (k >> 5)));
+        const uint8_t sc_u8 = __ldg(sm_x + (k >> 5));
         const uint8_t raw_x = __ldg(reinterpret_cast<const uint8_t*>(xm + k));
+        // Sanitize MXFP8 NaN encodings (UE8M0 0xFF or E4M3 0x7F/0xFF) before accumulating LoRA projection
+        const bool is_nan_x = (sc_u8 == 0xFFu) || ((raw_x & 0x7Fu) == 0x7Fu);
+        const float sc = is_nan_x ? 0.0f : nr_ue8m0_to_f32(sc_u8);
         const __nv_fp8_e4m3 x_fp8_val = *reinterpret_cast<const __nv_fp8_e4m3*>(&raw_x);
-        const float xv = static_cast<float>(x_fp8_val) * sc;
+        const float xv = is_nan_x ? 0.0f : (static_cast<float>(x_fp8_val) * sc);
         const float av = __bfloat162float(__ldcs(ar + k));
         acc = fmaf(xv, av, acc);
     }
@@ -213,6 +216,10 @@ void nr_lora_stage_b_add_bf16_kernel(
     float acc = 0.0f;
     for (int r = 0; r < rank; ++r) {
         acc = fmaf(sm_z[r], __bfloat162float(__ldcs(B_base + static_cast<size_t>(r) * N + n)), acc);
+    }
+    // Guard against runaway LoRA delta overflow (clamp finite delta to BF16 safe dynamic range)
+    if (isfinite(acc)) {
+        acc = fmaxf(-65504.0f, fminf(65504.0f, acc));
     }
     if (y_bf16) {
         __nv_bfloat16* dst = y_bf16 + static_cast<size_t>(m) * N + n;

@@ -174,7 +174,11 @@ __global__ void nr_mhc_pre_rmsnorm_quant_batch_kernel(
     if (lane == 0) sm_sq[wid] = sq;
     __syncthreads();
     const float tot = (sm_sq[0] + sm_sq[1]) + (sm_sq[2] + sm_sq[3]) + (sm_sq[4] + sm_sq[5]) + (sm_sq[6] + sm_sq[7]);
-    const float inv_rms = rsqrtf(tot * (1.0f / static_cast<float>(kNH)) + kNEps);
+    // Propagate canonical quiet NaN on NaN/Inf or extreme runaway residual (|RMS| > ~1.4e6, tot >= 1e16)
+    // instead of letting rsqrtf(Inf) silently collapse a corrupted row to zeros.
+    const float inv_rms = (!isfinite(tot) || tot >= 1.0e16f)
+        ? __int_as_float(0x7fc00000)
+        : rsqrtf(tot * (1.0f / static_cast<float>(kNH)) + kNEps);
 
     uint4* xb8 = reinterpret_cast<uint4*>(x_bf16 + static_cast<size_t>(m) * kNH);
     const uint4* nw8 = reinterpret_cast<const uint4*>(norm_w);
@@ -212,7 +216,11 @@ __global__ void nr_mhc_pre_rmsnorm_quant_batch_kernel(
                 for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
                 const uint8_t s = nr_ue8m0_from_amax_fp8(amax);
                 const float inv_s = nr_ue8m0_inv(s);
-                const __nv_fp8_e4m3 qv = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
+                const float scaled = v * inv_s;
+                const uint8_t nan_fp8 = 0x7Fu;
+                const __nv_fp8_e4m3 qv = isfinite(scaled)
+                    ? __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, scaled)))
+                    : *reinterpret_cast<const __nv_fp8_e4m3*>(&nan_fp8);
                 if (xs && lane == 0) xs[b] = s;
                 if (xq) xq[b * 32 + lane] = qv;
                 if (xh) xh[b * 32 + lane] = quant_f16 ? __float2half(static_cast<float>(qv) * nr_ue8m0_to_f32(s)) : __float2half(v);
@@ -601,7 +609,11 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
         float wv = (lane < 20) ? sm_sq[lane] : 0.0f;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) wv += __shfl_down_sync(0xFFFFFFFFu, wv, off);
-        if (lane == 0) sm_inv_rms = rsqrtf(wv * (1.0f / static_cast<float>(kNH)) + kNEps);
+        if (lane == 0) {
+            sm_inv_rms = (!isfinite(wv) || wv >= 1.0e16f)
+                ? __int_as_float(0x7fc00000)
+                : rsqrtf(wv * (1.0f / static_cast<float>(kNH)) + kNEps);
+        }
     }
     __syncthreads();
     const float inv_rms = sm_inv_rms;
@@ -646,7 +658,11 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
                 for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
                 const uint8_t s = nr_ue8m0_from_amax_fp8(amax);
                 const float inv_s = nr_ue8m0_inv(s);
-                const __nv_fp8_e4m3 qv = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
+                const float scaled = v * inv_s;
+                const uint8_t nan_fp8 = 0x7Fu;
+                const __nv_fp8_e4m3 qv = isfinite(scaled)
+                    ? __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, scaled)))
+                    : *reinterpret_cast<const __nv_fp8_e4m3*>(&nan_fp8);
                 if (xs && lane == 0) xs[b] = s;
                 if (xq) xq[b * 32 + lane] = qv;
                 if (xh) xh[b * 32 + lane] = quant_f16 ? __float2half(static_cast<float>(qv) * nr_ue8m0_to_f32(s)) : __float2half(v);

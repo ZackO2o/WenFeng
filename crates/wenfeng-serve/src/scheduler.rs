@@ -526,6 +526,7 @@ pub struct ServerMetrics {
     pub watchdog_tripped: AtomicBool,
     pub watchdog_total_trips: AtomicU64,
     pub active_prefills: AtomicUsize,
+    pub mem_reclaim_requested: AtomicBool,
 }
 
 impl Default for ServerMetrics {
@@ -542,6 +543,7 @@ impl Default for ServerMetrics {
             watchdog_tripped: AtomicBool::new(false),
             watchdog_total_trips: AtomicU64::new(0),
             active_prefills: AtomicUsize::new(0),
+            mem_reclaim_requested: AtomicBool::new(false),
         }
     }
 }
@@ -1109,10 +1111,13 @@ impl BatchScheduler {
         let active = self.kv_pool.lock().map(|p| p.active_slots()).unwrap_or(0);
         let (avail_mib, swap_mib) = Self::host_mem_mib();
         if Self::mem_pressure_exceeded(avail_mib, swap_mib, base_swap, active, min_avail, max_swap_growth) {
+            crate::vision::clear_prep_image_cache();
             trim_host_heap();
             if let Ok(mut p) = self.kv_pool.lock() {
-                p.evict_lru_unpinned(4096);
+                p.evict_lru_unpinned(8192);
             }
+            // Signal GPU coordinator to unmap unused VMM physical KV slabs & trim GPU scratch across all 4 ranks.
+            self.metrics.mem_reclaim_requested.store(true, Ordering::Release);
             let (avail2, swap2) = Self::host_mem_mib();
             if Self::mem_pressure_exceeded(avail2, swap2, base_swap, active, min_avail, max_swap_growth) {
                 let now_s = SystemTime::now()
