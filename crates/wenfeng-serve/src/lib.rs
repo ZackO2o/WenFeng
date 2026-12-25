@@ -1833,21 +1833,17 @@ fn validate_sampling_request(val: &JsonVal, require_max_tokens: bool) -> Result<
             }
         }
     }
-    let mt_field = val
-        .get("max_tokens")
-        .map(|v| ("max_tokens", v))
-        .or_else(|| val.get("max_completion_tokens").map(|v| ("max_completion_tokens", v)))
-        .or_else(|| val.get("max_output_tokens").map(|v| ("max_output_tokens", v)));
+    // Pick the first non-null alias so `{"max_tokens": null, "max_output_tokens": 64}`
+    // (common in OpenAI SDK request builders) is validated against the real limit.
+    let mt_field = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+        .iter()
+        .find_map(|k| val.get(*k).filter(|v| !matches!(v, JsonVal::Null)).map(|v| (*k, v)));
     if let Some((pname, mv)) = mt_field {
-        if !matches!(mv, JsonVal::Null) {
-            let Some(mf) = mv.as_f64() else {
-                return Err((pname, "max_tokens must be a positive integer"));
-            };
-            if !mf.is_finite() || mf.fract() != 0.0 || mf < 1.0 || mf > (u32::MAX as f64) {
-                return Err((pname, "max_tokens must be a positive integer >= 1"));
-            }
-        } else if require_max_tokens {
-            return Err(("max_tokens", "max_tokens is required and must be a positive integer"));
+        let Some(mf) = mv.as_f64() else {
+            return Err((pname, "max_tokens must be a positive integer"));
+        };
+        if !mf.is_finite() || mf.fract() != 0.0 || mf < 1.0 || mf > (u32::MAX as f64) {
+            return Err((pname, "max_tokens must be a positive integer >= 1"));
         }
     } else if require_max_tokens {
         return Err(("max_tokens", "max_tokens is required and must be a positive integer"));
@@ -1880,11 +1876,11 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
     let top_p = val.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
     let top_k = val.get("top_k").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
     let seed = val.get("seed").and_then(|v| v.as_i64()).map(|v| v as u64);
-    let max_tokens = val
-        .get("max_tokens")
-        .or_else(|| val.get("max_completion_tokens"))
-        .or_else(|| val.get("max_output_tokens"))
-        .and_then(|v| v.as_i64())
+    // Match the validator: skip null aliases so `{"max_tokens": null, "max_output_tokens": 64}`
+    // actually uses 64 instead of silently falling back to the 4096 default.
+    let max_tokens = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+        .iter()
+        .find_map(|k| val.get(*k).and_then(|v| v.as_i64()))
         .unwrap_or(4096)
         .clamp(1, u32::MAX as i64) as u32;
     let effort_str = val
@@ -4058,12 +4054,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
     let clean_messages = if should_store { Some(messages.clone()) } else { None };
-    if let Err((_param, msg)) = validate_sampling_request(&val, true) {
-        let err_body = format!(
-            "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"{msg}\"}}}}"
-        );
-        return send_http(stream, "400 Bad Request", "application/json", &err_body);
-    }
+    // OpenAI Responses `max_output_tokens` is optional (defaults are applied in
+    // `extract_sampling`); only Anthropic `/v1/messages` requires `max_tokens`.
+    // Do not add a second `require_max_tokens=true` check here.
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let (mut params, effort_str) = extract_sampling(&val, state, false);
@@ -6098,5 +6091,16 @@ mod tests {
         assert!(validate_sampling_request(&bad_rf, false).is_err());
         let ok_req = parse_json(r#"{"temperature": 0.7, "top_p": 0.95, "max_tokens": 128}"#).unwrap();
         assert!(validate_sampling_request(&ok_req, true).is_ok());
+        // OpenAI `/v1/responses`: max tokens are optional; the handler validates with `false`.
+        let responses_no_max = parse_json(r#"{"model": "base", "input": "hi"}"#).unwrap();
+        assert!(validate_sampling_request(&responses_no_max, false).is_ok());
+        // Anthropic `/v1/messages` is the only endpoint that requires an explicit limit.
+        assert!(validate_sampling_request(&responses_no_max, true).is_err());
+        // A null `max_tokens` must not shadow a valid `max_output_tokens` alias.
+        let null_alias = parse_json(r#"{"max_tokens": null, "max_output_tokens": 64}"#).unwrap();
+        assert!(validate_sampling_request(&null_alias, false).is_ok());
+        assert!(validate_sampling_request(&null_alias, true).is_ok());
+        let only_null = parse_json(r#"{"max_tokens": null}"#).unwrap();
+        assert!(validate_sampling_request(&only_null, true).is_err());
     }
 }
