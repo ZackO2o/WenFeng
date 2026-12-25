@@ -12,6 +12,129 @@ mod bench;
 use std::env;
 use std::process::ExitCode;
 
+const DEFAULT_MAX_CONCURRENCY: usize = 32;
+const DEFAULT_MAX_KV_PAGES: usize = 131_072;
+const MIN_MAX_CONCURRENCY: usize = 1;
+const MAX_MAX_CONCURRENCY: usize = 256;
+const MIN_KV_PAGES: usize = 512;
+const MAX_KV_PAGES: usize = 524_288;
+
+/// Resolved runtime settings shared by `serve` and `worker`.
+///
+/// Precedence is strict: explicit CLI flag > environment variable > built-in default.
+/// Invalid values at a given tier warn on `stderr` and fall through to the next lower tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuntimeConfig {
+    mode: wenfeng_model::resident::PrecisionMode,
+    max_concurrency: usize,
+    max_kv_pages: usize,
+}
+
+fn parse_precision_mode(raw: &str) -> Option<wenfeng_model::resident::PrecisionMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "lossless" => Some(wenfeng_model::resident::PrecisionMode::Lossless),
+        "turbo" => Some(wenfeng_model::resident::PrecisionMode::Turbo),
+        _ => None,
+    }
+}
+
+fn parse_max_concurrency(raw: &str) -> Option<usize> {
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .map(|v| v.clamp(MIN_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY))
+}
+
+fn parse_kv_pages(raw: &str) -> Option<usize> {
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .map(|v| v.clamp(MIN_KV_PAGES, MAX_KV_PAGES))
+}
+
+/// Picks the first parseable value in `cli > env > default` order, emitting a warning via
+/// `on_warn` when an explicit CLI value fails to parse.
+fn resolve_tier_with_warn<T>(
+    flag_name: &str,
+    cli: Option<&str>,
+    env: Option<&str>,
+    parse: impl Fn(&str) -> Option<T>,
+    default: T,
+    mut on_warn: impl FnMut(&str),
+) -> T {
+    if let Some(raw) = cli {
+        if let Some(parsed) = parse(raw) {
+            return parsed;
+        }
+        on_warn(&format!(
+            "[WenFeng] WARN: invalid value '{raw}' for {flag_name}; falling back to env/default"
+        ));
+    }
+    env.and_then(parse).unwrap_or(default)
+}
+
+fn resolve_tier<T>(
+    flag_name: &str,
+    cli: Option<&str>,
+    env: Option<&str>,
+    parse: impl Fn(&str) -> Option<T>,
+    default: T,
+) -> T {
+    resolve_tier_with_warn(flag_name, cli, env, parse, default, |msg| eprintln!("{msg}"))
+}
+
+/// Pure resolution helper: explicit CLI flag > environment variable > default.
+fn resolve_runtime_config(
+    cli_mode: Option<&str>,
+    cli_kv_pages: Option<&str>,
+    cli_max_concurrency: Option<&str>,
+    env_mode: Option<&str>,
+    env_kv_pages: Option<&str>,
+    env_max_concurrency: Option<&str>,
+) -> RuntimeConfig {
+    RuntimeConfig {
+        mode: resolve_tier(
+            "--mode",
+            cli_mode,
+            env_mode,
+            parse_precision_mode,
+            wenfeng_model::resident::PrecisionMode::Lossless,
+        ),
+        max_kv_pages: resolve_tier(
+            "--kv-pages",
+            cli_kv_pages,
+            env_kv_pages,
+            parse_kv_pages,
+            DEFAULT_MAX_KV_PAGES,
+        ),
+        max_concurrency: resolve_tier(
+            "--max-concurrency",
+            cli_max_concurrency,
+            env_max_concurrency,
+            parse_max_concurrency,
+            DEFAULT_MAX_CONCURRENCY,
+        ),
+    }
+}
+
+fn env_runtime_config(
+    cli_mode: Option<&str>,
+    cli_kv_pages: Option<&str>,
+    cli_max_concurrency: Option<&str>,
+) -> RuntimeConfig {
+    let env_mode = env::var("WENFENG_MODE").ok();
+    let env_kv_pages = env::var("WENFENG_KV_PAGES").ok();
+    let env_max_concurrency = env::var("WENFENG_MAX_CONCURRENCY").ok();
+    resolve_runtime_config(
+        cli_mode,
+        cli_kv_pages,
+        cli_max_concurrency,
+        env_mode.as_deref(),
+        env_kv_pages.as_deref(),
+        env_max_concurrency.as_deref(),
+    )
+}
+
 /// Compute the safe GB10 graphics clock lock `(min_mhz, max_mhz)`.
 /// Hard-caps at 2200 MHz by default (prevents GB10 >2200 MHz thermal/UMA OOM-crash);
 /// returns `None` only when explicitly disabled via `max_raw == Some("0")`.
@@ -288,26 +411,22 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut next_s = "rocep1s0f1,roceP2p1s0f1".to_string();
     let mut prev_s = "rocep1s0f0,roceP2p1s0f0".to_string();
     let mut rails_s: Option<String> = None;
+    let mut cli_mode: Option<String> = None;
+    let mut cli_max_concurrency: Option<String> = None;
+    let mut cli_kv_pages: Option<String> = None;
 
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
             "--bind" if i + 1 < args.len() => { cfg.bind_addr = args[i + 1].clone(); i += 2; }
             "--model-dir" if i + 1 < args.len() => { cfg.model_dir = args[i + 1].clone(); i += 2; }
-            "--mode" if i + 1 < args.len() => {
-                cfg.mode = if args[i + 1] == "turbo" {
-                    wenfeng_model::resident::PrecisionMode::Turbo
-                } else {
-                    wenfeng_model::resident::PrecisionMode::Lossless
-                };
-                i += 2;
-            }
+            "--mode" if i + 1 < args.len() => { cli_mode = Some(args[i + 1].clone()); i += 2; }
             "--max-concurrency" if i + 1 < args.len() => {
-                cfg.max_concurrency = args[i + 1].parse().unwrap_or(32).clamp(1, 256);
+                cli_max_concurrency = Some(args[i + 1].clone());
                 i += 2;
             }
             "--kv-pages" if i + 1 < args.len() => {
-                cfg.max_kv_pages = args[i + 1].parse().unwrap_or(131_072).clamp(512, 524_288);
+                cli_kv_pages = Some(args[i + 1].clone());
                 i += 2;
             }
             "--cluster" => { enable_cluster = true; i += 1; }
@@ -320,6 +439,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             "--dry-verify" => { cfg.dry_verify = true; i += 1; }
             "-h" | "--help" => {
                 println!("Usage: wenfeng serve --cluster --model-dir <hf_dir> [--bind 0.0.0.0:8199] [--head-ip <ip>] [--port 29799] [--gid -1] [--mode lossless|turbo] [--max-concurrency 32] [--kv-pages 131072] [--rails hca0,hca1] [--next hca0,hca1] [--prev hca0,hca1]");
+                println!("Precedence: explicit CLI flag > environment variable (WENFENG_MODE, WENFENG_MAX_CONCURRENCY, WENFENG_KV_PAGES) > default");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -328,6 +448,14 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             }
         }
     }
+    let runtime = env_runtime_config(
+        cli_mode.as_deref(),
+        cli_kv_pages.as_deref(),
+        cli_max_concurrency.as_deref(),
+    );
+    cfg.mode = runtime.mode;
+    cfg.max_concurrency = runtime.max_concurrency;
+    cfg.max_kv_pages = runtime.max_kv_pages;
     if enable_cluster {
         enforce_gb10_clock_cap("rank0");
         let (next, prev) = match resolve_hca_pairs(rails_s.as_deref(), &next_s, &prev_s) {
@@ -365,9 +493,9 @@ fn cmd_worker(args: &[String]) -> ExitCode {
     let mut prev_s = "rocep1s0f0,roceP2p1s0f0".to_string();
     let mut rails_s: Option<String> = None;
     let mut model_dir = "/data/models/DeepSeek-V4.1-Flash-1214".to_string();
-    let mut mode = wenfeng_model::resident::PrecisionMode::Lossless;
-    let mut max_slots = 32usize;
-    let mut max_kv_pages = 131_072usize;
+    let mut cli_mode: Option<String> = None;
+    let mut cli_max_concurrency: Option<String> = None;
+    let mut cli_kv_pages: Option<String> = None;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -389,18 +517,18 @@ fn cmd_worker(args: &[String]) -> ExitCode {
             "--next" if i + 1 < args.len() => { next_s = args[i + 1].clone(); i += 2; }
             "--prev" if i + 1 < args.len() => { prev_s = args[i + 1].clone(); i += 2; }
             "--model-dir" if i + 1 < args.len() => { model_dir = args[i + 1].clone(); i += 2; }
-            "--mode" if i + 1 < args.len() => {
-                mode = if args[i + 1] == "turbo" {
-                    wenfeng_model::resident::PrecisionMode::Turbo
-                } else {
-                    wenfeng_model::resident::PrecisionMode::Lossless
-                };
+            "--mode" if i + 1 < args.len() => { cli_mode = Some(args[i + 1].clone()); i += 2; }
+            "--max-concurrency" if i + 1 < args.len() => {
+                cli_max_concurrency = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--max-concurrency" if i + 1 < args.len() => { max_slots = args[i + 1].parse().unwrap_or(32).clamp(1, 256); i += 2; }
-            "--kv-pages" if i + 1 < args.len() => { max_kv_pages = args[i + 1].parse().unwrap_or(131_072).clamp(512, 524_288); i += 2; }
+            "--kv-pages" if i + 1 < args.len() => {
+                cli_kv_pages = Some(args[i + 1].clone());
+                i += 2;
+            }
             "-h" | "--help" => {
                 println!("Usage: wenfeng worker --rank <1|2|3> --head-ip <ip> [--port 29799] [--gid -1] [--model-dir <hf_dir>] [--mode lossless|turbo] [--max-concurrency 32] [--kv-pages 131072] [--rails hca0,hca1] [--next hca0,hca1] [--prev hca0,hca1]");
+                println!("Precedence: explicit CLI flag > environment variable (WENFENG_MODE, WENFENG_MAX_CONCURRENCY, WENFENG_KV_PAGES) > default");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -409,6 +537,14 @@ fn cmd_worker(args: &[String]) -> ExitCode {
             }
         }
     }
+    let runtime = env_runtime_config(
+        cli_mode.as_deref(),
+        cli_kv_pages.as_deref(),
+        cli_max_concurrency.as_deref(),
+    );
+    let mode = runtime.mode;
+    let max_slots = runtime.max_concurrency;
+    let max_kv_pages = runtime.max_kv_pages;
     enforce_gb10_clock_cap(&format!("rank{rank}"));
     let (next, prev) = match resolve_hca_pairs(rails_s.as_deref(), &next_s, &prev_s) {
         Ok(p) => p,
@@ -532,5 +668,193 @@ mod tests {
                 "README.md drifted: missing core WENFENG_* env var docs"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod runtime_env_tests {
+    use super::{
+        parse_kv_pages, parse_max_concurrency, parse_precision_mode, resolve_runtime_config,
+        resolve_tier_with_warn, RuntimeConfig, DEFAULT_MAX_CONCURRENCY, DEFAULT_MAX_KV_PAGES,
+        MAX_KV_PAGES, MAX_MAX_CONCURRENCY, MIN_KV_PAGES, MIN_MAX_CONCURRENCY,
+    };
+    use wenfeng_model::resident::PrecisionMode;
+
+    #[test]
+    fn test_runtime_config_defaults_when_cli_and_env_are_unset() {
+        let cfg = resolve_runtime_config(None, None, None, None, None, None);
+        assert_eq!(
+            cfg,
+            RuntimeConfig {
+                mode: PrecisionMode::Lossless,
+                max_concurrency: DEFAULT_MAX_CONCURRENCY,
+                max_kv_pages: DEFAULT_MAX_KV_PAGES,
+            }
+        );
+    }
+
+    #[test]
+    fn test_runtime_config_env_overrides_default() {
+        let cfg = resolve_runtime_config(
+            None,
+            None,
+            None,
+            Some("turbo"),
+            Some("262144"),
+            Some("16"),
+        );
+        assert_eq!(cfg.mode, PrecisionMode::Turbo);
+        assert_eq!(cfg.max_kv_pages, 262_144);
+        assert_eq!(cfg.max_concurrency, 16);
+    }
+
+    #[test]
+    fn test_runtime_config_cli_flag_overrides_env() {
+        let cfg = resolve_runtime_config(
+            Some("lossless"),
+            Some("65536"),
+            Some("8"),
+            Some("turbo"),
+            Some("262144"),
+            Some("64"),
+        );
+        assert_eq!(cfg.mode, PrecisionMode::Lossless);
+        assert_eq!(cfg.max_kv_pages, 65_536);
+        assert_eq!(cfg.max_concurrency, 8);
+    }
+
+    #[test]
+    fn test_runtime_config_invalid_env_falls_back_to_default() {
+        let cfg = resolve_runtime_config(
+            None,
+            None,
+            None,
+            Some("not-a-mode"),
+            Some("not-a-number"),
+            Some("-4"),
+        );
+        assert_eq!(cfg.mode, PrecisionMode::Lossless);
+        assert_eq!(cfg.max_kv_pages, DEFAULT_MAX_KV_PAGES);
+        assert_eq!(cfg.max_concurrency, DEFAULT_MAX_CONCURRENCY);
+    }
+
+    #[test]
+    fn test_runtime_config_invalid_cli_flag_falls_through_to_env() {
+        let cfg = resolve_runtime_config(
+            Some("invalid"),
+            Some("abc"),
+            Some("0x10"),
+            Some("turbo"),
+            Some("65536"),
+            Some("12"),
+        );
+        assert_eq!(cfg.mode, PrecisionMode::Turbo);
+        assert_eq!(cfg.max_kv_pages, 65_536);
+        assert_eq!(cfg.max_concurrency, 12);
+    }
+
+    #[test]
+    fn test_runtime_config_clamps_numeric_values() {
+        assert_eq!(parse_kv_pages("10"), Some(MIN_KV_PAGES));
+        assert_eq!(parse_kv_pages("999999999"), Some(MAX_KV_PAGES));
+        assert_eq!(parse_max_concurrency("0"), Some(MIN_MAX_CONCURRENCY));
+        assert_eq!(parse_max_concurrency("9999"), Some(MAX_MAX_CONCURRENCY));
+        assert_eq!(parse_kv_pages(" 65536 "), Some(65_536));
+        assert_eq!(parse_max_concurrency(" 12 "), Some(12));
+        assert_eq!(parse_kv_pages("12.5"), None);
+        assert_eq!(parse_max_concurrency(""), None);
+    }
+
+    #[test]
+    fn test_runtime_config_mode_parsing_is_trimmed_and_case_insensitive() {
+        assert_eq!(parse_precision_mode("turbo"), Some(PrecisionMode::Turbo));
+        assert_eq!(parse_precision_mode(" TURBO "), Some(PrecisionMode::Turbo));
+        assert_eq!(parse_precision_mode("lossless"), Some(PrecisionMode::Lossless));
+        assert_eq!(parse_precision_mode("fast"), None);
+    }
+
+    #[test]
+    fn test_invalid_cli_numeric_tier_emits_warning_before_falling_back() {
+        let mut warnings = Vec::new();
+        let kv = resolve_tier_with_warn(
+            "--kv-pages",
+            Some("bad_num"),
+            Some("65536"),
+            parse_kv_pages,
+            DEFAULT_MAX_KV_PAGES,
+            |msg| warnings.push(msg.to_string()),
+        );
+        let conc = resolve_tier_with_warn(
+            "--max-concurrency",
+            Some("nope"),
+            None,
+            parse_max_concurrency,
+            DEFAULT_MAX_CONCURRENCY,
+            |msg| warnings.push(msg.to_string()),
+        );
+        assert_eq!(kv, 65_536);
+        assert_eq!(conc, DEFAULT_MAX_CONCURRENCY);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("--kv-pages") && warnings[0].contains("bad_num"));
+        assert!(warnings[1].contains("--max-concurrency") && warnings[1].contains("nope"));
+    }
+}
+
+#[cfg(test)]
+mod docs_drift_tests {
+    use std::path::Path;
+
+    fn repo_file(rel: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+    }
+
+    #[test]
+    fn test_readme_bench_flag_and_kv_capacity_numbers_do_not_drift() {
+        let readme = repo_file("README.md");
+        assert!(
+            readme.contains("wenfeng bench --suite all"),
+            "README.md must document the single --suite flag"
+        );
+        assert!(
+            !readme.contains("--suites"),
+            "README.md must not document the rejected --suites flag"
+        );
+        assert!(!readme.contains("4.19M"), "README.md still has stale 4.19M KV capacity");
+        assert!(!readme.contains("2.10M"), "README.md still has stale 2.10M KV capacity");
+        assert!(readme.contains("3.36M"), "README.md must state 131,072 pages = 3.36M tokens");
+        assert!(readme.contains("6.71M"), "README.md must state 262,144 pages = 6.71M tokens");
+    }
+
+    #[test]
+    fn test_architecture_kv_capacity_numbers_are_consistent() {
+        let arch = repo_file("ARCHITECTURE.md");
+        assert!(!arch.contains("4.19M"), "ARCHITECTURE.md still contradicts itself with 4.19M");
+        assert!(arch.contains("6.71M"), "ARCHITECTURE.md must state the 6.71M hot KV token capacity");
+        assert!(arch.contains("3.36M"), "ARCHITECTURE.md must state the 3.36M default capacity");
+    }
+
+    #[test]
+    fn test_kv_pool_analysis_is_aligned_with_v160_defaults() {
+        let doc = repo_file("docs/KV_POOL_ANALYSIS.md");
+        assert!(doc.contains("v1.6.0"), "KV_POOL_ANALYSIS.md must be aligned to v1.6.0");
+        assert!(!doc.contains("v1.0.0"), "KV_POOL_ANALYSIS.md must not reference v1.0.0");
+        assert!(
+            !doc.contains("statically pre-allocates"),
+            "KV_POOL_ANALYSIS.md must describe the elastic VMM pool, not static pre-allocation"
+        );
+        assert!(
+            !doc.contains("2048 MiB"),
+            "KV_POOL_ANALYSIS.md must not carry the obsolete 2048 MiB admission floor"
+        );
+        assert!(
+            !doc.contains("SwapUsed <= 512 MiB"),
+            "KV_POOL_ANALYSIS.md must describe relative swap-growth gating"
+        );
+        assert!(doc.contains("WENFENG_VMM_KV"), "KV_POOL_ANALYSIS.md must document WENFENG_VMM_KV");
+        assert!(doc.contains("WENFENG_MIN_AVAIL_MIB"), "KV_POOL_ANALYSIS.md must document WENFENG_MIN_AVAIL_MIB");
+        assert!(doc.contains("WENFENG_MAX_SWAP_GROWTH_MIB"), "KV_POOL_ANALYSIS.md must document WENFENG_MAX_SWAP_GROWTH_MIB");
+        assert!(doc.contains("768"), "KV_POOL_ANALYSIS.md must document the 768 MiB default floor");
     }
 }

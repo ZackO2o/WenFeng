@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Production launcher for WenFeng 4-Node CX-7 Ring4 Cluster.
 # Configured via /etc/wenfeng/cluster.env (no hardcoded host IPs in repo).
+CLUSTER_ENV_FILE="${WENFENG_CLUSTER_ENV:-/etc/wenfeng/cluster.env}"
 set -a
-source /etc/wenfeng/cluster.env
+source "$CLUSTER_ENV_FILE"
 set +a
 
 BIN="${WENFENG_BIN:-/opt/wenfeng/bin/wenfeng}"
@@ -84,19 +85,32 @@ done
 # Rotate logs if > 50 MiB
 find "$LOG_DIR" -name '*.log' -size +50M -exec truncate -s 0 {} + 2>/dev/null || true
 
-# Collect all runtime tuning env vars (WENFENG_*) and base64-encode them so single quotes/spaces
-# in values never break remote `bash -lc '...'` quoting.
+# Collect all runtime tuning env vars (WENFENG_*) and base64-encode them so single quotes,
+# spaces, and newlines never break remote execution.
 WORKER_ENV_LINES=""
-while IFS='=' read -r k v; do
+while IFS= read -r k; do
   case "$k" in
-    WENFENG_BIN|WENFENG_MODEL_DIR|WENFENG_BIND|WENFENG_CTRL_PORT|WENFENG_ROCE_GID|WENFENG_RAILS|WENFENG_MODE|WENFENG_MAX_CONCURRENCY|WENFENG_KV_PAGES|WENFENG_LOG_DIR|WENFENG_SSH_KEY)
+    WENFENG_BIN|WENFENG_MODEL_DIR|WENFENG_BIND|WENFENG_CTRL_PORT|WENFENG_ROCE_GID|WENFENG_RAILS|WENFENG_MODE|WENFENG_MAX_CONCURRENCY|WENFENG_KV_PAGES|WENFENG_LOG_DIR|WENFENG_SSH_KEY|WENFENG_CLUSTER_ENV)
       continue ;;
     WENFENG_*)
+      [[ "$k" =~ ^WENFENG_[A-Za-z0-9_]+$ ]] || continue
+      v="${!k}"
       printf -v qv '%q' "$v"
       WORKER_ENV_LINES+="export ${k}=${qv}"$'\n' ;;
   esac
-done < <(env)
-WORKER_ENV_B64="$(printf '%s' "$WORKER_ENV_LINES" | base64 -w0)"
+done < <(compgen -e)
+WORKER_ENV_B64="$(printf '%s' "$WORKER_ENV_LINES" | base64 | tr -d '\n')"
+
+printf -v q_cuda '%q' "$CUDA_HOME_EFF"
+printf -v q_log_dir '%q' "$LOG_DIR"
+printf -v q_bin '%q' "$BIN"
+printf -v q_head '%q' "$RANK0_IP"
+printf -v q_port '%q' "$CTRL_PORT"
+printf -v q_gid '%q' "$ROCE_GID"
+printf -v q_model '%q' "$MODEL_DIR"
+printf -v q_mode '%q' "$MODE"
+printf -v q_conc '%q' "$MAX_CONC"
+printf -v q_kv '%q' "$KV_PAGES"
 
 # Launch workers rank1..rank3 first
 for idx in 0 1 2; do
@@ -105,22 +119,27 @@ for idx in 0 1 2; do
   wn="${W_NEXT[$idx]}"
   wp="${W_PREV[$idx]}"
   if [ -n "$RAILS" ]; then
-    hca_cli="--rails \"$RAILS\""
+    printf -v q_rails '%q' "$RAILS"
+    hca_cli="--rails ${q_rails}"
   else
-    hca_cli="--next \"$wn\" --prev \"$wp\""
+    printf -v q_wn '%q' "$wn"
+    printf -v q_wp '%q' "$wp"
+    hca_cli="--next ${q_wn} --prev ${q_wp}"
   fi
   echo "[wenfeng-start] launching worker rank=${rk}..."
-  ssh "${SSH_OPTS[@]}" "$ip" "bash -lc '
-    export LD_LIBRARY_PATH=\"${CUDA_HOME_EFF}/compat:${CUDA_HOME_EFF}/lib64:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}\"
-    eval \"\$(echo \"${WORKER_ENV_B64}\" | base64 -d)\"
+  remote_script="
+    export LD_LIBRARY_PATH=${q_cuda}/compat:${q_cuda}/lib64:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}
+    eval \"\$(echo '${WORKER_ENV_B64}' | base64 -d)\"
     ulimit -l unlimited || true
     ulimit -n 65536 || true
     nvme set-feature /dev/nvme0 -f 0x0c -v 0 >/dev/null 2>&1 || true
-    find \"$LOG_DIR\" -name \"*.log\" -size +50M -exec truncate -s 0 {} + 2>/dev/null || true
-    nohup \"$BIN\" worker --rank $rk --head-ip \"$RANK0_IP\" --port $CTRL_PORT --gid $ROCE_GID \
-      --model-dir \"$MODEL_DIR\" --mode \"$MODE\" --max-concurrency $MAX_CONC --kv-pages $KV_PAGES \
-      ${hca_cli} >\"$LOG_DIR/rank${rk}.log\" 2>&1 </dev/null &
-  '"
+    find ${q_log_dir} -name '*.log' -size +50M -exec truncate -s 0 {} + 2>/dev/null || true
+    nohup ${q_bin} worker --rank ${rk} --head-ip ${q_head} --port ${q_port} --gid ${q_gid} \
+      --model-dir ${q_model} --mode ${q_mode} --max-concurrency ${q_conc} --kv-pages ${q_kv} \
+      ${hca_cli} >${q_log_dir}/rank${rk}.log 2>&1 </dev/null &
+  "
+  # Pipe script via stdin to bash -ls so even POSIX sh (/bin/dash) remote login shells execute safely
+  printf '%s\n' "$remote_script" | ssh "${SSH_OPTS[@]}" "$ip" "bash -ls"
 done
 
 sleep 1

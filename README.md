@@ -316,7 +316,7 @@ sudo reboot
 | `WENFENG_BINV_MAX_M` | `256` | Strict 100% Batch-Invariant (`BINV=1`) `M` ceiling guaranteeing bit-exact `T=0` parity across cold, prefix-cached, `C=4`/`C=8`, and mixed `T=0+T>0` batches (`16` = peak `C=8` cuBLASLt throughput) |
 | `WENFENG_MIN_AVAIL_MIB` | `768` | Emergency host `MemAvailable` admission floor in MiB (`<= 512 MiB` when idle; `0` disables). Triggers `malloc_trim(0)` before returning HTTP 429 |
 | `WENFENG_MAX_SWAP_GROWTH_MIB` | `1024` | Max allowed runtime swap growth (MiB) above post-boot baseline before HTTP 429 backpressure (`0` disables; eliminates false-429 lockouts from pre-existing OS swap) |
-| `WENFENG_KV_PAGES` | `131072` | Default paged KV pool per rank (`2.10M` tokens = `2×` 1M context; pass `262144` for `4.19M` tokens) |
+| `WENFENG_KV_PAGES` | `131072` | Default paged KV pool per rank (`3.36M` tokens = `3×` 1M context at `5 pages / 128 tokens`; pass `262144` for `6.71M` tokens) |
 | `WENFENG_L2_PERSIST` | `1` | Dynamic GB10 `0 ↔ 16 MiB` hardware L2 persisting cache window around `resw2` |
 | `WENFENG_MAX_CONCURRENCY` | `32` | Maximum concurrent active KV slots (`1M` context capable) |
 | `WENFENG_MAX_HTTP_CONNS` | `256` | Bounded HTTP/1.1 Keep-Alive connection cap (returns 503 cleanly on overflow) |
@@ -329,7 +329,7 @@ sudo reboot
 
 - **OpenAI API Layer Extensions**: `/v1/chat/completions` normalizes `role: "developer"` to `"system"` for OpenAI SDK compatibility, implements `tool_choice` (`none` / `required` / `function`) directives on top of the stock template, and expands vision placeholders in-place into `N` `129264` slots matching the exact ViT grid formula. `response_format` (`json_object` / `json_schema`) injects the official `## Response Format:` block and enforces RFC 8259 JSON syntax directly in the GPU vocab bitmask (`JsonGrammarFsm`, blocking premature `EOS` inside `<think>`).
 - **Sampling Precision Contract**: When `temperature > 0` with `top_p >= 1.0 && top_k == 0` and no grammar/shield mask, sampling runs exact full-129,280-vocab GPU Gumbel-Max (`logf`); when `top_p < 1.0`, `top_k > 0`, or grammar masking is active, sampling runs exact distributed TP4 Top-256 nucleus renormalization.
-- **Reproducible Self-Verification**: Run `cargo test --workspace` (`69/69` unit tests), `wenfeng audit-sass` (0-spill SASS verification across all `272/272` sm_121a kernels), `wenfeng bench --suites all` (returns non-zero exit code on any failure or determinism mismatch), and `POST /v1/nll` (exact 129,280-vocab FP64 NLL vs `M=1` sequential reference).
+- **Reproducible Self-Verification**: Run `cargo test --workspace` (`69/69` unit tests), `wenfeng audit-sass` (0-spill SASS verification across all `272/272` sm_121a kernels), `wenfeng bench --suite all` (returns non-zero exit code on any failure or determinism mismatch), and `POST /v1/nll` (exact 129,280-vocab FP64 NLL vs `M=1` sequential reference).
 
 ---
 

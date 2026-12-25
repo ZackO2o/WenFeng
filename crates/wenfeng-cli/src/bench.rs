@@ -6,11 +6,209 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_BENCH_URL: &str = "http://127.0.0.1:8199";
+const DEFAULT_PREFILL_SIZES: &str = "32768,65536,131072,262144,524288,1000000";
+const DEFAULT_CONCURRENCIES: &str = "4,8,16,32";
+const ALL_SUITES: [&str; 5] = ["single", "prefill", "conc", "stall", "det"];
+const BENCH_USAGE: &str = "Usage: wenfeng bench [--url http://127.0.0.1:8199] [--suite all|single,prefill,conc,stall,det] [--prefill-sizes 32768,65536,...] [--concurrencies 4,8,16,32] [--src-dir .]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BenchOptions {
+    url: String,
+    addr: String,
+    host: String,
+    suites: HashSet<String>,
+    prefill_sizes: Vec<usize>,
+    concurrencies: Vec<usize>,
+    src_dir: PathBuf,
+}
+
+fn parse_suite_list(raw: &str) -> Result<HashSet<String>, String> {
+    let mut suites = HashSet::new();
+    for tok in raw.split(',').map(str::trim) {
+        if tok.is_empty() {
+            return Err(format!("invalid --suite value '{raw}' (expected comma-separated suite names)"));
+        }
+        if tok == "all" {
+            for s in ALL_SUITES {
+                suites.insert(s.to_string());
+            }
+        } else if ALL_SUITES.contains(&tok) {
+            suites.insert(tok.to_string());
+        } else {
+            return Err(format!(
+                "unknown suite '{tok}' (valid suites: all, single, prefill, conc, stall, det)"
+            ));
+        }
+    }
+    if suites.is_empty() {
+        return Err("--suite must name at least one suite".to_string());
+    }
+    Ok(suites)
+}
+
+fn parse_usize_list(flag: &str, raw: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(str::trim) {
+        let value = tok.parse::<usize>().map_err(|_| {
+            format!("invalid {flag} value '{tok}' (expected comma-separated positive integers)")
+        })?;
+        if value == 0 {
+            return Err(format!("invalid {flag} value '0' (must be >= 1)"));
+        }
+        out.push(value);
+    }
+    if out.is_empty() {
+        return Err(format!("{flag} requires at least one positive integer"));
+    }
+    Ok(out)
+}
+
+/// Pure argument parser: rejects https://, unknown flags, missing values, unknown suites and non-numeric lists.
+fn parse_bench_args(args: &[String], default_src_dir: &Path) -> Result<BenchOptions, String> {
+    let mut url = DEFAULT_BENCH_URL.to_string();
+    let mut suites_raw: Option<String> = None;
+    let mut prefill_raw: Option<String> = None;
+    let mut concurrencies_raw: Option<String> = None;
+    let mut src_dir = default_src_dir.to_path_buf();
+
+    let mut i = 1usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let value = |name: &str| -> Result<String, String> {
+            args.get(i + 1)
+                .cloned()
+                .ok_or_else(|| format!("missing value for '{name}'"))
+        };
+        match flag {
+            "--url" => {
+                url = value("--url")?;
+                i += 2;
+            }
+            "--suite" => {
+                suites_raw = Some(value("--suite")?);
+                i += 2;
+            }
+            "--prefill-sizes" => {
+                prefill_raw = Some(value("--prefill-sizes")?);
+                i += 2;
+            }
+            "--concurrencies" => {
+                concurrencies_raw = Some(value("--concurrencies")?);
+                i += 2;
+            }
+            "--src-dir" => {
+                src_dir = PathBuf::from(value("--src-dir")?);
+                i += 2;
+            }
+            "--suites" => {
+                return Err("unknown argument '--suites' (did you mean '--suite'?)".to_string());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown argument '{other}' (run 'wenfeng bench --help')"));
+            }
+            other => {
+                return Err(format!(
+                    "unexpected positional argument '{other}' (run 'wenfeng bench --help')"
+                ));
+            }
+        }
+    }
+    if url.trim().is_empty() {
+        return Err("--url must not be empty".to_string());
+    }
+    let (addr, host) = parse_host_port(&url)?;
+    let suites = parse_suite_list(suites_raw.as_deref().unwrap_or("all"))?;
+    let prefill_sizes = parse_usize_list(
+        "--prefill-sizes",
+        prefill_raw.as_deref().unwrap_or(DEFAULT_PREFILL_SIZES),
+    )?;
+    let concurrencies = parse_usize_list(
+        "--concurrencies",
+        concurrencies_raw.as_deref().unwrap_or(DEFAULT_CONCURRENCIES),
+    )?;
+    Ok(BenchOptions {
+        url,
+        addr,
+        host,
+        suites,
+        prefill_sizes,
+        concurrencies,
+        src_dir,
+    })
+}
+
+/// Tracks failures raised inside benchmark background threads so they reach the process exit code.
+#[derive(Debug, Default)]
+struct BgFailureTracker {
+    errors: AtomicUsize,
+    first_error: Mutex<Option<String>>,
+}
+
+impl BgFailureTracker {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn record(&self, err: String) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut slot) = self.first_error.lock() {
+            if slot.is_none() {
+                *slot = Some(err);
+            }
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    fn failed(&self) -> bool {
+        self.count() > 0
+    }
+
+    fn first_error(&self) -> Option<String> {
+        self.first_error.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+/// Background request loop for the `stall` suite.
+///
+/// Every failed request is recorded in `failures` (never silently dropped); a failed iteration
+/// pauses for `error_backoff` so an unreachable server cannot spin the loop.
+fn stall_worker_loop<F>(
+    stop_flag: &AtomicBool,
+    failures: &BgFailureTracker,
+    error_backoff: Duration,
+    idle_interval: Duration,
+    mut request: F,
+) where
+    F: FnMut(u64) -> Result<(), String>,
+{
+    let mut r = 0u64;
+    while !stop_flag.load(Ordering::Relaxed) {
+        if let Err(err) = request(r) {
+            failures.record(err);
+            if !error_backoff.is_zero() {
+                std::thread::sleep(error_backoff);
+            }
+        }
+        if !idle_interval.is_zero() {
+            std::thread::sleep(idle_interval);
+        }
+        r += 1;
+    }
+}
+
+fn background_failures_detected(failures: &BgFailureTracker, panicked_threads: usize) -> bool {
+    failures.failed() || panicked_threads > 0
+}
 
 #[derive(Clone, Debug)]
 struct ChatStats {
@@ -458,43 +656,27 @@ fn calibrate_cpt(addr: &str, host: &str, corpus: &str) -> f64 {
 }
 
 pub fn cmd_bench(args: &[String]) -> ExitCode {
-    let mut url = String::from("http://127.0.0.1:8199");
-    let mut suites_raw = String::from("all");
-    let mut prefill_raw = String::from("32768,65536,131072,262144,524288,1000000");
-    let mut conc_raw = String::from("4,8,16,32");
-    let mut src_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--url" if i + 1 < args.len() => { url = args[i + 1].clone(); i += 2; }
-            "--suite" if i + 1 < args.len() => { suites_raw = args[i + 1].clone(); i += 2; }
-            "--prefill-sizes" if i + 1 < args.len() => { prefill_raw = args[i + 1].clone(); i += 2; }
-            "--concurrencies" if i + 1 < args.len() => { conc_raw = args[i + 1].clone(); i += 2; }
-            "--src-dir" if i + 1 < args.len() => { src_dir = std::path::PathBuf::from(&args[i + 1]); i += 2; }
-            "-h" | "--help" => {
-                println!("Usage: wenfeng bench [--url http://127.0.0.1:8199] [--suite all|single,prefill,conc,stall,det] [--prefill-sizes 32768,65536,...] [--concurrencies 4,8,16,32] [--src-dir .]");
-                return ExitCode::SUCCESS;
-            }
-            other => {
-                eprintln!("[WenFeng Bench] ERROR: unknown or incomplete argument '{other}' (run 'wenfeng bench --help')");
-                return ExitCode::FAILURE;
-            }
-        }
+    let default_src_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+        println!("{BENCH_USAGE}");
+        return ExitCode::SUCCESS;
     }
-
-    let (addr, host) = match parse_host_port(&url) {
-        Ok(hp) => hp,
-        Err(e) => {
-            eprintln!("[WenFeng Bench] ERROR: {e}");
+    let opts = match parse_bench_args(args, &default_src_dir) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("[WenFeng Bench] ERROR: {msg}");
             return ExitCode::FAILURE;
         }
     };
-    let suites: HashSet<String> = if suites_raw == "all" {
-        ["single", "prefill", "conc", "stall", "det"].iter().map(|s| s.to_string()).collect()
-    } else {
-        suites_raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
-    };
+    let BenchOptions {
+        url,
+        addr,
+        host,
+        suites,
+        prefill_sizes: sizes,
+        concurrencies: want_cs,
+        src_dir,
+    } = opts;
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() % 100_000).unwrap_or(1);
 
     let corpus = collect_source_corpus(&src_dir);
@@ -530,7 +712,6 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
 
     if suites.contains("prefill") {
         println!("\n=== 2. COLD REAL SOURCE-TEXT PREFILL (32K..1M) ===");
-        let sizes: Vec<usize> = prefill_raw.split(',').filter_map(|s| s.trim().parse().ok()).collect();
         for sz in sizes {
             let reps = if sz <= 131_072 { 3 } else { 1 };
             let mut sum_tps = 0.0f64;
@@ -571,7 +752,6 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             "paxos ballots", "vector clocks", "consistent hashing", "merkle trees",
             "slab allocators", "page cache", "epoll edge trigger", "futex internals",
         ];
-        let want_cs: Vec<usize> = conc_raw.split(',').filter_map(|s| s.trim().parse().ok()).collect();
         let mut runs: Vec<(String, usize, f64)> = Vec::new();
         for &c in &want_cs {
             runs.push((format!("c{c}"), c, 0.0));
@@ -623,6 +803,7 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let all_itls = Arc::new(Mutex::new(Vec::<f64>::new()));
             let probe_ttfts = Arc::new(Mutex::new(Vec::<f64>::new()));
+            let bg_failures = Arc::new(BgFailureTracker::new());
 
             let mut dec_hs = Vec::with_capacity(n_dec);
             for di in 0..n_dec {
@@ -630,17 +811,22 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                 let h = host.clone();
                 let sf = Arc::clone(&stop_flag);
                 let itls = Arc::clone(&all_itls);
+                let failures = Arc::clone(&bg_failures);
                 dec_hs.push(std::thread::spawn(move || {
-                    let mut r = 0u64;
-                    while !sf.load(Ordering::Relaxed) {
-                        let p = format!("[Stall-{n_dec}-{ts}-{di}-{r}] Write a detailed step-by-step explanation of NVMe queue pairs, MSI-X interrupts, and zero-copy DMA rings.");
-                        if let Ok(st) = http_post_chat(&a, &h, &p, 384, 0.0, 1.0, 500 + di as u64 + r, true, false, 180) {
+                    stall_worker_loop(
+                        &sf,
+                        &failures,
+                        Duration::from_millis(25),
+                        Duration::from_millis(0),
+                        |r| {
+                            let p = format!("[Stall-{n_dec}-{ts}-{di}-{r}] Write a detailed step-by-step explanation of NVMe queue pairs, MSI-X interrupts, and zero-copy DMA rings.");
+                            let st = http_post_chat(&a, &h, &p, 384, 0.0, 1.0, 500 + di as u64 + r, true, false, 180)?;
                             if let Ok(mut g) = itls.lock() {
                                 g.extend_from_slice(&st.inter_token_s);
                             }
-                        }
-                        r += 1;
-                    }
+                            Ok(())
+                        },
+                    );
                 }));
             }
             let probe_h = if n_dec == 3 {
@@ -648,19 +834,23 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                 let h = host.clone();
                 let sf = Arc::clone(&stop_flag);
                 let pt = Arc::clone(&probe_ttfts);
+                let failures = Arc::clone(&bg_failures);
                 Some(std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(1200));
-                    let mut r = 0u64;
-                    while !sf.load(Ordering::Relaxed) {
-                        let p = format!("[Probe-{ts}-{r}] Answer in 10 words: what is RDMA?");
-                        if let Ok(st) = http_post_chat(&a, &h, &p, 16, 0.0, 1.0, 900 + r, true, false, 60) {
+                    stall_worker_loop(
+                        &sf,
+                        &failures,
+                        Duration::from_millis(0),
+                        Duration::from_millis(800),
+                        |r| {
+                            let p = format!("[Probe-{ts}-{r}] Answer in 10 words: what is RDMA?");
+                            let st = http_post_chat(&a, &h, &p, 16, 0.0, 1.0, 900 + r, true, false, 60)?;
                             if let Ok(mut g) = pt.lock() {
                                 g.push(st.ttft_s);
                             }
-                        }
-                        std::thread::sleep(Duration::from_millis(800));
-                        r += 1;
-                    }
+                            Ok(())
+                        },
+                    );
                 }))
             } else {
                 None
@@ -670,8 +860,17 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             let big_prompt = make_unique_source_prompt(&corpus, 131_072, ts + 777 + n_dec as u64, cpt);
             let pf_res = http_post_chat(&addr, &host, &big_prompt, 1, 0.0, 1.0, 1, false, false, 300);
             stop_flag.store(true, Ordering::Relaxed);
-            for h in dec_hs { let _ = h.join(); }
-            if let Some(ph) = probe_h { let _ = ph.join(); }
+            let mut panicked_threads = 0usize;
+            for h in dec_hs {
+                if h.join().is_err() {
+                    panicked_threads += 1;
+                }
+            }
+            if let Some(ph) = probe_h {
+                if ph.join().is_err() {
+                    panicked_threads += 1;
+                }
+            }
 
             let itls = all_itls.lock().map(|g| g.clone()).unwrap_or_default();
             let probes = probe_ttfts.lock().map(|g| g.clone()).unwrap_or_default();
@@ -696,6 +895,14 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                     any_fail = true;
                     eprintln!("  stall-{n_dec:2}: ERROR {e}");
                 }
+            }
+            if background_failures_detected(&bg_failures, panicked_threads) {
+                any_fail = true;
+                let first = bg_failures.first_error().unwrap_or_default();
+                eprintln!(
+                    "  stall-{n_dec:2}: ERROR background request failures={} panicked_threads={panicked_threads} first_error={first}",
+                    bg_failures.count()
+                );
             }
         }
     }
@@ -874,5 +1081,271 @@ pub fn cmd_audit_sass(args: &[String]) -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod bench_cli_behavior_tests {
+    use super::cmd_bench;
+    use std::process::ExitCode;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_cmd_bench_rejects_invalid_prefill_size_list() {
+        let argv = args(&[
+            "bench",
+            "--url",
+            "http://127.0.0.1:9",
+            "--suite",
+            "prefill",
+            "--prefill-sizes",
+            "abc",
+        ]);
+        assert_eq!(cmd_bench(&argv), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn test_cmd_bench_rejects_unknown_suite_name() {
+        let argv = args(&[
+            "bench",
+            "--url",
+            "http://127.0.0.1:9",
+            "--suite",
+            "bogus",
+        ]);
+        assert_eq!(cmd_bench(&argv), ExitCode::FAILURE);
+    }
+}
+
+#[cfg(test)]
+mod bench_cli_unit_tests {
+    use super::{
+        background_failures_detected, http_post_chat, parse_bench_args, parse_host_port,
+        read_chunked_line, stall_worker_loop, BgFailureTracker, DEFAULT_BENCH_URL,
+        DEFAULT_CONCURRENCIES, DEFAULT_PREFILL_SIZES,
+    };
+    use std::collections::HashSet;
+    use std::io::{BufReader, Cursor, Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_parse_bench_args_defaults() {
+        let opts = parse_bench_args(&args(&["bench"]), Path::new("/fallback"))
+            .expect("default bench args must parse");
+        assert_eq!(opts.url, DEFAULT_BENCH_URL);
+        assert_eq!(opts.addr, "127.0.0.1:8199");
+        assert_eq!(opts.suites.len(), 5);
+        for suite in ["single", "prefill", "conc", "stall", "det"] {
+            assert!(opts.suites.contains(suite), "missing default suite {suite}");
+        }
+        let expected_sizes: Vec<usize> = DEFAULT_PREFILL_SIZES
+            .split(',')
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(opts.prefill_sizes, expected_sizes);
+        let expected_conc: Vec<usize> = DEFAULT_CONCURRENCIES
+            .split(',')
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(opts.concurrencies, expected_conc);
+        assert_eq!(opts.src_dir, PathBuf::from("/fallback"));
+    }
+
+    #[test]
+    fn test_parse_bench_args_explicit_values() {
+        let opts = parse_bench_args(
+            &args(&[
+                "bench",
+                "--url",
+                "http://10.0.0.2:8199",
+                "--suite",
+                "conc,det",
+                "--prefill-sizes",
+                "1024,2048",
+                "--concurrencies",
+                "2,4",
+                "--src-dir",
+                "/tmp/src",
+            ]),
+            Path::new("/fallback"),
+        )
+        .expect("explicit bench args must parse");
+        assert_eq!(opts.url, "http://10.0.0.2:8199");
+        assert_eq!(opts.addr, "10.0.0.2:8199");
+        let expected: HashSet<String> = ["conc", "det"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(opts.suites, expected);
+        assert_eq!(opts.prefill_sizes, vec![1024, 2048]);
+        assert_eq!(opts.concurrencies, vec![2, 4]);
+        assert_eq!(opts.src_dir, PathBuf::from("/tmp/src"));
+    }
+
+    #[test]
+    fn test_parse_bench_args_all_suite_expands_to_five() {
+        let opts = parse_bench_args(&args(&["bench", "--suite", "all"]), Path::new("."))
+            .expect("--suite all must parse");
+        assert_eq!(opts.suites.len(), 5);
+    }
+
+    #[test]
+    fn test_parse_bench_args_rejects_unknown_flags_https_and_missing_values() {
+        let err = parse_bench_args(&args(&["bench", "--bogus", "1"]), Path::new("."))
+            .expect_err("unknown flag must be rejected");
+        assert!(err.contains("--bogus"), "error should name the flag: {err}");
+
+        let err = parse_bench_args(&args(&["bench", "--suites", "all"]), Path::new("."))
+            .expect_err("--suites must be rejected");
+        assert!(err.contains("--suite"), "error should point at --suite: {err}");
+
+        let err = parse_bench_args(&args(&["bench", "--url", "https://127.0.0.1:8199"]), Path::new("."))
+            .expect_err("https:// must be rejected");
+        assert!(err.contains("HTTPS"), "error should explain HTTPS rejection: {err}");
+        assert!(parse_host_port("https://example.com").is_err());
+
+        let err = parse_bench_args(&args(&["bench", "--url"]), Path::new("."))
+            .expect_err("missing value must be rejected");
+        assert!(err.contains("missing value"), "unexpected error: {err}");
+
+        let err = parse_bench_args(&args(&["bench", "stray"]), Path::new("."))
+            .expect_err("positional argument must be rejected");
+        assert!(err.contains("stray"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_parse_bench_args_rejects_bad_suite_and_numeric_lists() {
+        assert!(parse_bench_args(&args(&["bench", "--suite", "bogus"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--suite", ""]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--suite", "single,,det"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--prefill-sizes", "abc"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--prefill-sizes", "0"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--prefill-sizes", "1024,,2048"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--concurrencies", "4,x"]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--concurrencies", ""]), Path::new(".")).is_err());
+        assert!(parse_bench_args(&args(&["bench", "--url", "   "]), Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn test_read_chunked_line_reassembles_split_sse_lines() {
+        let raw = b"6\r\ndata: \r\n6\r\nhello\n\r\n0\r\n\r\n";
+        let mut reader = BufReader::new(Cursor::new(&raw[..]));
+        let mut buf = Vec::new();
+        let mut rem = 0usize;
+        let mut eof = false;
+        let mut line = String::new();
+        assert!(read_chunked_line(&mut reader, &mut buf, &mut rem, &mut eof, &mut line).unwrap());
+        assert_eq!(line, "data: hello\n");
+        assert!(!read_chunked_line(&mut reader, &mut buf, &mut rem, &mut eof, &mut line).unwrap());
+    }
+
+    #[test]
+    fn test_stall_worker_loop_records_background_errors() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let failures = Arc::new(BgFailureTracker::new());
+        let sf = Arc::clone(&stop);
+        let fl = Arc::clone(&failures);
+        let handle = std::thread::spawn(move || {
+            stall_worker_loop(
+                &sf,
+                &fl,
+                Duration::from_millis(1),
+                Duration::from_millis(0),
+                |_| Err("mock HTTP 503".to_string()),
+            );
+        });
+        for _ in 0..200 {
+            if failures.failed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Relaxed);
+        handle.join().expect("stall worker thread must exit cleanly");
+        assert!(failures.failed(), "background error must be recorded");
+        assert_eq!(failures.first_error().as_deref(), Some("mock HTTP 503"));
+        assert!(background_failures_detected(&failures, 0));
+    }
+
+    #[test]
+    fn test_stall_worker_loop_clean_shutdown_and_panic_detection() {
+        let stop = Arc::new(AtomicBool::new(true));
+        let failures = BgFailureTracker::new();
+        stall_worker_loop(
+            &stop,
+            &failures,
+            Duration::from_millis(0),
+            Duration::from_millis(0),
+            |_| Ok(()),
+        );
+        assert!(!failures.failed());
+        assert!(!background_failures_detected(&failures, 0));
+        assert!(background_failures_detected(&failures, 1));
+    }
+
+    #[test]
+    fn test_stall_worker_loop_records_http_error_from_mock_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+        let addr = listener.local_addr().expect("mock listener addr").to_string();
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let ss = Arc::clone(&server_stop);
+        let server = std::thread::spawn(move || {
+            while !ss.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let failures = Arc::new(BgFailureTracker::new());
+        let sf = Arc::clone(&stop);
+        let fl = Arc::clone(&failures);
+        let a = addr.clone();
+        let h = addr.clone();
+        let handle = std::thread::spawn(move || {
+            stall_worker_loop(
+                &sf,
+                &fl,
+                Duration::from_millis(1),
+                Duration::from_millis(0),
+                |r| {
+                    let _ = http_post_chat(&a, &h, "ping", 1, 0.0, 1.0, r, true, false, 2)?;
+                    Ok(())
+                },
+            );
+        });
+        for _ in 0..400 {
+            if failures.failed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Relaxed);
+        handle.join().expect("stall worker thread must exit cleanly");
+        server_stop.store(true, Ordering::Relaxed);
+        server.join().expect("mock server thread must exit cleanly");
+        assert!(failures.failed(), "HTTP 500 must be recorded as a background failure");
+        let msg = failures.first_error().unwrap_or_default();
+        assert!(msg.contains("HTTP error"), "unexpected error message: {msg}");
     }
 }
