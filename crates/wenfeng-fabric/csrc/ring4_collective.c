@@ -1427,8 +1427,25 @@ static int ring4_allgather_dual_rail(
     return 0;
 }
 
+#define RING4_2HOP_SLOTS            8ULL
+#define RING4_2HOP_BUFS_PER_SLOT    4ULL
+#define RING4_2HOP_F32_MAX_BYTES    81920ULL
+#define RING4_2HOP_F32_SLOT_STRIDE  ((RING4_2HOP_F32_MAX_BYTES + 4095ULL) & ~4095ULL)
+#define RING4_2HOP_BF16_MAX_BYTES   4194304ULL
+#define RING4_2HOP_BF16_SLOT_STRIDE ((RING4_2HOP_BF16_MAX_BYTES + 4095ULL) & ~4095ULL)
+
+_Static_assert((RING4_2HOP_F32_SLOT_STRIDE & 4095ULL) == 0ULL, "f32 2-hop slot stride must be 4K aligned");
+_Static_assert(RING4_2HOP_F32_MAX_BYTES <= RING4_2HOP_F32_SLOT_STRIDE, "f32 MAX_2HOP exceeds fixed slot stride");
+_Static_assert((RING4_2HOP_BF16_SLOT_STRIDE & 4095ULL) == 0ULL, "bf16 2-hop slot stride must be 4K aligned");
+_Static_assert(RING4_2HOP_BF16_MAX_BYTES <= RING4_2HOP_BF16_SLOT_STRIDE, "bf16 MAX_2HOP exceeds fixed slot stride");
+_Static_assert(
+    RING4_2HOP_SLOTS * RING4_2HOP_BUFS_PER_SLOT * RING4_2HOP_F32_SLOT_STRIDE <= (16ULL * 1024ULL * 1024ULL),
+    "8-slot 2-hop f32 RX region must fit inside 16 MiB bench RX slab"
+);
+
 /* 8-Slot Race-Free Overlapped-Sum 2-Hop Bidirectional Full-Duplex AllReduce (10K..80K):
  *  - Uses 8 rotating (tx_copy, rx_prev, rx_next, rx_opp) slots indexed by `slot = seq & 7`.
+ *  - Fixed slot stride guarantees consecutive variable-length calls never collide across slots.
  *  - Per-rail early Hop-2 launch: as soon as rail 0 OR rail 1 finishes Hop 1 CW, fires its Hop 2 immediately!
  *  - Compute/Comm Overlap: while Hop 2 is in flight on the wire (~3.5 us), CPU NEON-sums `dst = t + rx_prev`,
  *    then upon CCW arrival adds `dst += rx_next` -> 100% HIDDEN behind Hop 2 wire latency!
@@ -1442,10 +1459,11 @@ static int ring4_allreduce_bidir_2hop_f32(
     uint64_t* epoch_io, uint64_t* seq_io, int inline_chunks
 ) {
     (void)rank;
+    if (nbytes == 0 || nbytes > RING4_2HOP_F32_SLOT_STRIDE || (nbytes & 15ULL) != 0) return -11;
     const uint64_t seq = (*seq_io)++;
-    const size_t slot = (size_t)(seq & 7ULL);
-    const size_t stride = (nbytes + 4095ULL) & ~4095ULL;
-    const size_t slot_base = rx_base + slot * 4 * stride;
+    const size_t slot = (size_t)(seq & (RING4_2HOP_SLOTS - 1ULL));
+    const size_t stride = RING4_2HOP_F32_SLOT_STRIDE;
+    const size_t slot_base = rx_base + slot * RING4_2HOP_BUFS_PER_SLOT * stride;
     const size_t tx_off  = slot_base + 0 * stride; /* READ-ONLY outbound copy! */
     const size_t rx_prev = slot_base + 1 * stride; /* receives from rank-1 (via CW) */
     const size_t rx_next = slot_base + 2 * stride; /* receives from rank+1 (via CCW) */
@@ -1464,7 +1482,7 @@ static int ring4_allreduce_bidir_2hop_f32(
     volatile uint64_t* f_cw  = (volatile uint64_t*)(slab + flag_base + 64);
     volatile uint64_t* f_ccw = (volatile uint64_t*)(slab + flag_base + 80);
     volatile uint64_t* f_h2  = (volatile uint64_t*)(slab + flag_base + 96);
-    uint64_t* tx_f = (uint64_t*)(slab + flag_base + 512 + slot * 64);
+    uint64_t* tx_f = (uint64_t*)(slab + flag_base + 1664 + slot * 64);
 
     /* Force CQ signal ONLY on slot==7 (1-in-8 calls!) -> RC FIFO fences all 8 slots! */
     const int force_sig = (slot == 7) ? 1 : 0;
@@ -1539,10 +1557,11 @@ static int ring4_allreduce_bidir_2hop_bf16(
     uint64_t* epoch_io, uint64_t* seq_io
 ) {
     (void)rank;
+    if (nbytes == 0 || nbytes > RING4_2HOP_BF16_SLOT_STRIDE || (nbytes & 15ULL) != 0) return -11;
     const uint64_t seq = (*seq_io)++;
-    const size_t slot = (size_t)(seq & 7ULL);
-    const size_t stride = (nbytes + 4095ULL) & ~4095ULL;
-    const size_t slot_base = rx_base + slot * 4 * stride;
+    const size_t slot = (size_t)(seq & (RING4_2HOP_SLOTS - 1ULL));
+    const size_t stride = RING4_2HOP_BF16_SLOT_STRIDE;
+    const size_t slot_base = rx_base + slot * RING4_2HOP_BUFS_PER_SLOT * stride;
     const size_t tx_off  = slot_base + 0 * stride;
     const size_t rx_prev = slot_base + 1 * stride;
     const size_t rx_next = slot_base + 2 * stride;
@@ -1702,7 +1721,9 @@ int wenfeng_run_ring4_bench(
     const char* prev0, const char* prev1,
     WenfengRing4BenchResult* out
 ) {
+    if (!out) return -1;
     memset(out, 0, sizeof(*out));
+    if (rank < 0 || rank > 3) return -1;
     out->rank = rank;
 
     /* Allocate 40 MiB page-aligned RDMA slab:
@@ -1980,6 +2001,8 @@ typedef struct {
     RailLink prev_r[2];
     uint64_t epoch;
     uint64_t bidir_seq;
+    uint64_t bidir_seq_bf16;
+    uint64_t bidir_seq_f32;
     uint64_t cmd_epoch;
     uint64_t cmd_seq;
     uint64_t mailbox_seq;
@@ -2009,9 +2032,24 @@ static inline int ring4_is_faulted(const WenfengRing4Handle* h) {
     return h && (__atomic_load_n(&h->peer_faulted, __ATOMIC_ACQUIRE) != 0);
 }
 
-int wenfeng_ring4_allgather_inplace_bytes(void* handle, size_t byte_off, size_t chunk_bytes);
-int wenfeng_ring4_reducescatter_inplace_bf16(void* handle, size_t byte_off, size_t total_elems);
-int wenfeng_ring4_alltoall_zerocopy(void* handle, size_t byte_off, size_t chunk_bytes);
+static inline int ring4_sync_gate(WenfengRing4Handle* h) {
+    if (!h) return -1;
+    if (ring4_is_faulted(h)) return -21;
+    if (h->async_started) {
+        pthread_mutex_lock(&h->async_mu);
+        int busy = h->async_busy;
+        pthread_mutex_unlock(&h->async_mu);
+        if (busy) {
+            ring4_latch_fault(h, -22);
+            return -22;
+        }
+    }
+    return 0;
+}
+
+static int ring4_allgather_inplace_bytes_impl(WenfengRing4Handle* h, size_t byte_off, size_t chunk_bytes);
+static int ring4_reducescatter_inplace_bf16_impl(WenfengRing4Handle* h, size_t byte_off, size_t total_elems);
+static int ring4_alltoall_zerocopy_impl(WenfengRing4Handle* h, size_t byte_off, size_t chunk_bytes);
 
 static void* ring4_async_worker(void* arg) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)arg;
@@ -2041,12 +2079,13 @@ static void* ring4_async_worker(void* arg) {
 
         int rc = -99;
         if (op == 1) {
-            rc = wenfeng_ring4_allgather_inplace_bytes(h, off, a);
+            rc = ring4_allgather_inplace_bytes_impl(h, off, a);
         } else if (op == 2) {
-            rc = wenfeng_ring4_reducescatter_inplace_bf16(h, off, a);
+            rc = ring4_reducescatter_inplace_bf16_impl(h, off, a);
         } else if (op == 3) {
-            rc = wenfeng_ring4_alltoall_zerocopy(h, off, a);
+            rc = ring4_alltoall_zerocopy_impl(h, off, a);
         }
+        if (rc != 0) ring4_latch_fault(h, rc);
 
         pthread_mutex_lock(&h->async_mu);
         h->async_rc = rc;
@@ -2057,17 +2096,32 @@ static void* ring4_async_worker(void* arg) {
     return NULL;
 }
 
-static void ring4_async_ensure(WenfengRing4Handle* h) {
-    if (h->async_started) return;
-    pthread_mutex_init(&h->async_mu, NULL);
-    pthread_cond_init(&h->async_cv_go, NULL);
+static int ring4_async_ensure(WenfengRing4Handle* h) {
+    if (h->async_started) return 0;
+    if (pthread_mutex_init(&h->async_mu, NULL) != 0) return -1;
+    if (pthread_cond_init(&h->async_cv_go, NULL) != 0) {
+        pthread_mutex_destroy(&h->async_mu);
+        return -1;
+    }
     pthread_condattr_t cattr;
     pthread_condattr_init(&cattr);
     pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-    pthread_cond_init(&h->async_cv_done, &cattr);
+    int c_rc = pthread_cond_init(&h->async_cv_done, &cattr);
     pthread_condattr_destroy(&cattr);
+    if (c_rc != 0) {
+        pthread_cond_destroy(&h->async_cv_go);
+        pthread_mutex_destroy(&h->async_mu);
+        return -1;
+    }
+    if (pthread_create(&h->async_thr, NULL, ring4_async_worker, h) != 0) {
+        pthread_cond_destroy(&h->async_cv_done);
+        pthread_cond_destroy(&h->async_cv_go);
+        pthread_mutex_destroy(&h->async_mu);
+        ring4_latch_fault(h, -1);
+        return -1;
+    }
     h->async_started = 1;
-    pthread_create(&h->async_thr, NULL, ring4_async_worker, h);
+    return 0;
 }
 
 void* wenfeng_ring4_open(
@@ -2075,6 +2129,7 @@ void* wenfeng_ring4_open(
     const char* next0, const char* next1,
     const char* prev0, const char* prev1
 ) {
+    if (rank < 0 || rank > 3) return NULL;
     WenfengRing4Handle* h = (WenfengRing4Handle*)calloc(1, sizeof(WenfengRing4Handle));
     if (!h) return NULL;
     h->rank = rank;
@@ -2296,6 +2351,14 @@ fail:
 #define LIVE_MAILBOX_OFF (LIVE_DATA_BYTES - 4096ULL)
 #define LIVE_RX_OFF      (256ULL * 1024ULL * 1024ULL)
 #define LIVE_FLAG_OFF    (512ULL * 1024ULL * 1024ULL)
+#define LIVE_RX_F32_OFF  (LIVE_RX_OFF + RING4_2HOP_SLOTS * RING4_2HOP_BUFS_PER_SLOT * RING4_2HOP_BF16_SLOT_STRIDE)
+
+_Static_assert(
+    RING4_2HOP_SLOTS * RING4_2HOP_BUFS_PER_SLOT * RING4_2HOP_BF16_SLOT_STRIDE +
+    RING4_2HOP_SLOTS * RING4_2HOP_BUFS_PER_SLOT * RING4_2HOP_F32_SLOT_STRIDE
+    <= (LIVE_FLAG_OFF - LIVE_RX_OFF),
+    "8-slot 2-hop bf16 + f32 RX regions must fit inside LIVE_RX_OFF..LIVE_FLAG_OFF"
+);
 
 typedef struct {
     volatile uint64_t gpu_req_seq;   /* +0  (CL0): GPU release-stores next seq after __threadfence_system */
@@ -2344,37 +2407,49 @@ size_t wenfeng_ring4_data_bytes(void* handle) {
 
 int wenfeng_ring4_allreduce_inplace_f32(void* handle, size_t n_floats) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || n_floats == 0 || n_floats * 4 > LIVE_DATA_BYTES) return -1;
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    if (n_floats == 0 || n_floats * 4 > LIVE_DATA_BYTES) return -1;
     const size_t nbytes = n_floats * 4;
-    if (nbytes <= 81920 && (nbytes & 15ULL) == 0) {
-        return ring4_allreduce_bidir_2hop_f32(
+    int rc;
+    if (nbytes <= RING4_2HOP_F32_MAX_BYTES && (nbytes & 15ULL) == 0) {
+        rc = ring4_allreduce_bidir_2hop_f32(
             h->rank, h->next_r, h->prev_r, h->slab, nbytes,
-            NULL, NULL, LIVE_DATA_OFF, LIVE_RX_OFF, LIVE_FLAG_OFF, &h->epoch, &h->bidir_seq, 0);
+            NULL, NULL, LIVE_DATA_OFF, LIVE_RX_F32_OFF, LIVE_FLAG_OFF, &h->epoch, &h->bidir_seq_f32, 0);
+    } else {
+        const size_t pad_bytes = (nbytes + 1023ULL) & ~1023ULL;
+        if (pad_bytes > nbytes) memset(h->slab + LIVE_DATA_OFF + nbytes, 0, pad_bytes - nbytes);
+        rc = ring4_allreduce_bidir_4hca(
+            h->rank, h->next_r, h->prev_r, h->slab, pad_bytes,
+            LIVE_DATA_OFF, LIVE_RX_OFF, LIVE_FLAG_OFF, &h->epoch, 0);
     }
-    const size_t pad_bytes = (nbytes + 1023ULL) & ~1023ULL;
-    if (pad_bytes > nbytes) memset(h->slab + LIVE_DATA_OFF + nbytes, 0, pad_bytes - nbytes);
-    return ring4_allreduce_bidir_4hca(
-        h->rank, h->next_r, h->prev_r, h->slab, pad_bytes,
-        LIVE_DATA_OFF, LIVE_RX_OFF, LIVE_FLAG_OFF, &h->epoch, 0);
+    if (rc != 0) ring4_latch_fault(h, rc);
+    return rc;
 }
 
 int wenfeng_ring4_allreduce_inplace_bf16(void* handle, size_t n_elems) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || n_elems == 0 || n_elems * 2 > LIVE_MAILBOX_OFF) return -1;
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    if (n_elems == 0 || n_elems * 2 > LIVE_MAILBOX_OFF) return -1;
     const size_t nbytes = n_elems * 2;
     /* Up to 4 MiB (M <= 341 Engram: 8*4*4 MiB = 128 MiB <= 256 MiB LIVE_RX_OFF!):
      * 100% canonical 1-pass ((r0+r1)+(r2+r3)) BF16 reduction -> 0-ULP BINV=1 across M=1..256! */
-    if (nbytes <= 4194304ULL && (nbytes & 15ULL) == 0) {
-        return ring4_allreduce_bidir_2hop_bf16(
+    int rc;
+    if (nbytes <= RING4_2HOP_BF16_MAX_BYTES && (nbytes & 15ULL) == 0) {
+        rc = ring4_allreduce_bidir_2hop_bf16(
             h->rank, h->next_r, h->prev_r, h->slab, nbytes,
-            LIVE_DATA_OFF, LIVE_RX_OFF, LIVE_FLAG_OFF, &h->epoch, &h->bidir_seq);
+            LIVE_DATA_OFF, LIVE_RX_OFF, LIVE_FLAG_OFF, &h->epoch, &h->bidir_seq_bf16);
+    } else {
+        const size_t pad_bytes = (nbytes + 1023ULL) & ~1023ULL;
+        if (pad_bytes > LIVE_MAILBOX_OFF) return -2;
+        if (pad_bytes > nbytes) memset(h->slab + LIVE_DATA_OFF + nbytes, 0, pad_bytes - nbytes);
+        rc = ring4_allreduce_bidir_4hca(
+            h->rank, h->next_r, h->prev_r, h->slab, pad_bytes,
+            LIVE_DATA_OFF, LIVE_RX_OFF, LIVE_FLAG_OFF, &h->epoch, 1);
     }
-    const size_t pad_bytes = (nbytes + 1023ULL) & ~1023ULL;
-    if (pad_bytes > LIVE_MAILBOX_OFF) return -2;
-    if (pad_bytes > nbytes) memset(h->slab + LIVE_DATA_OFF + nbytes, 0, pad_bytes - nbytes);
-    return ring4_allreduce_bidir_4hca(
-        h->rank, h->next_r, h->prev_r, h->slab, pad_bytes,
-        LIVE_DATA_OFF, LIVE_RX_OFF, LIVE_FLAG_OFF, &h->epoch, 1);
+    if (rc != 0) ring4_latch_fault(h, rc);
+    return rc;
 }
 
 /* 2-Hop Bidirectional 4-HCA Zero-CPU AllGather4 into Coherent Unified Memory!
@@ -2385,7 +2460,9 @@ int wenfeng_ring4_allreduce_inplace_bf16(void* handle, size_t n_elems) {
  *  - ZERO memcpy, ZERO CPU BF16 math -> GPU fuses exact fixed-order ((p0+p1)+(p2+p3)) into mHC post-update! */
 int wenfeng_ring4_allgather4_bf16(void* handle, size_t n_elems, int buf_idx) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || n_elems == 0) return -1;
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    if (n_elems == 0) return -1;
     const size_t nbytes = n_elems * 2ULL;
     /* Fixed 8 MiB per-rank slot stride (> max M_pad=512 * 10 KiB = 5 MiB):
      * mathematically guarantees cuBLASLt M_pad=(M+127)&~127 tail writes NEVER touch neighbor slots! */
@@ -2424,13 +2501,13 @@ int wenfeng_ring4_allgather4_bf16(void* handle, size_t n_elems, int buf_idx) {
 
     /* Hop 1: Simultaneous CW + CCW across all 4 CX-7 rails (local_off == remote_off == my_off!) */
     if (post_write_and_flag_opt(&h->next_r[0], h->slab, my_off,         my_off,         half0,
-                                rx_fbase + 0ULL,  &tx_f[0], ep1, 0, do_inl, &sn0) != 0) return -3;
+                                rx_fbase + 0ULL,  &tx_f[0], ep1, 0, do_inl, &sn0) != 0) { ring4_latch_fault(h, -3); return -3; }
     if (post_write_and_flag_opt(&h->next_r[1], h->slab, my_off + half0, my_off + half0, half1,
-                                rx_fbase + 8ULL,  &tx_f[1], ep1, 0, do_inl, &sn1) != 0) return -4;
+                                rx_fbase + 8ULL,  &tx_f[1], ep1, 0, do_inl, &sn1) != 0) { ring4_latch_fault(h, -4); return -4; }
     if (post_write_and_flag_opt(&h->prev_r[0], h->slab, my_off,         my_off,         half0,
-                                rx_fbase + 16ULL, &tx_f[2], ep1, 0, do_inl, &sp0) != 0) return -5;
+                                rx_fbase + 16ULL, &tx_f[2], ep1, 0, do_inl, &sp0) != 0) { ring4_latch_fault(h, -5); return -5; }
     if (post_write_and_flag_opt(&h->prev_r[1], h->slab, my_off + half0, my_off + half0, half1,
-                                rx_fbase + 24ULL, &tx_f[3], ep1, 0, do_inl, &sp1) != 0) return -6;
+                                rx_fbase + 24ULL, &tx_f[3], ep1, 0, do_inl, &sp1) != 0) { ring4_latch_fault(h, -6); return -6; }
 
     /* Hop 2: Full-Duplex 4-HCA Split!
      *  - Relay prev_rank's [0..half0) CW over next_r[0,1] (q0 + q1) -> opp's [0..half0) on next_rank
@@ -2442,16 +2519,16 @@ int wenfeng_ring4_allgather4_bf16(void* handle, size_t n_elems, int buf_idx) {
     while (!h2_cw || !h2_ccw) {
         if (!h2_cw && __atomic_load_n(&f_cw[0], __ATOMIC_ACQUIRE) >= ep1) {
             if (post_write_and_flag_opt(&h->next_r[0], h->slab, prev_off,      prev_off,      q0,
-                                        rx_fbase + 32ULL, &tx_f[4], ep2, force_sig, do_inl_h2, &sh0) != 0) return -7;
+                                        rx_fbase + 32ULL, &tx_f[4], ep2, force_sig, do_inl_h2, &sh0) != 0) { ring4_latch_fault(h, -7); return -7; }
             if (post_write_and_flag_opt(&h->next_r[1], h->slab, prev_off + q0, prev_off + q0, q1,
-                                        rx_fbase + 40ULL, &tx_f[5], ep2, force_sig, do_inl_h2, &sh1) != 0) return -8;
+                                        rx_fbase + 40ULL, &tx_f[5], ep2, force_sig, do_inl_h2, &sh1) != 0) { ring4_latch_fault(h, -8); return -8; }
             h2_cw = 1;
         }
         if (!h2_ccw && __atomic_load_n(&f_ccw[1], __ATOMIC_ACQUIRE) >= ep1) {
             if (post_write_and_flag_opt(&h->prev_r[0], h->slab, next_off + half0,      next_off + half0,      q2,
-                                        rx_fbase + 48ULL, &tx_f[6], ep2, force_sig, do_inl_h2, &sh2) != 0) return -7;
+                                        rx_fbase + 48ULL, &tx_f[6], ep2, force_sig, do_inl_h2, &sh2) != 0) { ring4_latch_fault(h, -7); return -7; }
             if (post_write_and_flag_opt(&h->prev_r[1], h->slab, next_off + half0 + q2, next_off + half0 + q2, q3,
-                                        rx_fbase + 56ULL, &tx_f[7], ep2, force_sig, do_inl_h2, &sh3) != 0) return -8;
+                                        rx_fbase + 56ULL, &tx_f[7], ep2, force_sig, do_inl_h2, &sh3) != 0) { ring4_latch_fault(h, -8); return -8; }
             h2_ccw = 1;
         }
         if (!h2_cw || !h2_ccw) {
@@ -2481,7 +2558,9 @@ int wenfeng_ring4_allgather4_bf16(void* handle, size_t n_elems, int buf_idx) {
  * zero host-GPU cudaStreamSynchronize round-trips across all 13/26 layers! */
 int wenfeng_ring4_mailbox_serve_ag4(void* handle, int n_ops) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || n_ops <= 0) return -1;
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    if (n_ops <= 0) return -1;
     WenfengRdmaMailbox* mb = (WenfengRdmaMailbox*)(h->slab + LIVE_DATA_OFF + LIVE_MAILBOX_OFF);
     for (int i = 0; i < n_ops; ++i) {
         const uint64_t want = ++h->mailbox_seq;
@@ -2516,12 +2595,16 @@ int wenfeng_ring4_mailbox_serve_ag4(void* handle, int n_ops) {
 
 int wenfeng_ring4_allreduce_f32(void* handle, float* buf, size_t n_floats) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || !buf || n_floats == 0 || n_floats * 4 > LIVE_DATA_BYTES) return -1;
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    if (!buf || n_floats == 0 || n_floats * 4 > LIVE_DATA_BYTES) return -1;
     const size_t nbytes = n_floats * 4;
-    if (nbytes <= 81920 && (nbytes & 15ULL) == 0) {
-        return ring4_allreduce_bidir_2hop_f32(
+    if (nbytes <= RING4_2HOP_F32_MAX_BYTES && (nbytes & 15ULL) == 0) {
+        int rc = ring4_allreduce_bidir_2hop_f32(
             h->rank, h->next_r, h->prev_r, h->slab, nbytes,
-            buf, buf, LIVE_DATA_OFF, LIVE_RX_OFF, LIVE_FLAG_OFF, &h->epoch, &h->bidir_seq, 0);
+            buf, buf, LIVE_DATA_OFF, LIVE_RX_F32_OFF, LIVE_FLAG_OFF, &h->epoch, &h->bidir_seq_f32, 0);
+        if (rc != 0) ring4_latch_fault(h, rc);
+        return rc;
     }
     const size_t pad_bytes = (nbytes + 1023ULL) & ~1023ULL;
     memcpy(h->slab + LIVE_DATA_OFF, buf, nbytes);
@@ -2529,7 +2612,7 @@ int wenfeng_ring4_allreduce_f32(void* handle, float* buf, size_t n_floats) {
     int rc = ring4_allreduce_bidir_4hca(
         h->rank, h->next_r, h->prev_r, h->slab, pad_bytes,
         LIVE_DATA_OFF, LIVE_RX_OFF, LIVE_FLAG_OFF, &h->epoch, 0);
-    if (rc != 0) return rc;
+    if (rc != 0) { ring4_latch_fault(h, rc); return rc; }
     memcpy(buf, h->slab + LIVE_DATA_OFF, nbytes);
     return 0;
 }
@@ -2575,7 +2658,9 @@ static int wait_flag_cmd_idle(volatile uint64_t* flag_ptr, uint64_t epoch, int t
 
 int wenfeng_ring4_bcast_cmd(void* handle, void* buf, size_t nbytes) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || !buf || nbytes == 0) return -1;
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    if (!buf || nbytes == 0) return -1;
     /* 64-slot x 64 KiB Race-Free 2-Hop RDMA Command Broadcast (3.5 us vs 250 us TCP):
      *   - Per-slot flags f_cw[slot]/f_ccw[slot] (64 independent flags, zero cross-slot clobber!)
      *   - Every 32 commands ((ep & 31) == 0), a 3-us ring credit ACK (1->2->3->0 on next_r[0])
@@ -2685,7 +2770,9 @@ static int ring4_rdma_credit_ack(WenfengRing4Handle* h, uint64_t ep) {
 
 int wenfeng_ring4_bcast_bytes(void* handle, void* buf, size_t nbytes) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || !buf || nbytes == 0 || nbytes > 64ULL * 1024ULL * 1024ULL) return -1;
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    if (!buf || nbytes == 0 || nbytes > 64ULL * 1024ULL * 1024ULL) return -1;
     const size_t pad_bytes = (nbytes + 127ULL) & ~127ULL;
     const size_t DATA_OFF  = LIVE_DATA_OFF;
     const size_t FLAG_OFF  = LIVE_FLAG_OFF;
@@ -2694,11 +2781,13 @@ int wenfeng_ring4_bcast_bytes(void* handle, void* buf, size_t nbytes) {
         if (pad_bytes > nbytes) memset(h->slab + DATA_OFF + nbytes, 0, pad_bytes - nbytes);
     }
     int rc = ring4_bcast_2hop(h->rank, h->next_r, h->prev_r, h->slab, pad_bytes, DATA_OFF, FLAG_OFF, &h->epoch);
-    if (rc != 0) return rc;
+    if (rc != 0) { ring4_latch_fault(h, rc); return rc; }
     if (h->rank != 0) {
         memcpy(buf, h->slab + DATA_OFF, nbytes);
     }
-    return ring4_rdma_credit_ack(h, h->epoch);
+    rc = ring4_rdma_credit_ack(h, h->epoch);
+    if (rc != 0) ring4_latch_fault(h, rc);
+    return rc;
 }
 
 /* Native 200GbE 4-Rail 2-Hop RDMA Scatter: Rank 0 sends ONLY each worker's 1/4 shard!
@@ -2706,8 +2795,10 @@ int wenfeng_ring4_bcast_bytes(void* handle, void* buf, size_t nbytes) {
  * `per_rank_bytes` <= 64 MiB (4 x 64 MiB = 256 MiB == LIVE_DATA_BYTES). */
 int wenfeng_ring4_scatter_bytes(void* handle, const void* send_4x, void* recv_buf, size_t per_rank_bytes) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
     /* Cap at 60 MiB/rank so OFF3 (192 MiB) + 60 MiB = 252 MiB stays 4 MiB below LIVE_MAILBOX_OFF (256 MiB - 4 KiB)! */
-    if (!h || !recv_buf || per_rank_bytes == 0 || per_rank_bytes > 60ULL * 1024ULL * 1024ULL) return -1;
+    if (!recv_buf || per_rank_bytes == 0 || per_rank_bytes > 60ULL * 1024ULL * 1024ULL) return -1;
     if (h->rank == 0 && !send_4x) return -1;
 
     const size_t pad = (per_rank_bytes + 127ULL) & ~127ULL;
@@ -2737,75 +2828,113 @@ int wenfeng_ring4_scatter_bytes(void* handle, const void* send_4x, void* recv_bu
             memset(h->slab + OFF3 + per_rank_bytes, 0, pad - per_rank_bytes);
         }
         /* Post Rank 2's shard FIRST on CW so Rank 1 forwards it to Rank 2 while receiving Rank 1's shard! */
-        if (post_write_and_flag(&h->next_r[0], h->slab, OFF2, OFF2, half0, FLAG_OFF + 48ULL, &tx_f[0], ep) != 0) return -2;
-        if (post_write_and_flag(&h->next_r[1], h->slab, OFF2 + half0, OFF2 + half0, half1, FLAG_OFF + 56ULL, &tx_f[1], ep) != 0) return -3;
-        if (post_write_and_flag(&h->prev_r[0], h->slab, OFF3, OFF3, half0, FLAG_OFF + 32ULL, &tx_f[2], ep) != 0) return -4;
-        if (post_write_and_flag(&h->prev_r[1], h->slab, OFF3 + half0, OFF3 + half0, half1, FLAG_OFF + 40ULL, &tx_f[3], ep) != 0) return -5;
-        if (post_write_and_flag(&h->next_r[0], h->slab, OFF1, OFF1, half0, FLAG_OFF + 16ULL, &tx_f[4], ep) != 0) return -6;
-        if (post_write_and_flag(&h->next_r[1], h->slab, OFF1 + half0, OFF1 + half0, half1, FLAG_OFF + 24ULL, &tx_f[5], ep) != 0) return -7;
+        if (post_write_and_flag(&h->next_r[0], h->slab, OFF2, OFF2, half0, FLAG_OFF + 48ULL, &tx_f[0], ep) != 0) { ring4_latch_fault(h, -2); return -2; }
+        if (post_write_and_flag(&h->next_r[1], h->slab, OFF2 + half0, OFF2 + half0, half1, FLAG_OFF + 56ULL, &tx_f[1], ep) != 0) { ring4_latch_fault(h, -3); return -3; }
+        if (post_write_and_flag(&h->prev_r[0], h->slab, OFF3, OFF3, half0, FLAG_OFF + 32ULL, &tx_f[2], ep) != 0) { ring4_latch_fault(h, -4); return -4; }
+        if (post_write_and_flag(&h->prev_r[1], h->slab, OFF3 + half0, OFF3 + half0, half1, FLAG_OFF + 40ULL, &tx_f[3], ep) != 0) { ring4_latch_fault(h, -5); return -5; }
+        if (post_write_and_flag(&h->next_r[0], h->slab, OFF1, OFF1, half0, FLAG_OFF + 16ULL, &tx_f[4], ep) != 0) { ring4_latch_fault(h, -6); return -6; }
+        if (post_write_and_flag(&h->next_r[1], h->slab, OFF1 + half0, OFF1 + half0, half1, FLAG_OFF + 24ULL, &tx_f[5], ep) != 0) { ring4_latch_fault(h, -7); return -7; }
         /* Drain 2 CQEs each on next_r[0..1], 1 CQE each on prev_r[0..1] */
         if (drain_one_cq(&h->next_r[0]) != 0 || drain_one_cq(&h->next_r[0]) != 0 ||
             drain_one_cq(&h->next_r[1]) != 0 || drain_one_cq(&h->next_r[1]) != 0 ||
-            drain_one_cq(&h->prev_r[0]) != 0 || drain_one_cq(&h->prev_r[1]) != 0) return -8;
+            drain_one_cq(&h->prev_r[0]) != 0 || drain_one_cq(&h->prev_r[1]) != 0) { ring4_latch_fault(h, -8); return -8; }
     } else if (h->rank == 1) {
         /* Wait for Rank 2's shard and immediately forward CW to Rank 2 */
-        if (wait_flag(&f_r2[0], ep) != 0 || wait_flag(&f_r2[1], ep) != 0) return -9;
-        if (post_write_and_flag(&h->next_r[0], h->slab, OFF2, OFF2, half0, FLAG_OFF + 48ULL, &tx_f[0], ep) != 0) return -10;
-        if (post_write_and_flag(&h->next_r[1], h->slab, OFF2 + half0, OFF2 + half0, half1, FLAG_OFF + 56ULL, &tx_f[1], ep) != 0) return -11;
+        if (wait_flag(&f_r2[0], ep) != 0 || wait_flag(&f_r2[1], ep) != 0) { ring4_latch_fault(h, -9); return -9; }
+        if (post_write_and_flag(&h->next_r[0], h->slab, OFF2, OFF2, half0, FLAG_OFF + 48ULL, &tx_f[0], ep) != 0) { ring4_latch_fault(h, -10); return -10; }
+        if (post_write_and_flag(&h->next_r[1], h->slab, OFF2 + half0, OFF2 + half0, half1, FLAG_OFF + 56ULL, &tx_f[1], ep) != 0) { ring4_latch_fault(h, -11); return -11; }
         /* While forwarding to Rank 2, receive & copy Rank 1's own shard */
-        if (wait_flag(&f_r1[0], ep) != 0 || wait_flag(&f_r1[1], ep) != 0) return -12;
+        if (wait_flag(&f_r1[0], ep) != 0 || wait_flag(&f_r1[1], ep) != 0) { ring4_latch_fault(h, -12); return -12; }
         memcpy(recv_buf, h->slab + OFF1, per_rank_bytes);
-        if (drain_one_cq(&h->next_r[0]) != 0 || drain_one_cq(&h->next_r[1]) != 0) return -13;
+        if (drain_one_cq(&h->next_r[0]) != 0 || drain_one_cq(&h->next_r[1]) != 0) { ring4_latch_fault(h, -13); return -13; }
     } else if (h->rank == 2) {
-        if (wait_flag(&f_r2[0], ep) != 0 || wait_flag(&f_r2[1], ep) != 0) return -14;
+        if (wait_flag(&f_r2[0], ep) != 0 || wait_flag(&f_r2[1], ep) != 0) { ring4_latch_fault(h, -14); return -14; }
         memcpy(recv_buf, h->slab + OFF2, per_rank_bytes);
     } else {
-        if (wait_flag(&f_r3[0], ep) != 0 || wait_flag(&f_r3[1], ep) != 0) return -15;
+        if (wait_flag(&f_r3[0], ep) != 0 || wait_flag(&f_r3[1], ep) != 0) { ring4_latch_fault(h, -15); return -15; }
         memcpy(recv_buf, h->slab + OFF3, per_rank_bytes);
     }
-    return ring4_rdma_credit_ack(h, ep);
+    int ack_rc = ring4_rdma_credit_ack(h, ep);
+    if (ack_rc != 0) ring4_latch_fault(h, ack_rc);
+    return ack_rc;
+}
+
+static int ring4_allgather_inplace_bytes_impl(WenfengRing4Handle* h, size_t byte_off, size_t chunk_bytes) {
+    if (!h) return -1;
+    if (ring4_is_faulted(h)) return -21;
+    if (chunk_bytes == 0 || (chunk_bytes & 255ULL) != 0) return -1;
+    if (byte_off + chunk_bytes * 4ULL > LIVE_MAILBOX_OFF) return -2;
+    int rc = ring4_allgather_chunk_bidir_4hca(
+        h->rank, h->next_r, h->prev_r, h->slab, chunk_bytes,
+        LIVE_DATA_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch);
+    if (rc != 0) ring4_latch_fault(h, rc);
+    return rc;
 }
 
 int wenfeng_ring4_allgather_inplace_bytes(void* handle, size_t byte_off, size_t chunk_bytes) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || chunk_bytes == 0 || (chunk_bytes & 255ULL) != 0) return -1;
-    if (byte_off + chunk_bytes * 4ULL > LIVE_MAILBOX_OFF) return -2;
-    return ring4_allgather_chunk_bidir_4hca(
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    return ring4_allgather_inplace_bytes_impl(h, byte_off, chunk_bytes);
+}
+
+static int ring4_reducescatter_inplace_bf16_impl(WenfengRing4Handle* h, size_t byte_off, size_t total_elems) {
+    if (!h) return -1;
+    if (ring4_is_faulted(h)) return -21;
+    if (total_elems == 0 || (total_elems & 3ULL) != 0) return -1;
+    const size_t chunk_bytes = (total_elems / 4ULL) * 2ULL;
+    if ((chunk_bytes & 255ULL) != 0 || byte_off + chunk_bytes * 4ULL > LIVE_MAILBOX_OFF) return -2;
+    int rc = ring4_reducescatter_bidir_4hca(
         h->rank, h->next_r, h->prev_r, h->slab, chunk_bytes,
-        LIVE_DATA_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch);
+        LIVE_DATA_OFF + byte_off, LIVE_RX_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch, 1);
+    if (rc != 0) ring4_latch_fault(h, rc);
+    return rc;
 }
 
 int wenfeng_ring4_reducescatter_inplace_bf16(void* handle, size_t byte_off, size_t total_elems) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || total_elems == 0 || (total_elems & 3ULL) != 0) return -1;
-    const size_t chunk_bytes = (total_elems / 4ULL) * 2ULL;
-    if ((chunk_bytes & 255ULL) != 0 || byte_off + chunk_bytes * 4ULL > LIVE_MAILBOX_OFF) return -2;
-    return ring4_reducescatter_bidir_4hca(
-        h->rank, h->next_r, h->prev_r, h->slab, chunk_bytes,
-        LIVE_DATA_OFF + byte_off, LIVE_RX_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch, 1);
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    return ring4_reducescatter_inplace_bf16_impl(h, byte_off, total_elems);
 }
 
 int wenfeng_ring4_alltoall_inplace(void* handle, size_t byte_off, size_t chunk_bytes) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || chunk_bytes == 0 || (chunk_bytes & 255ULL) != 0) return -1;
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    if (chunk_bytes == 0 || (chunk_bytes & 255ULL) != 0) return -1;
     if (byte_off + chunk_bytes * 5ULL > LIVE_MAILBOX_OFF) return -2;
-    return ring4_alltoall_4hca(
+    int rc = ring4_alltoall_4hca(
         h->rank, h->next_r, h->prev_r, h->slab, chunk_bytes,
         LIVE_DATA_OFF + byte_off, LIVE_RX_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch, 0, 1);
+    if (rc != 0) ring4_latch_fault(h, rc);
+    return rc;
+}
+
+static int ring4_alltoall_zerocopy_impl(WenfengRing4Handle* h, size_t byte_off, size_t chunk_bytes) {
+    if (!h) return -1;
+    if (ring4_is_faulted(h)) return -21;
+    if (chunk_bytes == 0 || (chunk_bytes & 255ULL) != 0) return -1;
+    if (byte_off + chunk_bytes * 5ULL > LIVE_MAILBOX_OFF) return -2;
+    int rc = ring4_alltoall_4hca(
+        h->rank, h->next_r, h->prev_r, h->slab, chunk_bytes,
+        LIVE_DATA_OFF + byte_off, LIVE_RX_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch, 1, (byte_off == 0) ? 1 : 0);
+    if (rc != 0) ring4_latch_fault(h, rc);
+    return rc;
 }
 
 int wenfeng_ring4_alltoall_zerocopy(void* handle, size_t byte_off, size_t chunk_bytes) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || chunk_bytes == 0 || (chunk_bytes & 255ULL) != 0) return -1;
-    if (byte_off + chunk_bytes * 5ULL > LIVE_MAILBOX_OFF) return -2;
-    return ring4_alltoall_4hca(
-        h->rank, h->next_r, h->prev_r, h->slab, chunk_bytes,
-        LIVE_DATA_OFF + byte_off, LIVE_RX_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch, 1, (byte_off == 0) ? 1 : 0);
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    return ring4_alltoall_zerocopy_impl(h, byte_off, chunk_bytes);
 }
 
 int wenfeng_ring4_bcast_from_rank_inplace(void* handle, int src_rank, size_t byte_off, size_t nbytes) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || src_rank < 0 || src_rank > 3 || nbytes == 0) return -1;
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    if (src_rank < 0 || src_rank > 3 || nbytes == 0) return -1;
     const size_t pad_bytes = (nbytes + 127ULL) & ~127ULL;
     if (byte_off + pad_bytes > LIVE_MAILBOX_OFF) return -2;
     /* 2-way RTR handshake prevents src_rank from overwriting LIVE_DATA_OFF on peers
@@ -2821,7 +2950,9 @@ int wenfeng_ring4_bcast_from_rank_inplace(void* handle, int src_rank, size_t byt
 
 int wenfeng_ring4_allgather_bytes(void* handle, const void* send_ptr, void* recv_4x_ptr, size_t chunk_bytes) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h || !send_ptr || !recv_4x_ptr || chunk_bytes == 0) return -1;
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    if (!send_ptr || !recv_4x_ptr || chunk_bytes == 0) return -1;
     const size_t pad_chunk = (chunk_bytes + 255ULL) & ~255ULL;
     if (pad_chunk * 4ULL > LIVE_MAILBOX_OFF) return -2;
     const size_t DATA_OFF  = LIVE_DATA_OFF;
@@ -2832,7 +2963,7 @@ int wenfeng_ring4_allgather_bytes(void* handle, const void* send_ptr, void* recv
     }
     int rc = ring4_allgather_chunk_bidir_4hca(
         h->rank, h->next_r, h->prev_r, h->slab, pad_chunk, DATA_OFF, FLAG_OFF, &h->epoch);
-    if (rc != 0) return rc;
+    if (rc != 0) { ring4_latch_fault(h, rc); return rc; }
     for (int r = 0; r < 4; ++r) {
         memcpy((uint8_t*)recv_4x_ptr + (size_t)r * chunk_bytes,
                h->slab + DATA_OFF + (size_t)r * pad_chunk, chunk_bytes);
@@ -2840,49 +2971,54 @@ int wenfeng_ring4_allgather_bytes(void* handle, const void* send_ptr, void* recv
     return 0;
 }
 
-int wenfeng_ring4_async_allgather_inplace(void* handle, size_t byte_off, size_t chunk_bytes) {
-    WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
+static int ring4_async_submit(WenfengRing4Handle* h, int op, size_t off, size_t arg) {
     if (!h) return -1;
-    ring4_async_ensure(h);
+    if (ring4_is_faulted(h)) return -21;
+    if (ring4_async_ensure(h) != 0) {
+        ring4_latch_fault(h, -1);
+        return -1;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += 30;
     pthread_mutex_lock(&h->async_mu);
-    while (h->async_busy) pthread_cond_wait(&h->async_cv_done, &h->async_mu);
-    h->async_op = 1;
-    h->async_off = byte_off;
-    h->async_arg = chunk_bytes;
+    int timed_out = 0;
+    while (h->async_busy) {
+        if (pthread_cond_timedwait(&h->async_cv_done, &h->async_mu, &ts) == ETIMEDOUT) {
+            timed_out = 1;
+            break;
+        }
+    }
+    if (timed_out) {
+        ring4_latch_fault(h, -25);
+        pthread_mutex_unlock(&h->async_mu);
+        return -25;
+    }
+    if (h->async_rc != 0 || ring4_is_faulted(h)) {
+        int err = (h->async_rc != 0) ? h->async_rc : -21;
+        ring4_latch_fault(h, err);
+        pthread_mutex_unlock(&h->async_mu);
+        return err;
+    }
+    h->async_op = op;
+    h->async_off = off;
+    h->async_arg = arg;
     h->async_busy = 1;
     pthread_cond_signal(&h->async_cv_go);
     pthread_mutex_unlock(&h->async_mu);
     return 0;
+}
+
+int wenfeng_ring4_async_allgather_inplace(void* handle, size_t byte_off, size_t chunk_bytes) {
+    return ring4_async_submit((WenfengRing4Handle*)handle, 1, byte_off, chunk_bytes);
 }
 
 int wenfeng_ring4_async_reducescatter_inplace_bf16(void* handle, size_t byte_off, size_t total_elems) {
-    WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h) return -1;
-    ring4_async_ensure(h);
-    pthread_mutex_lock(&h->async_mu);
-    while (h->async_busy) pthread_cond_wait(&h->async_cv_done, &h->async_mu);
-    h->async_op = 2;
-    h->async_off = byte_off;
-    h->async_arg = total_elems;
-    h->async_busy = 1;
-    pthread_cond_signal(&h->async_cv_go);
-    pthread_mutex_unlock(&h->async_mu);
-    return 0;
+    return ring4_async_submit((WenfengRing4Handle*)handle, 2, byte_off, total_elems);
 }
 
 int wenfeng_ring4_async_alltoall_zerocopy(void* handle, size_t byte_off, size_t chunk_bytes) {
-    WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h) return -1;
-    ring4_async_ensure(h);
-    pthread_mutex_lock(&h->async_mu);
-    while (h->async_busy) pthread_cond_wait(&h->async_cv_done, &h->async_mu);
-    h->async_op = 3;
-    h->async_off = byte_off;
-    h->async_arg = chunk_bytes;
-    h->async_busy = 1;
-    pthread_cond_signal(&h->async_cv_go);
-    pthread_mutex_unlock(&h->async_mu);
-    return 0;
+    return ring4_async_submit((WenfengRing4Handle*)handle, 3, byte_off, chunk_bytes);
 }
 
 int wenfeng_ring4_async_wait(void* handle) {
@@ -2907,8 +3043,11 @@ int wenfeng_ring4_async_wait(void* handle) {
 
 int wenfeng_ring4_barrier(void* handle) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    if (!h) return -1;
-    return tcp_barrier(h->rank, h->peer_fds);
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    int rc = tcp_barrier(h->rank, h->peer_fds);
+    if (rc != 0) ring4_latch_fault(h, rc);
+    return rc;
 }
 
 void wenfeng_ring4_close(void* handle) {
