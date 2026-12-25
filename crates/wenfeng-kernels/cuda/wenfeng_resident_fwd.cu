@@ -7592,7 +7592,8 @@ extern "C" int nr_engine_sp4_layer_attn_kv(
             nr_maybe_apply_lora_sp4_bf16(c, layer_id, kLoraTgtWqA, xbf_p, c->d_q_a, nullptr, M_sp, kNH, kNQLora, kNQLora, 0, 0, c->stream);
         }
         const int qnorm_grid = L.sp4_nvfp4 ? ((M_sp + 127) & ~127) : M_sp;
-        __nv_bfloat16* qa_bf_dst = nr_has_lora_target_sp4(c, layer_id, kLoraTgtWqB) ? c->d_q_a : nullptr;
+        // Write wq_b LoRA BF16 input to non-aliasing c->d_sh_act (unused in SP4 attn/wqb; avoids c->d_q_a/__restrict__ alias).
+        __nv_bfloat16* qa_bf_dst = nr_has_lora_target_sp4(c, layer_id, kLoraTgtWqB) ? c->d_sh_act : nullptr;
         np4_qnorm_quant_swz_kernel<<<qnorm_grid, 256, 0, c->stream>>>(
             c->d_q_a, L.q_norm, c->d_qa_fp8, c->d_qa_sc, M_sp, swz_qa,
             L.sp4_nvfp4 ? c->d_qa_nvf4 : nullptr, L.sp4_nvfp4 ? c->d_qa_nvf4_sc : nullptr, 1280, qa_bf_dst);
@@ -7857,7 +7858,8 @@ extern "C" int nr_engine_sp4_layer_wqb_rope(void* handle, int layer_id, int M_fu
     if (c->sp4_qnorm_pending != 0) {
         const bool need_nvf4 = (c->sp4_qnorm_pending == 2) || (L.sp4_nvfp4 != 0);
         const int qnorm_grid = need_nvf4 ? ((M_sp + 127) & ~127) : M_sp;
-        __nv_bfloat16* qa_bf_dst = nr_has_lora_target_sp4(c, layer_id, kLoraTgtWqB) ? c->d_q_a : nullptr;
+        // Write wq_b LoRA BF16 input to non-aliasing c->d_sh_act (avoids stride-1280 vs 1792 cross-CTA overwrite on c->d_qakv).
+        __nv_bfloat16* qa_bf_dst = nr_has_lora_target_sp4(c, layer_id, kLoraTgtWqB) ? c->d_sh_act : nullptr;
         np4_qnorm_quant_swz_kernel<<<qnorm_grid, 256, 0, c->stream>>>(
             c->d_qakv, L.q_norm, c->d_qa_fp8, c->d_qa_sc, M_sp, swz_qa ? 1 : 0,
             need_nvf4 ? c->d_qa_nvf4 : nullptr, need_nvf4 ? c->d_qa_nvf4_sc : nullptr, 1792, qa_bf_dst);
@@ -7883,7 +7885,7 @@ extern "C" int nr_engine_sp4_layer_wqb_rope(void* handle, int layer_id, int M_fu
         return -10;
     }
     if (c->batch_has_lora) {
-        nr_maybe_apply_lora_sp4_bf16(c, layer_id, kLoraTgtWqB, c->d_q_a, nullptr, q_f16, M_sp, kNQLora, 32768, 32768, 0, 0, c->stream);
+        nr_maybe_apply_lora_sp4_bf16(c, layer_id, kLoraTgtWqB, c->d_sh_act, nullptr, q_f16, M_sp, kNQLora, 32768, 32768, 0, 0, c->stream);
     }
     (void)m_off; (void)tok_off;
     return 0;

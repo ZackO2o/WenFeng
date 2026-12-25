@@ -10625,8 +10625,8 @@ void np4_idx_paged_grouped_score_mxfp8_kernel(
                 if (k0_out + 1 < cl_ql) dst[k0_out + 1] = s1;
             }
         }
+        __syncthreads();
     }
-    __syncthreads();
     }
 }
 
