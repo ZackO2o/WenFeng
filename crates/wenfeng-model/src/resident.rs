@@ -834,7 +834,14 @@ impl PagedKvPool {
         }
 
         let private_tokens = total.saturating_sub(matched_tokens).max(1);
-        self.reserve_private_tokens(slot, private_tokens, total)?;
+        if let Err(err) = self.reserve_private_tokens(slot, private_tokens, total) {
+            for h in self.slot_pinned_prefixes[slot].drain(..) {
+                if let Some(entry) = self.prefix_cache.get_mut(&h) {
+                    entry.refcount = entry.refcount.saturating_sub(1);
+                }
+            }
+            return Err(err);
+        }
 
         Ok(PrefixMatch {
             matched_blocks: pin_blocks,
@@ -924,6 +931,34 @@ impl PagedKvPool {
         if new_start <= cur_match.prefill_start_tokens && !upgraded_to_snap {
             return Ok(None);
         }
+        // Temporarily pin target prefix blocks BEFORE preflight eviction so `evict_lru_unpinned`
+        // cannot self-evict unpinned target blocks (`refcount == 0` after another slot freed).
+        let pin_blocks = if use_bridge { exact_blocks } else { best_snap_blocks };
+        let mut temp_pinned: Vec<u64> = Vec::with_capacity(pin_blocks);
+        for &h in chain_hashes.iter().take(pin_blocks) {
+            if let Some(entry) = self.prefix_cache.get_mut(&h) {
+                entry.refcount += 1;
+                temp_pinned.push(h);
+            }
+        }
+        let total = prompt_tokens.len().max(1);
+        let matched_tokens = pin_blocks * PREFIX_BLOCK_TOKENS;
+        let private_tokens = total.saturating_sub(matched_tokens).max(1);
+        let needed_pages = Self::private_pages_needed(private_tokens);
+        let old_priv_pages: usize = self.slot_pages[slot].iter().map(|v| v.len()).sum();
+        if needed_pages > self.free_count + old_priv_pages {
+            let deficit = needed_pages - (self.free_count + old_priv_pages);
+            let headroom = (self.max_pages / 64).clamp(512, 4096);
+            self.evict_lru_unpinned(deficit + headroom);
+            if needed_pages > self.free_count + old_priv_pages {
+                for h in temp_pinned {
+                    if let Some(entry) = self.prefix_cache.get_mut(&h) {
+                        entry.refcount = entry.refcount.saturating_sub(1);
+                    }
+                }
+                return Err("KV pool capacity reached during prefix reattach");
+            }
+        }
         // Release existing private pages & unpin old prefixes before re-attaching (slot has NOT run any GPU token yet!)
         for src in 0..NUM_KV_SOURCES {
             while let Some(pg) = self.slot_pages[slot][src].pop() {
@@ -940,7 +975,13 @@ impl PagedKvPool {
                 entry.refcount = entry.refcount.saturating_sub(1);
             }
         }
-        let pm = self.attach_prefix_and_reserve_tagged_mm(slot, prompt_tokens, kv_salt, swa_tag, image_spans)?;
+        let attach_res = self.attach_prefix_and_reserve_tagged_mm(slot, prompt_tokens, kv_salt, swa_tag, image_spans);
+        for h in temp_pinned {
+            if let Some(entry) = self.prefix_cache.get_mut(&h) {
+                entry.refcount = entry.refcount.saturating_sub(1);
+            }
+        }
+        let pm = attach_res?;
         Ok(Some(pm))
     }
 
@@ -1275,6 +1316,16 @@ impl PagedKvPool {
             pairs[i] = (dst_pages[i] as i32, src_pages[i] as i32);
         }
         Some((swa_snap_id, pairs, n_pages))
+    }
+
+    fn private_pages_needed(private_tokens: usize) -> usize {
+        let mut needed_total = 0usize;
+        for src in 0..NUM_KV_SOURCES {
+            let compressed_toks = private_tokens.div_ceil(KV_COMPRESS_RATIOS[src]);
+            let req_pages = compressed_toks.div_ceil(KV_PAGE_TOKENS);
+            needed_total += req_pages;
+        }
+        needed_total
     }
 
     fn reserve_private_tokens(&mut self, slot: usize, private_tokens: usize, logical_total: usize) -> Result<(), &'static str> {
@@ -2251,5 +2302,97 @@ mod tests {
         let _ = pool.evict_lru_unpinned(100_000);
         assert_eq!(pool.used_pages(), 0);
         assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
+    }
+
+    #[test]
+    fn test_reattach_prefix_preserves_existing_pages_on_capacity_error() {
+        let mut pool = PagedKvPool::new(4, 100);
+        let shared: Vec<i32> = (1000..1128).collect();
+        let mut p1 = shared.clone();
+        p1.extend(2000..2128);
+        let mut p2 = shared.clone();
+        p2.extend(3000..3128);
+
+        // Cold burst: both s0 and s1 attach before s0 commits shared prefix (so s1 starts with m1=0).
+        let s0 = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve(s0, &p1).unwrap();
+        let s1 = pool.alloc_slot().unwrap();
+        let m1 = pool.attach_prefix_and_reserve(s1, &p2).unwrap();
+        assert_eq!(m1.prefill_start_tokens, 0);
+
+        let pt1_before = [
+            pool.slot_page_table(s1, 0),
+            pool.slot_page_table(s1, 1),
+            pool.slot_page_table(s1, 2),
+            pool.slot_page_table(s1, 3),
+        ];
+        assert!(!pt1_before[0].is_empty());
+
+        let (snap0, _) = pool.commit_computed_prefix(s0, &p1, 128);
+        assert!(snap0.is_some());
+
+        // Reattach s1 with an oversized tail that exceeds total KV pool capacity (100 pages).
+        let mut p2_huge = shared.clone();
+        p2_huge.extend(4000..14_000);
+        let res = pool.reattach_prefix_if_better(s1, &p2_huge, m1, false);
+        assert!(res.is_err(), "reattach must fail cleanly when KV capacity is exhausted");
+        let pt1_after = [
+            pool.slot_page_table(s1, 0),
+            pool.slot_page_table(s1, 1),
+            pool.slot_page_table(s1, 2),
+            pool.slot_page_table(s1, 3),
+        ];
+        assert_eq!(pt1_before, pt1_after, "failed reattach must preserve existing slot page tables");
+
+        pool.free_slot(s1);
+        pool.free_slot(s0);
+    }
+
+    #[test]
+    fn test_reattach_preflight_does_not_self_evict_unpinned_target_prefix() {
+        let mut pool = PagedKvPool::new(4, 20);
+        let shared: Vec<i32> = (1000..1128).collect();
+        let mut p1 = shared.clone();
+        p1.extend(2000..2128);
+        let mut p2 = shared.clone();
+        p2.extend(3000..3128);
+
+        // s0 and s1 each take 10 pages (total 20/20 used).
+        let s0 = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve(s0, &p1).unwrap();
+        let s1 = pool.alloc_slot().unwrap();
+        let m1 = pool.attach_prefix_and_reserve(s1, &p2).unwrap();
+        assert_eq!(m1.prefill_start_tokens, 0);
+
+        // s0 commits `shared` (5 pages) and frees its slot (`free_count = 5`, `shared.refcount = 0`).
+        let (snap0, _) = pool.commit_computed_prefix(s0, &p1, 128);
+        assert!(snap0.is_some());
+        pool.free_slot(s0);
+        assert_eq!(pool.free_pages(), 5);
+
+        let pt1_before = [
+            pool.slot_page_table(s1, 0),
+            pool.slot_page_table(s1, 1),
+            pool.slot_page_table(s1, 2),
+            pool.slot_page_table(s1, 3),
+        ];
+        assert!(!pt1_before[0].is_empty());
+
+        // s1 tries to reattach a 640-token prompt (128t shared + 512t private -> needs 20 private pages > 5 + 10).
+        // Preflight eviction must NOT self-evict `shared`, must return Err, and must keep `pt1_before` intact.
+        let mut p2_640 = shared.clone();
+        p2_640.extend(4000..4512);
+        let res = pool.reattach_prefix_if_better(s1, &p2_640, m1, false);
+        assert!(res.is_err(), "reattach must fail cleanly without self-evicting target prefix");
+        let pt1_after = [
+            pool.slot_page_table(s1, 0),
+            pool.slot_page_table(s1, 1),
+            pool.slot_page_table(s1, 2),
+            pool.slot_page_table(s1, 3),
+        ];
+        assert_eq!(pt1_before, pt1_after, "failed reattach must preserve s1 page table intact");
+        assert_eq!(pool.cached_prefix_blocks(), 1, "target prefix block must remain in prefix_cache");
+
+        pool.free_slot(s1);
     }
 }

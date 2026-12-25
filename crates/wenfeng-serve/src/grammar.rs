@@ -105,6 +105,13 @@ impl JsonGrammarFsm {
         !self.in_think
     }
 
+    /// Returns `true` whenever the GPU vocabulary bitmask must remain attached,
+    /// including while inside `<think>` so `TOK_EOS` stays masked out.
+    #[inline]
+    pub fn has_vocab_mask(&self) -> bool {
+        true
+    }
+
     #[inline]
     pub fn is_complete(&self) -> bool {
         !self.in_think && self.phase == Phase::Done
@@ -570,9 +577,11 @@ mod tests {
         let vocab = JsonVocabTable::from_pieces(&pieces);
         let mut fsm = JsonGrammarFsm::new(true, true);
         assert!(!fsm.is_active());
+        assert!(fsm.has_vocab_mask());
         assert!(fsm.try_step_token(2, &vocab).is_some());
         fsm.advance_committed(TOK_THINK_END, &vocab);
         assert!(fsm.is_active());
+        assert!(fsm.has_vocab_mask());
         assert!(fsm.try_step_token(2, &vocab).is_none());
         assert!(fsm.try_step_token(3, &vocab).is_some());
     }

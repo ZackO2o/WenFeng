@@ -863,7 +863,7 @@ fn extract_calls_from_json_val(val: &JsonVal, valid_tool_names: &[String], out: 
 }
 
 /// Balanced JSON object scanner: finds every top-level `{...}` span in `text` (handles prose + multiple objects).
-fn find_top_level_json_objects(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn find_top_level_json_objects(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut depth = 0i32;
     let mut in_str = false;
@@ -3726,25 +3726,47 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
     send_http(stream, "200 OK", "application/json", &resp)
 }
 
-fn persist_resident_state_to_nvme(state: &AppState, state_id: &str, snap_name: &str) -> Result<u64, String> {
-    validate_snapshot_name(snap_name)?;
-    let (tokens, page_tables, snap_id) = state.sched.get_state_export_info(state_id)?;
-    let Some(ref gpu_tx) = state.gpu_tx else {
-        return Err("live GPU cluster required".into());
-    };
+fn dispatch_state_save_command(
+    mut export_lease: crate::scheduler::StateExportLease,
+    gpu_tx: &std::sync::mpsc::Sender<GpuCommand>,
+    snap_name: &str,
+    timeout: Duration,
+) -> Result<(Vec<i32>, u64), String> {
     let (reply_tx, reply_rx) = mpsc::channel();
     gpu_tx
         .send(GpuCommand::StateSave {
             snap_name: snap_name.to_string(),
             slot: -1,
-            snap_id,
-            page_tables,
+            snap_id: export_lease.snap_id,
+            page_tables: export_lease.page_tables.clone(),
             reply_tx,
         })
         .map_err(|_| "gpu coordinator channel closed".to_string())?;
-    let total_bytes = reply_rx
-        .recv_timeout(Duration::from_secs(120))
-        .map_err(|_| "4-node state save timeout".to_string())??;
+    let total_bytes = match reply_rx.recv_timeout(timeout) {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            // Keep physical KV pages and swa_snap_id pinned until GPU worker completes StateSave.
+            std::thread::spawn(move || {
+                let _pinned_guard = export_lease;
+                let _ = reply_rx.recv();
+            });
+            return Err("4-node state save timeout".to_string());
+        }
+    };
+    let tokens = std::mem::take(&mut export_lease.tokens);
+    drop(export_lease);
+    Ok((tokens, total_bytes))
+}
+
+fn persist_resident_state_to_nvme(state: &AppState, state_id: &str, snap_name: &str) -> Result<u64, String> {
+    validate_snapshot_name(snap_name)?;
+    let export_lease = state.sched.get_state_export_lease(state_id)?;
+    let Some(ref gpu_tx) = state.gpu_tx else {
+        return Err("live GPU cluster required".into());
+    };
+    let (tokens, total_bytes) =
+        dispatch_state_save_command(export_lease, gpu_tx, snap_name, Duration::from_secs(120))?;
     // Write Rank 0 manifest.json + tokens.bin atomically
     let dir = format!("{}/{snap_name}", default_state_snapshot_dir());
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
@@ -4796,5 +4818,114 @@ mod tests {
         assert!(dsml.contains("invoke name=\"inventory::lookup\""));
         assert!(dsml.find("name=\"unit\"").unwrap() < dsml.find("name=\"city\"").unwrap());
         assert!(dsml.contains("{\"z\": 1, \"a\": 2}"));
+    }
+
+    #[test]
+    fn test_state_save_pins_physical_pages_against_concurrent_unload_and_timeout() {
+        use wenfeng_guard::ThinkingGuardConfig;
+        use wenfeng_model::resident::PREFIX_BLOCK_TOKENS;
+
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 64;
+        let sched = BatchScheduler::new(cfg);
+        let params = SamplingParams::normalized(
+            0.0,
+            1.0,
+            0,
+            None,
+            64,
+            false,
+            None,
+            None,
+            Vec::new(),
+            &ThinkingGuardConfig::default(),
+        );
+        let prompt: Vec<i32> = (1000..1000 + (PREFIX_BLOCK_TOKENS as i32) + 16).collect();
+        let lease = sched.acquire_slot(&params, &prompt).unwrap();
+        let (snap_id, _) = lease.commit_computed_prefix(&prompt, PREFIX_BLOCK_TOKENS);
+        assert!(snap_id.is_some());
+        let hashes = lease.slot_prefix_hashes();
+        let (state_id, _, _) = sched
+            .register_state_from_prefix(hashes, prompt[..PREFIX_BLOCK_TOKENS].to_vec())
+            .unwrap();
+        drop(lease);
+
+        let used_before = sched.kv_pool.lock().unwrap().used_pages();
+        assert!(used_before > 0);
+
+        // Case 1: While StateSave is in-flight, unloading state_id must NOT unpin pages for LRU eviction!
+        let export_lease = sched.get_state_export_lease(&state_id).unwrap();
+        let (gpu_tx, gpu_rx) = mpsc::channel::<GpuCommand>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let saver = std::thread::spawn(move || {
+            let res = dispatch_state_save_command(export_lease, &gpu_tx, "snap_pin_test", Duration::from_secs(5));
+            let _ = done_tx.send(());
+            res
+        });
+
+        let cmd = gpu_rx.recv().unwrap();
+        // Concurrently unload the state handle while GPU save is still running!
+        assert_eq!(sched.unload_state(&state_id).unwrap(), PREFIX_BLOCK_TOKENS);
+        let evicted_during_save = sched.kv_pool.lock().unwrap().evict_lru_unpinned(1000);
+        assert_eq!(evicted_during_save, 0, "physical pages must remain pinned while StateSave is in flight");
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), used_before);
+
+        match cmd {
+            GpuCommand::StateSave { reply_tx, .. } => {
+                let _ = reply_tx.send(Ok(4096));
+            }
+            _ => panic!("expected StateSave command"),
+        }
+        done_rx.recv().unwrap();
+        let (saved_toks, saved_bytes) = saver.join().unwrap().unwrap();
+        assert_eq!(saved_toks.len(), PREFIX_BLOCK_TOKENS);
+        assert_eq!(saved_bytes, 4096);
+
+        // Once StateSave finishes, pages are unpinned and cleanly evictable.
+        let evicted_after_save = sched.kv_pool.lock().unwrap().evict_lru_unpinned(1000);
+        assert!(evicted_after_save > 0, "pages must unpin after StateSave completes");
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 0);
+
+        // Case 2: On StateSave timeout, pages remain pinned until GPU worker finishes, then reaper unpins!
+        let lease2 = sched.acquire_slot(&params, &prompt).unwrap();
+        let (snap2, _) = lease2.commit_computed_prefix(&prompt, PREFIX_BLOCK_TOKENS);
+        assert!(snap2.is_some());
+        let hashes2 = lease2.slot_prefix_hashes();
+        let (state_id2, _, _) = sched
+            .register_state_from_prefix(hashes2, prompt[..PREFIX_BLOCK_TOKENS].to_vec())
+            .unwrap();
+        drop(lease2);
+
+        let export_lease2 = sched.get_state_export_lease(&state_id2).unwrap();
+        let (gpu_tx2, gpu_rx2) = mpsc::channel::<GpuCommand>();
+        let err = dispatch_state_save_command(export_lease2, &gpu_tx2, "snap_timeout_test", Duration::from_millis(20))
+            .unwrap_err();
+        assert!(err.contains("timeout"));
+
+        let cmd2 = gpu_rx2.recv().unwrap();
+        assert_eq!(sched.unload_state(&state_id2).unwrap(), PREFIX_BLOCK_TOKENS);
+        assert_eq!(
+            sched.kv_pool.lock().unwrap().evict_lru_unpinned(1000),
+            0,
+            "timed-out StateSave must stay pinned until GPU worker finishes"
+        );
+        match cmd2 {
+            GpuCommand::StateSave { reply_tx, .. } => {
+                let _ = reply_tx.send(Ok(1024));
+            }
+            _ => panic!("expected StateSave command"),
+        }
+        // Wait briefly for reaper thread to unpin.
+        let mut reclaimed = 0usize;
+        for _ in 0..50 {
+            reclaimed += sched.kv_pool.lock().unwrap().evict_lru_unpinned(1000);
+            if reclaimed > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reclaimed > 0, "reaper must unpin pages after timed-out StateSave finishes");
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 0);
     }
 }
