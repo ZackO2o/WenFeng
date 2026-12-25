@@ -1,14 +1,18 @@
 //! Continuous Batching Slot Scheduler, Concurrency Profile Switch (`8 | 16 | 176`),
 //! `PagedKvPool` 1M-Context Allocator, `ThinkingGuard` Integration & Live Metrics.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wenfeng_guard::{GuardTrigger, RequestThinkingGuard, ThinkingGuardConfig, TOKEN_EOS, TOKEN_THINK_END};
 use wenfeng_model::plugins::{LoadedGlpBundle, LoadedLoraBundle, MAX_GLP_PROFILES, MAX_LORA_ADAPTERS};
-use wenfeng_model::resident::{ImageSpanHash, PagedKvPool, PrecisionMode, PrefixMatch, NUM_KV_SOURCES, PREFIX_BLOCK_TOKENS};
+use wenfeng_model::resident::{
+    hash_prefix_block, ImageSpanHash, PagedKvPool, PrecisionMode, PrefixMatch, NUM_KV_SOURCES,
+    PREFIX_BLOCK_TOKENS,
+};
 use wenfeng_model::resident_engine::ClusterNodeConfig;
 
 /// Per-request hot-plug LoRA + GLP binding & 1M Late-Layer SWA-Fork KV routing tag.
@@ -797,9 +801,315 @@ pub struct ResidentStateRecord {
     pub created_ts: u64,
 }
 
+/// Hard cap on resident state handles, enforced on every pin-creating path.
+pub const MAX_RESIDENT_STATE_HANDLES: usize = 64;
+/// Physical KV pages pinned per 128-token prefix block: 1 page for each of sources 0..=2
+/// plus 2 pages for source 3 (`KV_COMPRESS_RATIOS = [2, 2, 2, 1]`) => 5 pages/block.
+pub const KV_PAGES_PER_PREFIX_BLOCK: usize = 5;
+/// Physical KV pages required to pin one full `MAX_MODEL_CONTEXT` (1,048,576-token) state:
+/// 8,192 prefix blocks * 5 pages/block = 40,960 pages.
+pub const MAX_MODEL_CONTEXT_PAGES: usize =
+    (MAX_MODEL_CONTEXT / PREFIX_BLOCK_TOKENS) * KV_PAGES_PER_PREFIX_BLOCK;
+/// Env override for the pinned-state budget, expressed in **unique pinned prefix tokens**.
+/// - unset / empty: pool-derived default (`default_state_pin_budget_tokens`), i.e. at most 50%
+///   of `max_kv_pages` (rounded down to whole 128-token blocks), raised to one full 1M-context
+///   state when the pool can physically hold one;
+/// - `0`: disables the pinned-state budget (the 64-handle cap and physical KV capacity still apply);
+/// - invalid value: pool-derived default + startup warning (never silently disables the budget).
+pub const STATE_PIN_BUDGET_ENV: &str = "WENFENG_MAX_STATE_PIN_TOKENS";
+
+/// Errors returned by resident-state pin/import creation paths.
+///
+/// `InvalidRequest`/`NotFound` map to HTTP 400/404; budget and KV capacity rejections map to
+/// HTTP 503 (never 500/panic) so `/v1/state/load` reports admission control cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatePinError {
+    /// Malformed state request (empty prefix chain, fewer than 128 tokens, zero blocks, ...).
+    InvalidRequest(String),
+    /// Referenced `state_id` does not exist.
+    NotFound(String),
+    /// Physical KV page pin/import failure (blocks no longer resident or pool exhausted).
+    KvPool(String),
+    /// A single state's own unique pinned prefix footprint exceeds the configured budget, so it
+    /// can never fit even after evicting every evictable state. No state is evicted in this case.
+    StateExceedsBudget { requested_tokens: usize, budget_tokens: usize },
+    /// Budget cannot be met without evicting states protected by `StateExportLease` or the
+    /// `fork_state` source handle. No state is evicted and no incoming pin/pages are retained.
+    BudgetExhausted {
+        requested_tokens: usize,
+        projected_tokens: usize,
+        budget_tokens: usize,
+        protected_states: usize,
+        evicted_states: usize,
+    },
+    /// 64-handle cap cannot be met because every remaining handle is protected.
+    TooManyHandles { max_handles: usize, protected_states: usize },
+}
+
+impl fmt::Display for StatePinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            StatePinError::InvalidRequest(m) => format!("invalid state request: {m}"),
+            StatePinError::NotFound(id) => format!("unknown state_id '{id}'"),
+            StatePinError::KvPool(m) => format!("KV pool error: {m}"),
+            StatePinError::StateExceedsBudget { requested_tokens, budget_tokens } => format!(
+                "single state requires {requested_tokens} unique pinned prefix tokens ({} KV pages), exceeding the pinned-state budget of {budget_tokens} tokens ({} pages); set {STATE_PIN_BUDGET_ENV}=0 to disable the budget or raise it",
+                state_pin_pages_for_tokens(*requested_tokens),
+                state_pin_pages_for_tokens(*budget_tokens),
+            ),
+            StatePinError::BudgetExhausted {
+                requested_tokens,
+                projected_tokens,
+                budget_tokens,
+                protected_states,
+                evicted_states,
+            } => format!(
+                "pinned-state budget exhausted: incoming state requires {requested_tokens} tokens, projected {projected_tokens} tokens even after evicting up to {evicted_states} unprotected state(s) vs budget {budget_tokens} tokens; {protected_states} protected state(s) held by export leases / fork source cannot be evicted"
+            ),
+            StatePinError::TooManyHandles { max_handles, protected_states } => format!(
+                "resident state handle cap reached ({max_handles}); all remaining {protected_states} handle(s) are protected by export leases / fork source"
+            ),
+        };
+        f.write_str(&msg)
+    }
+}
+
+impl std::error::Error for StatePinError {}
+
+/// Converts a physical KV page budget into whole 128-token prefix blocks (rounds **down**).
+pub fn state_pin_tokens_for_pages(pages: usize) -> usize {
+    (pages / KV_PAGES_PER_PREFIX_BLOCK) * PREFIX_BLOCK_TOKENS
+}
+
+/// Physical KV pages needed to pin `tokens` (rounds **up** to whole prefix blocks).
+pub fn state_pin_pages_for_tokens(tokens: usize) -> usize {
+    tokens.div_ceil(PREFIX_BLOCK_TOKENS).saturating_mul(KV_PAGES_PER_PREFIX_BLOCK)
+}
+
+/// Default pinned-state budget in unique prefix tokens, derived from the KV pool size.
+///
+/// Up to 50% of `max_kv_pages` (rounded down to whole 128-token prefix blocks) may be held by
+/// resident state handles, reserving the other ~50% for active-slot private KV and unpinned
+/// prefix cache. The default never drops below one full `MAX_MODEL_CONTEXT` state when the pool
+/// can physically hold one (`max_kv_pages >= MAX_MODEL_CONTEXT_PAGES`), so a single 1M state
+/// keeps working; for pools between one 1M state and 2x one 1M state the floor necessarily uses
+/// more than 50% of the pool. Returned value is always clamped to physical pool capacity.
+pub fn default_state_pin_budget_tokens(max_kv_pages: usize) -> usize {
+    let half_pool_tokens = state_pin_tokens_for_pages(max_kv_pages / 2);
+    let one_max_context_tokens = if max_kv_pages >= MAX_MODEL_CONTEXT_PAGES {
+        MAX_MODEL_CONTEXT
+    } else {
+        0
+    };
+    let pool_capacity_tokens = state_pin_tokens_for_pages(max_kv_pages);
+    half_pool_tokens.max(one_max_context_tokens).min(pool_capacity_tokens)
+}
+
+/// Where the resolved pinned-state budget came from (for startup logging/tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatePinBudgetSource {
+    PoolDerived,
+    EnvOverride,
+    InvalidFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatePinBudget {
+    /// Maximum unique pinned prefix tokens; `0` means the budget is disabled.
+    pub max_tokens: usize,
+    pub source: StatePinBudgetSource,
+}
+
+/// Resolves the effective budget from KV pool size and an optional env override string.
+/// `0` disables the budget; invalid strings fall back to the pool-derived default.
+pub fn resolve_state_pin_budget(max_kv_pages: usize, env_value: Option<&str>) -> StatePinBudget {
+    let default_tokens = default_state_pin_budget_tokens(max_kv_pages);
+    match env_value.map(str::trim) {
+        None | Some("") => StatePinBudget {
+            max_tokens: default_tokens,
+            source: StatePinBudgetSource::PoolDerived,
+        },
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) => StatePinBudget { max_tokens: n, source: StatePinBudgetSource::EnvOverride },
+            Err(_) => StatePinBudget {
+                max_tokens: default_tokens,
+                source: StatePinBudgetSource::InvalidFallback,
+            },
+        },
+    }
+}
+
+/// Borrowed view of a resident state used by the pure budget planner.
+#[derive(Debug, Clone, Copy)]
+pub struct StateBudgetEntry<'a> {
+    pub state_id: &'a str,
+    pub created_ts: u64,
+    /// Unique prefix-chain hashes pinned by this handle (one per 128-token block).
+    pub prefix_hashes: &'a [u64],
+}
+
+/// Pure eviction plan: which handles to evict (in deterministic order) and the resulting footprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatePinPlan {
+    /// Victim state ids, sorted oldest `created_ts` first, then ascending `state_id`.
+    pub evictions: Vec<String>,
+    /// Unique pinned prefix tokens after applying `evictions` **and** adding the incoming state.
+    pub pinned_tokens_after: usize,
+    /// Resident handles after applying `evictions` and adding the incoming state.
+    pub handles_after: usize,
+}
+
+/// Pure admission/eviction planner for pinned resident states.
+///
+/// Accounting is by **unique** pinned prefix block (128 tokens / 5 KV pages each): blocks shared
+/// by multiple handles (CoW forks or overlapping prefixes) are counted once, so the budget tracks
+/// physical KV pages pinned by state handles while a zero-copy fork costs no additional budget.
+///
+/// Rules:
+/// 1. A single incoming state whose own unique footprint exceeds `budget_tokens` is rejected with
+///    `StateExceedsBudget`; nothing is evicted.
+/// 2. Handles in `protected_ids` (active `StateExportLease` owners and a `fork_state` source) are
+///    never evicted; if the budget/cap cannot be met without them the call fails safe with
+///    `BudgetExhausted`/`TooManyHandles` and no eviction is applied (the plan is computed before
+///    any mutation).
+/// 3. Other handles are evicted in deterministic `(created_ts, state_id)` ascending order until
+///    both the token budget and the `max_handles` cap (including the incoming state) are met.
+/// 4. `budget_tokens == 0` disables only the token budget; the handle cap still applies.
+pub fn plan_state_pin_eviction(
+    states: &[StateBudgetEntry<'_>],
+    incoming_hashes: &[u64],
+    budget_tokens: usize,
+    max_handles: usize,
+    protected_ids: &HashSet<String>,
+) -> Result<StatePinPlan, StatePinError> {
+    let incoming_set: HashSet<u64> = incoming_hashes.iter().copied().collect();
+    let incoming_tokens = incoming_set.len() * PREFIX_BLOCK_TOKENS;
+    if budget_tokens > 0 && incoming_tokens > budget_tokens {
+        return Err(StatePinError::StateExceedsBudget {
+            requested_tokens: incoming_tokens,
+            budget_tokens,
+        });
+    }
+
+    // Count how many resident handles pin each prefix block. Blocks already pinned by an existing
+    // handle cost nothing extra when the incoming state shares them (CoW fork / common prefix).
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    for state in states {
+        for &hash in state.prefix_hashes {
+            *counts.entry(hash).or_insert(0) += 1;
+        }
+    }
+    let incoming_shared = incoming_set.iter().filter(|h| counts.contains_key(h)).count();
+    let mut total_tokens =
+        (counts.len() + incoming_set.len() - incoming_shared) * PREFIX_BLOCK_TOKENS;
+    let protected_count = states.iter().filter(|s| protected_ids.contains(s.state_id)).count();
+
+    let mut candidates: Vec<&StateBudgetEntry<'_>> = states
+        .iter()
+        .filter(|s| !protected_ids.contains(s.state_id))
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.created_ts.cmp(&b.created_ts).then_with(|| a.state_id.cmp(b.state_id))
+    });
+
+    let mut evictions: Vec<String> = Vec::new();
+    let mut remaining = states.len();
+    for candidate in candidates {
+        let over_budget = budget_tokens > 0 && total_tokens > budget_tokens;
+        let over_handles = remaining + 1 > max_handles;
+        if !over_budget && !over_handles {
+            break;
+        }
+        remaining -= 1;
+        for &hash in candidate.prefix_hashes {
+            let mut now_unpinned = false;
+            if let Some(count) = counts.get_mut(&hash) {
+                *count -= 1;
+                now_unpinned = *count == 0;
+            }
+            if now_unpinned {
+                counts.remove(&hash);
+                // A block also pinned by the incoming state stays pinned after this eviction.
+                if !incoming_set.contains(&hash) {
+                    total_tokens -= PREFIX_BLOCK_TOKENS;
+                }
+            }
+        }
+        evictions.push(candidate.state_id.to_string());
+    }
+
+    if budget_tokens > 0 && total_tokens > budget_tokens {
+        return Err(StatePinError::BudgetExhausted {
+            requested_tokens: incoming_tokens,
+            projected_tokens: total_tokens,
+            budget_tokens,
+            protected_states: protected_count,
+            evicted_states: evictions.len(),
+        });
+    }
+    if remaining + 1 > max_handles {
+        return Err(StatePinError::TooManyHandles {
+            max_handles,
+            protected_states: states.len() - evictions.len(),
+        });
+    }
+    Ok(StatePinPlan {
+        evictions,
+        pinned_tokens_after: total_tokens,
+        handles_after: remaining + 1,
+    })
+}
+
+/// Builds the planner's borrowed ledger from the resident state map.
+fn state_budget_entries(states: &HashMap<String, ResidentStateRecord>) -> Vec<StateBudgetEntry<'_>> {
+    states
+        .values()
+        .map(|r| StateBudgetEntry {
+            state_id: r.state_id.as_str(),
+            created_ts: r.created_ts,
+            prefix_hashes: &r.prefix_hashes,
+        })
+        .collect()
+}
+
+/// Number of complete prefix blocks an NVMe-imported state actually owns.
+fn imported_state_block_count(tokens: &[i32], pts: &[Vec<i32>; NUM_KV_SOURCES]) -> usize {
+    (tokens.len() / PREFIX_BLOCK_TOKENS)
+        .min(pts[0].len())
+        .min(pts[1].len())
+        .min(pts[2].len())
+        .min(pts[3].len() / 2)
+}
+
+/// Computes the content-addressed prefix-chain hashes for `n_blocks` of `tokens`.
+/// Mirrors `PagedKvPool::install_imported_prefix_chain` so the budget planner can evaluate an
+/// imported state *before* its pages are installed/pinned.
+fn compute_state_prefix_hashes(tokens: &[i32], n_blocks: usize) -> Vec<u64> {
+    let mut hashes = Vec::with_capacity(n_blocks);
+    let mut parent_hash = 0u64;
+    for block in 0..n_blocks {
+        let mut chunk = [0i32; PREFIX_BLOCK_TOKENS];
+        chunk.copy_from_slice(&tokens[block * PREFIX_BLOCK_TOKENS..(block + 1) * PREFIX_BLOCK_TOKENS]);
+        let h = hash_prefix_block(parent_hash, &chunk);
+        hashes.push(h);
+        parent_hash = h;
+    }
+    hashes
+}
+
+#[inline]
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// RAII lease that keeps physical KV pages and `swa_snap_id` pinned across an async `StateSave`.
 pub struct StateExportLease {
     kv_pool: Arc<Mutex<PagedKvPool>>,
+    state_export_leases: Arc<Mutex<HashMap<String, usize>>>,
+    state_id: String,
     pub tokens: Vec<i32>,
     pub page_tables: [Vec<i32>; NUM_KV_SOURCES],
     pub snap_id: i32,
@@ -813,6 +1123,25 @@ impl Drop for StateExportLease {
                 p.unpin_prefix_chain(&self.prefix_hashes);
             }
         }
+        Self::release_lease_count(&self.state_export_leases, &self.state_id);
+    }
+}
+
+impl StateExportLease {
+    /// Decrements the per-state in-flight export lease count (used by Drop and error rollback).
+    fn release_lease_count(leases: &Mutex<HashMap<String, usize>>, state_id: &str) {
+        if let Ok(mut leases) = leases.lock() {
+            let remove = match leases.get_mut(state_id) {
+                Some(count) => {
+                    *count = count.saturating_sub(1);
+                    *count == 0
+                }
+                None => false,
+            };
+            if remove {
+                leases.remove(state_id);
+            }
+        }
     }
 }
 
@@ -822,6 +1151,10 @@ pub struct BatchScheduler {
     slot_cv: Arc<Condvar>,
     pub metrics: Arc<ServerMetrics>,
     pub states: Mutex<HashMap<String, ResidentStateRecord>>,
+    /// In-flight `StateExportLease` count per state id; leased handles are protected from budget eviction.
+    state_export_leases: Arc<Mutex<HashMap<String, usize>>>,
+    /// Maximum unique pinned prefix tokens across resident states; `0` disables the token budget.
+    state_pin_budget_tokens: usize,
     state_seq: AtomicU64,
     baseline_swap_mib: AtomicU64,
     mem_guard_last_log_s: AtomicU64,
@@ -844,6 +1177,48 @@ pub fn trim_host_heap() {}
 
 impl BatchScheduler {
     pub fn new(cfg: ServerConfig) -> Self {
+        let env_raw = std::env::var(STATE_PIN_BUDGET_ENV).ok();
+        let budget = resolve_state_pin_budget(cfg.max_kv_pages, env_raw.as_deref());
+        match budget.source {
+            StatePinBudgetSource::EnvOverride => eprintln!(
+                "[WenFeng StatePin] pinned-state budget: {} unique tokens ({} prefix blocks, {} KV pages) from {}={} (0 = unlimited; 64-handle cap still applies)",
+                budget.max_tokens,
+                budget.max_tokens / PREFIX_BLOCK_TOKENS,
+                state_pin_pages_for_tokens(budget.max_tokens),
+                STATE_PIN_BUDGET_ENV,
+                budget.max_tokens,
+            ),
+            StatePinBudgetSource::InvalidFallback => eprintln!(
+                "[WenFeng StatePin] invalid {} value (expected non-negative integer tokens; 0 = unlimited); falling back to pool-derived budget: {} unique tokens ({} prefix blocks, {} KV pages)",
+                STATE_PIN_BUDGET_ENV,
+                budget.max_tokens,
+                budget.max_tokens / PREFIX_BLOCK_TOKENS,
+                state_pin_pages_for_tokens(budget.max_tokens),
+            ),
+            StatePinBudgetSource::PoolDerived => {
+                if budget.max_tokens == 0 {
+                    eprintln!(
+                        "[WenFeng StatePin] pinned-state budget disabled (pool too small to hold one prefix block; max_kv_pages={})",
+                        cfg.max_kv_pages
+                    );
+                } else {
+                    eprintln!(
+                        "[WenFeng StatePin] pinned-state budget: {} unique tokens ({} prefix blocks, {} KV pages; pool-derived from max_kv_pages={}, at most 50% of pages but >= one 1M-context state when the pool can hold it)",
+                        budget.max_tokens,
+                        budget.max_tokens / PREFIX_BLOCK_TOKENS,
+                        state_pin_pages_for_tokens(budget.max_tokens),
+                        cfg.max_kv_pages,
+                    );
+                }
+            }
+        }
+        Self::new_with_state_pin_budget(cfg, budget.max_tokens)
+    }
+
+    /// Constructs a scheduler with an explicit pinned-state budget (unique prefix tokens;
+    /// `0` disables the token budget). `new()` resolves `WENFENG_MAX_STATE_PIN_TOKENS` and then
+    /// delegates here; tests use this to pin an exact budget deterministically.
+    pub(crate) fn new_with_state_pin_budget(cfg: ServerConfig, state_pin_budget_tokens: usize) -> Self {
         let pool = PagedKvPool::new(cfg.max_concurrency, cfg.max_kv_pages);
         let (_, init_swap) = Self::host_mem_mib();
         Self {
@@ -852,10 +1227,17 @@ impl BatchScheduler {
             slot_cv: Arc::new(Condvar::new()),
             metrics: Arc::new(ServerMetrics::default()),
             states: Mutex::new(HashMap::new()),
+            state_export_leases: Arc::new(Mutex::new(HashMap::new())),
+            state_pin_budget_tokens,
             state_seq: AtomicU64::new(1),
             baseline_swap_mib: AtomicU64::new(init_swap),
             mem_guard_last_log_s: AtomicU64::new(0),
         }
+    }
+
+    /// Effective pinned-state budget in unique prefix tokens (`0` = token budget disabled).
+    pub fn state_pin_budget_tokens(&self) -> usize {
+        self.state_pin_budget_tokens
     }
 
     /// Captures post-boot OS swap baseline after model weights finish loading and trims glibc arenas
@@ -918,45 +1300,122 @@ impl BatchScheduler {
 
     fn next_state_id(&self) -> String {
         let seq = self.state_seq.fetch_add(1, Ordering::Relaxed);
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        format!("st_wenfeng_{ts}_{seq}")
+        // Zero-pad the sequence so the `state_id` tie-break for same-second `created_ts` values
+        // preserves creation order deterministically (`_000002` < `_000010`).
+        format!("st_wenfeng_{}_{seq:06}", unix_secs())
     }
 
-    /// Pins an already-computed aligned prefix chain from `tokens` as a named resident state handle.
-    pub fn register_state_from_prefix(
+    /// Handles that budget/handle-cap eviction must never evict: owners of active
+    /// `StateExportLease`s plus an optional extra (the `fork_state` source handle).
+    /// Caller must hold `self.states` lock so lease acquisition and eviction cannot race.
+    fn protected_state_ids(&self, extra: Option<&str>) -> HashSet<String> {
+        let mut ids: HashSet<String> = self
+            .state_export_leases
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        if let Some(id) = extra {
+            ids.insert(id.to_string());
+        }
+        ids
+    }
+
+    /// Fast pre-flight check for a single incoming state before expensive GPU prefill / NVMe import.
+    /// Returns `StateExceedsBudget` when this state alone cannot fit even on an empty state table;
+    /// admission under concurrent pins is re-checked under the `states` lock at commit time.
+    pub fn precheck_state_pin_budget(&self, n_tokens: usize) -> Result<(), StatePinError> {
+        let incoming_tokens = (n_tokens / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
+        if self.state_pin_budget_tokens > 0 && incoming_tokens > self.state_pin_budget_tokens {
+            return Err(StatePinError::StateExceedsBudget {
+                requested_tokens: incoming_tokens,
+                budget_tokens: self.state_pin_budget_tokens,
+            });
+        }
+        Ok(())
+    }
+
+    fn log_state_pin_evictions(&self, plan: &StatePinPlan, incoming_tokens: usize) {
+        if plan.evictions.is_empty() {
+            return;
+        }
+        let budget_desc = if self.state_pin_budget_tokens == 0 {
+            "unlimited".to_string()
+        } else {
+            format!("{} tokens", self.state_pin_budget_tokens)
+        };
+        eprintln!(
+            "[WenFeng StatePin] evicted {} resident state(s) [{}] (oldest created_ts, tie-break state_id) to admit a {}-token state: pinned={} tokens, budget={}, handles={}/{}",
+            plan.evictions.len(),
+            plan.evictions.join(","),
+            incoming_tokens,
+            plan.pinned_tokens_after,
+            budget_desc,
+            plan.handles_after,
+            MAX_RESIDENT_STATE_HANDLES,
+        );
+    }
+
+    /// Core pin path shared by `register_state_from_prefix` and `fork_state`.
+    ///
+    /// Caller must hold `self.states` lock. Pins the incoming chain first (so concurrent LRU
+    /// eviction cannot remove its blocks while we plan), computes the deterministic eviction plan,
+    /// then applies evictions and inserts the new handle. On rejection the fresh pin is released
+    /// and no existing state is evicted.
+    fn register_state_chain_locked(
         &self,
+        st: &mut HashMap<String, ResidentStateRecord>,
         prefix_hashes: Vec<u64>,
         aligned_tokens: Vec<i32>,
-    ) -> Result<(String, usize, Option<i32>), String> {
+        protected_extra: Option<&str>,
+    ) -> Result<(String, usize, Option<i32>), StatePinError> {
         if prefix_hashes.is_empty() || aligned_tokens.len() < PREFIX_BLOCK_TOKENS {
-            return Err("state snapshot requires at least 128 tokens (1 prefix block)".into());
+            return Err(StatePinError::InvalidRequest(
+                "state snapshot requires at least 128 tokens (1 prefix block)".into(),
+            ));
         }
         let swa_snap_id = {
             let mut p = self.kv_pool.lock().unwrap();
             if !p.pin_prefix_chain(&prefix_hashes) {
-                return Err("failed to pin prefix chain in KV pool".into());
+                return Err(StatePinError::KvPool("failed to pin prefix chain in KV pool".into()));
             }
             p.collect_prefix_chain_pages(&prefix_hashes).and_then(|(_, sid)| sid)
         };
-        let n_toks = aligned_tokens.len();
-        let id = self.next_state_id();
-        let created_ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let mut st = self.states.lock().unwrap();
-        // Bound resident state handles (evict oldest if > 64)
-        if st.len() >= 64 {
-            if let Some(oldest_k) = st.iter().min_by_key(|(_, v)| v.created_ts).map(|(k, _)| k.clone()) {
-                if let Some(old) = st.remove(&oldest_k) {
-                    let mut p = self.kv_pool.lock().unwrap();
+
+        let ledger = state_budget_entries(st);
+        let protected = self.protected_state_ids(protected_extra);
+        let plan = match plan_state_pin_eviction(
+            &ledger,
+            &prefix_hashes,
+            self.state_pin_budget_tokens,
+            MAX_RESIDENT_STATE_HANDLES,
+            &protected,
+        ) {
+            Ok(plan) => plan,
+            Err(e) => {
+                // Roll back the fresh pin; nothing else was mutated.
+                self.kv_pool.lock().unwrap().unpin_prefix_chain(&prefix_hashes);
+                eprintln!("[WenFeng StatePin] rejected state pin: {e}");
+                return Err(e);
+            }
+        };
+        if !prefix_hashes.is_empty() {
+            let incoming_tokens = prefix_hashes.len() * PREFIX_BLOCK_TOKENS;
+            self.log_state_pin_evictions(&plan, incoming_tokens);
+        }
+        if !plan.evictions.is_empty() {
+            let mut p = self.kv_pool.lock().unwrap();
+            for victim in &plan.evictions {
+                if let Some(old) = st.remove(victim) {
                     p.unpin_prefix_chain(&old.prefix_hashes);
                 }
             }
         }
+
+        let n_toks = aligned_tokens.len();
+        let id = self.next_state_id();
+        let created_ts = unix_secs();
         st.insert(
             id.clone(),
             ResidentStateRecord {
@@ -970,16 +1429,43 @@ impl BatchScheduler {
         Ok((id, n_toks, swa_snap_id))
     }
 
+    /// Pins an already-computed aligned prefix chain from `tokens` as a named resident state handle.
+    ///
+    /// Enforces the pinned-state token/page budget and the 64-handle cap: when adding this state
+    /// would exceed either limit, unpinned resident states are evicted deterministically (oldest
+    /// `created_ts` first, then ascending `state_id`) until it fits. States guarded by a
+    /// `StateExportLease` are never evicted; if the budget cannot be met without them the call
+    /// fails cleanly with `StatePinError::BudgetExhausted` and leaves the state table unchanged.
+    /// A state whose own unique pinned footprint exceeds the budget fails with
+    /// `StatePinError::StateExceedsBudget` without evicting anything or leaking a pin.
+    pub fn register_state_from_prefix(
+        &self,
+        prefix_hashes: Vec<u64>,
+        aligned_tokens: Vec<i32>,
+    ) -> Result<(String, usize, Option<i32>), StatePinError> {
+        let mut st = self.states.lock().unwrap();
+        self.register_state_chain_locked(&mut st, prefix_hashes, aligned_tokens, None)
+    }
+
     /// `< 0.1 ms` O(blocks) zero-copy CoW fork of an existing resident state!
-    pub fn fork_state(&self, src_state_id: &str) -> Result<(String, usize, f64), String> {
+    ///
+    /// The source handle is protected from budget/handle-cap eviction while the fork is created,
+    /// and shared prefix blocks are counted once against the pinned-state budget. If the budget or
+    /// handle cap cannot be met without evicting the source or export-leased states, the fork fails
+    /// cleanly and no state is evicted.
+    pub fn fork_state(&self, src_state_id: &str) -> Result<(String, usize, f64), StatePinError> {
         let t0 = Instant::now();
-        let rec = {
-            let st = self.states.lock().unwrap();
-            st.get(src_state_id)
-                .cloned()
-                .ok_or_else(|| format!("unknown state_id '{src_state_id}'"))?
+        let mut st = self.states.lock().unwrap();
+        let (prefix_hashes, tokens) = match st.get(src_state_id) {
+            Some(rec) => (rec.prefix_hashes.clone(), rec.tokens.clone()),
+            None => return Err(StatePinError::NotFound(src_state_id.to_string())),
         };
-        let (new_id, n_toks, _) = self.register_state_from_prefix(rec.prefix_hashes, rec.tokens)?;
+        let (new_id, n_toks, _) = self.register_state_chain_locked(
+            &mut st,
+            prefix_hashes,
+            tokens,
+            Some(src_state_id),
+        )?;
         Ok((new_id, n_toks, t0.elapsed().as_secs_f64() * 1e3))
     }
 
@@ -1007,25 +1493,48 @@ impl BatchScheduler {
     }
 
     /// Atomically reads export page tables and acquires a physical KV pin lease for async `StateSave`.
+    ///
+    /// Also registers an in-flight export lease count for `state_id` while holding the `states`
+    /// lock, so budget/handle-cap eviction skips this handle until the lease is dropped (including
+    /// timeout reaper paths). Explicit `/v1/state/unload` remains allowed; the extra physical pin
+    /// keeps pages alive until the async save completes.
     pub fn get_state_export_lease(&self, state_id: &str) -> Result<StateExportLease, String> {
-        let rec = {
-            let st = self.states.lock().unwrap();
-            st.get(state_id)
-                .cloned()
-                .ok_or_else(|| format!("unknown state_id '{state_id}'"))?
-        };
-        let mut p = self.kv_pool.lock().unwrap();
-        let (pts, snap_opt) = p
-            .collect_prefix_chain_pages(&rec.prefix_hashes)
-            .ok_or_else(|| "state prefix blocks no longer resident in KV pool".to_string())?;
-        let snap_id = snap_opt.ok_or_else(|| "state does not own an SWA-128 snapshot".to_string())?;
-        if !p.pin_prefix_chain(&rec.prefix_hashes) {
-            return Err("failed to pin state prefix blocks for export".to_string());
+        let st = self.states.lock().unwrap();
+        let rec = st
+            .get(state_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown state_id '{state_id}'"))?;
+        {
+            let mut leases = self.state_export_leases.lock().unwrap();
+            *leases.entry(state_id.to_string()).or_insert(0) += 1;
         }
+        let prepared = {
+            let mut p = self.kv_pool.lock().unwrap();
+            match p.collect_prefix_chain_pages(&rec.prefix_hashes) {
+                Some((pts, Some(snap_id))) => {
+                    if p.pin_prefix_chain(&rec.prefix_hashes) {
+                        Ok((pts, snap_id))
+                    } else {
+                        Err("failed to pin state prefix blocks for export".to_string())
+                    }
+                }
+                Some((_, None)) => Err("state does not own an SWA-128 snapshot".to_string()),
+                None => Err("state prefix blocks no longer resident in KV pool".to_string()),
+            }
+        };
+        let (page_tables, snap_id) = match prepared {
+            Ok(x) => x,
+            Err(e) => {
+                StateExportLease::release_lease_count(&self.state_export_leases, state_id);
+                return Err(e);
+            }
+        };
         Ok(StateExportLease {
             kv_pool: Arc::clone(&self.kv_pool),
+            state_export_leases: Arc::clone(&self.state_export_leases),
+            state_id: state_id.to_string(),
             tokens: rec.tokens,
-            page_tables: pts,
+            page_tables,
             snap_id,
             prefix_hashes: rec.prefix_hashes,
         })
@@ -1042,61 +1551,95 @@ impl BatchScheduler {
     }
 
     /// Commits 4-node NVMe-loaded KV pages into `prefix_cache` (`share_to_prefix_cache` dual-write!) and registers a `state_id`.
+    ///
+    /// With `pin_state = true`, the same pinned-state budget / 64-handle / export-lease protection
+    /// rules as `register_state_from_prefix` are enforced. The budget plan is computed **before**
+    /// the imported pages are installed/pinned: on budget/handle rejection the imported pages and
+    /// `snap_id` are reclaimed via `abort_import_pages` before returning `StatePinError`, so a clean
+    /// 503 from `/v1/state/load` leaks neither pinned nor imported KV pages.
     pub fn commit_imported_state(
         &self,
         tokens: Vec<i32>,
         pts: &[Vec<i32>; NUM_KV_SOURCES],
         snap_id: i32,
         pin_state: bool,
-    ) -> Result<(String, usize), String> {
+    ) -> Result<(String, usize), StatePinError> {
+        let n_blocks = imported_state_block_count(&tokens, pts);
+        if !pin_state {
+            // No resident handle is created; pages enter the unpinned prefix cache only.
+            let hashes = {
+                let mut p = self.kv_pool.lock().unwrap();
+                p.install_imported_prefix_chain(&tokens, pts, snap_id, false)
+            };
+            let id = self.next_state_id();
+            return Ok((id, hashes.len() * PREFIX_BLOCK_TOKENS));
+        }
+        if n_blocks == 0 {
+            self.kv_pool.lock().unwrap().abort_import_pages(pts, snap_id);
+            return Err(StatePinError::InvalidRequest(
+                "snapshot has zero importable prefix blocks".into(),
+            ));
+        }
+
+        // Pre-compute the exact hash chain that `install_imported_prefix_chain` will install so
+        // the budget planner can evaluate unique/shared blocks before any page is installed.
+        let incoming_hashes = compute_state_prefix_hashes(&tokens, n_blocks);
+        let incoming_tokens = incoming_hashes.len() * PREFIX_BLOCK_TOKENS;
+        let mut st = self.states.lock().unwrap();
+        let ledger = state_budget_entries(&st);
+        let protected = self.protected_state_ids(None);
+        let plan = match plan_state_pin_eviction(
+            &ledger,
+            &incoming_hashes,
+            self.state_pin_budget_tokens,
+            MAX_RESIDENT_STATE_HANDLES,
+            &protected,
+        ) {
+            Ok(plan) => plan,
+            Err(e) => {
+                // Roll back the already-allocated import pages/snap before returning; no state
+                // handle was inserted and no existing state was evicted.
+                self.kv_pool.lock().unwrap().abort_import_pages(pts, snap_id);
+                eprintln!("[WenFeng StatePin] rejected imported state pin: {e}");
+                return Err(e);
+            }
+        };
+        self.log_state_pin_evictions(&plan, incoming_tokens);
+
         let hashes = {
             let mut p = self.kv_pool.lock().unwrap();
-            p.install_imported_prefix_chain(&tokens, pts, snap_id, pin_state)
+            for victim in &plan.evictions {
+                if let Some(old) = st.remove(victim) {
+                    p.unpin_prefix_chain(&old.prefix_hashes);
+                }
+            }
+            p.install_imported_prefix_chain(&tokens, pts, snap_id, true)
         };
         let n_toks = hashes.len() * PREFIX_BLOCK_TOKENS;
         let aligned = tokens[..n_toks].to_vec();
         let id = self.next_state_id();
-        let created_ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if pin_state {
-            let mut st = self.states.lock().unwrap();
-            // Enforce the same 64-handle cap as register_state_from_prefix so repeated /v1/state/load cannot exhaust KV!
-            while st.len() >= 64 {
-                if let Some(oldest_k) = st.iter().min_by_key(|(_, v)| v.created_ts).map(|(k, _)| k.clone()) {
-                    if let Some(old) = st.remove(&oldest_k) {
-                        let mut p = self.kv_pool.lock().unwrap();
-                        p.unpin_prefix_chain(&old.prefix_hashes);
-                    }
-                } else {
-                    break;
-                }
-            }
-            st.insert(
-                id.clone(),
-                ResidentStateRecord {
-                    state_id: id.clone(),
-                    tokens: aligned,
-                    prefix_hashes: hashes,
-                    swa_snap_id: Some(snap_id),
-                    created_ts,
-                },
-            );
-        }
+        let created_ts = unix_secs();
+        st.insert(
+            id.clone(),
+            ResidentStateRecord {
+                state_id: id.clone(),
+                tokens: aligned,
+                prefix_hashes: hashes,
+                swa_snap_id: Some(snap_id),
+                created_ts,
+            },
+        );
         Ok((id, n_toks))
     }
 
     /// Unpins and removes a resident state handle so its KV blocks return to LRU eviction.
     pub fn unload_state(&self, state_id: &str) -> Result<usize, String> {
-        let removed = {
-            let mut st = self.states.lock().unwrap();
-            st.remove(state_id)
-                .ok_or_else(|| format!("unknown state_id '{state_id}'"))?
-        };
+        let mut st = self.states.lock().unwrap();
+        let removed = st
+            .remove(state_id)
+            .ok_or_else(|| format!("unknown state_id '{state_id}'"))?;
         let n_toks = removed.tokens.len();
-        let mut p = self.kv_pool.lock().unwrap();
-        p.unpin_prefix_chain(&removed.prefix_hashes);
+        self.kv_pool.lock().unwrap().unpin_prefix_chain(&removed.prefix_hashes);
         Ok(n_toks)
     }
 
@@ -1432,5 +1975,529 @@ mod tests {
         assert!(BatchScheduler::mem_pressure_exceeded(4096, 1700, 600, 1, 768, 1024));
         // Explicit 0 disables guards cleanly.
         assert!(!BatchScheduler::mem_pressure_exceeded(256, 8000, 0, 8, 0, 0));
+    }
+
+    fn state_entry<'a>(state_id: &'a str, created_ts: u64, hashes: &'a [u64]) -> StateBudgetEntry<'a> {
+        StateBudgetEntry { state_id, created_ts, prefix_hashes: hashes }
+    }
+
+    fn protected_set(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// Inserts `n_blocks` pages for `token_base..` into `prefix_cache` without pinning a state.
+    fn install_unpinned_chain(sched: &BatchScheduler, token_base: i32, n_blocks: usize) -> (Vec<u64>, Vec<i32>) {
+        let tokens: Vec<i32> =
+            (token_base..token_base + (n_blocks * PREFIX_BLOCK_TOKENS) as i32).collect();
+        let expected = compute_state_prefix_hashes(&tokens, n_blocks);
+        let (pts, snap_id) = sched.alloc_import_state_pages(n_blocks).unwrap();
+        let installed = {
+            let mut p = sched.kv_pool.lock().unwrap();
+            p.install_imported_prefix_chain(&tokens, &pts, snap_id, false)
+        };
+        assert_eq!(installed, expected, "precomputed budget hashes must match pool install chain");
+        (expected, tokens)
+    }
+
+    /// Imports a fresh NVMe-shaped state through the real `commit_imported_state` path.
+    fn import_state(
+        sched: &BatchScheduler,
+        token_base: i32,
+        n_blocks: usize,
+    ) -> Result<(String, usize), StatePinError> {
+        let tokens: Vec<i32> =
+            (token_base..token_base + (n_blocks * PREFIX_BLOCK_TOKENS) as i32).collect();
+        let (pts, snap_id) = sched.alloc_import_state_pages(n_blocks).unwrap();
+        sched.commit_imported_state(tokens, &pts, snap_id, true)
+    }
+
+    fn state_ids(sched: &BatchScheduler) -> Vec<String> {
+        sched.states.lock().unwrap().keys().cloned().collect()
+    }
+
+    #[test]
+    fn test_state_pin_budget_arithmetic_and_env_semantics() {
+        // 1 prefix block = 128 tokens = 5 KV pages.
+        assert_eq!(state_pin_tokens_for_pages(5), 128);
+        assert_eq!(state_pin_tokens_for_pages(4), 0);
+        assert_eq!(state_pin_tokens_for_pages(9), 128);
+        assert_eq!(state_pin_pages_for_tokens(128), 5);
+        assert_eq!(state_pin_pages_for_tokens(129), 10);
+        assert_eq!(state_pin_pages_for_tokens(0), 0);
+        assert_eq!(state_pin_pages_for_tokens(MAX_MODEL_CONTEXT), 40_960);
+        assert_eq!(MAX_MODEL_CONTEXT_PAGES, 40_960);
+
+        // Default pool 131,072 pages: 50% = 65,536 pages => 13,107 whole blocks = 1,677,696 tokens.
+        assert_eq!(default_state_pin_budget_tokens(131_072), 1_677_696);
+        assert_eq!(state_pin_pages_for_tokens(1_677_696), 65_535);
+        assert!(state_pin_pages_for_tokens(default_state_pin_budget_tokens(131_072)) <= 131_072 / 2);
+        // Must admit one full 1M-context state (40,960 pages = 31.25% of the default pool)...
+        assert!(default_state_pin_budget_tokens(131_072) >= MAX_MODEL_CONTEXT);
+        // ...but not two distinct 1M states at once, and never three (audit 23: 3 x 40,960 pages).
+        assert!(2 * MAX_MODEL_CONTEXT > default_state_pin_budget_tokens(131_072));
+        assert!(3 * MAX_MODEL_CONTEXT > default_state_pin_budget_tokens(131_072));
+
+        // Pools sized for exactly one 1M state: floor to one 1M state; anything smaller cannot.
+        assert_eq!(default_state_pin_budget_tokens(MAX_MODEL_CONTEXT_PAGES), MAX_MODEL_CONTEXT);
+        assert!(default_state_pin_budget_tokens(MAX_MODEL_CONTEXT_PAGES - 1) < MAX_MODEL_CONTEXT);
+        // Tiny pools clamp to physical capacity (existing 64-page test config keeps 1 block room).
+        assert_eq!(default_state_pin_budget_tokens(64), 768);
+        assert_eq!(default_state_pin_budget_tokens(0), 0);
+
+        // Env semantics: unset/blank -> pool default; numeric -> override (0 = unlimited); invalid -> default.
+        let d = resolve_state_pin_budget(131_072, None);
+        assert_eq!(d, StatePinBudget { max_tokens: 1_677_696, source: StatePinBudgetSource::PoolDerived });
+        assert_eq!(resolve_state_pin_budget(131_072, Some("  ")).source, StatePinBudgetSource::PoolDerived);
+        assert_eq!(
+            resolve_state_pin_budget(131_072, Some("0")),
+            StatePinBudget { max_tokens: 0, source: StatePinBudgetSource::EnvOverride }
+        );
+        assert_eq!(
+            resolve_state_pin_budget(131_072, Some(" 2097152 ")),
+            StatePinBudget { max_tokens: 2_097_152, source: StatePinBudgetSource::EnvOverride }
+        );
+        for bad in ["not-a-number", "-1", "1.5", "12x"] {
+            let r = resolve_state_pin_budget(131_072, Some(bad));
+            assert_eq!(r.source, StatePinBudgetSource::InvalidFallback, "bad env {bad}");
+            assert_eq!(r.max_tokens, 1_677_696, "invalid env must fall back to pool-derived default");
+            assert!(r.max_tokens > 0, "invalid env must never silently disable the budget");
+        }
+    }
+
+    #[test]
+    fn test_state_pin_planner_order_ties_shared_protection_and_over_budget() {
+        let h = [1u64, 2, 3, 4, 5, 6, 7];
+        let (h1, h2, h3, h4, h5) = ([h[0]], [h[1]], [h[2]], [h[3]], [h[4]]);
+        let none = HashSet::new();
+
+        // Deterministic order: oldest created_ts first, ties broken by ascending state_id.
+        let states = vec![
+            state_entry("st_b", 100, &h1),
+            state_entry("st_a", 100, &h2),
+            state_entry("st_0", 99, &h3),
+            state_entry("st_z", 100, &h4),
+        ];
+        // 4 resident blocks + 1 incoming = 5; budget 2 blocks => evict 3 oldest until 2 remain.
+        let plan = plan_state_pin_eviction(&states, &h5, 2 * PREFIX_BLOCK_TOKENS, 64, &none).unwrap();
+        assert_eq!(plan.evictions, vec!["st_0", "st_a", "st_b"]);
+        assert_eq!(plan.pinned_tokens_after, 2 * PREFIX_BLOCK_TOKENS);
+        assert_eq!(plan.handles_after, 2);
+
+        // Shared prefix blocks (CoW fork) are counted once; a protected source/lease is never evicted.
+        let shared = [h[0], h[1]];
+        let other = [h[2]];
+        let states = vec![
+            state_entry("src", 10, &shared),
+            state_entry("other", 20, &other),
+        ];
+        let protected = protected_set(&["src"]);
+        // Incoming fork shares src's 2 blocks => union is 3 blocks; budget 2 blocks evicts `other` only.
+        let plan = plan_state_pin_eviction(&states, &shared, 2 * PREFIX_BLOCK_TOKENS, 64, &protected).unwrap();
+        assert_eq!(plan.evictions, vec!["other"]);
+        assert_eq!(plan.pinned_tokens_after, 2 * PREFIX_BLOCK_TOKENS);
+        // A protected state and an unprotected state that fits needs no eviction.
+        let plan = plan_state_pin_eviction(&states, &shared, 3 * PREFIX_BLOCK_TOKENS, 64, &protected).unwrap();
+        assert!(plan.evictions.is_empty());
+        assert_eq!(plan.pinned_tokens_after, 3 * PREFIX_BLOCK_TOKENS);
+
+        // Fail safe: protected states + incoming exceed budget => clear BudgetExhausted error.
+        let prot = [h[0], h[1]];
+        let unprot = [h[2]];
+        let incoming = [h[3], h[4]];
+        let states = vec![
+            state_entry("leased", 5, &prot),
+            state_entry("loose", 6, &unprot),
+        ];
+        let err = plan_state_pin_eviction(
+            &states,
+            &incoming,
+            3 * PREFIX_BLOCK_TOKENS,
+            64,
+            &protected_set(&["leased"]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            StatePinError::BudgetExhausted {
+                requested_tokens: 2 * PREFIX_BLOCK_TOKENS,
+                projected_tokens: 4 * PREFIX_BLOCK_TOKENS,
+                budget_tokens: 3 * PREFIX_BLOCK_TOKENS,
+                protected_states: 1,
+                evicted_states: 1,
+            }
+        );
+
+        // A single state larger than the whole budget fails before any eviction.
+        let states = vec![state_entry("old", 1, &h1)];
+        let err = plan_state_pin_eviction(
+            &states,
+            &incoming,
+            PREFIX_BLOCK_TOKENS,
+            64,
+            &none,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            StatePinError::StateExceedsBudget {
+                requested_tokens: 2 * PREFIX_BLOCK_TOKENS,
+                budget_tokens: PREFIX_BLOCK_TOKENS,
+            }
+        );
+        let err = plan_state_pin_eviction(
+            &states,
+            &[h[0], h[1], h[2]],
+            2 * PREFIX_BLOCK_TOKENS,
+            64,
+            &none,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            StatePinError::StateExceedsBudget {
+                requested_tokens: 3 * PREFIX_BLOCK_TOKENS,
+                budget_tokens: 2 * PREFIX_BLOCK_TOKENS,
+            }
+        );
+
+        // `0` disables the token budget only; over-budget incoming is admitted.
+        let states = vec![state_entry("old", 1, &h1)];
+        let big = [h[1], h[2], h[3]];
+        let plan = plan_state_pin_eviction(&states, &big, 0, 64, &none).unwrap();
+        assert!(plan.evictions.is_empty());
+        assert_eq!(plan.pinned_tokens_after, 4 * PREFIX_BLOCK_TOKENS);
+        assert_eq!(plan.handles_after, 2);
+
+        // 64-handle cap uses the same deterministic order, independent of the token budget.
+        let states = vec![
+            state_entry("st_b", 5, &h1),
+            state_entry("st_a", 5, &h2),
+        ];
+        let plan = plan_state_pin_eviction(&states, &h3, 0, 2, &none).unwrap();
+        assert_eq!(plan.evictions, vec!["st_a"]);
+        assert_eq!(plan.handles_after, 2);
+        // If every remaining handle is protected, the cap fails safe instead of exceeding 64.
+        let err = plan_state_pin_eviction(&states, &h3, 0, 2, &protected_set(&["st_a", "st_b"]))
+            .unwrap_err();
+        assert_eq!(err, StatePinError::TooManyHandles { max_handles: 2, protected_states: 2 });
+    }
+
+    #[test]
+    fn test_register_state_budget_evicts_oldest_and_over_budget_register_leaks_no_pin() {
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 1024;
+        let sched = BatchScheduler::new_with_state_pin_budget(cfg.clone(), 2 * PREFIX_BLOCK_TOKENS);
+        assert_eq!(sched.state_pin_budget_tokens(), 2 * PREFIX_BLOCK_TOKENS);
+
+        let (a_hashes, a_tokens) = install_unpinned_chain(&sched, 1_000, 1);
+        let (a_id, a_toks, _) = sched
+            .register_state_from_prefix(a_hashes, a_tokens[..PREFIX_BLOCK_TOKENS].to_vec())
+            .unwrap();
+        assert_eq!(a_toks, PREFIX_BLOCK_TOKENS);
+        let (b_hashes, b_tokens) = install_unpinned_chain(&sched, 2_000, 1);
+        let (b_id, _, _) = sched
+            .register_state_from_prefix(b_hashes, b_tokens[..PREFIX_BLOCK_TOKENS].to_vec())
+            .unwrap();
+        assert_eq!(sched.states.lock().unwrap().len(), 2);
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 10);
+
+        // Third 128-token state: budget is 2 blocks, so the oldest (A) is evicted.
+        let (c_hashes, c_tokens) = install_unpinned_chain(&sched, 3_000, 1);
+        let (c_id, _, _) = sched
+            .register_state_from_prefix(c_hashes, c_tokens[..PREFIX_BLOCK_TOKENS].to_vec())
+            .unwrap();
+        {
+            let st = sched.states.lock().unwrap();
+            assert_eq!(st.len(), 2, "64-handle cap is not the limiter here; token budget must cap at 2 blocks");
+            assert!(!st.contains_key(&a_id), "oldest state must be evicted on budget overflow");
+            assert!(st.contains_key(&b_id));
+            assert!(st.contains_key(&c_id));
+        }
+        // Evicted A's block is unpinned => reclaimable by LRU; B and C remain pinned.
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 15);
+        assert_eq!(sched.kv_pool.lock().unwrap().evict_lru_unpinned(10_000), 5);
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 10);
+        assert_eq!(sched.kv_pool.lock().unwrap().evict_lru_unpinned(10_000), 0);
+        assert!(sched.get_state_tokens(&a_id).is_none());
+        assert!(sched.get_state_tokens(&b_id).is_some());
+        assert!(sched.get_state_tokens(&c_id).is_some());
+
+        // Over-budget single state (3 blocks > budget 2 blocks): clean error, existing states untouched,
+        // and the fresh pin is rolled back so all 15 pages become reclaimable (no leaked pin!).
+        let sched2 = BatchScheduler::new_with_state_pin_budget(cfg, 2 * PREFIX_BLOCK_TOKENS);
+        let (d_hashes, d_tokens) = install_unpinned_chain(&sched2, 50_000, 3);
+        assert_eq!(sched2.kv_pool.lock().unwrap().used_pages(), 15);
+        assert_eq!(
+            sched2.precheck_state_pin_budget(3 * PREFIX_BLOCK_TOKENS),
+            Err(StatePinError::StateExceedsBudget {
+                requested_tokens: 3 * PREFIX_BLOCK_TOKENS,
+                budget_tokens: 2 * PREFIX_BLOCK_TOKENS,
+            })
+        );
+        assert!(sched2.precheck_state_pin_budget(2 * PREFIX_BLOCK_TOKENS).is_ok());
+        let err = sched2
+            .register_state_from_prefix(d_hashes, d_tokens)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            StatePinError::StateExceedsBudget {
+                requested_tokens: 3 * PREFIX_BLOCK_TOKENS,
+                budget_tokens: 2 * PREFIX_BLOCK_TOKENS,
+            }
+        );
+        assert!(sched2.states.lock().unwrap().is_empty());
+        assert_eq!(sched2.kv_pool.lock().unwrap().used_pages(), 15);
+        assert_eq!(
+            sched2.kv_pool.lock().unwrap().evict_lru_unpinned(10_000),
+            15,
+            "rejected over-budget register must not leave any pinned blocks behind"
+        );
+        assert_eq!(sched2.kv_pool.lock().unwrap().used_pages(), 0);
+    }
+
+    #[test]
+    fn test_commit_imported_state_budget_evicts_oldest_and_reclaims_unpinned_pages() {
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 2048;
+        let sched = BatchScheduler::new_with_state_pin_budget(cfg, 2 * PREFIX_BLOCK_TOKENS);
+
+        let (a_id, a_toks) = import_state(&sched, 1_000, 1).unwrap();
+        assert_eq!(a_toks, PREFIX_BLOCK_TOKENS);
+        let (b_id, _) = import_state(&sched, 2_000, 1).unwrap();
+        assert_eq!(sched.states.lock().unwrap().len(), 2);
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 10);
+
+        // Third imported 1-block state exceeds the 2-block budget => oldest (A) evicted, B/C resident.
+        let (c_id, c_toks) = import_state(&sched, 3_000, 1).unwrap();
+        assert_eq!(c_toks, PREFIX_BLOCK_TOKENS);
+        {
+            let st = sched.states.lock().unwrap();
+            assert_eq!(st.len(), 2);
+            assert!(!st.contains_key(&a_id));
+            assert!(st.contains_key(&b_id));
+            assert!(st.contains_key(&c_id));
+        }
+        // A's pages are unpinned (reclaimable); B and C stay pinned.
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 15);
+        assert_eq!(sched.kv_pool.lock().unwrap().evict_lru_unpinned(10_000), 5);
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 10);
+        assert_eq!(sched.kv_pool.lock().unwrap().evict_lru_unpinned(10_000), 0);
+
+        // Explicit unload still frees pinned pages for LRU; remaining state untouched.
+        assert_eq!(sched.unload_state(&b_id).unwrap(), PREFIX_BLOCK_TOKENS);
+        assert_eq!(sched.kv_pool.lock().unwrap().evict_lru_unpinned(10_000), 5);
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 5);
+        assert!(sched.get_state_tokens(&a_id).is_none());
+        assert!(sched.get_state_tokens(&b_id).is_none());
+        assert_eq!(sched.get_state_tokens(&c_id).unwrap().len(), PREFIX_BLOCK_TOKENS);
+        assert!(sched.unload_state(&a_id).is_err());
+    }
+
+    #[test]
+    fn test_export_lease_protects_state_from_budget_eviction_and_over_budget_fails_safe() {
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 2048;
+        let sched = BatchScheduler::new_with_state_pin_budget(cfg, 2 * PREFIX_BLOCK_TOKENS);
+
+        let (a_id, _) = import_state(&sched, 1_000, 1).unwrap();
+        let (b_id, _) = import_state(&sched, 2_000, 1).unwrap();
+        let lease_a = sched.get_state_export_lease(&a_id).unwrap();
+        // Budget 2 blocks; A is export-leased (protected), so importing C evicts B, not A.
+        let (c_id, _) = import_state(&sched, 3_000, 1).unwrap();
+        {
+            let st = sched.states.lock().unwrap();
+            assert_eq!(st.len(), 2);
+            assert!(st.contains_key(&a_id), "export-leased state must not be evicted");
+            assert!(!st.contains_key(&b_id));
+            assert!(st.contains_key(&c_id));
+        }
+        drop(lease_a);
+
+        // Lease both remaining states, then import D: 2 protected blocks + 1 incoming = 3 blocks > 2.
+        // Fail safe: BudgetExhausted, no existing state evicted, imported pages reclaimed (no leak).
+        let lease_a2 = sched.get_state_export_lease(&a_id).unwrap();
+        let lease_c = sched.get_state_export_lease(&c_id).unwrap();
+        let used_before = sched.kv_pool.lock().unwrap().used_pages(); // A + C pinned, B cached
+        assert_eq!(used_before, 15);
+        let d_tokens: Vec<i32> = (4_000..4_000 + PREFIX_BLOCK_TOKENS as i32).collect();
+        let (d_pts, d_snap) = sched.alloc_import_state_pages(1).unwrap();
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), used_before + 5);
+        let err = sched.commit_imported_state(d_tokens, &d_pts, d_snap, true).unwrap_err();
+        assert_eq!(
+            err,
+            StatePinError::BudgetExhausted {
+                requested_tokens: PREFIX_BLOCK_TOKENS,
+                projected_tokens: 3 * PREFIX_BLOCK_TOKENS,
+                budget_tokens: 2 * PREFIX_BLOCK_TOKENS,
+                protected_states: 2,
+                evicted_states: 0,
+            }
+        );
+        // Imported pages for D were aborted; state table unchanged.
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), used_before);
+        {
+            let st = sched.states.lock().unwrap();
+            assert_eq!(st.len(), 2);
+            assert!(st.contains_key(&a_id));
+            assert!(st.contains_key(&c_id));
+        }
+        // Only B's cached block is reclaimable; both leased states stay pinned.
+        assert_eq!(sched.kv_pool.lock().unwrap().evict_lru_unpinned(10_000), 5);
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 10);
+        drop(lease_a2);
+        drop(lease_c);
+    }
+
+    #[test]
+    fn test_fork_shares_budget_evicts_oldest_unprotected_and_enforces_handle_cap() {
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 4096;
+
+        // Part 1: budget 2 blocks; a CoW fork costs no additional pinned tokens.
+        let sched = BatchScheduler::new_with_state_pin_budget(cfg.clone(), 2 * PREFIX_BLOCK_TOKENS);
+        let (a_id, _) = import_state(&sched, 1_000, 1).unwrap();
+        let (b_id, _) = import_state(&sched, 2_000, 1).unwrap();
+        let (fork_a_id, fork_toks, _) = sched.fork_state(&a_id).unwrap();
+        assert_eq!(fork_toks, PREFIX_BLOCK_TOKENS);
+        assert_eq!(sched.states.lock().unwrap().len(), 3);
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 10, "fork must pin zero additional KV pages");
+
+        // Import C (3rd unique block): oldest A is evicted first, but its block stays pinned by the
+        // fork, so the planner must also evict B before the union {A(shared), C} fits in 2 blocks.
+        let (c_id, _) = import_state(&sched, 3_000, 1).unwrap();
+        {
+            let st = sched.states.lock().unwrap();
+            assert_eq!(st.len(), 2);
+            assert!(!st.contains_key(&a_id));
+            assert!(!st.contains_key(&b_id));
+            assert!(st.contains_key(&fork_a_id), "fork shares A's blocks and keeps them pinned");
+            assert!(st.contains_key(&c_id));
+        }
+        assert_eq!(sched.kv_pool.lock().unwrap().evict_lru_unpinned(10_000), 5); // B's block only
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 10); // shared A block + C block
+        assert_eq!(sched.kv_pool.lock().unwrap().evict_lru_unpinned(10_000), 0);
+
+        // Part 2: 64-handle cap with the token budget disabled; fork never evicts its source.
+        let sched2 = BatchScheduler::new_with_state_pin_budget(cfg, 0);
+        let mut ids = Vec::new();
+        for i in 0..MAX_RESIDENT_STATE_HANDLES {
+            let (id, _) = import_state(&sched2, 10_000 + (i as i32) * 1_000, 1).unwrap();
+            ids.push(id);
+        }
+        assert_eq!(sched2.states.lock().unwrap().len(), MAX_RESIDENT_STATE_HANDLES);
+        let src_id = ids[0].clone();
+        let (fork_id, _, _) = sched2.fork_state(&src_id).unwrap();
+        {
+            let st = sched2.states.lock().unwrap();
+            assert_eq!(st.len(), MAX_RESIDENT_STATE_HANDLES, "64-handle cap must remain enforced");
+            assert!(st.contains_key(&src_id), "fork source must never be evicted");
+            assert!(!st.contains_key(&ids[1]), "next-oldest unprotected handle must be evicted");
+            assert!(st.contains_key(&fork_id));
+        }
+
+        // Protect every remaining handle with export leases: fork must fail safe (TooManyHandles)
+        // without mutating the state table or leaking a pin.
+        let all_ids = state_ids(&sched2);
+        let mut leases = Vec::new();
+        for id in &all_ids {
+            leases.push(sched2.get_state_export_lease(id).unwrap());
+        }
+        let before: HashSet<String> = all_ids.iter().cloned().collect();
+        let err = sched2.fork_state(&src_id).unwrap_err();
+        assert_eq!(
+            err,
+            StatePinError::TooManyHandles {
+                max_handles: MAX_RESIDENT_STATE_HANDLES,
+                protected_states: MAX_RESIDENT_STATE_HANDLES,
+            }
+        );
+        assert_eq!(state_ids(&sched2).into_iter().collect::<HashSet<_>>(), before);
+        drop(leases);
+    }
+
+    #[test]
+    fn test_default_budget_allows_one_1m_state_and_never_pins_pool_full() {
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        assert_eq!(cfg.max_kv_pages, 131_072);
+        let budget = default_state_pin_budget_tokens(cfg.max_kv_pages);
+        assert_eq!(budget, 1_677_696);
+        let sched = BatchScheduler::new_with_state_pin_budget(cfg, budget);
+        assert!(sched.precheck_state_pin_budget(MAX_MODEL_CONTEXT).is_ok());
+        assert!(matches!(
+            sched.precheck_state_pin_budget(2 * MAX_MODEL_CONTEXT),
+            Err(StatePinError::StateExceedsBudget { .. })
+        ));
+
+        // Audit 23 scenario: 3 x 1M-token state loads (40,960 pages each) against a 131,072-page pool.
+        // The default budget must admit one 1M state, evict the previous one on each subsequent load,
+        // and leave enough headroom that normal requests never hit a pool pinned full by states.
+        let mut ids = Vec::new();
+        let mut fork_of_first: Option<String> = None;
+        for round in 0..3i32 {
+            let base = round * 2_000_000;
+            let tokens: Vec<i32> = (0..MAX_MODEL_CONTEXT as i32).map(|i| i + base).collect();
+            let (pts, snap_id) =
+                sched.alloc_import_state_pages(MAX_MODEL_CONTEXT / PREFIX_BLOCK_TOKENS).unwrap();
+            let (id, n_toks) = sched
+                .commit_imported_state(tokens, &pts, snap_id, true)
+                .expect("one full 1M state must fit the default pinned-state budget");
+            assert_eq!(n_toks, MAX_MODEL_CONTEXT);
+            ids.push(id);
+            let st = sched.states.lock().unwrap();
+            assert_eq!(st.len(), 1, "default budget holds at most one full 1M state at a time");
+            let unique_blocks: HashSet<u64> = st
+                .values()
+                .flat_map(|r| r.prefix_hashes.iter().copied())
+                .collect();
+            assert_eq!(unique_blocks.len(), MAX_MODEL_CONTEXT_PAGES / KV_PAGES_PER_PREFIX_BLOCK);
+            assert_eq!(unique_blocks.len() * KV_PAGES_PER_PREFIX_BLOCK, 40_960);
+            drop(st);
+            // Reclaim unpinned evicted states; only the currently pinned 1M state stays resident.
+            let reclaimed = sched.kv_pool.lock().unwrap().evict_lru_unpinned(200_000);
+            if round > 0 {
+                assert_eq!(reclaimed, 40_960, "previous unpinned 1M state must be fully reclaimable");
+            }
+            let used = sched.kv_pool.lock().unwrap().used_pages();
+            let free = sched.kv_pool.lock().unwrap().free_pages();
+            assert_eq!(used, 40_960, "only the pinned 1M state (31.25% of the pool) remains resident");
+            assert_eq!(free, 131_072 - 40_960);
+            assert!(
+                free >= MAX_MODEL_CONTEXT_PAGES,
+                "a normal full-context request must still have room: pinned states must not fill the pool"
+            );
+            if round == 0 {
+                // A CoW fork of a 1M state shares all prefix blocks and adds zero pinned pages,
+                // so it must also be admitted under the default budget (no silent fork break).
+                let (fork_id, fork_toks, _) = sched.fork_state(&ids[0]).unwrap();
+                assert_eq!(fork_toks, MAX_MODEL_CONTEXT);
+                assert_eq!(sched.states.lock().unwrap().len(), 2);
+                assert!(sched.get_state_tokens(&ids[0]).is_some(), "fork must never evict its source");
+                assert_eq!(
+                    sched.kv_pool.lock().unwrap().used_pages(),
+                    40_960,
+                    "1M fork shares the source's 40,960 pages"
+                );
+                assert_eq!(sched.get_state_tokens(&fork_id).unwrap().len(), MAX_MODEL_CONTEXT);
+                assert_eq!(
+                    sched.kv_pool.lock().unwrap().evict_lru_unpinned(200_000),
+                    0,
+                    "shared 1M blocks stay pinned while both source and fork are resident"
+                );
+                fork_of_first = Some(fork_id);
+                continue;
+            }
+            if round > 0 {
+                assert!(sched.get_state_tokens(&ids[round as usize - 1]).is_none());
+                if let Some(ref fid) = fork_of_first {
+                    assert!(sched.get_state_tokens(fid).is_none(), "fork of evicted source must be evicted too");
+                }
+            }
+            assert!(sched.get_state_tokens(&ids[round as usize]).is_some());
+        }
     }
 }

@@ -2,10 +2,16 @@
 //!
 //! Guarantees 100% syntactically valid JSON output for `response_format: {"type": "json_object"}`
 //! and `{"type": "json_schema", ...}` with zero external crates:
-//! - Bypasses `<think>...</think>` seamlessly until `TOKEN_THINK_END` is emitted.
-//! - Fast-path filters TP4 Top-256 candidates in `< 5 µs` per step.
-//! - Exact GPU bitmask fallback (`build_mask_words`) produces a `[ceil(V / 32)]` `u32` bitset
-//! consumed directly by `nr_top64_rows_f32_kernel` across all 4 ranks if all Top-256 fail.
+//! - Bypasses `<think>...</think>` seamlessly until the think-end token (`TOK_THINK_END`) is
+//! emitted, and keeps `TOK_EOS` masked out while thinking so a grammar-constrained reply cannot
+//! terminate early.
+//! - Since v1.8.0, root-object JSON Schema (`properties`, `required`, per-property `type`,
+//! string `enum`, `additionalProperties`, `anyOf`) is compiled into a `JsonSchemaSpec` and
+//! enforced byte-for-byte by the FSM across the full vocabulary.
+//! - Zero-clone `Arc`-backed GPU vocabulary bitmask (`build_mask_words_arc`, with a cloning
+//! `build_mask_words` wrapper) produces a `[ceil(V / 32)]` `u32` bitset consumed by
+//! `nr_top64_rows_f32_kernel` across all 4 ranks for single or per-row batched masks, backed by
+//! a 1024-slot canonical state-hash `Arc` LRU plus a 256-entry first-byte prefilter.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

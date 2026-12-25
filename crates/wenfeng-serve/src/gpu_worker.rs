@@ -6,7 +6,7 @@
 //! and reclaims slots + wakes queued client waiters within `< 10 ms` on client TCP abort!
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1410,6 +1410,7 @@ pub fn spawn_gpu_coordinator(
         });
     }
     thread::spawn(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let pinned = wenfeng_fabric::pin_fast_cpu(-1);
         if pinned >= 0 {
             eprintln!("[WenFeng GPU] Pinned coordinator hot loop to Cortex-X925 core {pinned}.");
@@ -1708,7 +1709,7 @@ pub fn spawn_gpu_coordinator(
                 let mut pj = Vec::new();
                 let mut pm = 0usize;
                 for (_, rem, idx) in jc {
-                    if pm + rem <= max_pack_m.max(1024) && pj.len() < 64 {
+                    if pm + rem <= max_pack_m && pj.len() < 64 {
                         pj.push(idx);
                         pm += rem;
                     }
@@ -2057,10 +2058,13 @@ pub fn spawn_gpu_coordinator(
                     }
                 }
                 let do_interleave = want_sp4_interleave && !use_json_mask && vis_err.is_none() && m >= 8192 && (m & 3) == 0;
-                if use_json_mask {
+                if use_json_mask && vis_err.is_none() {
                     if let Some(ref fsm) = job.json_fsm {
                         let mask = fsm.build_mask_words(&json_vocab);
-                        let _ = engine.set_vocab_mask_head(Some(&mask));
+                        if let Err(e) = engine.set_vocab_mask_head(Some(&mask)) {
+                            exit_if_fatal_cluster_err("prefill_set_vocab_mask", &e);
+                            vis_err = Some(e);
+                        }
                     }
                 }
                 let _prefill_active_guard = if m >= 4096 {
@@ -2104,7 +2108,9 @@ pub fn spawn_gpu_coordinator(
                     None => engine.forward_batch_head_ced_sampled(&slots, &toks, &poss, &et4, lm_mode, ced_target, scfg),
                 };
                 if use_json_mask {
-                    let _ = engine.set_vocab_mask_head(None);
+                    if let Err(e) = engine.set_vocab_mask_head(None) {
+                        exit_if_fatal_cluster_err("prefill_clear_vocab_mask", &format!("clear vocab mask: {e}"));
+                    }
                 }
                 if in_swa_bridge {
                     let _ = engine.set_kv_readonly_end_head(job_slot_id, 0, false);
@@ -3592,6 +3598,11 @@ pub fn spawn_gpu_coordinator(
             }
             } // end decode_burst loop
         }
+        }));
+        if res.is_err() {
+            eprintln!("[WenFeng FATAL] GPU coordinator thread panicked; exiting(2) so systemd cleanly restarts all 4 nodes!");
+            std::process::exit(2);
+        }
     });
     tx
 }
@@ -3599,6 +3610,8 @@ pub fn spawn_gpu_coordinator(
 /// Executes all GPU-masked structured-output (`json_object`/`json_schema`) slots in ONE batched
 /// `M = json_dec.len()` forward pass using per-row GPU vocab bitmasks (`d_vocab_mask[m * stride]`),
 /// delivering ~5x faster concurrent structured output without slowing down sibling normal chat slots.
+const MAX_BATCHED_JSON_MASK_ROWS: usize = 64;
+
 fn run_batched_masked_decode_step(
     engine: &mut ResidentClusterEngine,
     active: &mut Vec<ActiveJob>,
@@ -3608,6 +3621,21 @@ fn run_batched_masked_decode_step(
     json_vocab: &Arc<JsonVocabTable>,
     shield_vocab: &Arc<GlpShieldVocab>,
 ) {
+    // `d_vocab_mask` is 64 rows x 4096 words. The JSON prefill pack is already capped at 64,
+    // but decode used to pass every ready JSON slot; overrunning the slab aborts the workers.
+    // Process a rotating <=64-slot window so `max_concurrency > 64` remains safe *and* the
+    // slots outside the window do not starve while the first 64 keep generating.
+    static JSON_MASK_WINDOW: AtomicUsize = AtomicUsize::new(0);
+    let window: Vec<usize> = if json_dec.len() <= MAX_BATCHED_JSON_MASK_ROWS {
+        json_dec.to_vec()
+    } else {
+        let start = JSON_MASK_WINDOW.fetch_add(MAX_BATCHED_JSON_MASK_ROWS, Ordering::Relaxed)
+            % json_dec.len();
+        (0..MAX_BATCHED_JSON_MASK_ROWS)
+            .map(|k| json_dec[(start + k) % json_dec.len()])
+            .collect()
+    };
+    let json_dec = window.as_slice();
     let n = json_dec.len();
     if n == 0 {
         return;
@@ -3664,7 +3692,12 @@ fn run_batched_masked_decode_step(
         Ok(()) => engine.forward_batch_head_masked(&slots, &toks, &poss, &et4, LM_HEAD_ALL, &scfgs),
         Err(e) => Err(e),
     };
-    let _ = engine.set_vocab_mask_head(None);
+    let clear_res = engine.set_vocab_mask_head(None);
+    let step_res = match (step_res, clear_res) {
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(format!("clear vocab mask: {e}")),
+        (Ok(v), Ok(())) => Ok(v),
+    };
 
     match step_res {
         Ok(next_toks) => {
@@ -3782,20 +3815,28 @@ fn run_interleave_boundary_step(
             let scfg = job.next_sample_cfg();
             let use_json_mask =
                 should_attach_json_vocab_mask(job.prefill_only_state, job.json_fsm.as_ref());
+            let mut mask_err: Option<String> = None;
             if use_json_mask {
                 if let Some(ref fsm) = job.json_fsm {
                     let mask = fsm.build_mask_words(json_vocab);
-                    let _ = engine.set_vocab_mask_head(Some(&mask));
+                    if let Err(e) = engine.set_vocab_mask_head(Some(&mask)) {
+                        exit_if_fatal_cluster_err("interleave_set_vocab_mask", &e);
+                        mask_err = Some(e);
+                    }
                 }
             }
-            let res = if use_json_mask {
+            let res = if let Some(e) = mask_err {
+                Err(e)
+            } else if use_json_mask {
                 let cfgs = [scfg];
                 engine.forward_batch_head_masked(&slots, &toks, &poss, &et4, LM_HEAD_LAST_ONLY, &cfgs)
             } else {
                 engine.forward_batch_head_ced_sampled(&slots, &toks, &poss, &et4, LM_HEAD_LAST_ONLY, end as i32, scfg)
             };
             if use_json_mask {
-                let _ = engine.set_vocab_mask_head(None);
+                if let Err(e) = engine.set_vocab_mask_head(None) {
+                    exit_if_fatal_cluster_err("interleave_clear_vocab_mask", &format!("clear vocab mask: {e}"));
+                }
             }
             match res {
                 Ok(out_toks) => {
@@ -4132,12 +4173,22 @@ fn run_interleave_boundary_step(
     Ok(())
 }
 
-fn exit_if_fatal_cluster_err(ctx: &str, err: &str) {
-    let fatal = err.contains("rc=-700")
+/// Fatal GPU/RDMA error classifier (pure so it can be unit-tested; `exit_if_fatal_cluster_err`
+/// performs the actual `exit(2)`).
+fn is_fatal_cluster_err(err: &str) -> bool {
+    err.contains("rc=-700")
         || err.contains("rc=-719")
         || err.contains("rc=-702")
         || err.contains("rc=-716")
         || err.contains("bcast_cmd")
+        || err.contains("bcast")
+        || err.contains("ced_gather")
+        || err.contains("set_vocab_mask_batch")
+        || err.contains("clear_vocab_mask")
+        || err.contains("clear vocab mask")
+        || err.contains("AG kv")
+        || err.contains("AG moe")
+        || err.contains("AG wqb")
         || err.contains("wait AG")
         || err.contains("wait A2A")
         || err.contains("async AG")
@@ -4153,7 +4204,11 @@ fn exit_if_fatal_cluster_err(ctx: &str, err: &str) {
         || err.contains("allreduce")
         || err.contains("alltoall")
         || err.contains("mailbox")
-        || err.contains("CUDA error");
+        || err.contains("CUDA error")
+}
+
+fn exit_if_fatal_cluster_err(ctx: &str, err: &str) {
+    let fatal = is_fatal_cluster_err(err);
     if fatal {
         eprintln!(
             "[WenFeng FATAL] unrecoverable GPU/RDMA fault in {ctx}: {err}; exiting(2) so systemd cleanly restarts all 4 nodes!"
@@ -4751,5 +4806,29 @@ mod pld_tests {
                 "forward prompt copy must be exempted"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod fatal_tests {
+    use super::is_fatal_cluster_err;
+
+    #[test]
+    fn test_fatal_cluster_err_covers_ring4_rtr_ced_and_ag_errors() {
+        // New v1.9.2 RTR/CED broadcast error shapes that previously missed the classifier.
+        assert!(is_fatal_cluster_err("ced_gather bcast src=2: -91"));
+        assert!(is_fatal_cluster_err("bcast tail: -91"));
+        assert!(is_fatal_cluster_err("AG kv rc=-3"));
+        assert!(is_fatal_cluster_err("AG moe rc=-3"));
+        assert!(is_fatal_cluster_err("AG wqb rc=-3"));
+        // Mask batch failures must restart the cluster instead of leaving workers desynced.
+        assert!(is_fatal_cluster_err("worker set_vocab_mask_batch rc=-1"));
+        assert!(is_fatal_cluster_err("head set_vocab_mask_batch rc=-1"));
+        assert!(is_fatal_cluster_err("bcast_bytes VOCAB_MASK body rc=-2"));
+        assert!(is_fatal_cluster_err("clear vocab mask: head clear_vocab_mask rc=-1"));
+        // Ordinary per-request / validation errors must not kill the engine.
+        assert!(!is_fatal_cluster_err("vocab_mask_batch invalid rows=65 words=4040"));
+        assert!(!is_fatal_cluster_err("context length exceeded"));
+        assert!(!is_fatal_cluster_err("max_tokens is required"));
     }
 }

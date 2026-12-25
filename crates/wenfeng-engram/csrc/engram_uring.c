@@ -1008,12 +1008,13 @@ void wenfeng_engram_reader_close(void* handle) {
 
 /* Helper: issue IORING_OP_ASYNC_CANCEL for all in-flight SQEs on `u` and drain cancelled CQEs for up to
  * 500 ms so stale completions do not corrupt subsequent batches after a timeout. */
-static void engram_uring_cancel_and_drain(UringCtx* u, uint32_t* chead_io, size_t remaining_inflight) {
+static void engram_uring_cancel_and_drain(UringCtx* u, uint32_t* chead_io, size_t remaining_inflight, uint64_t expect_gen) {
     /* Discard any unsubmitted SQEs left behind by a partial-submit timeout so the cancel SQE
      * is placed directly at sq_head and submitted cleanly as the single next SQE. */
     uint32_t shead = __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE);
     uint32_t stail = shead;
     uint32_t smask = *u->sq_mask;
+    uint32_t cmask = *u->cq_mask;
     int sent_cancel = 0;
     {
         struct io_uring_sqe* sqe = &u->sqes[stail & smask];
@@ -1022,13 +1023,19 @@ static void engram_uring_cancel_and_drain(UringCtx* u, uint32_t* chead_io, size_
 #if defined(IORING_ASYNC_CANCEL_ALL) && defined(IORING_ASYNC_CANCEL_ANY)
         sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY;
 #elif defined(IORING_ASYNC_CANCEL_ALL)
-        sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL | (1U << 1);
+        /* Linux UAPI: IORING_ASYNC_CANCEL_ALL = 1U<<0, CANCEL_FD = 1U<<1, CANCEL_ANY = 1U<<2. */
+        sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL | (1U << 2);
+#else
+        sqe->cancel_flags = (1U << 0) | (1U << 2);
 #endif
         sqe->user_data = UINT64_MAX;
         u->sq_array[stail & smask] = stail & smask;
         __atomic_store_n(u->sq_tail, stail + 1, __ATOMIC_RELEASE);
         if (sys_io_uring_enter(u->fd, 1, 0, 0) > 0) {
             sent_cancel = 1;
+        } else {
+            /* Roll back sq_tail on failed submit so the next batch never submits a stale cancel SQE! */
+            __atomic_store_n(u->sq_tail, __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
         }
     }
     const size_t want_drain = remaining_inflight + (size_t)sent_cancel;
@@ -1039,8 +1046,11 @@ static void engram_uring_cancel_and_drain(UringCtx* u, uint32_t* chead_io, size_
         uint32_t ctail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
         if (chead != ctail) {
             while (chead != ctail) {
+                uint64_t ud = u->cqes[chead & cmask].user_data;
                 chead++;
-                drained++;
+                if (ud == UINT64_MAX || (ud >> 16) == expect_gen) {
+                    drained++;
+                }
             }
             __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
             continue;
@@ -1115,7 +1125,7 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
         if (done < submitted) {
             uint64_t now = now_ms_u64();
             if (now >= deadline_ms) {
-                engram_uring_cancel_and_drain(u, &chead, submitted - done);
+                engram_uring_cancel_and_drain(u, &chead, submitted - done, expect_gen);
                 return -6;
             }
             struct pollfd pfd;
@@ -1124,7 +1134,7 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
             pfd.revents = 0;
             int prc = poll(&pfd, 1, (int)(deadline_ms - now));
             if (prc > 0 || (prc < 0 && errno == EINTR)) continue;
-            engram_uring_cancel_and_drain(u, &chead, submitted - done);
+            engram_uring_cancel_and_drain(u, &chead, submitted - done, expect_gen);
             return -6;
         }
         err = -3;
@@ -1142,7 +1152,7 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
             __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
             uint64_t now = now_ms_u64();
             if (now >= deadline_ms) {
-                engram_uring_cancel_and_drain(u, &chead, submitted - done);
+                engram_uring_cancel_and_drain(u, &chead, submitted - done, expect_gen);
                 fprintf(stderr, "[WenFeng Engram] ERROR: io_uring read timed out after 15s (done=%zu/%zu)\n", done, submitted);
                 return -6;
             }
@@ -1153,7 +1163,7 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
             int prc = poll(&pfd, 1, (int)(deadline_ms - now));
             if (prc < 0 && errno == EINTR) continue;
             if (prc <= 0) {
-                engram_uring_cancel_and_drain(u, &chead, submitted - done);
+                engram_uring_cancel_and_drain(u, &chead, submitted - done, expect_gen);
                 fprintf(stderr, "[WenFeng Engram] ERROR: io_uring poll failed/timeout (prc=%d errno=%d done=%zu/%zu)\n", prc, errno, done, submitted);
                 return -6;
             }

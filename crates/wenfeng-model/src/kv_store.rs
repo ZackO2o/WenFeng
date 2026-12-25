@@ -508,6 +508,7 @@ impl TieredKvStore {
         }
         self.l2_pages.clear();
         self.l2_free = (0..self.l2_capacity_pages).rev().collect();
+        self.stats.l2_entries = 0;
         freed_bytes / (1024 * 1024)
     }
 

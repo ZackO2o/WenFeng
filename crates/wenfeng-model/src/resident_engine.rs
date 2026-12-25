@@ -1437,6 +1437,29 @@ impl ResidentClusterEngine {
         }
     }
 
+    /// Validates the packed-mask shape before any RDMA broadcast. The GPU row-mask slab is
+    /// 64 rows x 4096 u32 words (`d_vocab_mask` in `wenfeng_resident_fwd.cu`); a single
+    /// `(0, 0)` pair is the canonical clear command.
+    fn validate_vocab_mask_batch(packed_len: usize, n_rows: usize, n_words: usize) -> Result<(), String> {
+        const MAX_MASK_ROWS: usize = 64;
+        const MAX_MASK_WORDS: usize = 4096;
+        if n_rows > MAX_MASK_ROWS || n_words > MAX_MASK_WORDS {
+            return Err(format!(
+                "vocab_mask_batch invalid rows={n_rows} words={n_words} (max {MAX_MASK_ROWS}x{MAX_MASK_WORDS})"
+            ));
+        }
+        if (n_rows == 0) != (n_words == 0) {
+            return Err(format!("vocab_mask_batch invalid rows={n_rows} words={n_words}"));
+        }
+        if n_rows > 0 && packed_len < n_rows.saturating_mul(n_words) {
+            return Err(format!(
+                "vocab_mask_batch packed_words={packed_len} < rows*words={}",
+                n_rows.saturating_mul(n_words)
+            ));
+        }
+        Ok(())
+    }
+
     /// Broadcasts `n_rows` per-slot `[n_words]` GPU grammar bitmasks (`n_rows <= 64`) packed contiguously
     /// across all 4 TP4 ranks so concurrent structured-output slots execute in a single batched forward pass.
     /// Automatically deduplicates identical rows (`n_rows -> 1`, 16 KiB on 3.5 us RDMA) and routes `>64 KiB`
@@ -1447,7 +1470,10 @@ impl ResidentClusterEngine {
         n_rows: usize,
         n_words: usize,
     ) -> Result<(), String> {
-        let active = n_rows > 0 && n_words > 0 && packed_words.len() >= n_rows * n_words;
+        // Validate BEFORE broadcasting: once header/body are on the wire a local/kernel
+        // rejection would leave workers applying a mask the head failed to install.
+        Self::validate_vocab_mask_batch(packed_words.len(), n_rows, n_words)?;
+        let active = n_rows > 0;
         let eff_rows = if active && n_rows > 1 {
             let row0 = &packed_words[..n_words];
             let all_same = (1..n_rows).all(|r| &packed_words[r * n_words..(r + 1) * n_words] == row0);
@@ -1464,6 +1490,12 @@ impl ResidentClusterEngine {
         hdr[4..8].copy_from_slice(&(if active { n_words as i32 } else { 0 }).to_le_bytes());
         hdr[8..12].copy_from_slice(&(eff_rows as i32).to_le_bytes());
         hdr[12..16].copy_from_slice(&(if use_rdma_bulk { 1i32 } else { 0i32 }).to_le_bytes());
+        if active {
+            // Mark before broadcast: if the header/body or local kernel step fails halfway,
+            // the caller's `set_vocab_mask_head(None)` must still broadcast a clear (workers may
+            // already hold the new mask). Lazy-clear calls check this flag first.
+            self.vocab_mask_set = true;
+        }
         self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd VOCAB_MASK hdr rc={e}"))?;
         if active {
             let total_words = eff_rows * n_words;
@@ -1488,7 +1520,6 @@ impl ResidentClusterEngine {
                     return Err(format!("head set_vocab_mask_batch rc={rc}"));
                 }
             }
-            self.vocab_mask_set = true;
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -6165,5 +6196,17 @@ mod spec_sampling_tests {
         let cuts_p3: Vec<usize> = (0..40).filter(|&l| is_adaptive_ilv_boundary(l, 3)).collect();
         assert_eq!(cuts_p3, vec![3, 6, 9, 12, 16, 19, 22, 25, 28, 31, 34, 37]);
         assert!(!cuts_p3.contains(&13) && !cuts_p3.contains(&14));
+    }
+
+    #[test]
+    fn test_vocab_mask_batch_validation_rejects_over_64_rows_and_truncated_payload() {
+        let words = 4040usize;
+        assert!(ResidentClusterEngine::validate_vocab_mask_batch(0, 0, 0).is_ok());
+        assert!(ResidentClusterEngine::validate_vocab_mask_batch(64 * words, 64, words).is_ok());
+        assert!(ResidentClusterEngine::validate_vocab_mask_batch(65 * words, 65, words).is_err());
+        assert!(ResidentClusterEngine::validate_vocab_mask_batch(1 * words, 1, 4097).is_err());
+        assert!(ResidentClusterEngine::validate_vocab_mask_batch(0, 1, words).is_err());
+        assert!(ResidentClusterEngine::validate_vocab_mask_batch(1 * words, 1, 0).is_err());
+        assert!(ResidentClusterEngine::validate_vocab_mask_batch(2 * words - 1, 2, words).is_err());
     }
 }

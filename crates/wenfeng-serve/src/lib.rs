@@ -32,7 +32,7 @@ use grammar::{JsonGrammarFsm, JsonVocabTable};
 use json::{json_escape, parse_json, JsonObj, JsonVal};
 use scheduler::{
     probe_gpu_telemetry_once, AcquireError, BatchScheduler, GpuTelemetry, PluginBinding, PluginRegistry,
-    SamplingParams, ServerConfig, SlotLease, MAX_MODEL_CONTEXT,
+    SamplingParams, ServerConfig, SlotLease, StatePinError, MAX_MODEL_CONTEXT,
 };
 use tokenizer::{BpeTokenizer, ChatMessage, Utf8StreamDecoder, IMG_SENTINEL};
 use tool_stream::{strip_leading_dsml_closing_wrappers, StreamToolParser};
@@ -101,6 +101,7 @@ fn install_shutdown_signal_handlers() {}
 
 thread_local! {
     static CONN_KEEP_ALIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CONN_IS_HEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn next_unique_id(prefix: &str) -> String {
@@ -384,9 +385,16 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &st
         "Connection: close".to_string()
     };
     let cors = cors_headers();
+    let is_head = CONN_IS_HEAD.with(|c| c.get());
     let resp = if status.starts_with("204") {
         // RFC 9110 §8.6 / §15.3.5: 204 No Content must not include Content-Length or message body.
         format!("HTTP/1.1 {status}\r\n{conn_hdr}\r\n{cors}\r\n")
+    } else if is_head {
+        // RFC 9110 §9.3.2: HEAD responses MUST omit the message body on all statuses (including 401/404).
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{conn_hdr}\r\n{cors}\r\n",
+            body.len()
+        )
     } else {
         format!(
             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{conn_hdr}\r\n{cors}\r\n{body}",
@@ -1839,31 +1847,34 @@ fn validate_sampling_request(val: &JsonVal, require_max_tokens: bool) -> Result<
     if let Some(pv) = val.get("top_p") {
         if !matches!(pv, JsonVal::Null) {
             let Some(p) = pv.as_f64() else {
-                return Err(("top_p", "top_p must be a number in (0.0, 1.0]"));
+                return Err(("top_p", "top_p must be a number in [0.0, 1.0]"));
             };
-            if !p.is_finite() || p <= 0.0 || p > 1.0 {
-                return Err(("top_p", "top_p must be a finite number in (0.0, 1.0]"));
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(("top_p", "top_p must be a finite number in [0.0, 1.0]"));
             }
         }
     }
-    let mt_field = val
-        .get("max_tokens")
-        .map(|v| ("max_tokens", v))
-        .or_else(|| val.get("max_completion_tokens").map(|v| ("max_completion_tokens", v)))
-        .or_else(|| val.get("max_output_tokens").map(|v| ("max_output_tokens", v)));
+    // For Anthropic `/v1/messages` (`require_max_tokens=true`), require explicit `max_tokens` (do not allow
+    // OpenAI-only aliases to bypass it). For OpenAI endpoints, pick the first non-null alias so
+    // `{"max_tokens": null, "max_output_tokens": 64}` validates against the real limit.
+    let mt_field = if require_max_tokens {
+        val.get("max_tokens")
+            .filter(|v| !matches!(v, JsonVal::Null))
+            .map(|v| ("max_tokens", v))
+    } else {
+        ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+            .iter()
+            .find_map(|k| val.get(*k).filter(|v| !matches!(v, JsonVal::Null)).map(|v| (*k, v)))
+    };
     if let Some((pname, mv)) = mt_field {
-        if !matches!(mv, JsonVal::Null) {
-            let Some(mf) = mv.as_f64() else {
-                return Err((pname, "max_tokens must be a positive integer"));
-            };
-            if !mf.is_finite() || mf.fract() != 0.0 || mf < 1.0 || mf > (u32::MAX as f64) {
-                return Err((pname, "max_tokens must be a positive integer >= 1"));
-            }
-            if mf > (max_output_tokens_limit() as f64) {
-                return Err((pname, "max_tokens exceeds maximum allowed output tokens"));
-            }
-        } else if require_max_tokens {
-            return Err(("max_tokens", "max_tokens is required and must be a positive integer"));
+        let Some(mf) = mv.as_f64() else {
+            return Err((pname, "max_tokens must be a positive integer"));
+        };
+        if !mf.is_finite() || mf.fract() != 0.0 || mf < 1.0 || mf > (u32::MAX as f64) {
+            return Err((pname, "max_tokens must be a positive integer >= 1"));
+        }
+        if mf > (max_output_tokens_limit() as f64) {
+            return Err((pname, "max_tokens exceeds maximum allowed output tokens"));
         }
     } else if require_max_tokens {
         return Err(("max_tokens", "max_tokens is required and must be a positive integer"));
@@ -1896,11 +1907,11 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
     let top_p = val.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
     let top_k = val.get("top_k").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
     let seed = val.get("seed").and_then(|v| v.as_i64()).map(|v| v as u64);
-    let max_tokens = val
-        .get("max_tokens")
-        .or_else(|| val.get("max_completion_tokens"))
-        .or_else(|| val.get("max_output_tokens"))
-        .and_then(|v| v.as_i64())
+    // Match the validator: skip null aliases so `{"max_tokens": null, "max_output_tokens": 64}`
+    // actually uses 64 instead of silently falling back to the 4096 default.
+    let max_tokens = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+        .iter()
+        .find_map(|k| val.get(*k).and_then(|v| v.as_i64()))
         .unwrap_or(4096)
         .clamp(1, u32::MAX as i64) as u32;
     let effort_str = val
@@ -4075,12 +4086,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
     let clean_messages = if should_store { Some(messages.clone()) } else { None };
-    if let Err((_param, msg)) = validate_sampling_request(&val, true) {
-        let err_body = format!(
-            "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"{msg}\"}}}}"
-        );
-        return send_http(stream, "400 Bad Request", "application/json", &err_body);
-    }
+    // OpenAI Responses `max_output_tokens` is optional (defaults applied in `extract_sampling`);
+    // only Anthropic `/v1/messages` requires an explicit `max_tokens`.
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let (mut params, effort_str) = extract_sampling(&val, state, false);
@@ -4142,6 +4149,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         let mut emitted_calls: Vec<ParsedToolCall> = Vec::new();
         let io_failed = std::cell::Cell::new(false);
         let stream_cell = std::cell::RefCell::new(stream);
+        let mut msg_output_idx: Option<usize> = None;
+        let mut next_output_idx: usize = 0;
         let (comp_toks, aborted) = run_generation_with_idle(
             state,
             lease,
@@ -4169,16 +4178,18 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     for c in calls {
                         let cid = tool_parser.next_call_idx;
                         tool_parser.next_call_idx += 1;
+                        let out_idx = next_output_idx;
+                        next_output_idx += 1;
                         let added_ev = format!(
-                            "{{\"type\":\"response.output_item.added\",\"output_index\":{cid},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"\",\"status\":\"in_progress\"}}}}",
+                            "{{\"type\":\"response.output_item.added\",\"output_index\":{out_idx},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"\",\"status\":\"in_progress\"}}}}",
                             json_escape(&c.name)
                         );
                         let fc_ev = format!(
-                            "{{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"{call_prefix}_{cid}\",\"call_id\":\"{call_prefix}_{cid}\",\"output_index\":{cid},\"name\":\"{}\",\"arguments\":\"{}\"}}",
+                            "{{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"{call_prefix}_{cid}\",\"call_id\":\"{call_prefix}_{cid}\",\"output_index\":{out_idx},\"name\":\"{}\",\"arguments\":\"{}\"}}",
                             json_escape(&c.name), json_escape(&c.arguments_json)
                         );
                         let done_ev = format!(
-                            "{{\"type\":\"response.output_item.done\",\"output_index\":{cid},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"{}\",\"status\":\"completed\"}}}}",
+                            "{{\"type\":\"response.output_item.done\",\"output_index\":{out_idx},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"{}\",\"status\":\"completed\"}}}}",
                             json_escape(&c.name), json_escape(&c.arguments_json)
                         );
                         let mut s_ref = stream_cell.borrow_mut();
@@ -4196,9 +4207,25 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     emit
                 };
                 if !prose.is_empty() {
+                    let midx = match msg_output_idx {
+                        Some(i) => i,
+                        None => {
+                            let i = next_output_idx;
+                            next_output_idx += 1;
+                            msg_output_idx = Some(i);
+                            let m_added = format!(
+                                "{{\"type\":\"response.output_item.added\",\"output_index\":{i},\"item\":{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}}}"
+                            );
+                            if write_anthropic_sse(&mut stream_cell.borrow_mut(), "response.output_item.added", &m_added).is_err() {
+                                io_failed.set(true);
+                                return false;
+                            }
+                            i
+                        }
+                    };
                     full_text.push_str(&prose);
                     let d_ev = format!(
-                        "{{\"type\":\"response.output_text.delta\",\"item_id\":\"{item_id}\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}",
+                        "{{\"type\":\"response.output_text.delta\",\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"delta\":\"{}\"}}",
                         json_escape(&prose)
                     );
                     if write_anthropic_sse(&mut stream_cell.borrow_mut(), "response.output_text.delta", &d_ev).is_err() {
@@ -4230,14 +4257,28 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             tail.push_str(&e1);
         }
         tail.push_str(&stop_flt.finish());
+        let ensure_msg_idx = |msg_idx: &mut Option<usize>, next_idx: &mut usize, s: &mut TcpStream| -> usize {
+            if let Some(i) = *msg_idx {
+                return i;
+            }
+            let i = *next_idx;
+            *next_idx += 1;
+            *msg_idx = Some(i);
+            let m_added = format!(
+                "{{\"type\":\"response.output_item.added\",\"output_index\":{i},\"item\":{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}}}"
+            );
+            let _ = write_anthropic_sse(s, "response.output_item.added", &m_added);
+            i
+        };
         if has_tools {
             let (p1, c1) = tool_parser.push_content(&tail);
             let (p2, c2) = tool_parser.finish();
             let rem = format!("{p1}{p2}");
             if !rem.is_empty() {
+                let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, stream);
                 full_text.push_str(&rem);
                 let d_ev = format!(
-                    "{{\"type\":\"response.output_text.delta\",\"item_id\":\"{item_id}\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}",
+                    "{{\"type\":\"response.output_text.delta\",\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"delta\":\"{}\"}}",
                     json_escape(&rem)
                 );
                 let _ = write_anthropic_sse(stream, "response.output_text.delta", &d_ev);
@@ -4245,26 +4286,47 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             for c in c1.into_iter().chain(c2.into_iter()) {
                 let cid = tool_parser.next_call_idx;
                 tool_parser.next_call_idx += 1;
+                let out_idx = next_output_idx;
+                next_output_idx += 1;
+                let added_ev = format!(
+                    "{{\"type\":\"response.output_item.added\",\"output_index\":{out_idx},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"\",\"status\":\"in_progress\"}}}}",
+                    json_escape(&c.name)
+                );
                 let fc_ev = format!(
-                    "{{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"{}\"}}",
+                    "{{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"{call_prefix}_{cid}\",\"call_id\":\"{call_prefix}_{cid}\",\"output_index\":{out_idx},\"name\":\"{}\",\"arguments\":\"{}\"}}",
                     json_escape(&c.name), json_escape(&c.arguments_json)
                 );
+                let done_ev = format!(
+                    "{{\"type\":\"response.output_item.done\",\"output_index\":{out_idx},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"{}\",\"status\":\"completed\"}}}}",
+                    json_escape(&c.name), json_escape(&c.arguments_json)
+                );
+                let _ = write_anthropic_sse(stream, "response.output_item.added", &added_ev);
                 let _ = write_anthropic_sse(stream, "response.function_call_arguments.done", &fc_ev);
+                let _ = write_anthropic_sse(stream, "response.output_item.done", &done_ev);
                 emitted_calls.push(c);
             }
         } else if !tail.is_empty() {
+            let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, stream);
             full_text.push_str(&tail);
             let d_ev = format!(
-                "{{\"type\":\"response.output_text.delta\",\"item_id\":\"{item_id}\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}",
+                "{{\"type\":\"response.output_text.delta\",\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"delta\":\"{}\"}}",
                 json_escape(&tail)
             );
             let _ = write_anthropic_sse(stream, "response.output_text.delta", &d_ev);
         }
-        let done_txt = format!(
-            "{{\"type\":\"response.output_text.done\",\"item_id\":\"{item_id}\",\"output_index\":0,\"content_index\":0,\"text\":\"{}\"}}",
-            json_escape(&full_text)
-        );
-        let _ = write_anthropic_sse(stream, "response.output_text.done", &done_txt);
+        if msg_output_idx.is_some() || emitted_calls.is_empty() {
+            let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, stream);
+            let done_txt = format!(
+                "{{\"type\":\"response.output_text.done\",\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"text\":\"{}\"}}",
+                json_escape(&full_text)
+            );
+            let m_done = format!(
+                "{{\"type\":\"response.output_item.done\",\"output_index\":{midx},\"item\":{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}}}",
+                json_escape(&full_text)
+            );
+            let _ = write_anthropic_sse(stream, "response.output_text.done", &done_txt);
+            let _ = write_anthropic_sse(stream, "response.output_item.done", &m_done);
+        }
         let mut out_items = Vec::new();
         if !full_text.is_empty() || emitted_calls.is_empty() {
             out_items.push(format!(
@@ -4566,6 +4628,26 @@ fn handle_nll(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::
     }
 }
 
+/// Maps state-pin admission errors to clean HTTP statuses:
+/// malformed requests -> 400, unknown state -> 404, pinned-state budget / handle-cap / KV
+/// capacity rejection -> 503 (never 500 or a panic for budget exhaustion).
+fn state_pin_http_status(err: &StatePinError) -> &'static str {
+    match err {
+        StatePinError::InvalidRequest(_) => "400 Bad Request",
+        StatePinError::NotFound(_) => "404 Not Found",
+        StatePinError::StateExceedsBudget { .. }
+        | StatePinError::BudgetExhausted { .. }
+        | StatePinError::TooManyHandles { .. }
+        | StatePinError::KvPool(_) => "503 Service Unavailable",
+    }
+}
+
+fn send_state_pin_error(stream: &mut TcpStream, err: &StatePinError) -> std::io::Result<()> {
+    let status = state_pin_http_status(err);
+    let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err.to_string()));
+    send_http(stream, status, "application/json", &msg)
+}
+
 /// `POST /v1/state/snapshot` — prefills prompt (aligned to 128-tok prefix blocks),
 /// commits GPU KV + SWA-128 into `prefix_cache` (`share_to_prefix_cache` dual-write!),
 /// pins a resident `state_id`, and optionally persists immediately to 4-node parallel NVMe.
@@ -4599,6 +4681,11 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
     }
     let aligned_len = n_blocks * PREFIX_BLOCK_TOKENS;
     let aligned_tokens = prompt_ids[..aligned_len].to_vec();
+    // Fail fast before acquiring a slot / running prefill if this single state can never fit the
+    // pinned-state budget (budget rejection -> clean 503, no GPU work or pin leak).
+    if let Err(e) = state.sched.precheck_state_pin_budget(aligned_len) {
+        return send_state_pin_error(stream, &e);
+    }
     // Trim cleanly to `aligned_len + 1` so `prefix_target == aligned_len` with zero wasted tail tokens!
     if prompt_ids.len() > aligned_len {
         prompt_ids.truncate(aligned_len + 1);
@@ -4645,10 +4732,7 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
     };
     let (state_id, n_toks, swa_snap_id) = match state.sched.register_state_from_prefix(prefix_hashes, aligned_tokens) {
         Ok(x) => x,
-        Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            return send_http(stream, "500 Internal Server Error", "application/json", &msg);
-        }
+        Err(e) => return send_state_pin_error(stream, &e),
     };
     let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
     let mut persisted_bytes = 0u64;
@@ -4799,6 +4883,11 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
         .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     let n_blocks = tokens.len() / PREFIX_BLOCK_TOKENS;
+    // Budget pre-flight: reject a single over-budget snapshot with a clean 503 *before*
+    // allocating imported pages or interrupting the GPU cluster with a state load.
+    if let Err(e) = state.sched.precheck_state_pin_budget(tokens.len()) {
+        return send_state_pin_error(stream, &e);
+    }
     let (pts, snap_id) = match state.sched.alloc_import_state_pages(n_blocks) {
         Ok(x) => x,
         Err(e) => {
@@ -4845,10 +4934,9 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
     };
     let (state_id, n_toks) = match state.sched.commit_imported_state(tokens, &pts, snap_id, true) {
         Ok(x) => x,
-        Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            return send_http(stream, "500 Internal Server Error", "application/json", &msg);
-        }
+        // `commit_imported_state` reclaims imported pages/snap on budget/handle rejection, so a
+        // clean 503 is returned with zero leaked pinned or imported KV pages.
+        Err(e) => return send_state_pin_error(stream, &e),
     };
     let reload_ms = t0.elapsed().as_secs_f64() * 1e3;
     let resp = format!(
@@ -4897,8 +4985,7 @@ fn handle_state_fork(stream: &mut TcpStream, state: &AppState, body: &str) -> st
             send_http(stream, "200 OK", "application/json", &resp)
         }
         Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            send_http(stream, "404 Not Found", "application/json", &msg)
+            send_state_pin_error(stream, &e)
         }
     }
 }
@@ -5259,6 +5346,17 @@ fn dispatch_http_request(
 }
 
 fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConnGuard) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        handle_connection_inner(stream, state);
+    }))
+    .map_err(|_| {
+        CONN_IS_HEAD.with(|c| c.set(false));
+        CONN_KEEP_ALIVE.with(|c| c.set(false));
+        eprintln!("[WenFeng Serve] RECOVERED outer panic in HTTP connection worker");
+    });
+}
+
+fn handle_connection_inner(stream: TcpStream, state: Arc<AppState>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(180)));
     let Ok(mut write_stream) = stream.try_clone() else {
@@ -5267,6 +5365,7 @@ fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConn
     let mut reader = BufReader::new(stream);
     let max_body = http_max_body_bytes();
     for req_idx in 0..KEEP_ALIVE_MAX_REQS {
+        CONN_IS_HEAD.with(|c| c.set(false));
         if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
             return;
         }
@@ -5309,6 +5408,7 @@ fn handle_connection(stream: TcpStream, state: Arc<AppState>, _guard: ActiveConn
             HttpReadResult::Closed => return,
         };
         CONN_KEEP_ALIVE.with(|c| c.set(req.keep_alive));
+        CONN_IS_HEAD.with(|c| c.set(req.method == "HEAD"));
         let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             dispatch_http_request(&mut write_stream, &state, &req)
         }));
@@ -5375,10 +5475,12 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         let gt_bg = Arc::clone(&gpu_telemetry);
         let _ = thread::Builder::new().name("wenfeng-telemetry".into()).spawn(move || loop {
             thread::sleep(Duration::from_secs(2));
-            let snap = probe_gpu_telemetry_once();
-            if let Ok(mut g) = gt_bg.lock() {
-                *g = snap;
-            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let snap = probe_gpu_telemetry_once();
+                if let Ok(mut g) = gt_bg.lock() {
+                    *g = snap;
+                }
+            }));
         });
     }
 
@@ -5469,9 +5571,13 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
                 if prev >= max_http_conns {
                     ACTIVE_HTTP_CONNS.fetch_sub(1, Ordering::AcqRel);
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 56\r\nConnection: close\r\n\r\n{\"error\":\"http connection limit reached, retry shortly\"}",
+                    let cors = cors_headers();
+                    let body = "{\"error\":\"http connection limit reached, retry shortly\"}";
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{body}",
+                        body.len()
                     );
+                    let _ = stream.write_all(resp.as_bytes());
                     continue;
                 }
                 let st = Arc::clone(&state);
@@ -6105,8 +6211,10 @@ mod tests {
         // Strict sampling validation rejects out-of-range / wrong-type params cleanly
         let bad_temp = parse_json(r#"{"temperature": 2.5}"#).unwrap();
         assert!(validate_sampling_request(&bad_temp, false).is_err());
-        let bad_top_p = parse_json(r#"{"top_p": 0.0}"#).unwrap();
+        let bad_top_p = parse_json(r#"{"top_p": -0.1}"#).unwrap();
         assert!(validate_sampling_request(&bad_top_p, false).is_err());
+        let zero_top_p = parse_json(r#"{"top_p": 0.0}"#).unwrap();
+        assert!(validate_sampling_request(&zero_top_p, false).is_ok());
         let bad_mt = parse_json(r#"{"max_tokens": 0}"#).unwrap();
         assert!(validate_sampling_request(&bad_mt, false).is_err());
         let missing_an_mt = parse_json(r#"{"messages": [{"role":"user","content":"hi"}]}"#).unwrap();
@@ -6121,5 +6229,52 @@ mod tests {
         assert!(validate_sampling_request(&huge_mt, false).is_err());
         let over_mct = parse_json(r#"{"max_completion_tokens": 200001}"#).unwrap();
         assert!(validate_sampling_request(&over_mct, false).is_err());
+        // OpenAI `/v1/responses`: max tokens optional; null `max_tokens` must not shadow valid alias.
+        let responses_no_max = parse_json(r#"{"model": "base", "input": "hi"}"#).unwrap();
+        assert!(validate_sampling_request(&responses_no_max, false).is_ok());
+        assert!(validate_sampling_request(&responses_no_max, true).is_err());
+        let null_alias = parse_json(r#"{"max_tokens": null, "max_output_tokens": 64}"#).unwrap();
+        assert!(validate_sampling_request(&null_alias, false).is_ok());
+        // Anthropic `/v1/messages` (`require_max_tokens=true`) must not be bypassed by OpenAI-only aliases.
+        assert!(validate_sampling_request(&null_alias, true).is_err());
+        let only_null = parse_json(r#"{"max_tokens": null}"#).unwrap();
+        assert!(validate_sampling_request(&only_null, true).is_err());
+    }
+
+    #[test]
+    fn test_state_pin_error_http_mapping_never_500_on_budget_rejection() {
+        assert_eq!(
+            state_pin_http_status(&StatePinError::InvalidRequest("bad".into())),
+            "400 Bad Request"
+        );
+        assert_eq!(
+            state_pin_http_status(&StatePinError::NotFound("st_missing".into())),
+            "404 Not Found"
+        );
+        for err in [
+            StatePinError::StateExceedsBudget { requested_tokens: 1_048_576, budget_tokens: 524_288 },
+            StatePinError::BudgetExhausted {
+                requested_tokens: 128,
+                projected_tokens: 256,
+                budget_tokens: 128,
+                protected_states: 2,
+                evicted_states: 0,
+            },
+            StatePinError::TooManyHandles { max_handles: 64, protected_states: 64 },
+            StatePinError::KvPool("KV pool capacity reached during snapshot import".into()),
+        ] {
+            assert_eq!(
+                state_pin_http_status(&err),
+                "503 Service Unavailable",
+                "budget/capacity rejection must be a clean 503, got: {err}"
+            );
+        }
+        let msg = StatePinError::StateExceedsBudget {
+            requested_tokens: 1_048_576,
+            budget_tokens: 524_288,
+        }
+        .to_string();
+        assert!(msg.contains("1048576") && msg.contains("524288"));
+        assert!(msg.contains("WENFENG_MAX_STATE_PIN_TOKENS"));
     }
 }

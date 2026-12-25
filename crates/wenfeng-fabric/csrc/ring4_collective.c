@@ -2530,7 +2530,12 @@ int wenfeng_ring4_allreduce_f32(void* handle, float* buf, size_t n_floats) {
 static int wait_flag_cmd_idle(volatile uint64_t* flag_ptr, uint64_t epoch, int tcp_fd) {
     /* Fast active spin (~25 ms) for 3.5 us decode/prefill wakeup, then 200 us sleep (0% idle CPU!)
      * with periodic peer-alive TCP poll + peek so workers exit promptly on head disconnect or power loss
-     * (TCP_KEEPALIVE detects silent peer power-loss in ~25s and surfaces POLLERR/POLLHUP/ETIMEDOUT). */
+     * (TCP_KEEPALIVE detects silent peer power-loss in ~25s and surfaces POLLERR/POLLHUP/ETIMEDOUT).
+     * A bounded total deadline is still required: rank 2/3 only hold a TCP fd to rank 0, so a dead
+     * rank 1/2 cannot be observed through `tcp_fd` while the ACK chain stalls. 120 s exceeds any
+     * legitimate 1M state save/load command but prevents a single non-head fault from hanging all
+     * four ranks forever (no error -> no systemd restart). */
+    const double deadline = now_us() + 120000000.0;
     for (uint32_t sp = 0; sp < 400000u; ++sp) {
         if (__atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE) >= epoch) return 0;
     }
@@ -2538,19 +2543,24 @@ static int wait_flag_cmd_idle(volatile uint64_t* flag_ptr, uint64_t epoch, int t
     for (;;) {
         if (__atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE) >= epoch) return 0;
         usleep(200);
-        if ((++sleeps & 511u) == 0 && tcp_fd >= 0) {
-            struct pollfd pfd;
-            pfd.fd = tcp_fd;
-            pfd.events = POLLIN | POLLERR | POLLHUP;
-            pfd.revents = 0;
-            int prc = poll(&pfd, 1, 0);
-            if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        if ((++sleeps & 511u) == 0) {
+            if (now_us() > deadline) {
                 return -1;
             }
-            uint8_t probe = 0;
-            ssize_t r = recv(tcp_fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
-            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                return -1;
+            if (tcp_fd >= 0) {
+                struct pollfd pfd;
+                pfd.fd = tcp_fd;
+                pfd.events = POLLIN | POLLERR | POLLHUP;
+                pfd.revents = 0;
+                int prc = poll(&pfd, 1, 0);
+                if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    return -1;
+                }
+                uint8_t probe = 0;
+                ssize_t r = recv(tcp_fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    return -1;
+                }
             }
         }
     }
