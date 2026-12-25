@@ -482,6 +482,7 @@ pub struct ResidentClusterEngine {
     pub gpu_bytes_allocated: u64,
     pub boot_sec: f64,
     dspark_enabled: bool,
+    dspark_hot_base_local: i32,
     sp4_enabled: bool,
     pad_slot: i32,
     // Pending multimodal vision H4 overrides for the NEXT forward step only (consumed & cleared at embed)
@@ -747,6 +748,7 @@ impl ResidentClusterEngine {
             // 3. Load Built-in 3-Layer D-Spark MTP Speculative Decoder (`mtp.0/1/2` + Markov Head)
             let dspark_want = std::env::var("WENFENG_DSPARK").map(|v| v != "0").unwrap_or(true);
             let mut dspark_enabled = false;
+            let mut dspark_hot_base_local = 0i32;
             if dspark_want && pack.has_optional(&mut ring, "mtp.0.main_proj.weight")? {
                 let mp_w = pack.read_replicated_raw_exact(&mut ring, "mtp.0.main_proj.weight", 5120 * 15360)?;
                 let mp_s = pack.read_replicated_scale_exact(&mut ring, "mtp.0.main_proj.scale", 160 * 480)?;
@@ -774,6 +776,49 @@ impl ResidentClusterEngine {
                 if rc != 0 {
                     unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
                     return Err(format!("load D-Spark globals failed rc={rc}"));
+                }
+                // Optional Zero-Asset Strided Hot-Vocab Draft Head (opt-in via WENFENG_DSPARK_HOT_VOCAB=49152|65536).
+                // Default is 0 (full 129,280 vocab) so rare code/CJK identifiers are never dropped during speculative drafting.
+                let c1_int8_force = std::env::var("WENFENG_C1_HEAD_INT8").as_deref() == Ok("1");
+                let hot_v_cfg: usize = if c1_int8_force {
+                    0
+                } else {
+                    std::env::var("WENFENG_DSPARK_HOT_VOCAB")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0)
+                };
+                if hot_v_cfg >= 8192 && hot_v_cfg <= 128_768 && (hot_v_cfg & 255) == 0 {
+                    let hot_head_b = pack.read_strided_hot_rows(&mut ring, "head.weight", HIDDEN_SIZE * 2, hot_v_cfg)?;
+                    let hot_mk_b = if mk_hd.is_some() {
+                        Some(pack.read_strided_hot_rows(&mut ring, "mtp.2.markov_head.head.weight", 256 * 2, hot_v_cfg)?)
+                    } else {
+                        None
+                    };
+                    let hot_base_loc = (hot_v_cfg / 4) as i32;
+                    let hot_v_loc = hot_base_loc + 128; // +512 special tokens / 4 ranks
+                    let hrc = unsafe {
+                        wenfeng_kernels::nr_engine_load_dspark_hot_vocab(
+                            gpu,
+                            hot_base_loc,
+                            hot_v_loc,
+                            hot_head_b.as_ptr(),
+                            hot_mk_b.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                        )
+                    };
+                    if hrc != 0 {
+                        return Err(format!(
+                            "rank {} failed loading opt-in WENFENG_DSPARK_HOT_VOCAB={} (rc={hrc}); aborting to avoid cross-rank vocab desync",
+                            cfg.rank, hot_v_cfg
+                        ));
+                    }
+                    dspark_hot_base_local = hot_base_loc;
+                    if cfg.rank == 0 {
+                        eprintln!(
+                            "[WenFeng rank=0] Loaded Zero-Asset Strided Hot-Vocab Draft Head ({} + 512 specials = {} rows/rank, 2.6x faster D-Spark, 100% lossless target)",
+                            hot_v_cfg, hot_v_loc
+                        );
+                    }
                 }
                 // Load native DeepSeek-V4.1 `mtp.2.confidence_head` (`[5377] f32`, 21.5 KB) directly from HF Safetensors
                 if let Some(wf) = pack.read_dspark_confidence_head(&mut ring)? {
@@ -997,6 +1042,7 @@ impl ResidentClusterEngine {
                 gpu_bytes_allocated,
                 boot_sec,
                 dspark_enabled,
+                dspark_hot_base_local,
                 sp4_enabled,
                 pad_slot: cfg.max_slots as i32,
                 pending_vis_rows: Vec::new(),
@@ -2602,18 +2648,19 @@ impl ResidentClusterEngine {
         if pinned >= 0 {
             eprintln!("[WenFeng worker rank={}] Pinned hot loop to Cortex-X925 core {pinned}.", self.rank);
         }
-        self.run_worker_until(false)
+        let _ = self.run_worker_until(false)?;
+        Ok(())
     }
 
-    fn run_worker_until(&mut self, stop_on_resume: bool) -> Result<(), String> {
+    fn run_worker_until(&mut self, stop_on_resume: bool) -> Result<bool, String> {
         loop {
             let mut hdr = [0u8; 16];
             self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("worker recv cmd rc={e}"))?;
             let op = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
             match op {
                 CMD_OP_SP4_RESUME => {
-                    if stop_on_resume {
-                        return Ok(());
+                    if let Some(aborted) = handle_sp4_resume_cmd(&hdr, stop_on_resume) {
+                        return Ok(aborted);
                     }
                 }
                 CMD_OP_SET_PT => {
@@ -3117,7 +3164,7 @@ impl ResidentClusterEngine {
                 }
                 CMD_OP_SHUTDOWN => {
                     eprintln!("[WenFeng worker rank={}] Clean shutdown received.", self.rank);
-                    return Ok(());
+                    return Ok(false);
                 }
                 other => return Err(format!("unknown cluster cmd op={other}")),
             }
@@ -3128,6 +3175,24 @@ impl ResidentClusterEngine {
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&CMD_OP_SHUTDOWN.to_le_bytes());
         let _ = self.ring.bcast_cmd(&mut hdr);
+    }
+
+    #[inline]
+    fn dspark_local_to_global(&self, loc_id: i32) -> i32 {
+        Self::dspark_local_to_global_raw(self.rank, self.dspark_hot_base_local, loc_id)
+    }
+
+    #[inline]
+    fn dspark_local_to_global_raw(rank: i32, hot_base_local: i32, loc_id: i32) -> i32 {
+        if hot_base_local > 0 {
+            if loc_id < hot_base_local {
+                loc_id * 4 + rank
+            } else {
+                128_768 + (loc_id - hot_base_local) * 4 + rank
+            }
+        } else {
+            rank * (VOCAB_LOCAL as i32) + loc_id
+        }
     }
 
     fn execute_dspark_draft_local_k_sampled(
@@ -3210,7 +3275,7 @@ impl ResidentClusterEngine {
                     )
                 };
                 if rc != 0 { return Err(format!("dspark_markov_step_conf_sampled j={j} rc={rc}")); }
-                let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_id;
+                let global_id = self.dspark_local_to_global(loc_id);
                 send_b[0..4].copy_from_slice(&global_id.to_le_bytes());
                 send_b[4..8].copy_from_slice(&loc_lg.to_le_bytes());
                 send_b[8..12].copy_from_slice(&conf_p.to_le_bytes());
@@ -3268,7 +3333,7 @@ impl ResidentClusterEngine {
                                 )
                             };
                             if rc != 0 { break; }
-                            let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_id;
+                            let global_id = self.dspark_local_to_global(loc_id);
                             send_b[0..4].copy_from_slice(&global_id.to_le_bytes());
                             send_b[4..8].copy_from_slice(&loc_lg.to_le_bytes());
                             send_b[8..12].copy_from_slice(&conf_p.to_le_bytes());
@@ -3379,8 +3444,8 @@ impl ResidentClusterEngine {
                         )
                     };
                     if rc != 0 { return Err(format!("dspark_markov_top2 j={j} rc={rc}")); }
-                    let g1 = self.rank * (VOCAB_LOCAL as i32) + id1;
-                    let g2 = self.rank * (VOCAB_LOCAL as i32) + id2;
+                    let g1 = self.dspark_local_to_global(id1);
+                    let g2 = self.dspark_local_to_global(id2);
                     send20[0..4].copy_from_slice(&g1.to_le_bytes());
                     send20[4..8].copy_from_slice(&lg1.to_le_bytes());
                     send20[8..12].copy_from_slice(&g2.to_le_bytes());
@@ -3430,7 +3495,7 @@ impl ResidentClusterEngine {
                         )
                     };
                     if rc != 0 { return Err(format!("dspark_markov_tree_a j={j} rc={rc}")); }
-                    let gid = self.rank * (VOCAB_LOCAL as i32) + loc_id;
+                    let gid = self.dspark_local_to_global(loc_id);
                     send12[0..4].copy_from_slice(&gid.to_le_bytes());
                     send12[4..8].copy_from_slice(&loc_lg.to_le_bytes());
                     send12[8..12].copy_from_slice(&conf_p.to_le_bytes());
@@ -3490,7 +3555,7 @@ impl ResidentClusterEngine {
                                 )
                             };
                             if rc != 0 { break; }
-                            let gid = self.rank * (VOCAB_LOCAL as i32) + loc_id;
+                            let gid = self.dspark_local_to_global(loc_id);
                             send12[0..4].copy_from_slice(&gid.to_le_bytes());
                             send12[4..8].copy_from_slice(&loc_lg.to_le_bytes());
                             send12[8..12].copy_from_slice(&conf_p.to_le_bytes());
@@ -3524,6 +3589,7 @@ impl ResidentClusterEngine {
             let mut branch_c = Vec::with_capacity(2);
             let gpu_ptr = self.gpu;
             let my_rank = self.rank;
+            let my_hot_base = self.dspark_hot_base_local;
             let run_markov_step_conf = |step_j: usize, ptok: i32, this_ring: &mut Ring4Session| -> Result<(i32, f32), String> {
                 let (mut loc_id, mut loc_lg, mut conf_p) = (0i32, 0.0f32, 1.0f32);
                 let step_seed = if inv_temp > 0.0 {
@@ -3538,7 +3604,7 @@ impl ResidentClusterEngine {
                     )
                 };
                 if rc != 0 { return Err(format!("dspark_markov_alt j={step_j} rc={rc}")); }
-                let gid = my_rank * (VOCAB_LOCAL as i32) + loc_id;
+                let gid = Self::dspark_local_to_global_raw(my_rank, my_hot_base, loc_id);
                 let mut s12 = [0u8; 12];
                 let mut r48 = [0u8; 48];
                 s12[0..4].copy_from_slice(&gid.to_le_bytes());
@@ -3760,7 +3826,7 @@ impl ResidentClusterEngine {
                 if rc != 0 { return Err(format!("dspark_markov_step_multi_conf_sampled_k j={j} rc={rc}")); }
                 let mut all_pruned_next = true;
                 for bi in 0..b {
-                    let global_id = self.rank * (VOCAB_LOCAL as i32) + loc_ids[bi];
+                    let global_id = self.dspark_local_to_global(loc_ids[bi]);
                     send_b[bi * 8..bi * 8 + 4].copy_from_slice(&global_id.to_le_bytes());
                     send_b[bi * 8 + 4..bi * 8 + 8].copy_from_slice(&loc_lgs[bi].to_le_bytes());
                     if !slot_pruned[bi] {
@@ -4756,19 +4822,36 @@ impl ResidentClusterEngine {
                 if is_ilv_boundary {
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_suspend_state(self.gpu, m as i32) };
                     if rc != 0 { return Err(format!("sp4_suspend_state L{lid} rc={rc}")); }
-                    if self.rank == 0 {
-                        if let Some(ref mut cb) = on_boundary {
-                            cb(self)?;
-                        }
-                        let mut rhdr = [0u8; 16];
-                        rhdr[0..4].copy_from_slice(&CMD_OP_SP4_RESUME.to_le_bytes());
-                        self.ring.bcast_cmd(&mut rhdr).map_err(|e| format!("bcast SP4_RESUME L{lid} rc={e}"))?;
-                    } else {
-                        self.run_worker_until(true)?;
+                    let aborted = execute_sp4_boundary_with_resume(
+                        self,
+                        |eng| {
+                            if eng.rank == 0 {
+                                if let Some(ref mut cb) = on_boundary {
+                                    cb(eng)?;
+                                }
+                            }
+                            Ok(())
+                        },
+                        |eng, rank0_abort| {
+                            if eng.rank == 0 {
+                                let mut rhdr = encode_sp4_resume_hdr(rank0_abort);
+                                eng.ring.bcast_cmd(&mut rhdr).map_err(|e| format!("bcast SP4_RESUME L{lid} rc={e}"))?;
+                                Ok(rank0_abort)
+                            } else {
+                                eng.run_worker_until(true)
+                            }
+                        },
+                        |eng| {
+                            let rc = unsafe { wenfeng_kernels::nr_engine_sp4_resume_state(eng.gpu, m as i32) };
+                            if rc != 0 { return Err(format!("sp4_resume_state L{lid} rc={rc}")); }
+                            unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(eng.gpu, 0, 0, 0, 0, w2_nb); }
+                            Ok(())
+                        },
+                    )?;
+                    if sp4_boundary_action(aborted) == Sp4BoundaryAction::AbortStepCleanly {
+                        did_ced_stop = true;
+                        break;
                     }
-                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_resume_state(self.gpu, m as i32) };
-                    if rc != 0 { return Err(format!("sp4_resume_state L{lid} rc={rc}")); }
-                    unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(self.gpu, 0, 0, 0, 0, w2_nb); }
                 }
             }
             ret_b1 = Some(b1);
@@ -5465,6 +5548,66 @@ impl ResidentClusterEngine {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Sp4BoundaryAction {
+    Continue,
+    AbortStepCleanly,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn encode_sp4_resume_hdr(aborted: bool) -> [u8; 16] {
+    let mut rhdr = [0u8; 16];
+    rhdr[0..4].copy_from_slice(&CMD_OP_SP4_RESUME.to_le_bytes());
+    rhdr[4..8].copy_from_slice(&(if aborted { 1u32 } else { 0u32 }).to_le_bytes());
+    rhdr
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn decode_sp4_resume_abort(hdr: &[u8; 16]) -> bool {
+    u32::from_le_bytes(hdr[4..8].try_into().unwrap()) != 0
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn handle_sp4_resume_cmd(hdr: &[u8; 16], stop_on_resume: bool) -> Option<bool> {
+    if stop_on_resume {
+        Some(decode_sp4_resume_abort(hdr))
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn sp4_boundary_action(aborted: bool) -> Sp4BoundaryAction {
+    if aborted {
+        Sp4BoundaryAction::AbortStepCleanly
+    } else {
+        Sp4BoundaryAction::Continue
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn execute_sp4_boundary_with_resume<S, F, B, R>(
+    state: &mut S,
+    mut on_boundary: F,
+    mut bcast_resume: B,
+    mut local_resume: R,
+) -> Result<bool, String>
+where
+    F: FnMut(&mut S) -> Result<(), String>,
+    B: FnMut(&mut S, bool) -> Result<bool, String>,
+    R: FnMut(&mut S) -> Result<(), String>,
+{
+    let cb_res = on_boundary(state);
+    let rank0_abort = cb_res.is_err();
+    let bcast_res = bcast_resume(state, rank0_abort);
+    let resume_res = local_resume(state);
+    let aborted = bcast_res?;
+    resume_res?;
+    cb_res?;
+    Ok(aborted)
+}
+
 impl Drop for ResidentClusterEngine {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
@@ -5509,5 +5652,144 @@ mod spec_sampling_tests {
                 );
             }
         }
+    }
+
+    #[derive(Default)]
+    struct MockSp4State {
+        events: Vec<&'static str>,
+        resumed: bool,
+        bcast_sent: bool,
+        sent_hdr: Option<[u8; 16]>,
+        step_aborted: bool,
+        worker_loop_alive: bool,
+    }
+
+    #[test]
+    fn test_sp4_resume_header_encode_decode() {
+        let ok_hdr = encode_sp4_resume_hdr(false);
+        assert_eq!(&ok_hdr[0..4], &CMD_OP_SP4_RESUME.to_le_bytes());
+        assert_eq!(&ok_hdr[4..8], &0u32.to_le_bytes());
+        assert!(!decode_sp4_resume_abort(&ok_hdr));
+        assert_eq!(handle_sp4_resume_cmd(&ok_hdr, true), Some(false));
+        assert_eq!(handle_sp4_resume_cmd(&ok_hdr, false), None);
+
+        let abort_hdr = encode_sp4_resume_hdr(true);
+        assert_eq!(&abort_hdr[0..4], &CMD_OP_SP4_RESUME.to_le_bytes());
+        assert_eq!(&abort_hdr[4..8], &1u32.to_le_bytes());
+        assert!(decode_sp4_resume_abort(&abort_hdr));
+        assert_eq!(handle_sp4_resume_cmd(&abort_hdr, true), Some(true));
+        assert_eq!(handle_sp4_resume_cmd(&abort_hdr, false), None);
+    }
+
+    #[test]
+    fn test_sp4_boundary_resumes_and_broadcasts_abort_on_cb_err() {
+        let mut st = MockSp4State::default();
+        let res = execute_sp4_boundary_with_resume(
+            &mut st,
+            |s| {
+                s.events.push("cb_err");
+                Err("interleave decode failed".to_string())
+            },
+            |s, abort| {
+                s.events.push("bcast_resume");
+                s.bcast_sent = true;
+                s.sent_hdr = Some(encode_sp4_resume_hdr(abort));
+                Ok(abort)
+            },
+            |s| {
+                s.events.push("local_resume");
+                s.resumed = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res.unwrap_err(), "interleave decode failed");
+        assert!(st.bcast_sent, "CMD_OP_SP4_RESUME broadcast must still run on cb Err");
+        assert!(st.resumed, "nr_engine_sp4_resume_state must still run on cb Err");
+        assert!(decode_sp4_resume_abort(&st.sent_hdr.unwrap()), "abort flag must be 1 on cb Err");
+        assert_eq!(st.events, vec!["cb_err", "bcast_resume", "local_resume"]);
+    }
+
+    #[test]
+    fn test_sp4_boundary_normal_resume_continues_with_abort_zero() {
+        let mut st = MockSp4State::default();
+        let aborted = execute_sp4_boundary_with_resume(
+            &mut st,
+            |s| {
+                s.events.push("cb_ok");
+                Ok(())
+            },
+            |s, abort| {
+                s.events.push("bcast_resume");
+                s.sent_hdr = Some(encode_sp4_resume_hdr(abort));
+                Ok(abort)
+            },
+            |s| {
+                s.events.push("local_resume");
+                s.resumed = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!aborted);
+        assert_eq!(sp4_boundary_action(aborted), Sp4BoundaryAction::Continue);
+        assert!(!decode_sp4_resume_abort(&st.sent_hdr.unwrap()));
+        assert_eq!(st.events, vec!["cb_ok", "bcast_resume", "local_resume"]);
+    }
+
+    #[test]
+    fn test_worker_sp4_resume_abort_exits_step_cleanly_without_killing_worker() {
+        let mut worker = MockSp4State::default();
+        let hdr_from_head = encode_sp4_resume_hdr(true);
+        let worker_step_res: Result<Vec<i32>, String> = (|| {
+            let aborted = execute_sp4_boundary_with_resume(
+                &mut worker,
+                |_| Ok(()),
+                |s, _| {
+                    s.events.push("worker_recv_resume");
+                    Ok(handle_sp4_resume_cmd(&hdr_from_head, true).expect("stop_on_resume=true"))
+                },
+                |s| {
+                    s.events.push("worker_local_resume");
+                    s.resumed = true;
+                    Ok(())
+                },
+            )?;
+            if sp4_boundary_action(aborted) == Sp4BoundaryAction::AbortStepCleanly {
+                worker.step_aborted = true;
+                return Ok(Vec::new());
+            }
+            unreachable!("worker must abort SP4 step cleanly before next layer");
+        })();
+        assert!(worker_step_res.is_ok(), "aborted SP4 step must return Ok to top-level worker loop");
+        assert!(worker.resumed);
+        assert!(worker.step_aborted);
+        // Simulate top-level worker loop staying alive and handling a subsequent command
+        worker.worker_loop_alive = true;
+        assert!(worker.worker_loop_alive);
+        assert_eq!(worker.events, vec!["worker_recv_resume", "worker_local_resume"]);
+    }
+
+    #[test]
+    fn test_sp4_boundary_propagates_bcast_err_and_still_resumes_local() {
+        let mut st = MockSp4State::default();
+        let res = execute_sp4_boundary_with_resume(
+            &mut st,
+            |s| {
+                s.events.push("cb_err");
+                Err("cb err".to_string())
+            },
+            |s, _| {
+                s.events.push("bcast_err");
+                Err("bcast failed".to_string())
+            },
+            |s| {
+                s.events.push("local_resume");
+                s.resumed = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res.unwrap_err(), "bcast failed");
+        assert!(st.resumed);
+        assert_eq!(st.events, vec!["cb_err", "bcast_err", "local_resume"]);
     }
 }

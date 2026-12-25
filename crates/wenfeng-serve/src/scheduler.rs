@@ -692,6 +692,17 @@ impl SlotLease {
         )
     }
 
+    pub fn commit_tail_prefix(&self, computed_prefix: &[i32]) -> Option<(i32, [(i32, i32); 5], usize)> {
+        let mut p = self.pool.lock().unwrap();
+        p.commit_tail_prefix_tagged_mm(
+            self.slot_id,
+            computed_prefix,
+            self.plugin.kv_salt,
+            self.plugin.swa_tag,
+            &self.image_spans,
+        )
+    }
+
     pub fn reattach_prefix_if_better(&mut self, prompt_tokens: &[i32], allow_bridge: bool) -> Result<Option<PrefixMatch>, &'static str> {
         let mut p = self.pool.lock().unwrap();
         let res = p.reattach_prefix_if_better_tagged_mm(
@@ -771,6 +782,25 @@ pub struct ResidentStateRecord {
     pub prefix_hashes: Vec<u64>,
     pub swa_snap_id: Option<i32>,
     pub created_ts: u64,
+}
+
+/// RAII lease that keeps physical KV pages and `swa_snap_id` pinned across an async `StateSave`.
+pub struct StateExportLease {
+    kv_pool: Arc<Mutex<PagedKvPool>>,
+    pub tokens: Vec<i32>,
+    pub page_tables: [Vec<i32>; NUM_KV_SOURCES],
+    pub snap_id: i32,
+    prefix_hashes: Vec<u64>,
+}
+
+impl Drop for StateExportLease {
+    fn drop(&mut self) {
+        if !self.prefix_hashes.is_empty() {
+            if let Ok(mut p) = self.kv_pool.lock() {
+                p.unpin_prefix_chain(&self.prefix_hashes);
+            }
+        }
+    }
 }
 
 pub struct BatchScheduler {
@@ -961,6 +991,31 @@ impl BatchScheduler {
             .ok_or_else(|| "state prefix blocks no longer resident in KV pool".to_string())?;
         let snap_id = snap_opt.ok_or_else(|| "state does not own an SWA-128 snapshot".to_string())?;
         Ok((rec.tokens, pts, snap_id))
+    }
+
+    /// Atomically reads export page tables and acquires a physical KV pin lease for async `StateSave`.
+    pub fn get_state_export_lease(&self, state_id: &str) -> Result<StateExportLease, String> {
+        let rec = {
+            let st = self.states.lock().unwrap();
+            st.get(state_id)
+                .cloned()
+                .ok_or_else(|| format!("unknown state_id '{state_id}'"))?
+        };
+        let mut p = self.kv_pool.lock().unwrap();
+        let (pts, snap_opt) = p
+            .collect_prefix_chain_pages(&rec.prefix_hashes)
+            .ok_or_else(|| "state prefix blocks no longer resident in KV pool".to_string())?;
+        let snap_id = snap_opt.ok_or_else(|| "state does not own an SWA-128 snapshot".to_string())?;
+        if !p.pin_prefix_chain(&rec.prefix_hashes) {
+            return Err("failed to pin state prefix blocks for export".to_string());
+        }
+        Ok(StateExportLease {
+            kv_pool: Arc::clone(&self.kv_pool),
+            tokens: rec.tokens,
+            page_tables: pts,
+            snap_id,
+            prefix_hashes: rec.prefix_hashes,
+        })
     }
 
     pub fn alloc_import_state_pages(&self, n_blocks: usize) -> Result<([Vec<i32>; NUM_KV_SOURCES], i32), String> {

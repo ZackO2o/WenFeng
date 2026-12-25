@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use wenfeng_guard::TOKEN_EOS;
 use wenfeng_model::plugins::{LoadedGlpBundle, LoadedLoraBundle};
-use wenfeng_model::resident::{INLINE_SWA_SNAP_SLOT, NUM_KV_SOURCES, PREFIX_BLOCK_TOKENS};
+use wenfeng_model::resident::{PrefixMatch, INLINE_SWA_SNAP_SLOT, NUM_KV_SOURCES, PREFIX_BLOCK_TOKENS};
 use wenfeng_model::resident_engine::{
     NllEvalResult, ResidentClusterEngine, SlotSampleCfg, DSPARK_BLOCK_SIZE, LM_HEAD_ALL, LM_HEAD_LAST_ONLY,
     LM_HEAD_SKIP, LM_HEAD_SLOT_ENDS,
@@ -496,16 +496,18 @@ impl SpecMem {
     }
 }
 
-const PLD_TABLE_LEN: usize = 16384;
+const PLD_TABLE_LEN: usize = 32768;
 const PLD_TABLE_MASK: usize = PLD_TABLE_LEN - 1;
-const PLD_WINDOW: usize = 20_480;
+const PLD_WINDOW: usize = 131_072;
 
-/// Ultra-lightweight O(1) 2-Way Online 20K Longest-Suffix Prompt-Lookup Index (`n = 8, 6, 4`).
-/// Zero external crates, exact token-slice verification on hit (0% false positives, 0-ULP lossless).
+/// Ultra-lightweight O(1) 4-Way Online 131K Multi-Order Suffix Lookup (`n = 12, 8, 6, 4`).
+/// Covers full long-context prompts (up to 131K tokens) strictly scoped per request (0% cross-request leakage),
+/// exact token-slice verification on hit (0% false positives, 0-ULP lossless).
 struct PldIndex {
-    t4: Vec<[u32; 2]>,
-    t6: Vec<[u32; 2]>,
-    t8: Vec<[u32; 2]>,
+    t4: Vec<[u32; 4]>,
+    t6: Vec<[u32; 4]>,
+    t8: Vec<[u32; 4]>,
+    t12: Vec<[u32; 4]>,
     indexed_end: usize,
 }
 
@@ -515,6 +517,7 @@ impl PldIndex {
             t4: Vec::new(),
             t6: Vec::new(),
             t8: Vec::new(),
+            t12: Vec::new(),
             indexed_end: 0,
         }
     }
@@ -531,9 +534,11 @@ impl PldIndex {
     }
 
     #[inline]
-    fn put2(tbl: &mut [[u32; 2]], bucket: usize, pos: u32) {
+    fn put4(tbl: &mut [[u32; 4]], bucket: usize, pos: u32) {
         let slot = &mut tbl[bucket];
         if slot[0] != pos {
+            slot[3] = slot[2];
+            slot[2] = slot[1];
             slot[1] = slot[0];
             slot[0] = pos;
         }
@@ -545,9 +550,10 @@ impl PldIndex {
             return;
         }
         if self.t4.is_empty() {
-            self.t4 = vec![[0u32; 2]; PLD_TABLE_LEN];
-            self.t6 = vec![[0u32; 2]; PLD_TABLE_LEN];
-            self.t8 = vec![[0u32; 2]; PLD_TABLE_LEN];
+            self.t4 = vec![[0u32; 4]; PLD_TABLE_LEN];
+            self.t6 = vec![[0u32; 4]; PLD_TABLE_LEN];
+            self.t8 = vec![[0u32; 4]; PLD_TABLE_LEN];
+            self.t12 = vec![[0u32; 4]; PLD_TABLE_LEN];
         }
         let start = if self.indexed_end == 0 {
             end.saturating_sub(PLD_WINDOW).max(4)
@@ -556,19 +562,22 @@ impl PldIndex {
         };
         for p in start..=end {
             let p32 = p as u32;
-            Self::put2(&mut self.t4, Self::hash_n(&history[p - 4..p]), p32);
+            Self::put4(&mut self.t4, Self::hash_n(&history[p - 4..p]), p32);
             if p >= 6 {
-                Self::put2(&mut self.t6, Self::hash_n(&history[p - 6..p]), p32);
+                Self::put4(&mut self.t6, Self::hash_n(&history[p - 6..p]), p32);
             }
             if p >= 8 {
-                Self::put2(&mut self.t8, Self::hash_n(&history[p - 8..p]), p32);
+                Self::put4(&mut self.t8, Self::hash_n(&history[p - 8..p]), p32);
+            }
+            if p >= 12 {
+                Self::put4(&mut self.t12, Self::hash_n(&history[p - 12..p]), p32);
             }
         }
         self.indexed_end = end;
     }
 
     fn match_longest(&mut self, history: &[i32], extra: &[i32], min_order: usize, max_out: usize) -> Option<Vec<i32>> {
-        if max_out == 0 || history.len() < 5 {
+        if max_out == 0 || history.len() < 4 {
             return None;
         }
         self.sync(history);
@@ -576,8 +585,8 @@ impl PldIndex {
             return None;
         }
         let total = history.len() + extra.len();
-        let mut tail = [0i32; 8];
-        let want = total.min(8);
+        let mut tail = [0i32; 12];
+        let want = total.min(12);
         for i in 0..want {
             let gpos = total - want + i;
             tail[i] = if gpos < history.len() {
@@ -587,13 +596,18 @@ impl PldIndex {
             };
         }
         let max_pos = history.len().saturating_sub(1);
-        for &(n, tbl) in &[(8usize, &self.t8), (6usize, &self.t6), (4usize, &self.t4)] {
+        for &(n, tbl) in &[
+            (12usize, &self.t12),
+            (8usize, &self.t8),
+            (6usize, &self.t6),
+            (4usize, &self.t4),
+        ] {
             if n < min_order || want < n {
                 continue;
             }
             let needle = &tail[want - n..want];
-            let pair = tbl[Self::hash_n(needle)];
-            for &p32 in &pair {
+            let slots = tbl[Self::hash_n(needle)];
+            for &p32 in &slots {
                 let pos = p32 as usize;
                 if pos >= n && pos < max_pos && history[pos - n..pos] == *needle {
                     let avail = (history.len() - pos).min(max_out);
@@ -759,6 +773,153 @@ fn interactive_decode_burst_size() -> usize {
         .unwrap_or(INTERACTIVE_DECODE_BURST)
 }
 
+/// Returns true when the job requires attaching the GPU JSON vocabulary bitmask,
+/// including while `<think>` is open so `TOK_EOS` stays masked out.
+#[inline]
+pub(crate) fn should_attach_json_vocab_mask(
+    prefill_only_state: bool,
+    json_fsm: Option<&JsonGrammarFsm>,
+) -> bool {
+    !prefill_only_state && json_fsm.map_or(false, JsonGrammarFsm::has_vocab_mask)
+}
+
+/// Resolves the packed GPU vocabulary mask words for a job when masking is required.
+#[inline]
+pub(crate) fn resolve_job_vocab_mask(
+    prefill_only_state: bool,
+    json_fsm: Option<&JsonGrammarFsm>,
+    vocab: &JsonVocabTable,
+) -> Option<Vec<u32>> {
+    if should_attach_json_vocab_mask(prefill_only_state, json_fsm) {
+        json_fsm.map(|f| f.build_mask_words(vocab))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PrefillSchedCand {
+    pub idx: usize,
+    pub rem: usize,
+    pub fork_snap_pos: usize,
+    pub has_vision: bool,
+    pub has_json_fsm: bool,
+    pub prefill_only_state: bool,
+    pub last_progress: Instant,
+}
+
+/// Returns true when a waiting prefill job is eligible for packed `LM_HEAD_SLOT_ENDS` batching
+/// under the configured `max_pack_m` cap.
+#[inline]
+pub(crate) fn is_packable_short_prefill(c: &PrefillSchedCand, max_pack_m: usize) -> bool {
+    c.rem > 0
+        && c.rem <= max_pack_m.min(1024)
+        && c.fork_snap_pos == 0
+        && !c.has_vision
+        && !c.has_json_fsm
+        && !c.prefill_only_state
+}
+
+/// Plans packed short prefill batching vs anti-starvation promotion without leaving a `257..=1024`
+/// starvation black hole when `max_pack_m` is 256.
+pub(crate) fn plan_short_pack_and_starvation(
+    cands: &[PrefillSchedCand],
+    max_pack_m: usize,
+    now: Instant,
+) -> (Vec<usize>, usize, Option<usize>) {
+    let mut pack_cands: Vec<(Instant, usize, usize)> = Vec::new();
+    for c in cands {
+        if is_packable_short_prefill(c, max_pack_m) {
+            pack_cands.push((c.last_progress, c.rem, c.idx));
+        }
+    }
+    pack_cands.sort_by_key(|&(ts, rem, _)| (ts, rem));
+    let mut packed_jobs = Vec::new();
+    let mut packed_total_m = 0usize;
+    for (_, rem, idx) in pack_cands {
+        if packed_total_m + rem <= max_pack_m {
+            packed_jobs.push(idx);
+            packed_total_m += rem;
+        }
+    }
+    let starved_pidx = cands
+        .iter()
+        .filter(|c| {
+            !is_packable_short_prefill(c, max_pack_m)
+                && now.saturating_duration_since(c.last_progress) >= Duration::from_millis(1200)
+        })
+        .max_by_key(|c| now.saturating_duration_since(c.last_progress))
+        .map(|c| c.idx);
+    (packed_jobs, packed_total_m, starved_pidx)
+}
+
+/// Computes the chunk end offset, allowing balanced 32K split expansion only when
+/// SP4 large chunks (`pchunk > 8192`) are active and no plugin chunk limit applies.
+#[inline]
+pub(crate) fn compute_balanced_chunk_end(
+    start: usize,
+    prompt_len: usize,
+    pchunk: usize,
+    bal_max_extra: usize,
+    in_swa_bridge: bool,
+    has_ready_decode: bool,
+    job_has_plugins: bool,
+) -> usize {
+    let mut end = (start + pchunk).min(prompt_len);
+    if bal_max_extra > 0
+        && !in_swa_bridge
+        && !has_ready_decode
+        && !job_has_plugins
+        && pchunk > 8192
+        && prompt_len > start + pchunk
+        && prompt_len <= start + pchunk + bal_max_extra
+    {
+        let rem = prompt_len - start;
+        let half = ((rem / 2) & !511).max(8192);
+        if half >= 8192 && half <= pchunk && rem - half >= 8192 {
+            end = start + half;
+        }
+    }
+    end
+}
+
+/// Applies a prefix reattach result and synchronizes updated GPU page tables, optional exact-tail
+/// KV pages, and optional SWA snapshot. Returns `Err` if reattach or GPU sync fails so the caller
+/// handles it cleanly without keeping a dangling page-table alias.
+fn apply_reattach_with<T>(
+    job: &mut ActiveJob,
+    reattach_res: Result<Option<PrefixMatch>, &'static str>,
+    ctx: &mut T,
+    sync_pt: fn(&mut T, i32, &[Vec<i32>; NUM_KV_SOURCES]) -> Result<(), String>,
+    copy_kv: fn(&mut T, &[(i32, i32)]) -> Result<(), String>,
+    load_snap: fn(&mut T, i32, i32) -> Result<(), String>,
+) -> Result<(), String> {
+    let maybe_pm = reattach_res.map_err(|e| e.to_string())?;
+    let Some(new_pm) = maybe_pm else {
+        return Ok(());
+    };
+    let pt = job.lease.snapshot_page_tables();
+    sync_pt(ctx, job.slot_id, &pt)?;
+    job.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+    let short_n = new_pm.short_kv_copy_len as usize;
+    if short_n > 0 {
+        copy_kv(ctx, &new_pm.short_kv_copy[..short_n])?;
+    }
+    if let Some(snap_id) = new_pm.swa_snap_id {
+        load_snap(ctx, job.slot_id, snap_id)?;
+        job.reattach_checked = true;
+    }
+    job.readonly_kv_end = new_pm.readonly_kv_end;
+    job.fork_snap_pos = new_pm.fork_snap_pos;
+    job.bridge_start_pos = new_pm.prefill_start_tokens.min(job.prompt_len.saturating_sub(1));
+    job.prefill_cursor = job.bridge_start_pos;
+    let new_cur = job.prefill_cursor;
+    job.vision_spans.retain(|(sp_start, sp_len, _)| {
+        image_needs_vit_encoding(*sp_start, *sp_len, new_cur)
+    });
+    Ok(())
+}
+
 pub enum GpuCommand {
     Infer(GpuJob),
     StateSave {
@@ -835,7 +996,7 @@ struct ActiveJob {
     lease: SlotLease,
     slot_id: i32,
     history: Vec<i32>,
-    vision_spans: Vec<(usize, usize, Vec<u16>)>, // (start_pos, n_tokens, bf16[n_tokens * 5120])
+    vision_spans: Vec<(usize, usize, Arc<Vec<u16>>)>, // (start_pos, n_tokens, shared bf16[n_tokens * 5120])
     prefill_cursor: usize,
     prompt_len: usize,
     prefix_target: usize,
@@ -1140,75 +1301,59 @@ pub fn spawn_gpu_coordinator(
                 .iter()
                 .any(|j| j.ready_to_decode && !j.cancel.load(Ordering::Acquire));
 
-            let mut packed_jobs: Vec<usize> = Vec::new();
-            let mut packed_total_m: usize = 0;
-            // .1 In-Flight Cold-Burst Prefix Re-Attach (Pass 1: instant SWA-Snap upgrades ONLY across all queued jobs!)
-            for j in active.iter_mut() {
+            // In-Flight Cold-Burst Prefix Re-Attach (Pass 1: instant SWA-Snap upgrades ONLY across all queued jobs!)
+            let mut reattach_failed: Vec<(usize, String)> = Vec::new();
+            for (idx, j) in active.iter_mut().enumerate() {
                 if !j.ready_to_decode
                     && !j.cancel.load(Ordering::Acquire)
                     && !j.reattach_checked
                     && j.prefill_cursor == j.bridge_start_pos
                     && j.prompt_len >= PREFIX_BLOCK_TOKENS * 2
                 {
-                    if let Ok(Some(new_pm)) = j.lease.reattach_prefix_if_better(&j.history[..j.prompt_len], false) {
-                        let pt = j.lease.snapshot_page_tables();
-                        if engine.sync_slot_page_tables_head(j.slot_id, &pt).is_ok() {
-                            j.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
-                            j.readonly_kv_end = new_pm.readonly_kv_end;
-                            j.fork_snap_pos = new_pm.fork_snap_pos;
-                            j.bridge_start_pos = new_pm.prefill_start_tokens.min(j.prompt_len.saturating_sub(1));
-                            j.prefill_cursor = j.bridge_start_pos;
-                            let new_cur = j.prefill_cursor;
-                            j.vision_spans.retain(|(sp_start, sp_len, _)| {
-                                image_needs_vit_encoding(*sp_start, *sp_len, new_cur)
-                            });
-                            if let Some(snap_id) = new_pm.swa_snap_id {
-                                let _ = engine.load_swa_snap_head(j.slot_id, snap_id);
-                                j.reattach_checked = true;
-                            }
+                    let res = j.lease.reattach_prefix_if_better(&j.history[..j.prompt_len], false);
+                    let was_pool_err = res.is_err();
+                    if let Err(e) = apply_reattach_with(
+                        j,
+                        res,
+                        &mut engine,
+                        |eng, sid, pt| eng.sync_slot_page_tables_head(sid, pt),
+                        |eng, pairs| eng.copy_kv_pages_head(pairs),
+                        |eng, sid, snap| eng.load_swa_snap_head(sid, snap),
+                    ) {
+                        if was_pool_err {
+                            // Transactional preflight preserved existing pages intact; skip upgrade cleanly.
+                            j.reattach_checked = true;
+                            eprintln!("[WenFeng GPU] pass-1 prefix reattach skipped slot={}: {e}", j.slot_id);
+                        } else {
+                            eprintln!("[WenFeng GPU] pass-1 prefix reattach GPU sync error slot={}: {e}", j.slot_id);
+                            let _ = j.out_tx.send(GpuTokenEvent::Error);
+                            reattach_failed.push((idx, e));
                         }
                     }
                 }
             }
+            for (idx, e) in reattach_failed.into_iter().rev() {
+                active.remove(idx);
+                exit_if_fatal_cluster_err("pass1_reattach", &e);
+            }
             // Pack concurrent short/medium prompts into ONE LM_HEAD_SLOT_ENDS forward pass (max_pack_m cached at boot).
-            let mut pack_cands: Vec<(Instant, usize, usize)> = Vec::new();
-            for (idx, j) in active.iter().enumerate() {
-                if j.ready_to_decode || j.cancel.load(Ordering::Acquire) {
-                    continue;
-                }
-                let rem = j.prompt_len.saturating_sub(j.prefill_cursor);
-                let can_pack = j.fork_snap_pos == 0
-                    && j.vision_spans.is_empty()
-                    && j.json_fsm.is_none()
-                    && !j.prefill_only_state;
-                if rem > 0 && rem <= 1024 && can_pack {
-                    pack_cands.push((j.last_prefill_progress, rem, idx));
-                }
-            }
-            pack_cands.sort_by_key(|&(ts, rem, _)| (ts, rem));
-            for (_, rem, idx) in pack_cands {
-                if packed_total_m + rem <= max_pack_m {
-                    packed_jobs.push(idx);
-                    packed_total_m += rem;
-                }
-            }
-            // Anti-Starvation Prefill Aging: ONLY promote non-packable / long waiting prefills
-            // (rem > 1024 or vision/json/fork) that have waited >= 1.2s — NEVER disable short packed prefill!
-            let starved_pidx = active
+            let now = Instant::now();
+            let sched_cands: Vec<PrefillSchedCand> = active
                 .iter()
                 .enumerate()
                 .filter(|(_, j)| !j.ready_to_decode && !j.cancel.load(Ordering::Acquire))
-                .filter(|(_, j)| {
-                    let rem = j.prompt_len.saturating_sub(j.prefill_cursor);
-                    let is_packable_short = rem <= 1024
-                        && j.fork_snap_pos == 0
-                        && j.vision_spans.is_empty()
-                        && j.json_fsm.is_none()
-                        && !j.prefill_only_state;
-                    !is_packable_short && j.last_prefill_progress.elapsed() >= Duration::from_millis(1200)
+                .map(|(idx, j)| PrefillSchedCand {
+                    idx,
+                    rem: j.prompt_len.saturating_sub(j.prefill_cursor),
+                    fork_snap_pos: j.fork_snap_pos,
+                    has_vision: !j.vision_spans.is_empty(),
+                    has_json_fsm: j.json_fsm.is_some(),
+                    prefill_only_state: j.prefill_only_state,
+                    last_progress: j.last_prefill_progress,
                 })
-                .max_by_key(|(_, j)| j.last_prefill_progress.elapsed())
-                .map(|(idx, _)| idx);
+                .collect();
+            let (packed_jobs, packed_total_m, starved_pidx) =
+                plan_short_pack_and_starvation(&sched_cands, max_pack_m, now);
             if starved_pidx.is_none() && packed_jobs.len() >= 2 {
                 let mut slots = Vec::with_capacity(packed_total_m);
                 let mut toks = Vec::with_capacity(packed_total_m);
@@ -1314,28 +1459,31 @@ pub fn spawn_gpu_coordinator(
             }) {
                 let base_chunk = base_prefill_chunk;
                 let job = &mut active[pidx];
-                // .1 Pass 2: lazily upgrade ONLY the ONE selected prefill job into SWA-Bridge
+                // Pass 2: lazily upgrade ONLY the ONE selected prefill job into SWA-Bridge
                 // so it promotes the permanent fork snapshot ONCE for all other waiting agents!
                 if !job.reattach_checked
                     && job.prefill_cursor == job.bridge_start_pos
                     && job.prompt_len >= PREFIX_BLOCK_TOKENS * 2
                 {
-                    if let Ok(Some(new_pm)) = job.lease.reattach_prefix_if_better(&job.history[..job.prompt_len], true) {
-                        let pt = job.lease.snapshot_page_tables();
-                        if engine.sync_slot_page_tables_head(job.slot_id, &pt).is_ok() {
-                            job.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
-                            job.readonly_kv_end = new_pm.readonly_kv_end;
-                            job.fork_snap_pos = new_pm.fork_snap_pos;
-                            job.bridge_start_pos = new_pm.prefill_start_tokens.min(job.prompt_len.saturating_sub(1));
-                            job.prefill_cursor = job.bridge_start_pos;
-                            let new_cur = job.prefill_cursor;
-                            job.vision_spans.retain(|(sp_start, sp_len, _)| {
-                                image_needs_vit_encoding(*sp_start, *sp_len, new_cur)
-                            });
-                            if let Some(snap_id) = new_pm.swa_snap_id {
-                                let _ = engine.load_swa_snap_head(job.slot_id, snap_id);
-                                job.reattach_checked = true;
-                            }
+                    let res = job.lease.reattach_prefix_if_better(&job.history[..job.prompt_len], true);
+                    let was_pool_err = res.is_err();
+                    if let Err(e) = apply_reattach_with(
+                        job,
+                        res,
+                        &mut engine,
+                        |eng, sid, pt| eng.sync_slot_page_tables_head(sid, pt),
+                        |eng, pairs| eng.copy_kv_pages_head(pairs),
+                        |eng, sid, snap| eng.load_swa_snap_head(sid, snap),
+                    ) {
+                        if was_pool_err {
+                            job.reattach_checked = true;
+                            eprintln!("[WenFeng GPU] pass-2 prefix reattach skipped slot={}: {e}", job.slot_id);
+                        } else {
+                            eprintln!("[WenFeng GPU] pass-2 prefix reattach GPU sync error slot={}: {e}", job.slot_id);
+                            let _ = job.out_tx.send(GpuTokenEvent::Error);
+                            active.remove(pidx);
+                            exit_if_fatal_cluster_err("pass2_reattach", &e);
+                            continue;
                         }
                     }
                 }
@@ -1369,15 +1517,17 @@ pub fn spawn_gpu_coordinator(
                 } else {
                     base_chunk
                 };
-                let mut end = (start + pchunk).min(job.prompt_len);
-                // Keep full 32K resonance chunks by default; optional WENFENG_BALANCED_32K=1 splits 33K..48K evenly.
-                if bal_max_extra > 0 && !in_swa_bridge && !has_ready_decode && job.prompt_len > start + pchunk && job.prompt_len <= start + pchunk + bal_max_extra {
-                    let rem = job.prompt_len - start;
-                    let half = ((rem / 2) & !511).max(8192);
-                    if half >= 8192 && rem - half >= 8192 {
-                        end = start + half;
-                    }
-                }
+                // Keep full 32K resonance chunks by default; optional WENFENG_BALANCED_32K=1 splits 33K..48K evenly
+                // only when SP4 large chunks (`pchunk > 8192`) are active and no plugin chunk cap applies.
+                let mut end = compute_balanced_chunk_end(
+                    start,
+                    job.prompt_len,
+                    pchunk,
+                    bal_max_extra,
+                    in_swa_bridge,
+                    has_ready_decode,
+                    job_has_plugins,
+                );
                 // SWA-Bridge: end bridge chunk cleanly right at `fork_snap_pos` (exact 128-tok aligned SP4!)
                 // so 40L SWA-128 ring lands bit-exact at `fork_snap_pos` and promotes a permanent fork snapshot!
                 if in_swa_bridge && end > job.fork_snap_pos {
@@ -1393,6 +1543,19 @@ pub fn spawn_gpu_coordinator(
                 // instead of splitting off a slow 1..3-token remainder pass!
                 if end - start >= 1024 && ((end - start) & 3) != 0 {
                     end = start + ((end - start) & !3);
+                }
+                // For long prompts (`>= 2048`) whose final chunk lands exactly on `prompt_len` with a non-zero
+                // sub-block remainder (`4..124` tokens past `prefix_target`), stop 4 tokens early (still % 4 == 0!)
+                // so we capture a 0-ULP exact SWA-128 + KV tail snapshot right at `prompt_len - 4`!
+                if !in_swa_bridge
+                    && !job.prefill_only_state
+                    && job.vision_spans.is_empty()
+                    && job.prompt_len >= 2048
+                    && end == job.prompt_len
+                    && end > job.prefix_target + 4
+                    && end - start >= 1028
+                {
+                    end -= 4;
                 }
                 let is_last_chunk = end == job.prompt_len;
                 let hit_fork_snap = in_swa_bridge && end == job.fork_snap_pos;
@@ -1463,8 +1626,7 @@ pub fn spawn_gpu_coordinator(
                     }
                 }
                 let use_json_mask = is_last_chunk
-                    && !job.prefill_only_state
-                    && job.json_fsm.as_ref().map(|f| f.is_active()).unwrap_or(false);
+                    && should_attach_json_vocab_mask(job.prefill_only_state, job.json_fsm.as_ref());
                 let job_slot_id = job.slot_id;
                 let (job_egid, job_egal) = job.effective_glp();
                 if vis_err.is_none() {
@@ -1540,6 +1702,20 @@ pub fn spawn_gpu_coordinator(
                             } else if crossed_ckpt {
                                 let _ = engine.set_inline_swa_snap_head(job.slot_id, -1, 0);
                             }
+                            // Capture 0-ULP exact even-tail sub-block snapshot when crossing `prefix_target`
+                            // at an even `end < prompt_len` (0 SWA-128 wraparound, turns M=53..127 warm replays into M=1..4!).
+                            if crossed_ckpt
+                                && !job.prefill_only_state
+                                && job.vision_spans.is_empty()
+                                && end > job.prefix_target
+                                && (end & 1) == 0
+                                && end < job.prompt_len
+                            {
+                                if let Some((tail_sid, pairs, n_pairs)) = job.lease.commit_tail_prefix(&job.history[..end]) {
+                                    let _ = engine.copy_kv_pages_head(&pairs[..n_pairs]);
+                                    let _ = engine.save_swa_snap_head(job.slot_id, tail_sid);
+                                }
+                            }
                         } else if !in_swa_bridge && end >= PREFIX_BLOCK_TOKENS && (end % PREFIX_BLOCK_TOKENS) == 0 && end < job.prefix_target {
                             // Partial-Chunk CSA2 Commit: publish L0..L20 CSA2 blocks immediately after each 24K chunk
                             // so concurrent agents can SWA-Bridge off Chunk 1 while Agent 1 prefills Chunk 2!
@@ -1560,6 +1736,17 @@ pub fn spawn_gpu_coordinator(
                                         let _ = engine.copy_kv_pages_head(&pairs[..n_pairs]);
                                         let _ = engine.save_swa_snap_head(job.slot_id, snap_id);
                                     }
+                                }
+                            } else if !had_vision
+                                && !job.prefill_only_state
+                                && job.prefix_target > 0
+                                && (job.prompt_len & 1) == 1
+                                && job.prompt_len > job.prefix_target + 2
+                                && start < job.prompt_len - 1
+                            {
+                                if let Some((tail_sid, pairs, n_pairs)) = job.lease.commit_tail_prefix(&job.history[..job.prompt_len - 1]) {
+                                    let _ = engine.copy_kv_pages_head(&pairs[..n_pairs]);
+                                    let _ = engine.save_swa_snap_head(job.slot_id, tail_sid);
                                 }
                             }
                             let asalt = job.alias_salt();
@@ -1831,8 +2018,11 @@ pub fn spawn_gpu_coordinator(
                             match draft_res {
                                 Ok(mut tree) => {
                                     let dsp_us = t_dsp0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+                                    // Only enter 3-branch tree mode when `branch_a` fits in `<= 5` tokens;
+                                    // if CHAIN2 produced a high-confidence 6..10-token chain, preserve the full linear chain!
                                     let use_tree = !used_ngram_skip
                                         && slot_cap >= 2
+                                        && tree.branch_a.len() <= 5
                                         && (!tree.branch_b.is_empty() || !tree.branch_c.is_empty());
                                     if use_tree {
                                         // 100% Lossless 3-Branch Static-Mask Tree Verify (`A:1..a_end-1`, `B@pos0`, `C@pos1`, M <= 12)!
@@ -2088,7 +2278,7 @@ pub fn spawn_gpu_coordinator(
                                     if drafts.len() > eff_cap {
                                         drafts.truncate(eff_cap);
                                     }
-                                    // 0-ms O(1) 20K PLD (n=8,6,4) + Two-Tier SpecMem {8,5} tail extension
+                                    // 0-ms O(1) 131K 4-Way Suffix Extension (n=12,8,6,4,3) + Two-Tier SpecMem {8,5}
                                     if !used_ngram_skip && drafts.len() < ngram_cap && drafts.len() >= 2 {
                                         let extra_cap = ngram_cap - drafts.len();
                                         let asalt = active[idx].alias_salt();
@@ -2510,7 +2700,7 @@ pub fn spawn_gpu_coordinator(
                                 for (bi, &idx) in dec_indices.iter().enumerate() {
                                     let drafts = &mut all_drafts[bi];
                                     let sc = slot_caps[bi];
-                                    // Fix dead-code drafts.len>=4 guard -> >=2 & enable O(1) 20K PLD + SpecMem tail extension for B >= 4!
+                                    // O(1) 131K PLD + SpecMem tail extension for B >= 2.
                                     if b_dec >= 2 && !used_pre[bi] && drafts.len() < sc && drafts.len() >= 2 {
                                         let extra_cap = sc - drafts.len();
                                         let asalt = active[idx].alias_salt();
@@ -2772,11 +2962,11 @@ pub fn spawn_gpu_coordinator(
                 // Per-slot GPU bitmask JSON-constrained decode (0 overhead when no JSON job is active!)
                 let mut finished = Vec::new();
                 for &idx in &dec_indices {
-                    let mask_opt = active[idx]
-                        .json_fsm
-                        .as_ref()
-                        .filter(|f| f.is_active())
-                        .map(|f| f.build_mask_words(&json_vocab));
+                    let mask_opt = resolve_job_vocab_mask(
+                        active[idx].prefill_only_state,
+                        active[idx].json_fsm.as_ref(),
+                        &json_vocab,
+                    );
                     let j = &mut active[idx];
                     let scfg = j.next_sample_cfg();
                     let pos = j.history.len() - 1;
@@ -2968,8 +3158,8 @@ fn run_interleave_boundary_step(
             let r_gal = vec![egal; m];
             let _ = engine.set_batch_plugins_head(&r_lid, &r_lsc, &r_gid, &r_gal);
             let scfg = job.next_sample_cfg();
-            let use_json_mask = !job.prefill_only_state
-                && job.json_fsm.as_ref().map(|f| f.is_active()).unwrap_or(false);
+            let use_json_mask =
+                should_attach_json_vocab_mask(job.prefill_only_state, job.json_fsm.as_ref());
             if use_json_mask {
                 if let Some(ref fsm) = job.json_fsm {
                     let mask = fsm.build_mask_words(json_vocab);
@@ -3221,11 +3411,11 @@ fn run_interleave_boundary_step(
         // Per-slot GPU bitmask JSON-constrained decode inside SP4 boundary step (preserves FSM exactness!)
         let mut finished = Vec::new();
         for &idx in &dec_indices {
-            let mask_opt = active[idx]
-                .json_fsm
-                .as_ref()
-                .filter(|f| f.is_active())
-                .map(|f| f.build_mask_words(json_vocab));
+            let mask_opt = resolve_job_vocab_mask(
+                active[idx].prefill_only_state,
+                active[idx].json_fsm.as_ref(),
+                json_vocab,
+            );
             let j = &mut active[idx];
             let pos = j.history.len() - 1;
             let (egid, egal) = j.effective_glp();
@@ -3363,7 +3553,7 @@ pub(crate) fn image_needs_vit_encoding(start_tok_pos: usize, n_tok: usize, prefi
 /// Collects chunk-local `(vis_rows, vis_bf16)` slices for all `vision_spans` overlapping `[chunk_start, chunk_end)`.
 /// Handles full images, multi-chunk splits, images straddling `prefill_start_pos`, and SWA-Bridge replay windows.
 pub(crate) fn collect_chunk_vision_inject(
-    vision_spans: &[(usize, usize, Vec<u16>)],
+    vision_spans: &[(usize, usize, Arc<Vec<u16>>)],
     chunk_start: usize,
     chunk_end: usize,
     hidden_size: usize,
@@ -3515,19 +3705,26 @@ fn accept_job(
     };
     let prefix_target = (prompt_len.saturating_sub(1) / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
 
-    let mut vision_spans: Vec<(usize, usize, Vec<u16>)> = Vec::new();
+    let mut vision_spans: Vec<(usize, usize, Arc<Vec<u16>>)> = Vec::new();
     for (start_tok_pos, img) in job.vision_images {
         let n_tok = img.total_llm_tokens();
         // Skip redundant GPU ViT encoding for historical images completely covered by [0..start_pos).
         if !image_needs_vit_encoding(start_tok_pos, n_tok, start_pos) {
             continue;
         }
-        let span_bf16 = match engine.encode_image_span_bf16(&img.patches_bf16, img.n_vit_h, img.n_vit_w, n_tok) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = job.out_tx.send(GpuTokenEvent::Error);
-                return Err(format!("vision encode failed: {e}"));
-            }
+        let img_hash = img.content_hash();
+        let span_bf16 = if let Some(cached) = crate::vision::vision_embed_cache_get(img_hash, n_tok) {
+            cached
+        } else {
+            let encoded = match engine.encode_image_span_bf16(&img.patches_bf16, img.n_vit_h, img.n_vit_w, n_tok) {
+                Ok(v) => Arc::new(v),
+                Err(e) => {
+                    let _ = job.out_tx.send(GpuTokenEvent::Error);
+                    return Err(format!("vision encode failed: {e}"));
+                }
+            };
+            crate::vision::vision_embed_cache_put(img_hash, n_tok, Arc::clone(&encoded));
+            encoded
         };
         vision_spans.push((start_tok_pos, n_tok, span_bf16));
     }
@@ -3624,14 +3821,14 @@ mod pld_tests {
 
         // 3. Exact chunk-local row & BF16 offset slicing for straddling + SWA-Bridge replay windows
         let h = 4usize;
-        let make_span = |start: usize, n: usize, tag: u16| -> (usize, usize, Vec<u16>) {
+        let make_span = |start: usize, n: usize, tag: u16| -> (usize, usize, std::sync::Arc<Vec<u16>>) {
             let mut buf = Vec::with_capacity(n * h);
             for t in 0..n {
                 for d in 0..h {
                     buf.push(tag + (t as u16) * 10 + (d as u16));
                 }
             }
-            (start, n, buf)
+            (start, n, std::sync::Arc::new(buf))
         };
         let hist_img = make_span(100, 10, 1000);   // completely before chunk
         let straddle = make_span(250, 10, 2000);   // straddles start_pos=256: uncovered [256..260) = local tok 6..10
@@ -3648,5 +3845,227 @@ mod pld_tests {
         assert_eq!(&bf16[12..16], &[2090, 2091, 2092, 2093]); // straddle tok 9
         assert_eq!(&bf16[16..20], &[3000, 3001, 3002, 3003]); // in_bridge tok 0
         assert_eq!(&bf16[24..28], &[3020, 3021, 3022, 3023]); // in_bridge tok 2
+    }
+
+    #[test]
+    fn test_grammar_vocab_mask_stays_attached_during_think_and_blocks_eos() {
+        use super::{resolve_job_vocab_mask, should_attach_json_vocab_mask};
+        use crate::grammar::{JsonGrammarFsm, JsonVocabTable};
+        use wenfeng_guard::TOKEN_EOS;
+
+        let vocab = JsonVocabTable::from_pieces(&["<s>", "</s>", "thought", "{", "}", "</think>"]);
+        let fsm = JsonGrammarFsm::new(true, true);
+        assert!(!fsm.is_active(), "is_active() semantics must stay !in_think");
+        assert!(should_attach_json_vocab_mask(false, Some(&fsm)));
+        let mask = resolve_job_vocab_mask(false, Some(&fsm), &vocab)
+            .expect("worker gating helper must attach vocab_mask inside <think>");
+        assert_eq!(
+            (mask[TOKEN_EOS as usize >> 5] >> (TOKEN_EOS as usize & 31)) & 1,
+            0,
+            "TOK_EOS must be masked out during <think> when json_strict is enabled"
+        );
+        assert_eq!((mask[2 >> 5] >> (2 & 31)) & 1, 1);
+        assert!(
+            resolve_job_vocab_mask(true, Some(&fsm), &vocab).is_none(),
+            "prefill_only_state jobs must not attach vocab mask"
+        );
+    }
+
+    #[test]
+    fn test_medium_prompt_257_to_1024_not_starved_when_max_pack_m_is_256() {
+        use super::{plan_short_pack_and_starvation, PrefillSchedCand};
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let old = now - Duration::from_millis(1500);
+        let cands = vec![
+            PrefillSchedCand {
+                idx: 0,
+                rem: 128,
+                fork_snap_pos: 0,
+                has_vision: false,
+                has_json_fsm: false,
+                prefill_only_state: false,
+                last_progress: now,
+            },
+            PrefillSchedCand {
+                idx: 1,
+                rem: 512, // 257..=1024 medium prompt when max_pack_m == 256
+                fork_snap_pos: 0,
+                has_vision: false,
+                has_json_fsm: false,
+                prefill_only_state: false,
+                last_progress: old,
+            },
+            PrefillSchedCand {
+                idx: 2,
+                rem: 64,
+                fork_snap_pos: 0,
+                has_vision: false,
+                has_json_fsm: false,
+                prefill_only_state: false,
+                last_progress: now,
+            },
+        ];
+
+        let (packed, packed_m, starved) = plan_short_pack_and_starvation(&cands, 256, now);
+        assert_eq!(packed, vec![2, 0]);
+        assert_eq!(packed_m, 192);
+        assert_eq!(
+            starved,
+            Some(1),
+            "512t prompt exceeding max_pack_m=256 must be rescued by anti-starvation after 1.2s"
+        );
+    }
+
+    #[test]
+    fn test_balanced_32k_chunk_cap_respects_sp4_disabled_and_plugins() {
+        use super::compute_balanced_chunk_end;
+
+        // SP4=0 (pchunk=1024): must NEVER expand end to 8192
+        assert_eq!(
+            compute_balanced_chunk_end(0, 16384, 1024, 16384, false, false, false),
+            1024
+        );
+        // Active plugin (pchunk=1024, job_has_plugins=true): must NEVER expand end to 8192
+        assert_eq!(
+            compute_balanced_chunk_end(0, 16384, 1024, 16384, false, false, true),
+            1024
+        );
+        // Active SP4 (pchunk=32768, no plugins): splits 40960 evenly into 20480 + 20480
+        assert_eq!(
+            compute_balanced_chunk_end(0, 40960, 32768, 16384, false, false, false),
+            20480
+        );
+    }
+
+    #[test]
+    fn test_reattach_error_and_sync_failure_terminate_without_dangling_alias() {
+        use super::{apply_reattach_with, ActiveJob, GpuTokenEvent, PldIndex};
+        use crate::scheduler::{BatchScheduler, PluginBinding, SamplingParams, ServerConfig};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{mpsc, Arc};
+        use std::time::Instant;
+        use wenfeng_guard::ThinkingGuardConfig;
+        use wenfeng_model::resident::NUM_KV_SOURCES;
+        use wenfeng_model::resident_engine::SlotSampleCfg;
+
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 512;
+        let sched = BatchScheduler::new(cfg);
+        let params = SamplingParams::normalized(
+            0.0,
+            1.0,
+            0,
+            None,
+            64,
+            false,
+            None,
+            None,
+            Vec::new(),
+            &ThinkingGuardConfig::default(),
+        );
+        let prompt: Vec<i32> = (100..400).collect();
+        let lease = sched.acquire_slot(&params, &prompt).unwrap();
+        let slot_id = lease.slot_id as i32;
+        let pt_init = lease.snapshot_page_tables();
+        let (tx, _rx) = mpsc::channel::<GpuTokenEvent>();
+        let mut job = ActiveJob {
+            lease,
+            slot_id,
+            history: prompt.clone(),
+            vision_spans: Vec::new(),
+            prefill_cursor: 0,
+            prompt_len: prompt.len(),
+            prefix_target: 256,
+            readonly_kv_end: 0,
+            fork_snap_pos: 0,
+            bridge_start_pos: 0,
+            reattach_checked: false,
+            synced_pt_lens: [pt_init[0].len(), pt_init[1].len(), pt_init[2].len(), pt_init[3].len()],
+            decoded: 0,
+            max_tokens: 64,
+            sample_cfg: SlotSampleCfg::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            out_tx: tx,
+            json_fsm: None,
+            prefill_only_state: false,
+            ready_to_decode: false,
+            pending_next_tok: 0,
+            last_spec_full_acc: false,
+            ngram_skip_cooldown: 0,
+            acc_ema: 3.5,
+            pld: PldIndex::new(),
+            last_prefill_progress: Instant::now(),
+            plugin: PluginBinding::default(),
+            has_tools: false,
+            ignore_eos: false,
+            glp_shield_in_tag: false,
+            glp_json_depth: 0,
+            t_accept: Instant::now(),
+            t_first_tok: None,
+            init_start_pos: 0,
+            stat_steps: 0,
+            stat_toks: 0,
+            stat_m_sum: 0,
+            stat_dsp_us: 0,
+            stat_ver_us: 0,
+            stat_tree: 0,
+            stat_alt: 0,
+            stat_pld: 0,
+            stat_lt512_steps: 0,
+            stat_lt512_toks: 0,
+            stat_lt512_us: 0,
+            stat_ge512_steps: 0,
+            stat_ge512_toks: 0,
+            stat_ge512_us: 0,
+        };
+
+        // Case 1: reattach returns Err -> propagated (never swallowed) and cursor untouched
+        let mut dummy = ();
+        let r1 = apply_reattach_with(
+            &mut job,
+            Err("KV pool capacity reached"),
+            &mut dummy,
+            |_, _, _| Ok(()),
+            |_, _| Ok(()),
+            |_, _, _| Ok(()),
+        );
+        assert!(r1.is_err());
+        assert_eq!(job.prefill_cursor, 0);
+
+        // Case 2: reattach returns Ok(Some) but sync_slot_page_tables_head fails -> Err propagated
+        let mut fake_pm = job.lease.prefix_match;
+        fake_pm.prefill_start_tokens = 128;
+        let r2 = apply_reattach_with(
+            &mut job,
+            Ok(Some(fake_pm)),
+            &mut dummy,
+            |_, _, _: &[Vec<i32>; NUM_KV_SOURCES]| Err("RDMA sync failed".into()),
+            |_, _| Ok(()),
+            |_, _, _| Ok(()),
+        );
+        assert!(r2.is_err());
+        assert_eq!(job.prefill_cursor, 0, "cursor must not advance when GPU page-table sync fails");
+
+        // Case 3: reattach returns Ok(Some) with short_kv_copy -> copy_kv invoked before load_snap
+        let mut tail_pm = job.lease.prefix_match;
+        tail_pm.prefill_start_tokens = 140;
+        tail_pm.swa_snap_id = Some(7);
+        tail_pm.short_kv_copy = [(10, 20), (11, 21), (12, 22), (13, 23), (0, 0)];
+        tail_pm.short_kv_copy_len = 4;
+        let mut order: Vec<&'static str> = Vec::new();
+        let r3 = apply_reattach_with(
+            &mut job,
+            Ok(Some(tail_pm)),
+            &mut order,
+            |o, _, _| { o.push("sync_pt"); Ok(()) },
+            |o, pairs| { assert_eq!(pairs.len(), 4); o.push("copy_kv"); Ok(()) },
+            |o, _, sid| { assert_eq!(sid, 7); o.push("load_snap"); Ok(()) },
+        );
+        assert!(r3.is_ok());
+        assert_eq!(order, vec!["sync_pt", "copy_kv", "load_snap"]);
+        assert_eq!(job.prefill_cursor, 140);
     }
 }

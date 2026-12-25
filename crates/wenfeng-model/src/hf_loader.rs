@@ -289,6 +289,58 @@ impl WeightSource {
         ring4_scatter_blob(ring, r, full_opt.as_deref(), per_rank_bytes)
     }
 
+    /// Reads zero-asset strided hot-vocab rows (`[0..hot_base_global) U [128768..129280)`)
+    /// partitioned cyclic (`gid % 4 == rank`) across all 4 ranks via 200GbE RDMA scatter.
+    pub fn read_strided_hot_rows(
+        &mut self,
+        ring: &mut Ring4Session,
+        name: &str,
+        row_bytes: usize,
+        hot_base_global: usize,
+    ) -> Result<Vec<u8>, String> {
+        const TOTAL_VOCAB: usize = 129_280;
+        const SPEC_START: usize = 128_768;
+        const SPEC_COUNT: usize = TOTAL_VOCAB - SPEC_START; // 512
+        let hot_base_local = hot_base_global / 4;
+        let spec_local = SPEC_COUNT / 4; // 128
+        let v_hot_local = hot_base_local + spec_local;
+        let per_rank_bytes = v_hot_local * row_bytes;
+        let r = self.rank();
+        let packed_opt = match self {
+            Self::HfHead { st } => {
+                let (raw, meta) = st.read_raw(name)?;
+                let data = if meta.dtype == "F16" { st.read_bf16(name)? } else { raw };
+                let need = TOTAL_VOCAB * row_bytes;
+                if data.len() != need {
+                    return Err(format!(
+                        "tensor {name} hot-vocab exact size mismatch: got {} B, expected {} B",
+                        data.len(),
+                        need
+                    ));
+                }
+                let mut packed = vec![0u8; 4 * per_rank_bytes];
+                for rk in 0..4usize {
+                    let dst_rk = rk * per_rank_bytes;
+                    for v in 0..hot_base_local {
+                        let gid = v * 4 + rk;
+                        let s_off = gid * row_bytes;
+                        let d_off = dst_rk + v * row_bytes;
+                        packed[d_off..d_off + row_bytes].copy_from_slice(&data[s_off..s_off + row_bytes]);
+                    }
+                    for s in 0..spec_local {
+                        let gid = SPEC_START + s * 4 + rk;
+                        let s_off = gid * row_bytes;
+                        let d_off = dst_rk + (hot_base_local + s) * row_bytes;
+                        packed[d_off..d_off + row_bytes].copy_from_slice(&data[s_off..s_off + row_bytes]);
+                    }
+                }
+                Some(packed)
+            }
+            Self::HfWorker { .. } => None,
+        };
+        ring4_scatter_blob(ring, r, packed_opt.as_deref(), per_rank_bytes)
+    }
+
     /// Reads a rank-contiguous row-sharded UE8M0 scale tensor (`[4*R, C]` -> `[R, C]`) via RDMA scatter.
     pub fn read_rank_row_shard_scale(
         &mut self,

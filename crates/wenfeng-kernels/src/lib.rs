@@ -197,6 +197,13 @@ extern "C" {
         h_mk_embed: *const u8,
         h_mk_head_loc: *const u8,
     ) -> i32;
+    pub fn nr_engine_load_dspark_hot_vocab(
+        handle: *mut std::ffi::c_void,
+        hot_base_local: i32,
+        hot_v_local: i32,
+        h_head_bf16: *const u8,
+        h_mk_head_bf16: *const u8,
+    ) -> i32;
     pub fn nr_engine_load_dspark_layer(
         handle: *mut std::ffi::c_void,
         mtp_idx: i32,

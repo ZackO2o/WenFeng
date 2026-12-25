@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
@@ -128,7 +130,12 @@ static void uring_destroy(UringCtx* u) {
     if (u->fd >= 0) close(u->fd);
 }
 
+static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_res);
+
 static double bench_batch(UringCtx* u, int file_fd, uint8_t* slab, uint64_t total_pages, int batch, int iters) {
+    if (batch <= 0 || batch > 64) return -1.0;
+    int min_res[64];
+    for (int b = 0; b < batch; ++b) min_res[b] = 4096;
     uint64_t rng = 0x9e3779b97f4a7c15ULL ^ (uint64_t)batch;
     const int WARMUP = 32;
     double t0 = 0.0;
@@ -152,31 +159,9 @@ static double bench_batch(UringCtx* u, int file_fd, uint8_t* slab, uint64_t tota
             tail++;
         }
         __atomic_store_n(u->sq_tail, tail, __ATOMIC_RELEASE);
-        int rc = sys_io_uring_enter(u->fd, (unsigned)batch, (unsigned)batch, IORING_ENTER_GETEVENTS);
-        if (rc < 0) return -1.0;
-
-        uint32_t chead = *u->cq_head;
-        uint32_t cmask = *u->cq_mask;
-        int done = 0;
-        int bad_res = 0;
-        while (done < batch) {
-            uint32_t ctail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
-            if (chead == ctail) {
-                int rc2 = sys_io_uring_enter(u->fd, 0, (unsigned)(batch - done), IORING_ENTER_GETEVENTS);
-                if (rc2 < 0 && errno != EINTR) {
-                    __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
-                    return -2.0;
-                }
-                continue;
-            }
-            while (chead != ctail && done < batch) {
-                if (u->cqes[chead & cmask].res != 4096) bad_res = 1;
-                chead++;
-                done++;
-            }
-        }
-        __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
-        if (bad_res) return -2.0;
+        int rc = engram_uring_submit_reap(u, (size_t)batch, min_res);
+        if (rc == -3) return -1.0;
+        if (rc != 0) return -2.0;
     }
     return (now_us() - t0) / (double)iters;
 }
@@ -481,7 +466,7 @@ static void init_luts(WenfengEngramReader* r) {
 
 void wenfeng_engram_reader_close(void* handle);
 
-static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_res);
+/* Forward declarations moved to top of file for bench_batch reuse. */
 
 static inline void engram_cache_insert_locked(
     WenfengEngramReader* r, int li, uint64_t g, const uint8_t* row264
@@ -987,29 +972,74 @@ void wenfeng_engram_reader_close(void* handle) {
     free(r);
 }
 
-/* Helper: submit n_sqes already filled into u->sqes[tail0..tail0+n_sqes) and reap ALL n_sqes CQEs,
- * verifying each CQE res >= min_res[cqe->user_data]. Always drains every submitted CQE before returning
- * so short reads / EIO NEVER leave stale CQEs behind to corrupt subsequent fetches! */
+/* Helper: submit n_sqes already filled into u->sqes[tail0..tail0+n_sqes) and reap ALL submitted CQEs,
+ * verifying each CQE res >= min_res[cqe->user_data]. Loops until all n_sqes are submitted on partial
+ * submit or EINTR and always drains every submitted CQE before returning so short reads / EIO / interrupts
+ * NEVER deadlock or leave stale CQEs behind to corrupt subsequent fetches! */
 static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_res) {
     if (n_sqes == 0) return 0;
+    size_t submitted = 0;
     size_t done = 0;
     int err = 0;
-    int enter_rc = sys_io_uring_enter(u->fd, (unsigned)n_sqes, (unsigned)n_sqes, IORING_ENTER_GETEVENTS);
-    if (enter_rc < 0 && errno != EINTR) return -3;
-
     uint32_t chead = *u->cq_head;
     uint32_t cmask = *u->cq_mask;
-    while (done < n_sqes) {
+
+    while (submitted < n_sqes) {
+        unsigned rem_sub = (unsigned)(n_sqes - submitted);
+        unsigned min_comp = (submitted == 0) ? rem_sub : 0;
+        unsigned flags = (min_comp > 0) ? IORING_ENTER_GETEVENTS : 0;
+        int enter_rc = sys_io_uring_enter(u->fd, rem_sub, min_comp, flags);
+        if (enter_rc < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EBUSY && errno != EAGAIN) {
+                err = -3;
+                break;
+            }
+        } else if (enter_rc > 0) {
+            submitted += (size_t)enter_rc;
+            continue;
+        }
+
+        /* enter_rc == 0, or errno == EBUSY / EAGAIN: drain ready CQEs and publish cq_head */
+        uint32_t ctail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
+        size_t reaped = 0;
+        while (chead != ctail && done < submitted) {
+            struct io_uring_cqe* cqe = &u->cqes[chead & cmask];
+            int res = cqe->res;
+            size_t tag = (size_t)cqe->user_data;
+            chead++;
+            done++;
+            reaped++;
+            if (tag >= n_sqes || res < min_res[tag]) {
+                err = -5;
+            }
+        }
+        if (reaped > 0) {
+            __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (done < submitted) {
+            /* Wait for at least 1 in-flight completion so SQ/CQ pressure drains instead of stranding SQEs. */
+            int wrc = sys_io_uring_enter(u->fd, 0, 1, IORING_ENTER_GETEVENTS);
+            if (wrc >= 0 || errno == EINTR) {
+                continue;
+            }
+        }
+        err = -3;
+        break;
+    }
+
+    while (done < submitted) {
         uint32_t ctail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
         if (chead == ctail) {
-            int rc2 = sys_io_uring_enter(u->fd, 0, (unsigned)(n_sqes - done), IORING_ENTER_GETEVENTS);
+            int rc2 = sys_io_uring_enter(u->fd, 0, (unsigned)(submitted - done), IORING_ENTER_GETEVENTS);
             if (rc2 < 0 && errno != EINTR) {
                 __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
                 return -4;
             }
             continue;
         }
-        while (chead != ctail && done < n_sqes) {
+        while (chead != ctail && done < submitted) {
             struct io_uring_cqe* cqe = &u->cqes[chead & cmask];
             int res = cqe->res;
             size_t tag = (size_t)cqe->user_data;

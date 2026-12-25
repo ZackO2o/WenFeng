@@ -1,6 +1,6 @@
 # WenFeng Contributors
 
-Thank you to all **31** maintainers, collaborators, and community contributors powering **WenFeng v1.6.0**!
+Thank you to all **31** maintainers, collaborators, and community contributors powering **WenFeng v1.7.0**!
 
 All active collaborators and pending invitees have **Write (`push`)** repository access — you can edit files, push branches/commits, open Pull Requests, and merge updates (`merge`, `squash`, `rebase`) with zero blocking branch rules on `main`.
 

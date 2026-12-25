@@ -9,10 +9,11 @@
 //! - Span layout handled on GPU by `nr_vision_encode_span_bf16`:
 //! `[IMAGE_START] + ([ALIGNER_ROW] * n_llm_w + [IMAGE_NEW_LINE]) * n_llm_h + [IMAGE_END]`
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub const MAX_IMAGE_RAW_BYTES: usize = 25 * 1024 * 1024;
@@ -112,6 +113,95 @@ pub fn image_span_hashes(
             content_hash: img.content_hash(),
         })
         .collect()
+}
+
+/// Thread-safe, zero-dependency Rank-0 LRU cache for 32-layer BF16 ViT image embeddings.
+/// Keyed by `(128-bit pixel+geometry content_hash, n_llm_tokens)`.
+/// Lazily initialized (`0 B` allocated on text-only workloads) and strictly bounded by
+/// `WENFENG_VISION_LRU_MB` (default `512` MiB, `0` disables).
+pub struct VisionEmbedLruCache {
+    map: HashMap<([u64; 2], usize), (Arc<Vec<u16>>, u64)>,
+    total_bytes: usize,
+    max_bytes: usize,
+    tick: u64,
+}
+
+impl VisionEmbedLruCache {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            tick: 0,
+        }
+    }
+
+    pub fn get(&mut self, hash: [u64; 2], n_tok: usize) -> Option<Arc<Vec<u16>>> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        if let Some((buf, last_used)) = self.map.get_mut(&(hash, n_tok)) {
+            self.tick = self.tick.wrapping_add(1);
+            *last_used = self.tick;
+            return Some(Arc::clone(buf));
+        }
+        None
+    }
+
+    pub fn put(&mut self, hash: [u64; 2], n_tok: usize, embeds: Arc<Vec<u16>>) {
+        let sz = embeds.len().saturating_mul(2);
+        if self.max_bytes == 0 || sz == 0 || sz > self.max_bytes {
+            return;
+        }
+        if let Some((old, _)) = self.map.remove(&(hash, n_tok)) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len().saturating_mul(2));
+        }
+        while self.total_bytes.saturating_add(sz) > self.max_bytes && !self.map.is_empty() {
+            let victim = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| *k);
+            if let Some(vk) = victim {
+                if let Some((vbuf, _)) = self.map.remove(&vk) {
+                    self.total_bytes = self.total_bytes.saturating_sub(vbuf.len().saturating_mul(2));
+                }
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(sz);
+        self.map.insert((hash, n_tok), (embeds, self.tick));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+fn global_vision_embed_cache() -> &'static Mutex<VisionEmbedLruCache> {
+    static CACHE: OnceLock<Mutex<VisionEmbedLruCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mb: usize = std::env::var("WENFENG_VISION_LRU_MB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(512);
+        Mutex::new(VisionEmbedLruCache::new(mb.saturating_mul(1024 * 1024)))
+    })
+}
+
+/// Looks up cached 32L BF16 ViT embeddings for an image by its 128-bit content hash.
+pub fn vision_embed_cache_get(hash: [u64; 2], n_tok: usize) -> Option<Arc<Vec<u16>>> {
+    global_vision_embed_cache().lock().ok()?.get(hash, n_tok)
+}
+
+/// Inserts 32L BF16 ViT embeddings into the bounded cross-session LRU cache.
+pub fn vision_embed_cache_put(hash: [u64; 2], n_tok: usize, embeds: Arc<Vec<u16>>) {
+    if let Ok(mut g) = global_vision_embed_cache().lock() {
+        g.put(hash, n_tok, embeds);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -829,5 +919,24 @@ mod tests {
         assert_eq!(spans[0].content_hash, ha);
         assert_eq!(spans[1].start_tok, 512);
         assert_eq!(spans[1].content_hash, hb);
+    }
+
+    #[test]
+    fn test_vision_embed_lru_cache_eviction_and_hit() {
+        // Budget = 100 bytes (50 u16s -> holds at most 2 entries of 20 u16s = 40 B each)
+        let mut cache = VisionEmbedLruCache::new(100);
+        let a = Arc::new(vec![1u16; 20]);
+        let b = Arc::new(vec![2u16; 20]);
+        let c = Arc::new(vec![3u16; 20]);
+        cache.put([1, 1], 10, Arc::clone(&a));
+        cache.put([2, 2], 10, Arc::clone(&b));
+        assert_eq!(cache.len(), 2);
+        // Touch `a` so `b` becomes LRU victim
+        assert_eq!(cache.get([1, 1], 10).as_deref(), Some(a.as_ref()));
+        cache.put([3, 3], 10, Arc::clone(&c));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get([2, 2], 10).is_none());
+        assert_eq!(cache.get([1, 1], 10).as_deref(), Some(a.as_ref()));
+        assert_eq!(cache.get([3, 3], 10).as_deref(), Some(c.as_ref()));
     }
 }

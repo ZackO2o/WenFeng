@@ -331,7 +331,7 @@ __global__ void np4_swizzle_scales_kernel(
     dst_swz[dst_off] = v;
 }
 
-// .3: Immutable per-(kind, d_W_swz_sc, d_A_swz_tmp) cuBLASLt MatmulDesc cache!
+// Immutable per-(kind, d_W_swz_sc, d_A_swz_tmp) cuBLASLt MatmulDesc cache!
 // NEVER mutates any cublasLtMatmulDesc_t after creation, eliminating 100% of in-flight
 // A_SCALE_POINTER / B_SCALE_POINTER descriptor races (Xid 13 @ 0x1174_1c81fb60 in wo_a g=0..7 & sh_w1/w3)!
 struct Np4LtDescEntry {
@@ -1144,7 +1144,7 @@ __global__ void np4_moe_build_csr_chunks_kernel(
             sum += sm_cnt[e];
         }
         csr_offs[384] = sum;
-        // .5: Expert-Level LPT (heaviest experts first, ALL chunks of each expert ADJACENT for 100% L2 reuse!
+        // Expert-Level LPT (heaviest experts first, ALL chunks of each expert ADJACENT for 100% L2 reuse!
         // A/B proven +653 tok/s on 128K Prefill & +637 tok/s on 64K Prefill on 4x GB10!)
         int nc = 0, nc_w2 = 0;
         for (int tier = 0; tier < 5; ++tier) {
@@ -1933,7 +1933,7 @@ void np4_idx_q8_mxfp4_top512_kernel(
 }
 
 // ============================================================================
-// .2: World-First Tensor-Core Quest/HISA Prefill Indexer!
+// Tensor-Core Quest/HISA Prefill Indexer (opt-in turbo mode).
 // Identity: max(q*k_min, q*k_max) == q*k_mid + |q|*k_rad (exact!)
 // Blackwell MXFP4 trick: |q_fp4| == q_fp4 & 0x77777777u (1 cycle, 0 extra SMEM!)
 // 1) np4_idx_build_page_midrad_mxfp4_kernel: 0.05ms @ 128K (builds 64-key page mid/rad MXFP4)
@@ -4448,7 +4448,7 @@ __device__ __forceinline__ void np4_mma_m16n8k16_f16(
 #endif
 }
 
-// .1: 2x Full-Rate Blackwell sm_121a FP16-Accumulate MMA (~210 TF on GB10!)
+// 2x Full-Rate Blackwell sm_121a FP16-Accumulate MMA (~210 TF on GB10).
 __device__ __forceinline__ void np4_mma_m16n8k16_f16_acc16(
     uint32_t& d0, uint32_t& d1,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -7140,7 +7140,7 @@ __global__ void np4_kvnorm_rope_quant_pack_rdma_kernel(
 }
 
 // ============================================================================
-// .2: 223.5 TFLOPS Native MXFP8 (e4m3) x MXFP4 (e2m1) Multi-Slot Draft LM Head!
+// 223.5 TFLOPS Native MXFP8 (e4m3) x MXFP4 (e2m1) Multi-Slot Draft LM Head.
 // - Computes C_f32[M, V_local] = A_fp8[M, 5120] @ W_fp4[V_local, 5120]^T in ONE pass!
 // - Cuts multi-slot (C=2..32) D-Spark draft LM Head DRAM reads 3.76x (331 MB -> 87.9 MB)!
 // - Keeps FULL 8-bit MXFP8 activation precision (0 draft acceptance loss on Go/Rust code!)
@@ -10164,6 +10164,25 @@ void np4_moe_resw2_mxfp8_fp4_256n_kernel(
     const int w_idx = t >> 1;
     const uint32_t sel_b = (t & 1) ? 0x7632u : 0x5410u;
 
+    // Hoist loop-invariant W2 expert weights & scales out of the `p0` token loop (0-ULP bit-exact!):
+    // Eliminates 82 SMEM loads + 36 `__byte_perm` instructions per 16-token slice!
+    const int col_w0 = wn + g;
+    const int col_w1 = wn + 8 + g;
+    uint32_t pk0_r[18], pk1_r[18];
+    uint32_t sfb0_r[5], sfb1_r[5];
+    #pragma unroll
+    for (int kb = 0; kb < 18; ++kb) {
+        const uint32_t* wb0 = reinterpret_cast<const uint32_t*>(&S.smW[col_w0][kb]);
+        const uint32_t* wb1 = reinterpret_cast<const uint32_t*>(&S.smW[col_w1][kb]);
+        pk0_r[kb] = __byte_perm(wb0[w_idx], wb0[w_idx + 2], sel_b);
+        pk1_r[kb] = __byte_perm(wb1[w_idx], wb1[w_idx + 2], sel_b);
+    }
+    #pragma unroll
+    for (int grp = 0; grp < 5; ++grp) {
+        sfb0_r[grp] = S.smSFB[col_w0][grp];
+        sfb1_r[grp] = S.smSFB[col_w1][grp];
+    }
+
     int step = 0;
     for (int p0 = p_beg; p0 < p_end; p0 += 16, ++step) {
         const int cur = step & 1, nxt = cur ^ 1;
@@ -10172,32 +10191,26 @@ void np4_moe_resw2_mxfp8_fp4_256n_kernel(
         if (has_nxt) issue_a16(p0 + 16, nxt);
 
         float d0[2]={}, d1[2]={}, d2[2]={}, d3[2]={};
-        const int col_w0 = wn + g;
-        const int col_w1 = wn + 8 + g;
         auto run_resw2_kb = [&](int kb, uint32_t sfa, uint32_t sfb0, uint32_t sfb1, auto sub_tag) {
             constexpr int SUB = decltype(sub_tag)::value;
             uint32_t a0, a1, a2, a3;
             ntc_ldmatrix_x4(a0, a1, a2, a3, &S.smA[cur][a_row][(kb * 2 + a_c1) ^ (a_row & 7)]);
             {
-                const uint32_t* wb0 = reinterpret_cast<const uint32_t*>(&S.smW[col_w0][kb]);
-                const uint32_t pk0 = __byte_perm(wb0[w_idx], wb0[w_idx + 2], sel_b);
                 uint32_t b0, b1;
-                ntc_expand_8fp4_to_b(pk0, b0, b1);
+                ntc_expand_8fp4_to_b(pk0_r[kb], b0, b1);
                 ntc_mma_m16n8k32_e4m3_e2m1_bid<SUB, SUB>(d0[0], d1[0], d2[0], d3[0], a0, a1, a2, a3, b0, b1, sfa, sfb0);
             }
             {
-                const uint32_t* wb1 = reinterpret_cast<const uint32_t*>(&S.smW[col_w1][kb]);
-                const uint32_t pk1 = __byte_perm(wb1[w_idx], wb1[w_idx + 2], sel_b);
                 uint32_t b0, b1;
-                ntc_expand_8fp4_to_b(pk1, b0, b1);
+                ntc_expand_8fp4_to_b(pk1_r[kb], b0, b1);
                 ntc_mma_m16n8k32_e4m3_e2m1_bid<SUB, SUB>(d0[1], d1[1], d2[1], d3[1], a0, a1, a2, a3, b0, b1, sfa, sfb1);
             }
         };
         #pragma unroll
         for (int grp = 0; grp < 4; ++grp) {
             const uint32_t sfa  = S.smSFA[cur][sfa_row][grp];
-            const uint32_t sfb0 = S.smSFB[col_w0][grp];
-            const uint32_t sfb1 = S.smSFB[col_w1][grp];
+            const uint32_t sfb0 = sfb0_r[grp];
+            const uint32_t sfb1 = sfb1_r[grp];
             run_resw2_kb(grp * 4 + 0, sfa, sfb0, sfb1, std::integral_constant<int, 0>{});
             run_resw2_kb(grp * 4 + 1, sfa, sfb0, sfb1, std::integral_constant<int, 1>{});
             run_resw2_kb(grp * 4 + 2, sfa, sfb0, sfb1, std::integral_constant<int, 2>{});
@@ -10205,8 +10218,8 @@ void np4_moe_resw2_mxfp8_fp4_256n_kernel(
         }
         {
             const uint32_t sfa  = S.smSFA[cur][sfa_row][4];
-            const uint32_t sfb0 = S.smSFB[col_w0][4];
-            const uint32_t sfb1 = S.smSFB[col_w1][4];
+            const uint32_t sfb0 = sfb0_r[4];
+            const uint32_t sfb1 = sfb1_r[4];
             run_resw2_kb(16, sfa, sfb0, sfb1, std::integral_constant<int, 0>{});
             run_resw2_kb(17, sfa, sfb0, sfb1, std::integral_constant<int, 1>{});
         }

@@ -40,6 +40,12 @@ struct NrDsparkLayerGpu {
     uint64_t *exp_s2_pk;
 };
 
+// Zero-Asset Strided Hot-Vocab Global Token ID Bijection (2-instruction, 0 LUT memory!):
+// Maps local hot row `v` on `rank` to global token ID in `[0..4*hot_base_local) U [128768..129280)`.
+__device__ __host__ __forceinline__ int ndsp_hot_global_id(int v, int rank, int hot_base_local) {
+    return (v < hot_base_local) ? (v * 4 + rank) : (128768 + (v - hot_base_local) * 4 + rank);
+}
+
 // Fast range-reduced SFU sincosf (0 LOCAL/STACK spills — avoids Payne-Hanek stack!)
 __device__ __forceinline__ void ndsp_fast_sincos(double ang, float& sn, float& cs) {
     constexpr double kInvTwoPi = 0.15915494309189533577;
@@ -1116,7 +1122,9 @@ void ndsp_markov_argmax_multi_kernel(
     unsigned long long* __restrict__ best_pack, // [B]
     int rank_vocab_base = 0,
     const float* __restrict__ inv_temps = nullptr,      // [B] (nullable -> greedy T=0)
-    const uint64_t* __restrict__ gumbel_seeds = nullptr // [B] (step_j seed for each slot)
+    const uint64_t* __restrict__ gumbel_seeds = nullptr, // [B] (step_j seed for each slot)
+    int hot_base_local = 0,
+    int hot_rank = 0
 ) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int wid  = tid >> 5;
@@ -1183,7 +1191,8 @@ void ndsp_markov_argmax_multi_kernel(
                     float score = __ldg(base_logits + static_cast<size_t>((b0 + bi) * blk + step_j) * V_local + v) + mk_bias;
                     const float it = sm_inv_t[bi];
                     if (it > 0.0f) {
-                        score = fmaf(score, it, ndsp_splitmix64_gumbel(sm_seed[bi], rank_vocab_base + v));
+                        const int gid = (hot_base_local > 0) ? ndsp_hot_global_id(v, hot_rank, hot_base_local) : (rank_vocab_base + v);
+                        score = fmaf(score, it, ndsp_splitmix64_gumbel(sm_seed[bi], gid));
                     }
                     const uint32_t bits = __float_as_uint(score);
                     const uint32_t ord  = (bits & 0x80000000u) ? (~bits) : (bits ^ 0x80000000u);
@@ -1477,7 +1486,9 @@ void ndsp_markov_argmax_kernel(
     unsigned long long* __restrict__ best_pack, // [1]
     int rank_vocab_base = 0,
     float inv_temp = 0.0f,
-    uint64_t gumbel_seed = 0ULL
+    uint64_t gumbel_seed = 0ULL,
+    int hot_base_local = 0,
+    int hot_rank = 0
 ) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int wid  = tid >> 5;
@@ -1526,7 +1537,8 @@ void ndsp_markov_argmax_kernel(
         if (lane == 0) {
             float score = __ldg(base_logits_j + v) + mk_bias;
             if (inv_temp > 0.0f) {
-                score = fmaf(score, inv_temp, ndsp_splitmix64_gumbel(gumbel_seed, rank_vocab_base + v));
+                const int gid = (hot_base_local > 0) ? ndsp_hot_global_id(v, hot_rank, hot_base_local) : (rank_vocab_base + v);
+                score = fmaf(score, inv_temp, ndsp_splitmix64_gumbel(gumbel_seed, gid));
             }
             const uint32_t bits = __float_as_uint(score);
             const uint32_t ord  = (bits & 0x80000000u) ? (~bits) : (bits ^ 0x80000000u);
@@ -1558,7 +1570,9 @@ void ndsp_markov_argmax_top2_kernel(
     unsigned long long* __restrict__ cta_top2,  // [192 * 2]
     int rank_vocab_base = 0,
     float inv_temp = 0.0f,
-    uint64_t gumbel_seed = 0ULL
+    uint64_t gumbel_seed = 0ULL,
+    int hot_base_local = 0,
+    int hot_rank = 0
 ) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int wid  = tid >> 5;
@@ -1608,7 +1622,8 @@ void ndsp_markov_argmax_top2_kernel(
         if (lane == 0) {
             float score = __ldg(base_logits_j + v) + mk_bias;
             if (inv_temp > 0.0f) {
-                score = fmaf(score, inv_temp, ndsp_splitmix64_gumbel(gumbel_seed, rank_vocab_base + v));
+                const int gid = (hot_base_local > 0) ? ndsp_hot_global_id(v, hot_rank, hot_base_local) : (rank_vocab_base + v);
+                score = fmaf(score, inv_temp, ndsp_splitmix64_gumbel(gumbel_seed, gid));
             }
             const uint32_t bits = __float_as_uint(score);
             const uint32_t ord  = (bits & 0x80000000u) ? (~bits) : (bits ^ 0x80000000u);

@@ -863,7 +863,7 @@ fn extract_calls_from_json_val(val: &JsonVal, valid_tool_names: &[String], out: 
 }
 
 /// Balanced JSON object scanner: finds every top-level `{...}` span in `text` (handles prose + multiple objects).
-fn find_top_level_json_objects(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn find_top_level_json_objects(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut depth = 0i32;
     let mut in_str = false;
@@ -993,20 +993,64 @@ fn format_openai_tool_calls(calls: &[ParsedToolCall], call_prefix: &str, include
     out
 }
 
-fn inject_system_note_ex(messages: &mut Vec<ChatMessage>, note: &str, has_template_specials: bool) {
-    if let Some(sys_msg) = messages.iter_mut().find(|m| m.role == "system" || m.role == "developer") {
-        if !sys_msg.content.is_empty() {
-            sys_msg.content.push_str("\n\n");
+fn template_marker_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for m in ["<｜DSML｜>", "<think>", "</think>"] {
+        let mut from = 0usize;
+        while let Some(p) = text[from..].find(m) {
+            let a = from + p;
+            out.push((a, a + m.len()));
+            from = a + m.len();
         }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn inject_system_note_ex_ranges(
+    messages: &mut Vec<ChatMessage>,
+    note: &str,
+    note_ranges: &[(usize, usize)],
+    has_template_specials: bool,
+) {
+    if let Some(sys_msg) = messages.iter_mut().find(|m| m.role == "system" || m.role == "developer") {
+        // The official template always separates the system text from an injected
+        // `## Tools` / `## Response Format` block with a blank line; when there is no
+        // system text at all this is a leading `\n\n` after `<｜System｜>`.
+        sys_msg.content.push_str("\n\n");
+        let note_start = sys_msg.content.len();
         sys_msg.content.push_str(note);
+        for &(a, b) in note_ranges {
+            let a = (note_start + a).min(sys_msg.content.len());
+            let b = (note_start + b).min(sys_msg.content.len());
+            if b > a {
+                sys_msg.template_special_ranges.push((a, b));
+            }
+        }
         if has_template_specials {
             sys_msg.has_template_specials = true;
         }
     } else {
-        let mut msg = ChatMessage::text("system", note);
+        let mut content = String::with_capacity(note.len() + 2);
+        content.push_str("\n\n");
+        content.push_str(note);
+        let mut msg = ChatMessage::text("system", content);
         msg.has_template_specials = has_template_specials;
+        msg.template_special_ranges = note_ranges
+            .iter()
+            .filter_map(|&(a, b)| {
+                let a = a + 2;
+                let b = b + 2;
+                if b > a { Some((a, b)) } else { None }
+            })
+            .collect();
         messages.insert(0, msg);
     }
+}
+
+fn inject_system_note_ex(messages: &mut Vec<ChatMessage>, note: &str, has_template_specials: bool) {
+    let ranges = if has_template_specials { template_marker_ranges(note) } else { Vec::new() };
+    inject_system_note_ex_ranges(messages, note, &ranges, has_template_specials);
 }
 
 fn inject_system_note(messages: &mut Vec<ChatMessage>, note: &str) {
@@ -1021,8 +1065,15 @@ fn prepend_system_note(messages: &mut Vec<ChatMessage>, note: &str, trailing_bla
             } else {
                 note.to_string()
             };
+            sys_msg.template_special_ranges.clear();
         } else {
-            sys_msg.content = format!("{note}\n\n{}", sys_msg.content);
+            let prefix = format!("{note}\n\n");
+            let shift = prefix.len();
+            sys_msg.content = format!("{prefix}{}", sys_msg.content);
+            for r in &mut sys_msg.template_special_ranges {
+                r.0 += shift;
+                r.1 += shift;
+            }
         }
     } else {
         let content = if trailing_blank_if_solo {
@@ -1053,21 +1104,40 @@ fn format_dsml_assistant_calls(tc_arr: &[JsonVal]) -> (String, Vec<String>) {
         let ns_val = tc.get("namespace").or_else(|| fn_obj.get("namespace"));
         let name = qualified_tool_name(raw_name, ns_val);
         let args_parsed = match fn_obj.get("arguments") {
-            Some(JsonVal::Str(s)) => parse_json(s).ok(),
+            Some(JsonVal::Str(s)) => {
+                // Official template tolerates a JSON string that contains a JSON object
+                // (double-encoded tool arguments); unwrap one extra layer.
+                let first = parse_json(s).ok();
+                match first {
+                    Some(JsonVal::Str(inner)) => parse_json(&inner).ok().or(Some(JsonVal::Str(inner))),
+                    other => other,
+                }
+            }
             Some(other) => Some(other.clone()),
             None => None,
         };
         let mut params = Vec::new();
-        if let Some(JsonVal::Obj(map)) = args_parsed {
-            for (k, v) in map.iter() {
-                let (is_str, rendered) = match v {
-                    JsonVal::Str(s) => ("true", s.clone()),
-                    other => ("false", other.to_python_json_string()),
-                };
+        match args_parsed {
+            Some(JsonVal::Obj(map)) => {
+                for (k, v) in map.iter() {
+                    let (is_str, rendered) = match v {
+                        JsonVal::Str(s) => ("true", s.clone()),
+                        other => ("false", other.to_python_json_string()),
+                    };
+                    params.push(format!(
+                        "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
+                    ));
+                }
+            }
+            Some(other) => {
+                // Official fallback for non-object arguments (arrays/scalars): wrap the
+                // parsed value under a single `arguments` parameter.
+                let rendered = other.to_python_json_string();
                 params.push(format!(
-                    "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
+                    "<｜DSML｜ parameter name=\"arguments\" string=\"true\">{rendered}</｜DSML｜ parameter>"
                 ));
             }
+            None => {}
         }
         blocks.push(format!(
             "<｜DSML｜ invoke name=\"{name}\">\n{}\n</｜DSML｜ invoke>",
@@ -1146,11 +1216,18 @@ fn configure_tools_for_request(
         _ => "You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls."
             .to_string(),
     };
-    let tool_sys = format!(
-        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\n{directive}\n",
-        flat_schemas.join("\n")
-    );
-    inject_system_note_ex(messages, &tool_sys, true);
+    let header = "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n";
+    let schemas = flat_schemas.join("\n");
+    let footer = format!("\n\n{directive}\n");
+    let tool_sys = format!("{header}{schemas}{footer}");
+    // Only the generated preamble/directive are template specials; user system text and
+    // the embedded tool schemas (which may themselves mention <think>/</think>/｜DSML｜)
+    // must stay literal.
+    // Keep the `\n\n` separator glued to the preceding schema text so BPE can
+    // merge across the boundary exactly like the official single-string encode.
+    let footer_special_start = (header.len() + schemas.len() + 2).min(tool_sys.len());
+    let ranges = vec![(0, header.len()), (footer_special_start, tool_sys.len())];
+    inject_system_note_ex_ranges(messages, &tool_sys, &ranges, true);
     (true, valid_names)
 }
 
@@ -1225,8 +1302,22 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, Result<&'sta
                 if trailer_bytes > MAX_HTTP_HEADER_BYTES {
                     return Err(Ok("chunked trailers exceed limit"));
                 }
-                if trail.trim().is_empty() {
+                let trail = trail.strip_suffix('\n').unwrap_or(&trail);
+                let trail = trail.strip_suffix('\r').unwrap_or(trail);
+                if trail.is_empty() {
                     return Ok(out);
+                }
+                if trail.starts_with(' ') || trail.starts_with('\t') {
+                    return Err(Ok("obs-fold / leading whitespace in chunked trailer"));
+                }
+                let Some(colon) = trail.find(':') else {
+                    return Err(Ok("malformed chunked trailer"));
+                };
+                let name = &trail[..colon];
+                if name.is_empty()
+                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                {
+                    return Err(Ok("invalid chunked trailer field name"));
                 }
             }
             return Err(Ok("too many chunked trailer lines"));
@@ -1280,16 +1371,30 @@ fn read_http_request<R: BufRead>(reader: &mut R) -> HttpReadResult {
         if total_hdr_bytes > MAX_HTTP_HEADER_BYTES {
             return HttpReadResult::BadRequest("HTTP headers exceed 64 KiB limit");
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() { break; }
+        // RFC 9112 §5.2: reject obs-fold / leading whitespace instead of trimming it into a
+        // normal header, and reject any field-name whitespace before ':' (e.g.
+        // `Content-Length : 5` / `Transfer-Encoding\t: chunked`). Such variants otherwise
+        // bypass the CL+TE / duplicate-header checks below and create a desync surface.
+        let line = line.strip_suffix('\n').unwrap_or(&line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() { break; }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return HttpReadResult::BadRequest("obs-fold / leading whitespace in HTTP header");
+        }
         hdr_count += 1;
         if hdr_count > MAX_HTTP_HEADERS {
             return HttpReadResult::BadRequest("too many HTTP headers");
         }
-        let Some((k, v)) = trimmed.split_once(':') else {
+        let Some(colon) = line.find(':') else {
             return HttpReadResult::BadRequest("malformed HTTP header");
         };
-        let v_trim = v.trim();
+        let k = &line[..colon];
+        if k.is_empty()
+            || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return HttpReadResult::BadRequest("invalid HTTP header field name");
+        }
+        let v_trim = line[colon + 1..].trim_matches(|c| c == ' ' || c == '\t');
         if k.eq_ignore_ascii_case("content-length") {
             if content_len.is_some() {
                 return HttpReadResult::BadRequest("duplicate Content-Length header");
@@ -1544,6 +1649,10 @@ fn extract_image_source_from_part(part: &JsonVal) -> Option<ImageSource> {
 }
 
 /// Extracts interleaved text + images from an OpenAI or Responses content value.
+fn has_image_special_token(s: &str) -> bool {
+    s.contains("[图像]") || s.contains("<｜deepseek_image｜>")
+}
+
 fn extract_multimodal_content(
     v: Option<&JsonVal>,
     allow_vision: bool,
@@ -1552,6 +1661,9 @@ fn extract_multimodal_content(
         return Ok((String::new(), Vec::new()));
     };
     if let Some(s) = val.as_str() {
+        if has_image_special_token(s) {
+            return Err("Message content contains image special token '[图像]'. Images should be provided as image content blocks.".into());
+        }
         return Ok((s.to_string(), Vec::new()));
     }
     let Some(arr) = val.as_arr() else {
@@ -1574,11 +1686,17 @@ fn extract_multimodal_content(
             continue;
         }
         if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+            if has_image_special_token(t) {
+                return Err("Text block contains image placeholder '[图像]': images must be provided as image content blocks.".into());
+            }
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
             out.push_str(t);
         } else if let Some(s) = part.as_str() {
+            if has_image_special_token(s) {
+                return Err("Message content contains image special token '[图像]'. Images should be provided as image content blocks.".into());
+            }
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
@@ -1903,6 +2021,16 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             } else {
                 None
             };
+            if let Some(ref rc) = reasoning_content {
+                if has_image_special_token(rc) {
+                    return send_http(
+                        stream,
+                        "400 Bad Request",
+                        "application/json",
+                        "{\"error\":{\"message\":\"reasoning_content contains image special token '[图像]'\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"image_special_token\"}}",
+                    );
+                }
+            }
             let tool_call_id = if role == "tool" {
                 m.get("tool_call_id")
                     .and_then(|v| v.as_str())
@@ -1934,6 +2062,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                 tool_call_ids,
                 dsml_calls,
                 has_template_specials: false,
+                template_special_ranges: Vec::new(),
             });
         }
     } else if let Some(prompt_s) = val.get("prompt").and_then(|v| v.as_str()) {
@@ -3726,25 +3855,47 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
     send_http(stream, "200 OK", "application/json", &resp)
 }
 
-fn persist_resident_state_to_nvme(state: &AppState, state_id: &str, snap_name: &str) -> Result<u64, String> {
-    validate_snapshot_name(snap_name)?;
-    let (tokens, page_tables, snap_id) = state.sched.get_state_export_info(state_id)?;
-    let Some(ref gpu_tx) = state.gpu_tx else {
-        return Err("live GPU cluster required".into());
-    };
+fn dispatch_state_save_command(
+    mut export_lease: crate::scheduler::StateExportLease,
+    gpu_tx: &std::sync::mpsc::Sender<GpuCommand>,
+    snap_name: &str,
+    timeout: Duration,
+) -> Result<(Vec<i32>, u64), String> {
     let (reply_tx, reply_rx) = mpsc::channel();
     gpu_tx
         .send(GpuCommand::StateSave {
             snap_name: snap_name.to_string(),
             slot: -1,
-            snap_id,
-            page_tables,
+            snap_id: export_lease.snap_id,
+            page_tables: export_lease.page_tables.clone(),
             reply_tx,
         })
         .map_err(|_| "gpu coordinator channel closed".to_string())?;
-    let total_bytes = reply_rx
-        .recv_timeout(Duration::from_secs(120))
-        .map_err(|_| "4-node state save timeout".to_string())??;
+    let total_bytes = match reply_rx.recv_timeout(timeout) {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            // Keep physical KV pages and swa_snap_id pinned until GPU worker completes StateSave.
+            std::thread::spawn(move || {
+                let _pinned_guard = export_lease;
+                let _ = reply_rx.recv();
+            });
+            return Err("4-node state save timeout".to_string());
+        }
+    };
+    let tokens = std::mem::take(&mut export_lease.tokens);
+    drop(export_lease);
+    Ok((tokens, total_bytes))
+}
+
+fn persist_resident_state_to_nvme(state: &AppState, state_id: &str, snap_name: &str) -> Result<u64, String> {
+    validate_snapshot_name(snap_name)?;
+    let export_lease = state.sched.get_state_export_lease(state_id)?;
+    let Some(ref gpu_tx) = state.gpu_tx else {
+        return Err("live GPU cluster required".into());
+    };
+    let (tokens, total_bytes) =
+        dispatch_state_save_command(export_lease, gpu_tx, snap_name, Duration::from_secs(120))?;
     // Write Rank 0 manifest.json + tokens.bin atomically
     let dir = format!("{}/{snap_name}", default_state_snapshot_dir());
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
@@ -4710,6 +4861,15 @@ mod tests {
         assert!(matches!(read_http_request(&mut std::io::Cursor::new(&dup_cl[..])), HttpReadResult::BadRequest(_)));
         let bad_cl = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: abc\r\n\r\n";
         assert!(matches!(read_http_request(&mut std::io::Cursor::new(&bad_cl[..])), HttpReadResult::BadRequest(_)));
+        // RFC 9112 field-name whitespace / obs-fold / trailing-garbage variants must not bypass CL+TE checks.
+        let ws_cl = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello";
+        assert!(matches!(read_http_request(&mut std::io::Cursor::new(&ws_cl[..])), HttpReadResult::BadRequest(_)));
+        let ws_te = b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        assert!(matches!(read_http_request(&mut std::io::Cursor::new(&ws_te[..])), HttpReadResult::BadRequest(_)));
+        let obs_fold = b"GET /v1/models HTTP/1.1\r\nX-A: 1\r\n Content-Length: 5\r\n\r\nhello";
+        assert!(matches!(read_http_request(&mut std::io::Cursor::new(&obs_fold[..])), HttpReadResult::BadRequest(_)));
+        let bad_trailer = b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nnot-a-header\r\n\r\n";
+        assert!(matches!(read_http_request(&mut std::io::Cursor::new(&bad_trailer[..])), HttpReadResult::BadRequest(_)));
         // Valid chunked with multiple trailers drains cleanly
         let chunked = b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Trailer-1: a\r\nX-Trailer-2: b\r\n\r\n";
         match read_http_request(&mut std::io::Cursor::new(&chunked[..])) {
@@ -4796,5 +4956,114 @@ mod tests {
         assert!(dsml.contains("invoke name=\"inventory::lookup\""));
         assert!(dsml.find("name=\"unit\"").unwrap() < dsml.find("name=\"city\"").unwrap());
         assert!(dsml.contains("{\"z\": 1, \"a\": 2}"));
+    }
+
+    #[test]
+    fn test_state_save_pins_physical_pages_against_concurrent_unload_and_timeout() {
+        use wenfeng_guard::ThinkingGuardConfig;
+        use wenfeng_model::resident::PREFIX_BLOCK_TOKENS;
+
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 64;
+        let sched = BatchScheduler::new(cfg);
+        let params = SamplingParams::normalized(
+            0.0,
+            1.0,
+            0,
+            None,
+            64,
+            false,
+            None,
+            None,
+            Vec::new(),
+            &ThinkingGuardConfig::default(),
+        );
+        let prompt: Vec<i32> = (1000..1000 + (PREFIX_BLOCK_TOKENS as i32) + 16).collect();
+        let lease = sched.acquire_slot(&params, &prompt).unwrap();
+        let (snap_id, _) = lease.commit_computed_prefix(&prompt, PREFIX_BLOCK_TOKENS);
+        assert!(snap_id.is_some());
+        let hashes = lease.slot_prefix_hashes();
+        let (state_id, _, _) = sched
+            .register_state_from_prefix(hashes, prompt[..PREFIX_BLOCK_TOKENS].to_vec())
+            .unwrap();
+        drop(lease);
+
+        let used_before = sched.kv_pool.lock().unwrap().used_pages();
+        assert!(used_before > 0);
+
+        // Case 1: While StateSave is in-flight, unloading state_id must NOT unpin pages for LRU eviction!
+        let export_lease = sched.get_state_export_lease(&state_id).unwrap();
+        let (gpu_tx, gpu_rx) = mpsc::channel::<GpuCommand>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let saver = std::thread::spawn(move || {
+            let res = dispatch_state_save_command(export_lease, &gpu_tx, "snap_pin_test", Duration::from_secs(5));
+            let _ = done_tx.send(());
+            res
+        });
+
+        let cmd = gpu_rx.recv().unwrap();
+        // Concurrently unload the state handle while GPU save is still running!
+        assert_eq!(sched.unload_state(&state_id).unwrap(), PREFIX_BLOCK_TOKENS);
+        let evicted_during_save = sched.kv_pool.lock().unwrap().evict_lru_unpinned(1000);
+        assert_eq!(evicted_during_save, 0, "physical pages must remain pinned while StateSave is in flight");
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), used_before);
+
+        match cmd {
+            GpuCommand::StateSave { reply_tx, .. } => {
+                let _ = reply_tx.send(Ok(4096));
+            }
+            _ => panic!("expected StateSave command"),
+        }
+        done_rx.recv().unwrap();
+        let (saved_toks, saved_bytes) = saver.join().unwrap().unwrap();
+        assert_eq!(saved_toks.len(), PREFIX_BLOCK_TOKENS);
+        assert_eq!(saved_bytes, 4096);
+
+        // Once StateSave finishes, pages are unpinned and cleanly evictable.
+        let evicted_after_save = sched.kv_pool.lock().unwrap().evict_lru_unpinned(1000);
+        assert!(evicted_after_save > 0, "pages must unpin after StateSave completes");
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 0);
+
+        // Case 2: On StateSave timeout, pages remain pinned until GPU worker finishes, then reaper unpins!
+        let lease2 = sched.acquire_slot(&params, &prompt).unwrap();
+        let (snap2, _) = lease2.commit_computed_prefix(&prompt, PREFIX_BLOCK_TOKENS);
+        assert!(snap2.is_some());
+        let hashes2 = lease2.slot_prefix_hashes();
+        let (state_id2, _, _) = sched
+            .register_state_from_prefix(hashes2, prompt[..PREFIX_BLOCK_TOKENS].to_vec())
+            .unwrap();
+        drop(lease2);
+
+        let export_lease2 = sched.get_state_export_lease(&state_id2).unwrap();
+        let (gpu_tx2, gpu_rx2) = mpsc::channel::<GpuCommand>();
+        let err = dispatch_state_save_command(export_lease2, &gpu_tx2, "snap_timeout_test", Duration::from_millis(20))
+            .unwrap_err();
+        assert!(err.contains("timeout"));
+
+        let cmd2 = gpu_rx2.recv().unwrap();
+        assert_eq!(sched.unload_state(&state_id2).unwrap(), PREFIX_BLOCK_TOKENS);
+        assert_eq!(
+            sched.kv_pool.lock().unwrap().evict_lru_unpinned(1000),
+            0,
+            "timed-out StateSave must stay pinned until GPU worker finishes"
+        );
+        match cmd2 {
+            GpuCommand::StateSave { reply_tx, .. } => {
+                let _ = reply_tx.send(Ok(1024));
+            }
+            _ => panic!("expected StateSave command"),
+        }
+        // Wait briefly for reaper thread to unpin.
+        let mut reclaimed = 0usize;
+        for _ in 0..50 {
+            reclaimed += sched.kv_pool.lock().unwrap().evict_lru_unpinned(1000);
+            if reclaimed > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reclaimed > 0, "reaper must unpin pages after timed-out StateSave finishes");
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 0);
     }
 }

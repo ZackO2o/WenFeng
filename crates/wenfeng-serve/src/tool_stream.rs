@@ -7,7 +7,7 @@
 //! - Switches into local tool-buffer mode ONLY when a real tool tag begins, and emits
 //! structured tool calls incrementally as each call completes.
 
-use crate::{parse_model_tool_calls, ParsedToolCall};
+use crate::{find_top_level_json_objects, parse_model_tool_calls, ParsedToolCall};
 
 const TRIGGERS_BASE: &[&str] = &[
     "<tool_call>",
@@ -76,6 +76,52 @@ pub(crate) fn strip_leading_dsml_closing_wrappers(mut s: &str) -> &str {
             rest
         };
     }
+}
+
+/// Finds the closing ``` fence offset (exclusive) for a buffered ` ```json ` block.
+/// Ignores backticks inside JSON string literals and tracks `{}` / `[]` depth so
+/// real JSON tool calls containing code snippets are never split prematurely.
+fn find_closed_json_fence(buf: &str) -> Option<usize> {
+    let rest = buf.strip_prefix("```json")?;
+    let bytes = rest.as_bytes();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"```") {
+            let balanced = brace_depth == 0 && bracket_depth == 0;
+            let line_closed = i > 0
+                && bytes[i - 1] == b'\n'
+                && (bytes[i + 3..].starts_with(b"\n") || bytes[i + 3..].starts_with(b"\r\n"));
+            if balanced || line_closed {
+                return Some("```json".len() + i + 3);
+            }
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn triggers(watch_json: bool) -> &'static [&'static str] {
@@ -204,6 +250,43 @@ impl StreamToolParser {
                     self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
                 }
                 return;
+            }
+            // 4. Complete fenced ```json ... ``` or top-level {"tool_calls": ...} block when watching JSON:
+            // parse tool calls if valid, otherwise flush non-tool prose immediately and resume 0-delay streaming.
+            if watch_json {
+                let closed_end = if self.tool_buf.starts_with("```json") {
+                    find_closed_json_fence(&self.tool_buf)
+                } else if self.tool_buf.starts_with("{\"tool_calls\"")
+                    || self.tool_buf.starts_with("{ \"tool_calls\"")
+                {
+                    find_top_level_json_objects(&self.tool_buf)
+                        .first()
+                        .and_then(|&(s, e)| if s == 0 { Some(e) } else { None })
+                } else {
+                    None
+                };
+                if let Some(seg_end) = closed_end {
+                    let seg = self.tool_buf[..seg_end].to_string();
+                    if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
+                        if !parsed.calls.is_empty() {
+                            if let Some(res) = parsed.residual_content {
+                                emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
+                            }
+                            emit_calls.extend(parsed.calls);
+                        } else {
+                            emit_text.push_str(strip_leading_dsml_closing_wrappers(&seg));
+                        }
+                    } else {
+                        emit_text.push_str(strip_leading_dsml_closing_wrappers(&seg));
+                    }
+                    self.tool_buf.drain(..seg_end);
+                    self.buffering_tools = false;
+                    if !self.tool_buf.is_empty() {
+                        let rest = std::mem::take(&mut self.tool_buf);
+                        self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                    }
+                    return;
+                }
             }
             break;
         }
@@ -446,5 +529,38 @@ mod tests {
         assert!(cf.is_empty());
         out.push_str(&tf);
         assert_eq!(out, "正文继续输出");
+    }
+
+    #[test]
+    fn test_stream_tool_parser_non_tool_json_fence_releases_subsequent_stream() {
+        let mut p = StreamToolParser::new(true, vec!["get_weather".into()]);
+        let (t1, c1) = p.push_content("Config:\n```json\n{\"port\": 8080}\n```");
+        assert!(c1.is_empty());
+        assert_eq!(t1, "Config:\n```json\n{\"port\": 8080}\n```");
+
+        // Subsequent prose must stream immediately BEFORE finish()!
+        let (t2, c2) = p.push_content("\nNext line streams immediately.");
+        assert!(c2.is_empty());
+        assert_eq!(t2, "\nNext line streams immediately.");
+
+        let (tf, cf) = p.finish();
+        assert!(tf.is_empty());
+        assert!(cf.is_empty());
+    }
+
+    #[test]
+    fn test_stream_tool_parser_real_fenced_json_tool_call_with_nested_backticks() {
+        let mut p = StreamToolParser::new(true, vec!["run_snippet".into()]);
+        let (t1, c1) = p.push_content(
+            "Calling tool:\n```json\n{\"tool_calls\":[{\"name\":\"run_snippet\",\"arguments\":{\"code\":\"```rust\\nfn main() {}\\n```\"}}]}\n```",
+        );
+        assert_eq!(t1, "Calling tool:\n");
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0].name, "run_snippet");
+        assert!(c1[0].arguments_json.contains("fn main()"));
+
+        let (t2, c2) = p.push_content("\nDone!");
+        assert!(c2.is_empty());
+        assert_eq!(t2, "\nDone!");
     }
 }

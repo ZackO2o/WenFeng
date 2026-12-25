@@ -221,6 +221,13 @@ struct NrEngineCtx {
     float *cert_fp6_bd, *cert_fp6_wn; // 0-ULP Certified MXFP6 LM Head exact per-row L2 error & norm bounds!
     uint8_t *dspark_head_fp4, *dspark_head_sc4; // 87.8 MB MXFP4 D-Spark Draft LM Head + 0-ULP Cert Screen
     uint8_t *dspark_head_fp6_lo, *dspark_head_fp6_hi, *dspark_head_sc6; // 128.8 MB Native Blackwell MXFP6 (e3m2) Draft Head!
+    // Zero-Asset Strided Hot-Vocab Draft Head (e.g. 49,664 global = 12,416 rows/rank -> 2.6x faster D-Spark!)
+    int      dspark_hot_v;           // 0 = disabled (full kNVocabL=32320), else e.g. 12416
+    int      dspark_hot_base_local;  // e.g. 12288 (= 49152 / 4)
+    uint8_t *dspark_hot_fp4, *dspark_hot_sc4;
+    uint8_t *dspark_hot_fp6_lo, *dspark_hot_fp6_hi, *dspark_hot_sc6;
+    int8_t  *dspark_hot_mk_i8;
+    float   *dspark_hot_mk_sc;
     float *d_freqs; // [2, 32]
 
     // GPU KV Cache Pools
@@ -365,7 +372,7 @@ struct NrEngineCtx {
     float         *d_sh_out_f32;   // [32, 5120] concurrent aux-stream Shared Expert FP32 out
     __nv_fp8_e4m3 *d_sh_fp8;
     uint8_t       *d_sh_sc;
-    // .5 Ultra-Prefill: Cached cuBLASLt + Chunked m16n8k64 W1W3 + Hardware red.bf16x2 ResW2 + 50x MXFP4 Indexer!
+    // Prefill workspace: cached cuBLASLt + chunked m16n8k64 W1W3 + ResW2 + MXFP8/MXFP4 Indexer.
     cublasLtHandle_t lt_handle;
     void          *d_lt_ws;        // 32 MiB cuBLASLt workspace
     uint8_t       *d_lt_a_swz;     // [16384, 256] dynamic A scale swizzle scratch (4 MiB)
@@ -385,9 +392,9 @@ struct NrEngineCtx {
     uint8_t       *d_iq_sc4;       // [M, 32, 4] (2 MiB @ 16K)
     uint8_t       *d_idxk_flat_fp4;// [1048576, 64] (64 MiB for up to 1M ctx!)
     uint8_t       *d_idxk_flat_sc; // [1048576, 4]
-    uint8_t       *d_idxk_pg_mid_fp4; // [16384, 64] .2 TC-Quest page mid MXFP4
+    uint8_t       *d_idxk_pg_mid_fp4; // [16384, 64] TC-Quest page mid MXFP4
     uint8_t       *d_idxk_pg_mid_sc;  // [16384, 4]
-    uint8_t       *d_idxk_pg_rad_fp4; // [16384, 64] .2 TC-Quest page rad MXFP4
+    uint8_t       *d_idxk_pg_rad_fp4; // [16384, 64] TC-Quest page rad MXFP4
     uint8_t       *d_idxk_pg_rad_sc;  // [16384, 4] (4 MiB)
     float         *d_idx_cand_v;   // [768, 1024] (3 MiB L2-hot persistent Q=8 Top-512 scratch)
     int32_t       *d_idx_cand_i;   // [768, 1024] (3 MiB)
@@ -1307,7 +1314,7 @@ extern "C" int nr_engine_load_globals(
     }
     // Hybrid D-Spark LM Head!
     // Load 87.8 MiB MXFP4 D-Spark head by default so Multi-Slot (M >= 10, C=4..32) runs 3.8x faster Tensor-Core
-    // np4_dspark_lm_head_mxfp8_fp4_tc_kernel instead of 331 MB head_bf16, while C=1 uses sharper INT8 cert_wi8!
+    // np4_dspark_lm_head_mxfp8_fp4_tc_kernel instead of 331 MB head_bf16, while C=1 defaults to sharper MXFP6 (e3m2).
     const char* dhfp4_env = std::getenv("WENFENG_DSPARK_HEAD_FP4");
     const bool want_dhfp4 = (!dhfp4_env || dhfp4_env[0] != '0');
     if (want_dhfp4 &&
@@ -2254,6 +2261,7 @@ extern "C" int nr_engine_layer_attn_batch(
     const bool can_graph_m1 = (M == 1 && !use_bf16 && !c->batch_has_lora && !c->batch_has_glp && c->d_rdma_mapped && h_attn_partial == c->h_rdma_pinned
                                && !nr_is_idx_source_layer(layer_id) && c->inline_snap_id < 0);
     const bool can_graph_spec = (M >= 6 && M <= 16 && use_bf16 >= 2 && is_same_slot && c->spec_active_count > 0
+                                 && !c->batch_has_lora && !c->batch_has_glp
                                  && c->d_rdma_mapped && h_attn_partial == c->h_rdma_pinned
                                  && !nr_is_idx_source_layer(layer_id) && c->inline_snap_id < 0);
     cudaGraphExec_t* graph_slot = can_graph_m1 ? &c->attn_m1_graph[layer_id]
@@ -2907,8 +2915,9 @@ extern "C" int nr_engine_layer_ffn_batch(
 
     const bool can_graph_m1 = (M == 1 && !use_bf16 && !c->batch_has_lora && !c->batch_has_glp && c->d_rdma_mapped
                                && h_attn_reduced == c->h_rdma_pinned && h_ffn_partial == c->h_rdma_pinned);
-    const bool can_graph_spec = (M >= 6 && M <= 16 && use_bf16 >= 2 && c->d_rdma_mapped
-                                 && h_attn_reduced == c->h_rdma_pinned && h_ffn_partial == c->h_rdma_pinned);
+    const bool can_graph_spec = (M >= 6 && M <= 16 && use_bf16 >= 2
+                                 && !c->batch_has_lora && !c->batch_has_glp
+                                 && c->d_rdma_mapped && h_attn_reduced == c->h_rdma_pinned && h_ffn_partial == c->h_rdma_pinned);
     cudaGraphExec_t* graph_slot = can_graph_m1 ? &c->ffn_m1_graph[layer_id]
                                 : (can_graph_spec ? &c->ffn_spec_graph[M - 6][layer_id] : nullptr);
     if (graph_slot && *graph_slot != nullptr) {
@@ -3389,6 +3398,12 @@ extern "C" int nr_engine_layer_ffn_batch(
             c->d_sh_fp8, c->d_sh_sc, reinterpret_cast<const __nv_fp8_e4m3*>(L.sh_w2), L.sh_s2, nullptr, sh_out, kNH, kNMoeI, 1);
     }
     if (c->batch_has_lora) {
+        if (sh_async && !use_sh_m16_tc && M <= 16) {
+            nr_shared_swiglu_batch_kernel<<<(M * kNMoeI + 255) / 256, 256, 0, c->stream>>>(
+                c->d_sh_g, c->d_sh_u, c->d_sh_act, M * kNMoeI);
+            nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 18), 256, 0, c->stream>>>(
+                c->d_sh_act, c->d_sh_fp8, c->d_sh_sc, nullptr, M, kNMoeI);
+        }
         if (ffn_wrote_bf16) {
             nr_maybe_apply_lora_mxfp8(c, layer_id, kLoraTgtShW2, c->d_sh_fp8, c->d_sh_sc, ffn_bf16_dst, nullptr, M, kNMoeI, kNH, c->stream);
         } else {
@@ -4292,7 +4307,7 @@ static int nr_engine_lm_head_from_x_bf16(
         const char* e = std::getenv("WENFENG_CERT_FP4");
         return (e && e[0] == '1');
     }();
-    const int cert_2stage_max_m = std::max(32, c->binv_max_m);
+    const int cert_2stage_max_m = std::max(16, c->binv_max_m);
     if (cert_2stage_on && out_m >= 1 && out_m <= cert_2stage_max_m
         && c->dspark_head_fp4 != nullptr && c->cert_fp4_bd != nullptr && c->cert_wi8 != nullptr) {
         // Two-Stage 0-ULP Certified 4-Bit/6-Bit LM Head tiled in 16-row chunks for ALL M = 1..binv_max_m (100% BINV=1!)
@@ -4721,6 +4736,91 @@ extern "C" int nr_engine_load_dspark_confidence(
     if (c->dspark_conf_w) { cudaFree(c->dspark_conf_w); c->dspark_conf_w = nullptr; }
     c->dspark_conf_w = reinterpret_cast<float*>(nr_gpu_upload(h_conf_wb, 5377ULL * sizeof(float), &c->total_gpu_bytes));
     return c->dspark_conf_w ? 0 : -2;
+}
+
+// Zero-Asset Strided Hot-Vocab Draft Head Loader (100% lossless target verification; 2.6x faster D-Spark drafting!)
+extern "C" int nr_engine_load_dspark_hot_vocab(
+    void* handle, int hot_base_local, int hot_v_local,
+    const uint8_t* h_head_bf16, const uint8_t* h_mk_head_bf16
+) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c || hot_base_local <= 0 || hot_v_local <= hot_base_local || hot_v_local > kNVocabL || (hot_v_local & 63) != 0 || !h_head_bf16) {
+        return -1;
+    }
+    const size_t head_bytes = static_cast<size_t>(hot_v_local) * kNH * 2ULL;
+    __nv_bfloat16* d_tmp_head = nullptr;
+    if (cudaMalloc(&d_tmp_head, head_bytes) != cudaSuccess) return -2;
+    if (cudaMemcpyAsync(d_tmp_head, h_head_bf16, head_bytes, cudaMemcpyHostToDevice, c->stream) != cudaSuccess) {
+        cudaFree(d_tmp_head);
+        return -3;
+    }
+    const int h_blks = hot_v_local * (kNH / 32);
+    if (cudaMalloc(&c->dspark_hot_fp4, static_cast<size_t>(hot_v_local) * (kNH / 2)) == cudaSuccess &&
+        cudaMalloc(&c->dspark_hot_sc4, static_cast<size_t>(hot_v_local) * (kNH / 32)) == cudaSuccess) {
+        c->total_gpu_bytes += static_cast<size_t>(hot_v_local) * (kNH / 2 + kNH / 32);
+        np4_quant_bf16_to_mxfp4_kernel<<<(h_blks + 7) / 8, 256, 0, c->stream>>>(
+            d_tmp_head, c->dspark_hot_fp4, c->dspark_hot_sc4, hot_v_local, kNH);
+    } else {
+        cudaFree(c->dspark_hot_fp4); c->dspark_hot_fp4 = nullptr;
+        cudaFree(c->dspark_hot_sc4); c->dspark_hot_sc4 = nullptr;
+        cudaFree(d_tmp_head);
+        return -4;
+    }
+    const char* dhfp6_env = std::getenv("WENFENG_DSPARK_HEAD_FP6");
+    const bool want_dhfp6 = (!dhfp6_env || dhfp6_env[0] != '0');
+    if (want_dhfp6 &&
+        cudaMalloc(&c->dspark_hot_fp6_lo, static_cast<size_t>(hot_v_local) * (kNH / 2)) == cudaSuccess &&
+        cudaMalloc(&c->dspark_hot_fp6_hi, static_cast<size_t>(hot_v_local) * (kNH / 4)) == cudaSuccess &&
+        cudaMalloc(&c->dspark_hot_sc6,    static_cast<size_t>(hot_v_local) * (kNH / 32)) == cudaSuccess) {
+        c->total_gpu_bytes += static_cast<size_t>(hot_v_local) * (kNH / 2 + kNH / 4 + kNH / 32);
+        np4_quant_bf16_to_mxfp6_kernel<<<(h_blks + 7) / 8, 256, 0, c->stream>>>(
+            d_tmp_head, c->dspark_hot_fp6_lo, c->dspark_hot_fp6_hi, c->dspark_hot_sc6, hot_v_local, kNH);
+    } else {
+        cudaFree(c->dspark_hot_fp6_lo); c->dspark_hot_fp6_lo = nullptr;
+        cudaFree(c->dspark_hot_fp6_hi); c->dspark_hot_fp6_hi = nullptr;
+        cudaFree(c->dspark_hot_sc6);    c->dspark_hot_sc6    = nullptr;
+    }
+    WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    cudaFree(d_tmp_head);
+
+    if (h_mk_head_bf16) {
+        std::vector<int8_t> h_i8(static_cast<size_t>(hot_v_local) * kNDsparkMkDim);
+        std::vector<float>  h_sc(hot_v_local);
+        const uint16_t* src16 = reinterpret_cast<const uint16_t*>(h_mk_head_bf16);
+        for (int v = 0; v < hot_v_local; ++v) {
+            const uint16_t* row = src16 + static_cast<size_t>(v) * kNDsparkMkDim;
+            float amax = 0.0f;
+            float frow[kNDsparkMkDim];
+            for (int d = 0; d < kNDsparkMkDim; ++d) {
+                uint32_t u = static_cast<uint32_t>(row[d]) << 16;
+                float f; std::memcpy(&f, &u, 4);
+                frow[d] = f;
+                float af = std::fabs(f);
+                if (af > amax) amax = af;
+            }
+            const float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            h_sc[v] = sc;
+            int8_t* dst = h_i8.data() + static_cast<size_t>(v) * kNDsparkMkDim;
+            for (int d = 0; d < kNDsparkMkDim; ++d) {
+                int q = static_cast<int>(std::lrintf(frow[d] * inv));
+                if (q > 127) q = 127; else if (q < -127) q = -127;
+                dst[d] = static_cast<int8_t>(q);
+            }
+        }
+        c->dspark_hot_mk_i8 = reinterpret_cast<int8_t*>(nr_gpu_upload(h_i8.data(), h_i8.size(), &c->total_gpu_bytes));
+        c->dspark_hot_mk_sc = reinterpret_cast<float*>(nr_gpu_upload(h_sc.data(), h_sc.size() * sizeof(float), &c->total_gpu_bytes));
+        if (!c->dspark_hot_mk_i8 || !c->dspark_hot_mk_sc) {
+            cudaFree(c->dspark_hot_fp4);   c->dspark_hot_fp4 = nullptr;
+            cudaFree(c->dspark_hot_sc4);   c->dspark_hot_sc4 = nullptr;
+            cudaFree(c->dspark_hot_mk_i8); c->dspark_hot_mk_i8 = nullptr;
+            cudaFree(c->dspark_hot_mk_sc); c->dspark_hot_mk_sc = nullptr;
+            return -5;
+        }
+    }
+    c->dspark_hot_v = hot_v_local;
+    c->dspark_hot_base_local = hot_base_local;
+    return 0;
 }
 
 extern "C" int nr_engine_load_dspark_layer(
@@ -5497,13 +5597,17 @@ extern "C" int nr_engine_dspark_base_logits_k(void* handle, int blk) {
             c->d_h4, c->d_pre_mix, c->dspark_final_norm, c->d_x_bf16,
             c->dspark_head_fp4 ? c->d_x_f16 : nullptr, nullptr, nullptr, blk);
     }
-    if (c->dspark_head_fp4 != nullptr) {
+    const bool use_hot = (c->dspark_hot_v > 0 && c->dspark_hot_fp4 != nullptr);
+    const int V_dsp = use_hot ? c->dspark_hot_v : kNVocabL;
+    const uint8_t* fp4_w = use_hot ? c->dspark_hot_fp4 : c->dspark_head_fp4;
+    const uint8_t* fp4_s = use_hot ? c->dspark_hot_sc4 : c->dspark_head_sc4;
+    if (fp4_w != nullptr) {
         if (blk == 7) {
-            ndsp_lm_head_mxfp4_krows_kernel<7><<<(kNVocabL + 7) / 8, 256, 0, c->stream>>>(
-                c->d_x_f16, c->dspark_head_fp4, c->dspark_head_sc4, c->d_dspark_base_logits, kNVocabL);
+            ndsp_lm_head_mxfp4_krows_kernel<7><<<(V_dsp + 7) / 8, 256, 0, c->stream>>>(
+                c->d_x_f16, fp4_w, fp4_s, c->d_dspark_base_logits, V_dsp);
         } else {
-            ndsp_lm_head_mxfp4_5rows_kernel<<<(kNVocabL + 7) / 8, 256, 0, c->stream>>>(
-                c->d_x_f16, c->dspark_head_fp4, c->dspark_head_sc4, c->d_dspark_base_logits, kNVocabL);
+            ndsp_lm_head_mxfp4_5rows_kernel<<<(V_dsp + 7) / 8, 256, 0, c->stream>>>(
+                c->d_x_f16, fp4_w, fp4_s, c->d_dspark_base_logits, V_dsp);
         }
     } else if (c->cert_wi8 != nullptr) {
         ndsp_quant_x_i8_batch_kernel<<<blk, 256, 0, c->stream>>>(
@@ -5758,7 +5862,7 @@ extern "C" int nr_engine_dspark_launch_full_chain_k(void* handle, int slot, int 
         const bool is_last_d = (mid + 1 >= kNDsparkLayers);
         const bool next_diet = !is_last_d && (c->dspark_diet && c->dspark[mid + 1].wqa_fp4 != nullptr);
         static const bool c1_force_int8 = (std::getenv("WENFENG_C1_HEAD_INT8") != nullptr && std::getenv("WENFENG_C1_HEAD_INT8")[0] == '1');
-        const bool last_use_fp4_tc = (is_last_d && (c->dspark_head_fp6_lo != nullptr || c->dspark_head_fp4 != nullptr) && !c1_force_int8);
+        const bool last_use_fp4_tc = (is_last_d && (c->dspark_head_fp6_lo != nullptr || c->dspark_head_fp4 != nullptr || c->dspark_hot_fp4 != nullptr) && !c1_force_int8);
         const __nv_bfloat16* next_nw = is_last_d ? c->dspark_final_norm : c->dspark[mid + 1].attn_norm;
         __half* next_f16 = next_diet ? c->d_x_f16 : nullptr;
         __nv_fp8_e4m3* next_fp8 = ((!is_last_d && !next_diet) || last_use_fp4_tc) ? c->d_x_fp8 : nullptr;
@@ -5772,17 +5876,30 @@ extern "C" int nr_engine_dspark_launch_full_chain_k(void* handle, int slot, int 
     }
 
     // Final base_logits directly inside the SAME CUDA Graph!
-    // Default: Blackwell Native MXFP8xMXFP4 TC Draft LM Head (87.8 MiB; set WENFENG_DSPARK_HEAD_FP4=0 for MXFP6 e3m2).
+    // Default: Blackwell Native MXFP8xMXFP6 (e3m2) Draft LM Head for sharp C=1 acceptance
+    // (set WENFENG_DSPARK_HEAD_FP4=1 for 4-bit MXFP4).
     static const bool c1_force_int8 = (std::getenv("WENFENG_C1_HEAD_INT8") != nullptr && std::getenv("WENFENG_C1_HEAD_INT8")[0] == '1');
-    static const bool dsp_head_fp4  = !(std::getenv("WENFENG_DSPARK_HEAD_FP4") != nullptr && std::getenv("WENFENG_DSPARK_HEAD_FP4")[0] == '0');
-    if (c->dspark_head_fp6_lo != nullptr && !c1_force_int8 && !dsp_head_fp4) {
-        np4_dspark_lm_head_mxfp8_fp6_tc_m16_kernel<<<(kNVocabL + 63) / 64, 256, 0, c->stream>>>(
+    static const int dsp_head_fp4_env = []() {
+        const char* e = std::getenv("WENFENG_DSPARK_HEAD_FP4");
+        if (!e || !e[0]) return -1;
+        return (e[0] == '0') ? 0 : 1;
+    }();
+    const bool use_hot_c1 = (c->dspark_hot_v > 0 && c->dspark_hot_fp4 != nullptr && !c1_force_int8);
+    const bool prefer_fp6_c1 = (dsp_head_fp4_env != 1);
+    const int V_c1 = use_hot_c1 ? c->dspark_hot_v : kNVocabL;
+    const uint8_t* h_fp6_lo = use_hot_c1 ? c->dspark_hot_fp6_lo : c->dspark_head_fp6_lo;
+    const uint8_t* h_fp6_hi = use_hot_c1 ? c->dspark_hot_fp6_hi : c->dspark_head_fp6_hi;
+    const uint8_t* h_sc6    = use_hot_c1 ? c->dspark_hot_sc6    : c->dspark_head_sc6;
+    const uint8_t* h_fp4    = use_hot_c1 ? c->dspark_hot_fp4    : c->dspark_head_fp4;
+    const uint8_t* h_sc4    = use_hot_c1 ? c->dspark_hot_sc4    : c->dspark_head_sc4;
+    if (h_fp6_lo != nullptr && !c1_force_int8 && prefer_fp6_c1) {
+        np4_dspark_lm_head_mxfp8_fp6_tc_m16_kernel<<<(V_c1 + 63) / 64, 256, 0, c->stream>>>(
             reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
-            c->dspark_head_fp6_lo, c->dspark_head_fp6_hi, c->dspark_head_sc6, c->d_dspark_base_logits, blk, kNVocabL);
-    } else if (c->dspark_head_fp4 != nullptr && !c1_force_int8) {
-        np4_dspark_lm_head_mxfp8_fp4_tc_m16_kernel<<<(kNVocabL + 63) / 64, 256, 0, c->stream>>>(
+            h_fp6_lo, h_fp6_hi, h_sc6, c->d_dspark_base_logits, blk, V_c1);
+    } else if (h_fp4 != nullptr && !c1_force_int8) {
+        np4_dspark_lm_head_mxfp8_fp4_tc_m16_kernel<<<(V_c1 + 63) / 64, 256, 0, c->stream>>>(
             reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
-            c->dspark_head_fp4, c->dspark_head_sc4, c->d_dspark_base_logits, blk, kNVocabL);
+            h_fp4, h_sc4, c->d_dspark_base_logits, blk, V_c1);
     } else if (c->cert_wi8 != nullptr) {
         ndsp_quant_x_i8_batch_kernel<<<blk, 256, 0, c->stream>>>(c->d_x_bf16, c->d_xq_batch, c->d_xmeta_batch, blk);
         if (blk == 7) {
@@ -5826,11 +5943,17 @@ extern "C" int nr_engine_dspark_markov_step_conf_sampled(
     const bool do_conf = (h_out_conf_prob != nullptr && c->dspark_conf_w != nullptr);
     const bool pinned  = (c->h_dspark_stage != nullptr);
     uint8_t* h_mk = pinned ? (reinterpret_cast<uint8_t*>(c->h_dspark_stage) + 8192) : nullptr;
+    static const bool c1_force_int8_mk = (std::getenv("WENFENG_C1_HEAD_INT8") != nullptr && std::getenv("WENFENG_C1_HEAD_INT8")[0] == '1');
+    const bool use_hot = (c->dspark_hot_v > 0 && c->dspark_hot_fp4 != nullptr && !c1_force_int8_mk);
+    const int V_mk = use_hot ? c->dspark_hot_v : kNVocabL;
+    const int8_t* mk_i8 = use_hot ? c->dspark_hot_mk_i8 : c->dspark_mk_head_i8;
+    const float*  mk_sc = use_hot ? c->dspark_hot_mk_sc : c->dspark_mk_head_sc;
     WENFENG_CHECK(cudaMemsetAsync(c->d_bpk, 0, 8, c->stream));
     ndsp_markov_argmax_kernel<<<192, 256, 0, c->stream>>>(
-        c->d_dspark_base_logits + static_cast<size_t>(step_j) * kNVocabL,
-        c->dspark_mk_embed, c->dspark_mk_head_i8, c->dspark_mk_head_sc, prev_tok, kNVocabL, c->d_bpk,
-        c->rank * kNVocabL, inv_temp, gumbel_seed);
+        c->d_dspark_base_logits + static_cast<size_t>(step_j) * V_mk,
+        c->dspark_mk_embed, mk_i8, mk_sc, prev_tok, V_mk, c->d_bpk,
+        c->rank * kNVocabL, inv_temp, gumbel_seed,
+        use_hot ? c->dspark_hot_base_local : 0, c->rank);
     if (do_conf) {
         ndsp_confidence_eval_one_kernel<<<1, 256, 0, c->stream>>>(
             c->d_x_bf16, c->dspark_mk_embed, c->dspark_conf_w, prev_tok, step_j, c->d_dspark_conf_out);
@@ -5863,10 +5986,16 @@ extern "C" int nr_engine_dspark_markov_step_top2_conf_sampled(
     const bool do_conf = (h_out_conf_prob != nullptr && c->dspark_conf_w != nullptr);
     const bool pinned  = (c->h_dspark_stage != nullptr);
     uint8_t* h_mk = pinned ? (reinterpret_cast<uint8_t*>(c->h_dspark_stage) + 8192) : nullptr;
+    static const bool c1_force_int8_t2 = (std::getenv("WENFENG_C1_HEAD_INT8") != nullptr && std::getenv("WENFENG_C1_HEAD_INT8")[0] == '1');
+    const bool use_hot = (c->dspark_hot_v > 0 && c->dspark_hot_fp4 != nullptr && !c1_force_int8_t2);
+    const int V_mk = use_hot ? c->dspark_hot_v : kNVocabL;
+    const int8_t* mk_i8 = use_hot ? c->dspark_hot_mk_i8 : c->dspark_mk_head_i8;
+    const float*  mk_sc = use_hot ? c->dspark_hot_mk_sc : c->dspark_mk_head_sc;
     ndsp_markov_argmax_top2_kernel<<<192, 256, 0, c->stream>>>(
-        c->d_dspark_base_logits + static_cast<size_t>(step_j) * kNVocabL,
-        c->dspark_mk_embed, c->dspark_mk_head_i8, c->dspark_mk_head_sc, prev_tok, kNVocabL, c->d_top2_cta,
-        c->rank * kNVocabL, inv_temp, gumbel_seed);
+        c->d_dspark_base_logits + static_cast<size_t>(step_j) * V_mk,
+        c->dspark_mk_embed, mk_i8, mk_sc, prev_tok, V_mk, c->d_top2_cta,
+        c->rank * kNVocabL, inv_temp, gumbel_seed,
+        use_hot ? c->dspark_hot_base_local : 0, c->rank);
     ndsp_top2_reduce192_kernel<<<1, 256, 0, c->stream>>>(c->d_top2_cta, c->d_top2_out);
     if (do_conf) {
         ndsp_confidence_eval_one_kernel<<<1, 256, 0, c->stream>>>(
@@ -6262,43 +6391,47 @@ extern "C" int nr_engine_dspark_base_logits_multi_k(void* handle, int B, int blk
     if (!c || !c->dspark_loaded || B <= 0 || B > c->max_slots || (blk != 5 && blk != 7 && blk != 9)) return -1;
     if (B == 1) return nr_engine_dspark_base_logits_k(handle, blk);
     const int M = B * blk;
-    const bool use_fp8_head = (c->dspark_head_fp4 != nullptr && M >= 10);
+    const bool use_hot_m = (c->dspark_hot_v > 0 && c->dspark_hot_fp4 != nullptr);
+    const int V_m = use_hot_m ? c->dspark_hot_v : kNVocabL;
+    const uint8_t* fp4_mw = use_hot_m ? c->dspark_hot_fp4 : c->dspark_head_fp4;
+    const uint8_t* fp4_ms = use_hot_m ? c->dspark_hot_sc4 : c->dspark_head_sc4;
+    const bool use_fp8_head = (fp4_mw != nullptr && M >= 10);
     nr_mhc_pre_rmsnorm_quant_batch_kernel<<<M, 256, 0, c->stream>>>(
         c->d_h4, c->d_pre_mix, c->dspark_final_norm, c->d_x_bf16,
-        (!use_fp8_head && M < 20 && c->dspark_head_fp4) ? c->d_x_f16 : nullptr,
+        (!use_fp8_head && M < 20 && fp4_mw) ? c->d_x_f16 : nullptr,
         use_fp8_head ? c->d_x_fp8 : nullptr,
         use_fp8_head ? c->d_x_sc : nullptr, M);
-    // .1: 223.5 TFLOPS MXFP8xMXFP4 TC Draft LM Head (87.9 MB vs 331 MB BF16, 0 acceptance loss!)
+    // 223.5 TFLOPS MXFP8xMXFP4 TC Draft LM Head (31.8 MiB Hot-Vocab or 87.9 MiB full!)
     if (use_fp8_head) {
         if (M <= 64) {
-            np4_dspark_lm_head_mxfp8_fp4_tc_kernel<64><<<dim3((kNVocabL + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<64>), c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp4, c->dspark_head_sc4, c->d_sub_f32, M, kNVocabL);
+            np4_dspark_lm_head_mxfp8_fp4_tc_kernel<64><<<dim3((V_m + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<64>), c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, fp4_mw, fp4_ms, c->d_sub_f32, M, V_m);
         } else if (M <= 128) {
-            np4_dspark_lm_head_mxfp8_fp4_tc_kernel<128><<<dim3((kNVocabL + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<128>), c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp4, c->dspark_head_sc4, c->d_sub_f32, M, kNVocabL);
+            np4_dspark_lm_head_mxfp8_fp4_tc_kernel<128><<<dim3((V_m + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<128>), c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, fp4_mw, fp4_ms, c->d_sub_f32, M, V_m);
         } else {
-            np4_dspark_lm_head_mxfp8_fp4_tc_kernel<224><<<dim3((kNVocabL + 63) / 64, (M + 223) / 224), 256, sizeof(Np4DspLmHeadFp8Smem<224>), c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp4, c->dspark_head_sc4, c->d_sub_f32, M, kNVocabL);
+            np4_dspark_lm_head_mxfp8_fp4_tc_kernel<224><<<dim3((V_m + 63) / 64, (M + 223) / 224), 256, sizeof(Np4DspLmHeadFp8Smem<224>), c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, fp4_mw, fp4_ms, c->d_sub_f32, M, V_m);
         }
         return 0;
     }
-    // Write [B * blk, kNVocabL] into d_sub_f32 (128 MiB fits B=32 x blk=7 -> 28.9 MiB!)
-    if (M >= 10 && np4_cublaslt_bf16_f32(
+    // Write [B * blk, V_m] into d_sub_f32
+    if (!use_hot_m && M >= 10 && np4_cublaslt_bf16_f32(
             c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, c->head_bf16, c->d_x_bf16, c->d_sub_f32, M, kNVocabL, kNH)) {
         return 0;
     }
-    if (blk == 5 && c->dspark_head_fp4 != nullptr) {
+    if (blk == 5 && fp4_mw != nullptr) {
         if (M >= 20) nr_bf16_to_f16_batch_kernel<<<(M * kNH + 255) / 256, 256, 0, c->stream>>>(c->d_x_bf16, c->d_x_f16, M * kNH);
-        ndsp_lm_head_mxfp4_multi_kernel<<<dim3((kNVocabL + 7) / 8, B), 256, 0, c->stream>>>(
-            c->d_x_f16, c->dspark_head_fp4, c->dspark_head_sc4, c->d_sub_f32, B, kNVocabL);
+        ndsp_lm_head_mxfp4_multi_kernel<<<dim3((V_m + 7) / 8, B), 256, 0, c->stream>>>(
+            c->d_x_f16, fp4_mw, fp4_ms, c->d_sub_f32, B, V_m);
     } else {
         for (int b = 0; b < B; ++b) {
-            if (blk == 7) {
+            if (blk == 7 && fp4_mw != nullptr) {
                 nr_bf16_to_f16_batch_kernel<<<(blk * kNH + 255) / 256, 256, 0, c->stream>>>(
                     c->d_x_bf16 + static_cast<size_t>(b * blk) * kNH, c->d_x_f16, blk * kNH);
-                ndsp_lm_head_mxfp4_krows_kernel<7><<<(kNVocabL + 7) / 8, 256, 0, c->stream>>>(
-                    c->d_x_f16, c->dspark_head_fp4, c->dspark_head_sc4,
-                    c->d_sub_f32 + static_cast<size_t>(b * blk) * kNVocabL, kNVocabL);
+                ndsp_lm_head_mxfp4_krows_kernel<7><<<(V_m + 7) / 8, 256, 0, c->stream>>>(
+                    c->d_x_f16, fp4_mw, fp4_ms,
+                    c->d_sub_f32 + static_cast<size_t>(b * blk) * V_m, V_m);
             } else {
                 ndsp_lm_head_bf16_5rows_kernel<<<(kNVocabL + 7) / 8, 256, 0, c->stream>>>(
                     c->d_x_bf16 + static_cast<size_t>(b * 5) * kNH, c->head_bf16,
@@ -6662,7 +6795,7 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
             }
             nr_f32_to_bf16_batch_kernel<<<(M * kNH + 255) / 256, 256, 0, c->stream>>>(c->d_sub_f32, ffn_dst, M * kNH);
         } else {
-            // .1 Fused W2 + L2-Hot Shared Expert (`DIRECT_RED=true`): M<=64 uses M_SUB=1 (192 CTAs),
+            // Fused W2 + L2-Hot Shared Expert (`DIRECT_RED=true`): M<=64 uses M_SUB=1 (192 CTAs),
             // M>64 uses M_SUB=2 (144 CTAs, 2x less LPDDR5X expert weight DRAM traffic on C=16/C=32!)
             static const int dsp_sub1_max_m = []() {
                 const char* e = std::getenv("WENFENG_SEG_SUB1_MAX_M");
@@ -6706,7 +6839,7 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
         // 3. Fused FFN 4-way Post + Next D-Spark Attn Norm (or Final Norm after mid == 2!)
         const bool is_last = (mid + 1 == kNDsparkLayers);
         const __nv_bfloat16* next_nw = is_last ? c->dspark_final_norm : c->dspark[mid + 1].attn_norm;
-        const bool want_fp8_out = (!is_last && !use_small_dense) || (is_last && (c->dspark_head_fp6_lo != nullptr || c->dspark_head_fp4 != nullptr));
+        const bool want_fp8_out = (!is_last && !use_small_dense) || (is_last && (c->dspark_head_fp6_lo != nullptr || c->dspark_head_fp4 != nullptr || c->dspark_hot_fp4 != nullptr));
         nr_mhc_post4way_pre_rmsnorm_quant_kernel<<<M, 640, 0, c->stream>>>(
             c->d_h4,
             nr_ag4_slot(c->d_rdma_mapped, 1, 0, M), nr_ag4_slot(c->d_rdma_mapped, 1, 1, M),
@@ -6718,36 +6851,47 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
             want_fp8_out ? c->d_x_sc : nullptr, M, 0);
     }
 
-    // 4. Final Base Logits [B * blk, kNVocabL] -> c->d_sub_f32 directly inside the SAME CUDA Graph!
-    // Default: Blackwell Native MXFP8xMXFP4 TC Draft LM Head (set WENFENG_DSPARK_HEAD_FP4=0 for MXFP6 e3m2).
-    static const bool dsp_head_fp4_m = !(std::getenv("WENFENG_DSPARK_HEAD_FP4") != nullptr && std::getenv("WENFENG_DSPARK_HEAD_FP4")[0] == '0');
-    if (c->dspark_head_fp6_lo != nullptr && !dsp_head_fp4_m) {
+    // 4. Final Base Logits [B * blk, V_gm] -> c->d_sub_f32 directly inside the SAME CUDA Graph!
+    static const int dsp_head_fp4_m_env = []() {
+        const char* e = std::getenv("WENFENG_DSPARK_HEAD_FP4");
+        if (!e || !e[0]) return -1;
+        return (e[0] == '0') ? 0 : 1;
+    }();
+    const bool use_hot_gm = (c->dspark_hot_v > 0 && c->dspark_hot_fp4 != nullptr);
+    const bool prefer_fp6_gm = (dsp_head_fp4_m_env == 0) || (dsp_head_fp4_m_env < 0 && use_hot_gm);
+    const int V_gm = use_hot_gm ? c->dspark_hot_v : kNVocabL;
+    const uint8_t* gm_fp6_lo = use_hot_gm ? c->dspark_hot_fp6_lo : c->dspark_head_fp6_lo;
+    const uint8_t* gm_fp6_hi = use_hot_gm ? c->dspark_hot_fp6_hi : c->dspark_head_fp6_hi;
+    const uint8_t* gm_sc6    = use_hot_gm ? c->dspark_hot_sc6    : c->dspark_head_sc6;
+    const uint8_t* gm_fp4    = use_hot_gm ? c->dspark_hot_fp4    : c->dspark_head_fp4;
+    const uint8_t* gm_sc4    = use_hot_gm ? c->dspark_hot_sc4    : c->dspark_head_sc4;
+    if (gm_fp6_lo != nullptr && prefer_fp6_gm) {
         if (M <= 16) {
-            np4_dspark_lm_head_mxfp8_fp6_tc_m16_kernel<<<(kNVocabL + 63) / 64, 256, 0, c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp6_lo, c->dspark_head_fp6_hi, c->dspark_head_sc6, c->d_sub_f32, M, kNVocabL);
+            np4_dspark_lm_head_mxfp8_fp6_tc_m16_kernel<<<(V_gm + 63) / 64, 256, 0, c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, gm_fp6_lo, gm_fp6_hi, gm_sc6, c->d_sub_f32, M, V_gm);
         } else if (M <= 64) {
-            np4_dspark_lm_head_mxfp8_fp6_tc_kernel<64><<<dim3((kNVocabL + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<64>), c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp6_lo, c->dspark_head_fp6_hi, c->dspark_head_sc6, c->d_sub_f32, M, kNVocabL);
+            np4_dspark_lm_head_mxfp8_fp6_tc_kernel<64><<<dim3((V_gm + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<64>), c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, gm_fp6_lo, gm_fp6_hi, gm_sc6, c->d_sub_f32, M, V_gm);
         } else if (M <= 128) {
-            np4_dspark_lm_head_mxfp8_fp6_tc_kernel<128><<<dim3((kNVocabL + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<128>), c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp6_lo, c->dspark_head_fp6_hi, c->dspark_head_sc6, c->d_sub_f32, M, kNVocabL);
+            np4_dspark_lm_head_mxfp8_fp6_tc_kernel<128><<<dim3((V_gm + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<128>), c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, gm_fp6_lo, gm_fp6_hi, gm_sc6, c->d_sub_f32, M, V_gm);
         } else {
-            np4_dspark_lm_head_mxfp8_fp6_tc_kernel<224><<<dim3((kNVocabL + 63) / 64, (M + 223) / 224), 256, sizeof(Np4DspLmHeadFp8Smem<224>), c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp6_lo, c->dspark_head_fp6_hi, c->dspark_head_sc6, c->d_sub_f32, M, kNVocabL);
+            np4_dspark_lm_head_mxfp8_fp6_tc_kernel<224><<<dim3((V_gm + 63) / 64, (M + 223) / 224), 256, sizeof(Np4DspLmHeadFp8Smem<224>), c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, gm_fp6_lo, gm_fp6_hi, gm_sc6, c->d_sub_f32, M, V_gm);
         }
-    } else if (c->dspark_head_fp4 != nullptr) {
+    } else if (gm_fp4 != nullptr) {
         if (M <= 16) {
-            np4_dspark_lm_head_mxfp8_fp4_tc_m16_kernel<<<(kNVocabL + 63) / 64, 256, 0, c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp4, c->dspark_head_sc4, c->d_sub_f32, M, kNVocabL);
+            np4_dspark_lm_head_mxfp8_fp4_tc_m16_kernel<<<(V_gm + 63) / 64, 256, 0, c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, gm_fp4, gm_sc4, c->d_sub_f32, M, V_gm);
         } else if (M <= 64) {
-            np4_dspark_lm_head_mxfp8_fp4_tc_kernel<64><<<dim3((kNVocabL + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<64>), c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp4, c->dspark_head_sc4, c->d_sub_f32, M, kNVocabL);
+            np4_dspark_lm_head_mxfp8_fp4_tc_kernel<64><<<dim3((V_gm + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<64>), c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, gm_fp4, gm_sc4, c->d_sub_f32, M, V_gm);
         } else if (M <= 128) {
-            np4_dspark_lm_head_mxfp8_fp4_tc_kernel<128><<<dim3((kNVocabL + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<128>), c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp4, c->dspark_head_sc4, c->d_sub_f32, M, kNVocabL);
+            np4_dspark_lm_head_mxfp8_fp4_tc_kernel<128><<<dim3((V_gm + 63) / 64, 1), 256, sizeof(Np4DspLmHeadFp8Smem<128>), c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, gm_fp4, gm_sc4, c->d_sub_f32, M, V_gm);
         } else {
-            np4_dspark_lm_head_mxfp8_fp4_tc_kernel<224><<<dim3((kNVocabL + 63) / 64, (M + 223) / 224), 256, sizeof(Np4DspLmHeadFp8Smem<224>), c->stream>>>(
-                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, c->dspark_head_fp4, c->dspark_head_sc4, c->d_sub_f32, M, kNVocabL);
+            np4_dspark_lm_head_mxfp8_fp4_tc_kernel<224><<<dim3((V_gm + 63) / 64, (M + 223) / 224), 256, sizeof(Np4DspLmHeadFp8Smem<224>), c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, gm_fp4, gm_sc4, c->d_sub_f32, M, V_gm);
         }
     } else if (!np4_cublaslt_bf16_f32(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
             c->head_bf16, c->d_x_bf16, c->d_sub_f32, M, kNVocabL, kNH)) {
@@ -6808,10 +6952,15 @@ extern "C" int nr_engine_dspark_markov_step_multi_conf_sampled_k(
             WENFENG_CHECK(cudaMemcpyAsync(c->d_dspark_seeds, h_seeds, static_cast<size_t>(B) * 8, cudaMemcpyHostToDevice, c->stream));
         }
     }
+    const bool use_hot_mm = (c->dspark_hot_v > 0 && c->dspark_hot_fp4 != nullptr);
+    const int V_mm = use_hot_mm ? c->dspark_hot_v : kNVocabL;
+    const int8_t* mk_mi8 = use_hot_mm ? c->dspark_hot_mk_i8 : c->dspark_mk_head_i8;
+    const float*  mk_msc = use_hot_mm ? c->dspark_hot_mk_sc : c->dspark_mk_head_sc;
     WENFENG_CHECK(cudaMemsetAsync(c->d_bpk, 0, static_cast<size_t>(B) * 8, c->stream));
     ndsp_markov_argmax_multi_kernel<<<192, 256, 0, c->stream>>>(
-        c->d_sub_f32, c->dspark_mk_embed, c->dspark_mk_head_i8, c->dspark_mk_head_sc, c->d_dspark_prev_toks, B, blk, step_j, kNVocabL, c->d_bpk,
-        c->rank * kNVocabL, sampled ? c->d_dspark_inv_temps : nullptr, sampled ? c->d_dspark_seeds : nullptr);
+        c->d_sub_f32, c->dspark_mk_embed, mk_mi8, mk_msc, c->d_dspark_prev_toks, B, blk, step_j, V_mm, c->d_bpk,
+        c->rank * kNVocabL, sampled ? c->d_dspark_inv_temps : nullptr, sampled ? c->d_dspark_seeds : nullptr,
+        use_hot_mm ? c->dspark_hot_base_local : 0, c->rank);
     if (do_conf) {
         ndsp_confidence_eval_multi_kernel<<<B, 256, 0, c->stream>>>(
             c->d_x_bf16, c->dspark_mk_embed, c->dspark_conf_w, c->d_dspark_prev_toks, B, blk, step_j, c->d_dspark_conf_out);
@@ -8717,6 +8866,9 @@ extern "C" void nr_engine_destroy(void* handle) {
     cudaFree(c->cert_fp6_bd); cudaFree(c->cert_fp6_wn);
     cudaFree(c->dspark_head_fp4); cudaFree(c->dspark_head_sc4);
     cudaFree(c->dspark_head_fp6_lo); cudaFree(c->dspark_head_fp6_hi); cudaFree(c->dspark_head_sc6);
+    cudaFree(c->dspark_hot_fp4); cudaFree(c->dspark_hot_sc4);
+    cudaFree(c->dspark_hot_fp6_lo); cudaFree(c->dspark_hot_fp6_hi); cudaFree(c->dspark_hot_sc6);
+    cudaFree(c->dspark_hot_mk_i8); cudaFree(c->dspark_hot_mk_sc);
     cudaFree(c->d_freqs);
     cudaFree(c->d_swa_fp8); cudaFree(c->d_swa_sc);
     cudaFree(c->d_swa_snap_fp8); cudaFree(c->d_swa_snap_sc);
@@ -8890,10 +9042,26 @@ extern "C" void nr_engine_destroy(void* handle) {
 // ============================================================================
 // WenFeng Hot-Plug PEFT LoRA & GLP v1-v4 C ABI
 // ============================================================================
+static inline void nr_invalidate_spec_graphs(NrEngineCtx* c) {
+    for (int s = 0; s < 11; ++s) {
+        for (int l = 0; l < kNLayers; ++l) {
+            if (c->attn_spec_graph[s][l]) {
+                cudaGraphExecDestroy(c->attn_spec_graph[s][l]);
+                c->attn_spec_graph[s][l] = nullptr;
+            }
+            if (c->ffn_spec_graph[s][l]) {
+                cudaGraphExecDestroy(c->ffn_spec_graph[s][l]);
+                c->ffn_spec_graph[s][l] = nullptr;
+            }
+        }
+    }
+}
+
 extern "C" int nr_engine_lora_clear(void* handle, int adapter_id) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || adapter_id <= 0 || adapter_id >= kNMaxLoraAdapters) return -1;
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    nr_invalidate_spec_graphs(c);
     auto& ad = c->loras[adapter_id];
     for (int l = 0; l < kNLayers; ++l) {
         for (int t = 0; t < kLoraNumTargets; ++t) {
@@ -8924,6 +9092,7 @@ extern "C" int nr_engine_lora_load_target(
     auto& slot = ad.tgt[layer_id][tgt_id];
     if (slot.A || slot.B) {
         WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        nr_invalidate_spec_graphs(c);
         const size_t old_bytes = static_cast<size_t>(slot.rank) * (static_cast<size_t>(K) + static_cast<size_t>(N)) * 2ULL;
         if (ad.gpu_bytes >= old_bytes) ad.gpu_bytes -= old_bytes;
         if (c->total_gpu_bytes >= old_bytes) c->total_gpu_bytes -= old_bytes;
@@ -8962,6 +9131,7 @@ extern "C" int nr_engine_glp_clear(void* handle, int profile_id) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || profile_id <= 0 || profile_id >= kNMaxGlpProfiles) return -1;
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    nr_invalidate_spec_graphs(c);
     auto& gp = c->glps[profile_id];
     for (int l = 0; l < kNLayers; ++l) {
         auto& gl = gp.layers[l];
@@ -8992,6 +9162,7 @@ extern "C" int nr_engine_glp_load_layer(
     auto& gl = gp.layers[layer_id];
     if (gl.W || gl.V || gl.bias || gl.tau) {
         WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        nr_invalidate_spec_graphs(c);
         size_t old_bytes = static_cast<size_t>(gl.rank) * kNH * 4ULL
             + (gl.bias ? static_cast<size_t>(gl.rank) * 4ULL : 0ULL)
             + (gl.tau  ? static_cast<size_t>(gl.rank) * 4ULL : 0ULL);
