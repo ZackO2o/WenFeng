@@ -1422,27 +1422,48 @@ impl ResidentClusterEngine {
         )
     }
 
-    /// Broadcasts a `[ceil(V/32)]` `u32` GPU grammar bitmask across all 4 TP4 ranks (`None` clears it).
+    /// Broadcasts a single `[ceil(V/32)]` `u32` GPU grammar bitmask across all 4 TP4 ranks (`None` clears it).
     pub fn set_vocab_mask_head(&mut self, mask_words: Option<&[u32]>) -> Result<(), String> {
-        let n_words = mask_words.map(|m| m.len()).unwrap_or(0);
+        match mask_words {
+            Some(words) if !words.is_empty() => self.set_vocab_mask_batch_head(words, 1, words.len()),
+            _ => self.set_vocab_mask_batch_head(&[], 0, 0),
+        }
+    }
+
+    /// Broadcasts `n_rows` per-slot `[n_words]` GPU grammar bitmasks (`n_rows <= 64`) packed contiguously
+    /// across all 4 TP4 ranks so concurrent structured-output slots execute in a single batched forward pass.
+    pub fn set_vocab_mask_batch_head(
+        &mut self,
+        packed_words: &[u32],
+        n_rows: usize,
+        n_words: usize,
+    ) -> Result<(), String> {
+        let active = n_rows > 0 && n_words > 0 && packed_words.len() >= n_rows * n_words;
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&CMD_OP_VOCAB_MASK.to_le_bytes());
-        hdr[4..8].copy_from_slice(&(n_words as i32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&(if active { n_words as i32 } else { 0 }).to_le_bytes());
+        hdr[8..12].copy_from_slice(&(if active { n_rows as i32 } else { 0 }).to_le_bytes());
         self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd VOCAB_MASK hdr rc={e}"))?;
-        if let Some(words) = mask_words {
-            if !words.is_empty() {
-                let mut payload = vec![0u8; words.len() * 4];
-                for (i, &w) in words.iter().enumerate() {
-                    payload[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-                }
-                self.ring.bcast_cmd(&mut payload).map_err(|e| format!("bcast_cmd VOCAB_MASK body rc={e}"))?;
-                #[cfg(target_os = "linux")]
-                unsafe {
-                    let rc = wenfeng_kernels::nr_engine_set_vocab_mask(self.gpu, words.as_ptr(), words.len() as i32);
-                    if rc != 0 { return Err(format!("head set_vocab_mask rc={rc}")); }
-                }
-                return Ok(());
+        if active {
+            let total_words = n_rows * n_words;
+            let mut payload = vec![0u8; total_words * 4];
+            for (i, &w) in packed_words[..total_words].iter().enumerate() {
+                payload[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
             }
+            self.ring.bcast_cmd(&mut payload).map_err(|e| format!("bcast_cmd VOCAB_MASK body rc={e}"))?;
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let rc = wenfeng_kernels::nr_engine_set_vocab_mask_batch(
+                    self.gpu,
+                    packed_words.as_ptr(),
+                    n_rows as i32,
+                    n_words as i32,
+                );
+                if rc != 0 {
+                    return Err(format!("head set_vocab_mask_batch rc={rc}"));
+                }
+            }
+            return Ok(());
         }
         #[cfg(target_os = "linux")]
         unsafe {
@@ -3121,14 +3142,22 @@ impl ResidentClusterEngine {
                 }
                 CMD_OP_VOCAB_MASK => {
                     let n_words = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
-                    if n_words > 0 {
-                        let mut payload = vec![0u8; n_words * 4];
+                    let n_rows_raw = i32::from_le_bytes(hdr[8..12].try_into().unwrap()).max(0) as usize;
+                    let n_rows = if n_words > 0 { n_rows_raw.max(1) } else { 0 };
+                    if n_words > 0 && n_rows > 0 {
+                        let total_words = n_rows.saturating_mul(n_words);
+                        let mut payload = vec![0u8; total_words * 4];
                         self.ring.bcast_cmd(&mut payload).map_err(|e| format!("worker recv VOCAB_MASK rc={e}"))?;
                         let words: Vec<u32> = payload.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
                         #[cfg(target_os = "linux")]
                         unsafe {
-                            let rc = wenfeng_kernels::nr_engine_set_vocab_mask(self.gpu, words.as_ptr(), words.len() as i32);
-                            if rc != 0 { return Err(format!("worker set_vocab_mask rc={rc}")); }
+                            let rc = wenfeng_kernels::nr_engine_set_vocab_mask_batch(
+                                self.gpu,
+                                words.as_ptr(),
+                                n_rows as i32,
+                                n_words as i32,
+                            );
+                            if rc != 0 { return Err(format!("worker set_vocab_mask_batch rc={rc}")); }
                         }
                     } else {
                         #[cfg(target_os = "linux")]

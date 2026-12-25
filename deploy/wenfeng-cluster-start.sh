@@ -57,6 +57,18 @@ if [ -w /proc/sys/vm/drop_caches ]; then
 fi
 # Disable NVMe APST (eliminates Samsung 100ms->PS3 8.5ms Engram wake cliff on every boot!)
 nvme set-feature /dev/nvme0 -f 0x0c -v 0 >/dev/null 2>&1 || true
+# Lock GB10 GPU clock <= 2200 MHz (ClockGuard) & pin hot-path CPU cores to performance
+nvidia-smi -pm 1 >/dev/null 2>&1 || true
+nvidia-smi -lgc 300,2200 >/dev/null 2>&1 || true
+for p in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+  [ -e "$p" ] || continue
+  c="${p%/cpufreq/scaling_governor}"
+  c="${c##*cpu}"
+  case "$c" in
+    0|1|2|3|4|8|9|12|13|14|15|16|17|18|19) echo performance > "$p" 2>/dev/null || true ;;
+    *) echo schedutil > "$p" 2>/dev/null || true ;;
+  esac
+done
 
 echo "[wenfeng-start] waiting for 3 worker peers..."
 peers_ready=0
@@ -141,19 +153,30 @@ for idx in 0 1 2; do
     hca_cli="--next ${q_wn} --prev ${q_wp}"
   fi
   echo "[wenfeng-start] launching worker rank=${rk}..."
-  remote_script="
-    export LD_LIBRARY_PATH=${q_cuda}/compat:${q_cuda}/lib64:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}
-    eval \"\$(echo '${WORKER_ENV_B64}' | base64 -d)\"
-    ulimit -l unlimited || true
-    ulimit -n 65536 || true
-    nvme set-feature /dev/nvme0 -f 0x0c -v 0 >/dev/null 2>&1 || true
-    find ${q_log_dir} -name '*.log' -size +50M -exec truncate -s 0 {} + 2>/dev/null || true
-    nohup ${q_bin} worker --rank ${rk} --head-ip ${q_head} --port ${q_port} --gid ${q_gid} \
-      --model-dir ${q_model} --mode ${q_mode} --max-concurrency ${q_conc} --kv-pages ${q_kv} \
-      ${hca_cli} >${q_log_dir}/rank${rk}.log 2>&1 </dev/null &
-  "
-  # Pipe script via stdin to bash -ls so even POSIX sh (/bin/dash) remote login shells execute safely
-  printf '%s\n' "$remote_script" | ssh "${SSH_OPTS[@]}" "$ip" "bash -ls"
+  remote_b64="$({
+    printf 'export LD_LIBRARY_PATH=%s/compat:%s/lib64:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}\n' "${q_cuda}" "${q_cuda}"
+    printf 'eval "$(echo %q | base64 -d)"\n' "${WORKER_ENV_B64}"
+    cat <<'REOF'
+ulimit -l unlimited || true
+ulimit -n 65536 || true
+nvme set-feature /dev/nvme0 -f 0x0c -v 0 </dev/null >/dev/null 2>&1 || true
+nvidia-smi -pm 1 </dev/null >/dev/null 2>&1 || true
+nvidia-smi -lgc 300,2200 </dev/null >/dev/null 2>&1 || true
+for p in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+  [ -e "$p" ] || continue
+  c="${p%/cpufreq/scaling_governor}"
+  c="${c##*cpu}"
+  case "$c" in
+    0|1|2|3|4|8|9|12|13|14|15|16|17|18|19) echo performance > "$p" 2>/dev/null || true ;;
+    *) echo schedutil > "$p" 2>/dev/null || true ;;
+  esac
+done
+REOF
+    printf "find %s -name '*.log' -size +50M -exec truncate -s 0 {} + </dev/null 2>/dev/null || true\n" "${q_log_dir}"
+    printf 'nohup %s worker --rank %s --head-ip %s --port %s --gid %s --model-dir %s --mode %s --max-concurrency %s --kv-pages %s %s >%s/rank%s.log 2>&1 </dev/null &\n' \
+      "${q_bin}" "${rk}" "${q_head}" "${q_port}" "${q_gid}" "${q_model}" "${q_mode}" "${q_conc}" "${q_kv}" "${hca_cli}" "${q_log_dir}" "${rk}"
+  } | base64 | tr -d '\n')"
+  ssh -n "${SSH_OPTS[@]}" "$ip" "bash -lc 'eval \"\$(echo ${remote_b64} | base64 -d)\"'"
 done
 
 sleep 1

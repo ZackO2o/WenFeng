@@ -366,19 +366,23 @@ void nr_argmax_rows_f32_gumbel_kernel(
     unsigned long long* __restrict__ best_pack,// [M]
     int M, int V,
     const uint32_t* __restrict__ vocab_mask,   // optional bitset (nullptr = disabled)
+    int vocab_mask_stride,                     // 0 = shared mask, >0 = per-row stride in u32 words
     int vocab_rank_offset                      // rank * kNVocabL
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
     const int tid = static_cast<int>(threadIdx.x); // 256
     const float* row = logits + static_cast<size_t>(m) * V;
+    const uint32_t* row_mask = (vocab_mask != nullptr)
+        ? (vocab_mask + static_cast<size_t>(m) * static_cast<size_t>(vocab_mask_stride))
+        : nullptr;
     const float it = inv_temps[m];
     const uint64_t seed = gumbel_seeds[m];
     unsigned long long bp = 0ULL;
     for (int v = tid; v < V; v += 256) {
         const int32_t gid = vocab_rank_offset + v;
         float val;
-        if (vocab_mask != nullptr && (((vocab_mask[static_cast<uint32_t>(gid) >> 5] >> (static_cast<uint32_t>(gid) & 31u)) & 1u) == 0u)) {
+        if (row_mask != nullptr && (((row_mask[static_cast<uint32_t>(gid) >> 5] >> (static_cast<uint32_t>(gid) & 31u)) & 1u) == 0u)) {
             val = -1e30f;
         } else {
             const float lg = row[v];
@@ -406,7 +410,8 @@ void nr_top64_rows_f32_kernel(
     int32_t* __restrict__ out_ids,          // [M, 64]
     float* __restrict__ out_vals,           // [M, 64]
     int M, int V,
-    const uint32_t* __restrict__ vocab_mask, // optional [ceil(V_global / 32)] bitset (nullptr = disabled)
+    const uint32_t* __restrict__ vocab_mask, // optional [rows, stride] bitset (nullptr = disabled)
+    int vocab_mask_stride,                   // 0 = shared mask, >0 = per-row stride in u32 words
     int vocab_rank_offset                    // rank * kNVocabL
 ) {
     const int m = static_cast<int>(blockIdx.x);
@@ -415,6 +420,9 @@ void nr_top64_rows_f32_kernel(
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const float* row = logits + static_cast<size_t>(m) * V;
+    const uint32_t* row_mask = (vocab_mask != nullptr)
+        ? (vocab_mask + static_cast<size_t>(m) * static_cast<size_t>(vocab_mask_stride))
+        : nullptr;
 
     __shared__ uint32_t sm_hist[256];
     __shared__ uint32_t sm_hi8;
@@ -424,9 +432,9 @@ void nr_top64_rows_f32_kernel(
     __shared__ float    sm_cand_val[256];
 
     auto load_masked = [&](int q) -> float {
-        if (vocab_mask != nullptr) {
+        if (row_mask != nullptr) {
             const uint32_t gid = static_cast<uint32_t>(vocab_rank_offset + q);
-            if (((vocab_mask[gid >> 5] >> (gid & 31u)) & 1u) == 0u) return -1e30f;
+            if (((row_mask[gid >> 5] >> (gid & 31u)) & 1u) == 0u) return -1e30f;
         }
         return __ldg(row + q);
     };

@@ -421,8 +421,10 @@ struct NrEngineCtx {
     int32_t       *h_seed_pp[2];         // [2][3 * kNDsparkTapCap] pinned ping-pong tap seed params
     int            pp_spec_idx;
     int            pp_seed_idx;
-    uint32_t      *d_vocab_mask;         // [ceil(129280 / 32) = 4040] GPU JSON grammar bitmask
+    uint32_t      *d_vocab_mask;         // [<=64, 4096] batched GPU JSON grammar bitmasks (1 MiB)
     int            vocab_mask_active;
+    int            vocab_mask_stride;    // 0 = single shared mask, >0 = per-row stride in u32 words
+    int            vocab_mask_rows;      // number of valid rows loaded in d_vocab_mask
     int            seg_fork_join;        // Explicit Multi-Stream Fork/Join DAG in SEG_GRAPH (default 1)
     int            pdl_enabled;          // Blackwell sm_121a PDL (griddepcontrol + cudaLaunchKernelEx, default 1)
     int            pdl_max_m;            // Balanced PDL cutoff (default 16: prevents C=8+ SM starvation!)
@@ -1237,11 +1239,13 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     c->pp_spec_idx = 0;
     c->pp_seed_idx = 0;
     c->vocab_mask_active = 0;
+    c->vocab_mask_stride = 0;
+    c->vocab_mask_rows = 0;
     {
         const char* fj = std::getenv("WENFENG_SEG_FORK_JOIN");
         c->seg_fork_join = (fj && fj[0] == '0') ? 0 : 1;
     }
-    if (!alloc(&c->d_vocab_mask, 4096ULL * 4ULL)) {
+    if (!alloc(&c->d_vocab_mask, 64ULL * 4096ULL * 4ULL)) {
         c->d_vocab_mask = nullptr;
     }
     cudaMemset(c->d_page_tbl, 0xFF, static_cast<size_t>(max_slots) * kNKvSources * kNMaxPagesPerSlot * 4);
@@ -4485,8 +4489,9 @@ static int nr_engine_lm_head_top64_from_x_bf16(
             nr_linear_bf16_batch_kernel<<<dim3((kNVocabL + 7) / 8, out_m), 256, 0, c->stream>>>(
                 c->d_x_bf16, c->head_bf16, c->d_sub_f32, out_m, kNVocabL, kNH);
         }
+        const int vmask_stride = (vmask && c->vocab_mask_rows >= out_m) ? c->vocab_mask_stride : 0;
         nr_top64_rows_f32_kernel<<<out_m, 256, 0, c->stream>>>(
-            c->d_sub_f32, c->d_top64_ids, c->d_top64_vals, out_m, kNVocabL, vmask, c->rank * kNVocabL);
+            c->d_sub_f32, c->d_top64_ids, c->d_top64_vals, out_m, kNVocabL, vmask, vmask_stride, c->rank * kNVocabL);
     }
     const size_t n = static_cast<size_t>(out_m) * 64ULL;
     WENFENG_CHECK(cudaMemcpyAsync(h_out_ids_64,    c->d_top64_ids,  n * 4ULL, cudaMemcpyDeviceToHost, c->stream));
@@ -4549,8 +4554,9 @@ static int nr_engine_lm_head_gumbel_from_x_bf16(
         nr_linear_bf16_batch_kernel<<<dim3((kNVocabL + 7) / 8, out_m), 256, 0, c->stream>>>(
             c->d_x_bf16, c->head_bf16, c->d_sub_f32, out_m, kNVocabL, kNH);
     }
+    const int vmask_stride = (vmask && c->vocab_mask_rows >= out_m) ? c->vocab_mask_stride : 0;
     nr_argmax_rows_f32_gumbel_kernel<<<out_m, 256, 0, c->stream>>>(
-        c->d_sub_f32, d_it, d_sd, c->d_bpk, out_m, kNVocabL, vmask, c->rank * kNVocabL);
+        c->d_sub_f32, d_it, d_sd, c->d_bpk, out_m, kNVocabL, vmask, vmask_stride, c->rank * kNVocabL);
     std::vector<unsigned long long> h_pk(out_m);
     WENFENG_CHECK(cudaMemcpyAsync(h_pk.data(), c->d_bpk, static_cast<size_t>(out_m) * 8ULL, cudaMemcpyDeviceToHost, c->stream));
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
@@ -8698,20 +8704,33 @@ extern "C" int nr_engine_sp4_sync_tail(
 // ============================================================================
 // GPU Vocab Bitmask + 4-Node Parallel 1M Persistent KV Snapshot FFI
 // ============================================================================
-extern "C" int nr_engine_set_vocab_mask(void* handle, const uint32_t* mask_words, int n_words) {
+extern "C" int nr_engine_set_vocab_mask_batch(
+    void* handle, const uint32_t* mask_words, int n_rows, int n_words
+) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || !c->d_vocab_mask || !mask_words || n_words <= 0 || n_words > 4096) return -1;
+    if (!c || !c->d_vocab_mask || !mask_words || n_rows <= 0 || n_rows > 64 || n_words <= 0 || n_words > 4096) {
+        return -1;
+    }
+    const size_t bytes = static_cast<size_t>(n_rows) * static_cast<size_t>(n_words) * 4ULL;
     WENFENG_CHECK(cudaMemcpyAsync(
-        c->d_vocab_mask, mask_words, static_cast<size_t>(n_words) * 4ULL, cudaMemcpyHostToDevice, c->stream));
+        c->d_vocab_mask, mask_words, bytes, cudaMemcpyHostToDevice, c->stream));
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
     c->vocab_mask_active = 1;
+    c->vocab_mask_rows = n_rows;
+    c->vocab_mask_stride = (n_rows > 1) ? n_words : 0;
     return 0;
+}
+
+extern "C" int nr_engine_set_vocab_mask(void* handle, const uint32_t* mask_words, int n_words) {
+    return nr_engine_set_vocab_mask_batch(handle, mask_words, 1, n_words);
 }
 
 extern "C" int nr_engine_clear_vocab_mask(void* handle) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c) return -1;
     c->vocab_mask_active = 0;
+    c->vocab_mask_stride = 0;
+    c->vocab_mask_rows = 0;
     return 0;
 }
 

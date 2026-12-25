@@ -2428,7 +2428,17 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             });
         }
     } else if let Some(prompt_s) = val.get("prompt").and_then(|v| v.as_str()) {
-        messages.push(ChatMessage::text("user", prompt_s));
+        if !prompt_s.is_empty() {
+            messages.push(ChatMessage::text("user", prompt_s));
+        }
+    }
+    if messages.is_empty() {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"error\":{\"message\":\"messages must be a non-empty array\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"empty_messages\"}}",
+        );
     }
     // Native OpenAI `tools` + `tool_choice` (`none` / `auto` / `required` / specific function)
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
@@ -3268,6 +3278,14 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             }
         }
     }
+    if !messages.iter().any(|m| m.role != "system") {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages: must be a non-empty array\"}}",
+        );
+    }
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let (mut params, effort_str) = extract_sampling(&val, state, false);
@@ -3753,6 +3771,90 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
     }
 }
 
+fn append_responses_input_messages(
+    input_val: &JsonVal,
+    has_vision: bool,
+    messages: &mut Vec<ChatMessage>,
+) -> Result<(), String> {
+    if let Some(arr) = input_val.as_arr() {
+        if arr.is_empty() {
+            return Ok(());
+        }
+        let is_structured_array = arr.iter().any(|it| {
+            it.get("role").is_some()
+                || matches!(
+                    it.get("type").and_then(|v| v.as_str()),
+                    Some("function_call_output" | "function_call" | "message")
+                )
+        });
+        if is_structured_array {
+            for item in arr {
+                let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if itype == "function_call_output" {
+                    let call_id = item
+                        .get("call_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let out_txt = match item.get("output") {
+                        Some(JsonVal::Str(s)) => s.clone(),
+                        Some(other) => extract_content_text(Some(other)),
+                        None => String::new(),
+                    };
+                    let mut m = ChatMessage::text("tool", out_txt);
+                    if !call_id.is_empty() {
+                        m.tool_call_id = Some(call_id);
+                    }
+                    messages.push(m);
+                } else if itype == "function_call" {
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let call_id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let args = match item.get("arguments") {
+                        Some(JsonVal::Str(s)) => s.clone(),
+                        Some(other) => other.to_json_string(),
+                        None => "{}".to_string(),
+                    };
+                    if !name.is_empty() {
+                        let pc = ParsedToolCall {
+                            name,
+                            arguments_json: args,
+                        };
+                        let dsml = format_dsml_parsed_calls(&[pc]);
+                        let mut m = ChatMessage::text("assistant", "");
+                        if !dsml.is_empty() {
+                            m.dsml_calls = Some(dsml);
+                            if !call_id.is_empty() {
+                                m.tool_call_ids.push(call_id);
+                            }
+                        }
+                        messages.push(m);
+                    }
+                } else {
+                    let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+                    let (txt, imgs) = extract_multimodal_content(item.get("content"), has_vision)?;
+                    messages.push(ChatMessage::multimodal(role, txt, imgs));
+                }
+            }
+        } else {
+            let (txt, imgs) = extract_multimodal_content(Some(input_val), has_vision)?;
+            if !txt.is_empty() || !imgs.is_empty() {
+                messages.push(ChatMessage::multimodal("user", txt, imgs));
+            }
+        }
+    } else {
+        let (txt, imgs) = extract_multimodal_content(Some(input_val), has_vision)?;
+        if !txt.is_empty() || !imgs.is_empty() {
+            messages.push(ChatMessage::multimodal("user", txt, imgs));
+        }
+    }
+    Ok(())
+}
+
 fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
         return send_http(stream, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"invalid json\",\"type\":\"invalid_request_error\",\"code\":\"invalid_json\"}}");
@@ -3798,48 +3900,22 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             }
         }
     }
-    if let Some(arr) = val.get("input").and_then(|v| v.as_arr()) {
-        let is_msg_array = arr.iter().any(|it| it.get("role").is_some());
-        if is_msg_array {
-            for item in arr {
-                let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
-                let (txt, imgs) = match extract_multimodal_content(item.get("content"), state.has_vision) {
-                    Ok(x) => x,
-                    Err(e) => {
-                        let err_body = format!(
-                            "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":\"invalid_image\"}}}}",
-                            json_escape(&e)
-                        );
-                        return send_http(stream, "400 Bad Request", "application/json", &err_body);
-                    }
-                };
-                messages.push(ChatMessage::multimodal(role, txt, imgs));
-            }
-        } else {
-            let (txt, imgs) = match extract_multimodal_content(val.get("input"), state.has_vision) {
-                Ok(x) => x,
-                Err(e) => {
-                    let err_body = format!(
-                        "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":\"invalid_image\"}}}}",
-                        json_escape(&e)
-                    );
-                    return send_http(stream, "400 Bad Request", "application/json", &err_body);
-                }
-            };
-            messages.push(ChatMessage::multimodal("user", txt, imgs));
+    if let Some(inp) = val.get("input") {
+        if let Err(e) = append_responses_input_messages(inp, state.has_vision, &mut messages) {
+            let err_body = format!(
+                "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":\"invalid_input\"}}}}",
+                json_escape(&e)
+            );
+            return send_http(stream, "400 Bad Request", "application/json", &err_body);
         }
-    } else {
-        let (txt, imgs) = match extract_multimodal_content(val.get("input"), state.has_vision) {
-            Ok(x) => x,
-            Err(e) => {
-                let err_body = format!(
-                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":\"invalid_image\"}}}}",
-                    json_escape(&e)
-                );
-                return send_http(stream, "400 Bad Request", "application/json", &err_body);
-            }
-        };
-        messages.push(ChatMessage::multimodal("user", txt, imgs));
+    }
+    if !messages.iter().any(|m| m.role != "system") {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"error\":{\"message\":\"input must be non-empty\",\"type\":\"invalid_request_error\",\"param\":\"input\",\"code\":\"empty_input\"}}",
+        );
     }
     let clean_messages = if should_store { Some(messages.clone()) } else { None };
     let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
@@ -5808,5 +5884,35 @@ mod tests {
             &mut || Ok(()),
         );
         assert!(matches!(res2, HttpReadResult::Closed), "expired header deadline must fail closed");
+    }
+
+    #[test]
+    fn test_responses_function_call_output_and_empty_input() {
+        let mut msgs = Vec::new();
+        let empty = parse_json("[]").unwrap();
+        append_responses_input_messages(&empty, false, &mut msgs).unwrap();
+        assert!(msgs.is_empty(), "empty array input must leave messages empty for 400 rejection");
+
+        let empty_s = parse_json("\"\"").unwrap();
+        append_responses_input_messages(&empty_s, false, &mut msgs).unwrap();
+        assert!(msgs.is_empty(), "empty string input must leave messages empty for 400 rejection");
+
+        let items = parse_json(
+            r#"[
+                {"role": "user", "content": "Check Tokyo weather"},
+                {"type": "function_call", "call_id": "call_99", "name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"},
+                {"type": "function_call_output", "call_id": "call_99", "output": "Sunny 24C"}
+            ]"#,
+        )
+        .unwrap();
+        append_responses_input_messages(&items, false, &mut msgs).unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[1].role, "assistant");
+        assert!(msgs[1].dsml_calls.as_deref().unwrap_or("").contains("get_weather"));
+        assert_eq!(msgs[1].tool_call_ids, vec!["call_99".to_string()]);
+        assert_eq!(msgs[2].role, "tool");
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_99"));
+        assert_eq!(msgs[2].content, "Sunny 24C");
     }
 }
