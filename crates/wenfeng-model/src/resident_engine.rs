@@ -5,10 +5,129 @@
 //! - Zero runtime NVMe weight reads; lockstep 4-node execution over `9.29 us` Lockless CX-7 Ring4!
 
 use std::ptr;
+use std::sync::OnceLock;
 use std::time::Instant;
 
+struct RuntimeEnvCfg {
+    dec_prof: bool,
+    sp4_prof: bool,
+    seg_graph: bool,
+    tree_dspark: bool,
+    dspark_multi_graph: bool,
+    ag4_on: bool,
+    ag4_max_m: usize,
+    ced_replay_win: i32,
+    prefill_mxfp4_env: Option<bool>,
+    w2_nb10_max_m: usize,
+    w2_f16_band_on: bool,
+    w2_det_i32: bool,
+    w2_nb_override: Option<i32>,
+    w2_2half_f16: bool,
+    w2_2half_f32: bool,
+    surv_min_j_c1: usize,
+    surv_tau_c1: Option<f32>,
+    cum_surv_tau_c1: f32,
+    c1_tree_max_m: usize,
+    chain2_on: bool,
+    chain2_tau: Option<f32>,
+    chain2_cum_tau: Option<f32>,
+    chain2_r2_cum_tau: f32,
+    tree_ev_tau: f32,
+    tree_c_on: bool,
+    surv_min_j_c2: Option<usize>,
+    surv_min_j: Option<usize>,
+    surv_tau_c16: Option<f32>,
+    surv_tau: Option<f32>,
+    surv_tau_c2: Option<f32>,
+}
+
+fn rt_env() -> &'static RuntimeEnvCfg {
+    static CFG: OnceLock<RuntimeEnvCfg> = OnceLock::new();
+    CFG.get_or_init(|| RuntimeEnvCfg {
+        dec_prof: std::env::var("WENFENG_DEC_PROF").as_deref() == Ok("1"),
+        sp4_prof: std::env::var("WENFENG_SP4_PROF").as_deref() == Ok("1"),
+        seg_graph: std::env::var("WENFENG_SEG_GRAPH").as_deref() != Ok("0"),
+        tree_dspark: std::env::var("WENFENG_TREE_DSPARK").as_deref() != Ok("0"),
+        dspark_multi_graph: std::env::var("WENFENG_DSPARK_MULTI_GRAPH").as_deref() != Ok("0"),
+        ag4_on: std::env::var("WENFENG_AG4").map(|v| v != "0").unwrap_or(true),
+        ag4_max_m: std::env::var("WENFENG_AG4_MAX_M")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.clamp(0, 512))
+            .unwrap_or(512),
+        ced_replay_win: std::env::var("WENFENG_CED_REPLAY_WIN")
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .map(|v| v.clamp(128, 2541))
+            .unwrap_or(128),
+        prefill_mxfp4_env: match std::env::var("WENFENG_PREFILL_MXFP4").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        },
+        w2_nb10_max_m: std::env::var("WENFENG_W2_NB10_MAX_M")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(16384),
+        w2_f16_band_on: std::env::var("WENFENG_W2_F16_BAND").as_deref() != Ok("0"),
+        w2_det_i32: std::env::var("WENFENG_W2_DET_I32").as_deref() == Ok("1"),
+        w2_nb_override: std::env::var("WENFENG_W2_NB")
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok()),
+        w2_2half_f16: std::env::var("WENFENG_W2_2HALF").as_deref() == Ok("1"),
+        w2_2half_f32: std::env::var("WENFENG_W2_2HALF").as_deref() != Ok("0"),
+        surv_min_j_c1: std::env::var("WENFENG_SURV_MIN_J_C1")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1),
+        surv_tau_c1: std::env::var("WENFENG_SURV_TAU_C1")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok()),
+        cum_surv_tau_c1: std::env::var("WENFENG_C1_CUM_TAU")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.22),
+        c1_tree_max_m: std::env::var("WENFENG_C1_TREE_MAX_M")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(10)
+            .clamp(4, 12),
+        chain2_on: std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0"),
+        chain2_tau: std::env::var("WENFENG_CHAIN2_TAU")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok()),
+        chain2_cum_tau: std::env::var("WENFENG_CHAIN2_CUM_TAU")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok()),
+        chain2_r2_cum_tau: std::env::var("WENFENG_CHAIN2_R2_TAU")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.22),
+        tree_ev_tau: std::env::var("WENFENG_TREE_EV_TAU")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.10),
+        tree_c_on: std::env::var("WENFENG_TREE_C").as_deref() != Ok("0"),
+        surv_min_j_c2: std::env::var("WENFENG_SURV_MIN_J_C2")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok()),
+        surv_min_j: std::env::var("WENFENG_SURV_MIN_J")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok()),
+        surv_tau_c16: std::env::var("WENFENG_SURV_TAU_C16")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok()),
+        surv_tau: std::env::var("WENFENG_SURV_TAU")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok()),
+        surv_tau_c2: std::env::var("WENFENG_SURV_TAU_C2")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok()),
+    })
+}
+
 use wenfeng_engram::{
-    f32_slice_to_bf16_into, EngramExactHash, EngramUringReader, ENGRAM_ROWS_PER_LAYER,
+    EngramExactHash, EngramUringReader, ENGRAM_ROWS_PER_LAYER,
 };
 use wenfeng_fabric::Ring4Session;
 
@@ -369,7 +488,6 @@ pub struct ResidentClusterEngine {
     pending_vis_rows: Vec<i32>,
     pending_vis_bf16: Vec<u16>,
     // Reusable host staging buffers (zero per-step heap churn or 67 MiB page-fault stalls!)
-    eng_row_ids: Vec<u64>,
     eng_bf16_buf: Vec<u16>,
     eng_bf16_buf_l14: Vec<u16>,
     eng_sp4_buf_l1: Vec<u8>,
@@ -768,45 +886,52 @@ impl ResidentClusterEngine {
                 let mut sh2_4 = vec![0u8; 4 * 5120 * 576];
                 let mut sh2_s4 = vec![0u8; 4 * 160 * 18];
 
-                for lid in 0..NUM_LAYERS {
-                    let rc = unsafe {
-                        wenfeng_kernels::nr_engine_sp4_export_layer_attn_dense(
-                            gpu, lid as i32,
-                            wqb_l.as_mut_ptr(), wqb_sl.as_mut_ptr(),
-                            woa_l.as_mut_ptr(), woa_sl.as_mut_ptr(),
-                            wob_l.as_mut_ptr(), wob_sl.as_mut_ptr(),
-                            sh1_l.as_mut_ptr(), sh1_sl.as_mut_ptr(),
-                            sh3_l.as_mut_ptr(), sh3_sl.as_mut_ptr(),
-                            sh2_l.as_mut_ptr(), sh2_sl.as_mut_ptr(),
-                        )
-                    };
-                    if rc != 0 { return Err(format!("sp4_export L{lid} rc={rc}")); }
-                    ring.allgather_bytes(&wqb_l, &mut wqb_4).map_err(|e| format!("AG wqb L{lid}: {e}"))?;
-                    ring.allgather_bytes(&wqb_sl, &mut wqb_s4).map_err(|e| format!("AG wqb_s L{lid}: {e}"))?;
-                    ring.allgather_bytes(&woa_l, &mut woa_4).map_err(|e| format!("AG woa L{lid}: {e}"))?;
-                    ring.allgather_bytes(&woa_sl, &mut woa_s4).map_err(|e| format!("AG woa_s L{lid}: {e}"))?;
-                    ring.allgather_bytes(&wob_l, &mut wob_4).map_err(|e| format!("AG wob L{lid}: {e}"))?;
-                    ring.allgather_bytes(&wob_sl, &mut wob_s4).map_err(|e| format!("AG wob_s L{lid}: {e}"))?;
-                    ring.allgather_bytes(&sh1_l, &mut sh1_4).map_err(|e| format!("AG sh1 L{lid}: {e}"))?;
-                    ring.allgather_bytes(&sh1_sl, &mut sh1_s4).map_err(|e| format!("AG sh1_s L{lid}: {e}"))?;
-                    ring.allgather_bytes(&sh3_l, &mut sh3_4).map_err(|e| format!("AG sh3 L{lid}: {e}"))?;
-                    ring.allgather_bytes(&sh3_sl, &mut sh3_s4).map_err(|e| format!("AG sh3_s L{lid}: {e}"))?;
-                    ring.allgather_bytes(&sh2_l, &mut sh2_4).map_err(|e| format!("AG sh2 L{lid}: {e}"))?;
-                    ring.allgather_bytes(&sh2_sl, &mut sh2_s4).map_err(|e| format!("AG sh2_s L{lid}: {e}"))?;
-                    let rc = unsafe {
-                        wenfeng_kernels::nr_engine_sp4_load_layer_attn_full(
-                            gpu, lid as i32,
-                            wqb_4.as_ptr(), wqb_s4.as_ptr(),
-                            woa_4.as_ptr(), woa_s4.as_ptr(),
-                            wob_4.as_ptr(), wob_s4.as_ptr(),
-                            sh1_4.as_ptr(), sh1_s4.as_ptr(),
-                            sh3_4.as_ptr(), sh3_s4.as_ptr(),
-                            sh2_4.as_ptr(), sh2_s4.as_ptr(),
-                        )
-                    };
-                    if rc != 0 { return Err(format!("sp4_load L{lid} rc={rc}")); }
+                let sp4_res: Result<(), String> = (|| {
+                    for lid in 0..NUM_LAYERS {
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_sp4_export_layer_attn_dense(
+                                gpu, lid as i32,
+                                wqb_l.as_mut_ptr(), wqb_sl.as_mut_ptr(),
+                                woa_l.as_mut_ptr(), woa_sl.as_mut_ptr(),
+                                wob_l.as_mut_ptr(), wob_sl.as_mut_ptr(),
+                                sh1_l.as_mut_ptr(), sh1_sl.as_mut_ptr(),
+                                sh3_l.as_mut_ptr(), sh3_sl.as_mut_ptr(),
+                                sh2_l.as_mut_ptr(), sh2_sl.as_mut_ptr(),
+                            )
+                        };
+                        if rc != 0 { return Err(format!("sp4_export L{lid} rc={rc}")); }
+                        ring.allgather_bytes(&wqb_l, &mut wqb_4).map_err(|e| format!("AG wqb L{lid}: {e}"))?;
+                        ring.allgather_bytes(&wqb_sl, &mut wqb_s4).map_err(|e| format!("AG wqb_s L{lid}: {e}"))?;
+                        ring.allgather_bytes(&woa_l, &mut woa_4).map_err(|e| format!("AG woa L{lid}: {e}"))?;
+                        ring.allgather_bytes(&woa_sl, &mut woa_s4).map_err(|e| format!("AG woa_s L{lid}: {e}"))?;
+                        ring.allgather_bytes(&wob_l, &mut wob_4).map_err(|e| format!("AG wob L{lid}: {e}"))?;
+                        ring.allgather_bytes(&wob_sl, &mut wob_s4).map_err(|e| format!("AG wob_s L{lid}: {e}"))?;
+                        ring.allgather_bytes(&sh1_l, &mut sh1_4).map_err(|e| format!("AG sh1 L{lid}: {e}"))?;
+                        ring.allgather_bytes(&sh1_sl, &mut sh1_s4).map_err(|e| format!("AG sh1_s L{lid}: {e}"))?;
+                        ring.allgather_bytes(&sh3_l, &mut sh3_4).map_err(|e| format!("AG sh3 L{lid}: {e}"))?;
+                        ring.allgather_bytes(&sh3_sl, &mut sh3_s4).map_err(|e| format!("AG sh3_s L{lid}: {e}"))?;
+                        ring.allgather_bytes(&sh2_l, &mut sh2_4).map_err(|e| format!("AG sh2 L{lid}: {e}"))?;
+                        ring.allgather_bytes(&sh2_sl, &mut sh2_s4).map_err(|e| format!("AG sh2_s L{lid}: {e}"))?;
+                        let rc = unsafe {
+                            wenfeng_kernels::nr_engine_sp4_load_layer_attn_full(
+                                gpu, lid as i32,
+                                wqb_4.as_ptr(), wqb_s4.as_ptr(),
+                                woa_4.as_ptr(), woa_s4.as_ptr(),
+                                wob_4.as_ptr(), wob_s4.as_ptr(),
+                                sh1_4.as_ptr(), sh1_s4.as_ptr(),
+                                sh3_4.as_ptr(), sh3_s4.as_ptr(),
+                                sh2_4.as_ptr(), sh2_s4.as_ptr(),
+                            )
+                        };
+                        if rc != 0 { return Err(format!("sp4_load L{lid} rc={rc}")); }
+                    }
+                    ring.barrier().map_err(|rc| format!("post-sp4 barrier failed rc={rc}"))?;
+                    Ok(())
+                })();
+                if let Err(e) = sp4_res {
+                    unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
+                    return Err(e);
                 }
-                ring.barrier().map_err(|rc| format!("post-sp4 barrier failed rc={rc}"))?;
                 sp4_enabled = true;
                 eprintln!(
                     "[WenFeng rank={}] Replicated-Dense SP=4 + MQA-64 ready ({:.2} GiB total GPU | +{:.2}s)",
@@ -876,7 +1001,6 @@ impl ResidentClusterEngine {
                 pad_slot: cfg.max_slots as i32,
                 pending_vis_rows: Vec::new(),
                 pending_vis_bf16: Vec::new(),
-                eng_row_ids: vec![0u64; MAX_STEP_BATCH * ENGRAM_ROWS_PER_LAYER],
                 eng_bf16_buf: vec![0u16; MAX_STEP_BATCH * 6144],
                 eng_bf16_buf_l14: Vec::new(),
                 eng_sp4_buf_l1: Vec::new(),
@@ -1638,12 +1762,30 @@ impl ResidentClusterEngine {
             return Err(format!("invalid batch size {m}"));
         }
         let use_top64 = sample_cfgs.is_some() && lm_head_mode != LM_HEAD_SKIP;
+        let est_out_m = if lm_head_mode == LM_HEAD_LAST_ONLY {
+            1usize
+        } else if lm_head_mode == LM_HEAD_SLOT_ENDS {
+            (0..m).filter(|&i| i + 1 == m || slots[i] != slots[i + 1]).count()
+        } else {
+            m
+        };
+        let use_gpu_gumbel = use_top64
+            && est_out_m >= 17
+            && sample_cfgs
+                .map(|cfgs| {
+                    cfgs.len() >= est_out_m
+                        && cfgs[..est_out_m]
+                            .iter()
+                            .all(|c| c.temperature > 0.0 && c.top_k <= 0 && (!c.top_p.is_finite() || c.top_p >= 0.9999))
+                })
+                .unwrap_or(false);
         let interleave_sp4 = on_boundary.is_some();
         let mut hdr = [0u8; 16];
         let mode_flags = (lm_head_mode & 0xFFFF)
             | (if spec_verify { 1i32 << 16 } else { 0 })
             | (if use_top64 { 1i32 << 17 } else { 0 })
-            | (if interleave_sp4 { 1i32 << 18 } else { 0 });
+            | (if interleave_sp4 { 1i32 << 18 } else { 0 })
+            | (if use_gpu_gumbel { 1i32 << 19 } else { 0 });
         hdr[0..4].copy_from_slice(&CMD_OP_STEP.to_le_bytes());
         hdr[4..8].copy_from_slice(&(m as i32).to_le_bytes());
         hdr[8..12].copy_from_slice(&mode_flags.to_le_bytes());
@@ -1661,6 +1803,15 @@ impl ResidentClusterEngine {
             }
         }
         self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd STEP body rc={e}"))?;
+        if use_gpu_gumbel {
+            let cfgs = sample_cfgs.unwrap();
+            let mut gbuf = vec![0u8; est_out_m * 12];
+            for i in 0..est_out_m {
+                gbuf[i * 12..i * 12 + 4].copy_from_slice(&cfgs[i].temperature.to_le_bytes());
+                gbuf[i * 12 + 4..i * 12 + 12].copy_from_slice(&cfgs[i].seed.to_le_bytes());
+            }
+            self.ring.bcast_cmd(&mut gbuf).map_err(|e| format!("bcast_cmd STEP gumbel rc={e}"))?;
+        }
         self.execute_step_local(slots, tokens, positions, engram_toks4, lm_head_mode, spec_verify, ced_target_pos, use_top64, sample_cfgs, spec_drafts, interleave_sp4, on_boundary)
     }
 
@@ -2134,6 +2285,9 @@ impl ResidentClusterEngine {
             return Ok(());
         }
         let m = if now_active { lora_ids.len() } else { 0 };
+        if m > 8192 {
+            return Err(format!("set_batch_plugins_head m={m} exceeds max plugin batch 8192"));
+        }
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&CMD_OP_SET_BATCH_PLUGINS.to_le_bytes());
         hdr[4..8].copy_from_slice(&(m as i32).to_le_bytes());
@@ -2256,7 +2410,10 @@ impl ResidentClusterEngine {
                     + (lse_r[2] - max_lse).exp()
                     + (lse_r[3] - max_lse).exp();
                 let lse_global = max_lse + sum_exp.ln();
-                let owner = ((targets[row] as usize) / VOCAB_LOCAL).min(3);
+                if targets[row] < 0 || (targets[row] as usize) >= 4 * VOCAB_LOCAL {
+                    return Err(format!("invalid NLL target token id {} at row {row}", targets[row]));
+                }
+                let owner = (targets[row] as usize) / VOCAB_LOCAL;
                 let nll = (lse_global - tgt_r[owner]).max(0.0);
                 res.push((nll, best_id));
             }
@@ -2483,6 +2640,7 @@ impl ResidentClusterEngine {
                     let spec_verify = (mode_flags & (1i32 << 16)) != 0;
                     let use_top64 = (mode_flags & (1i32 << 17)) != 0;
                     let interleave_sp4 = (mode_flags & (1i32 << 18)) != 0;
+                    let use_gpu_gumbel = (mode_flags & (1i32 << 19)) != 0;
                     let ced_target_pos = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
                     let mut body = vec![0u8; m * 28];
                     self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv STEP rc={e}"))?;
@@ -2501,7 +2659,27 @@ impl ResidentClusterEngine {
                         }
                         etoks.push(t4);
                     }
-                    let _ = self.execute_step_local(&slots, &tokens, &positions, &etoks, lm_head_mode, spec_verify, ced_target_pos, use_top64, None, None, interleave_sp4, None)?;
+                    let worker_cfgs: Option<Vec<SlotSampleCfg>> = if use_gpu_gumbel {
+                        let est_out_m = if lm_head_mode == LM_HEAD_LAST_ONLY {
+                            1usize
+                        } else if lm_head_mode == LM_HEAD_SLOT_ENDS {
+                            (0..m).filter(|&i| i + 1 == m || slots[i] != slots[i + 1]).count()
+                        } else {
+                            m
+                        };
+                        let mut gbuf = vec![0u8; est_out_m * 12];
+                        self.ring.bcast_cmd(&mut gbuf).map_err(|e| format!("worker recv STEP gumbel rc={e}"))?;
+                        let mut cfgs = Vec::with_capacity(est_out_m);
+                        for i in 0..est_out_m {
+                            let temperature = f32::from_le_bytes(gbuf[i * 12..i * 12 + 4].try_into().unwrap());
+                            let seed = u64::from_le_bytes(gbuf[i * 12 + 4..i * 12 + 12].try_into().unwrap());
+                            cfgs.push(SlotSampleCfg { temperature, top_p: 1.0, top_k: 0, seed });
+                        }
+                        Some(cfgs)
+                    } else {
+                        None
+                    };
+                    let _ = self.execute_step_local(&slots, &tokens, &positions, &etoks, lm_head_mode, spec_verify, ced_target_pos, use_top64, worker_cfgs.as_deref(), None, interleave_sp4, None)?;
                 }
                 CMD_OP_DSPARK_DRAFT | CMD_OP_DSPARK_DRAFT_SAMPLED => {
                     let packed = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
@@ -2975,7 +3153,8 @@ impl ResidentClusterEngine {
             if rc != 0 { return Err(format!("dspark_embed_k rc={rc}")); }
 
             // Zero-spin 1-Graph 3-layer D-Spark + base_logits ON by default (`WENFENG_SEG_GRAPH!=0`)!
-            let full_on = std::env::var("WENFENG_SEG_GRAPH").as_deref() != Ok("0");
+            let rcfg = rt_env();
+            let full_on = rcfg.seg_graph;
             let full_rc = if full_on {
                 unsafe { wenfeng_kernels::nr_engine_dspark_launch_full_k(self.gpu, slot, anchor_pos, blk as i32) }
             } else {
@@ -3005,19 +3184,10 @@ impl ResidentClusterEngine {
             }
 
             // Per-Step Marginal `mtp.2.confidence_head` Pruning on C=1 (`j >= 3` floor, tau=0.22/0.20)!
-            // Combines C=1 peak (code_c1 98-114 tok/s, T=1 95 tok/s) with multi-slot records!
-            let surv_tau_c1: f32 = std::env::var("WENFENG_SURV_TAU_C1")
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(if inv_temp > 0.0 { 0.20 } else { 0.22 });
+            let surv_tau_c1: f32 = rcfg.surv_tau_c1.unwrap_or(if inv_temp > 0.0 { 0.20 } else { 0.22 });
             // 2-Round Auto-Chained D-Spark (`CHAIN2`: 5+5 = 10 neural draft tokens on C=1!)
-            // When Round 1 (blk=5) completes all 5 tokens with high tail confidence (`last_conf >= chain2_tau`),
-            // immediately chains Round 2 attending to `win_kv + Round 1's 5 KV vectors` (+2.9 ms -> up to 10 tokens/step)!
-            let chain2_on = std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0");
-            let chain2_tau: f32 = std::env::var("WENFENG_CHAIN2_TAU")
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(if inv_temp > 0.0 { 0.46 } else { 0.38 });
+            let chain2_on = rcfg.chain2_on;
+            let chain2_tau: f32 = rcfg.chain2_tau.unwrap_or(if inv_temp > 0.0 { 0.46 } else { 0.38 });
             let mut drafts = Vec::with_capacity(if blk == DSPARK_BLOCK_SIZE && chain2_on { 10 } else { blk });
             let mut prev_tok = anchor_tok;
             let mut last_conf = 0.0f32;
@@ -3145,12 +3315,13 @@ impl ResidentClusterEngine {
         }
         #[cfg(target_os = "linux")]
         {
-            let tree_on = std::env::var("WENFENG_TREE_DSPARK").as_deref() != Ok("0");
+            let rcfg = rt_env();
+            let tree_on = rcfg.tree_dspark;
             if !tree_on || blk != DSPARK_BLOCK_SIZE {
                 let branch_a = self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed)?;
                 return Ok(TreeDraft { branch_a, branch_b: Vec::new(), branch_c: Vec::new() });
             }
-            let t_dsp_beg = if self.rank == 0 && std::env::var("WENFENG_DEC_PROF").as_deref() == Ok("1") {
+            let t_dsp_beg = if self.rank == 0 && rcfg.dec_prof {
                 Some(Instant::now())
             } else {
                 None
@@ -3168,37 +3339,15 @@ impl ResidentClusterEngine {
             }
 
             let t_dsp_3l_end = if t_dsp_beg.is_some() { Some(Instant::now()) } else { None };
-            let surv_min_j_c1: usize = std::env::var("WENFENG_SURV_MIN_J_C1")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1);
-            let surv_tau_c1: f32 = std::env::var("WENFENG_SURV_TAU_C1")
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.10);
-            let cum_surv_tau_c1: f32 = std::env::var("WENFENG_C1_CUM_TAU")
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.22);
-            let c1_tree_max_m: usize = std::env::var("WENFENG_C1_TREE_MAX_M")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(10)
-                .clamp(4, 12);
-            let chain2_on = std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0");
-            let chain2_cum_tau: f32 = std::env::var("WENFENG_CHAIN2_CUM_TAU")
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(if inv_temp > 0.0 { 0.40 } else { 0.35 });
-            let chain2_r2_cum_tau: f32 = std::env::var("WENFENG_CHAIN2_R2_TAU")
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.22);
-            let tree_ev_tau: f32 = std::env::var("WENFENG_TREE_EV_TAU")
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.10);
-            let tree_c_on = std::env::var("WENFENG_TREE_C").as_deref() != Ok("0");
+            let surv_min_j_c1: usize = rcfg.surv_min_j_c1;
+            let surv_tau_c1: f32 = rcfg.surv_tau_c1.unwrap_or(0.10);
+            let cum_surv_tau_c1: f32 = rcfg.cum_surv_tau_c1;
+            let c1_tree_max_m: usize = rcfg.c1_tree_max_m;
+            let chain2_on = rcfg.chain2_on;
+            let chain2_cum_tau: f32 = rcfg.chain2_cum_tau.unwrap_or(if inv_temp > 0.0 { 0.40 } else { 0.35 });
+            let chain2_r2_cum_tau: f32 = rcfg.chain2_r2_cum_tau;
+            let tree_ev_tau: f32 = rcfg.tree_ev_tau;
+            let tree_c_on = rcfg.tree_c_on;
             let want_top2 = tree_ev_tau < 0.99;
 
             let mut branch_a = Vec::with_capacity(10);
@@ -3525,7 +3674,8 @@ impl ResidentClusterEngine {
             if rc != 0 { return Err(format!("dspark_embed_multi_k rc={rc}")); }
 
             // 1-Graph Multi-Slot D-Spark (B = 2..32) + In-Graph CX-7 RDMA Mailbox AG4 + Fused W2+Shared!
-            let use_multi_graph = std::env::var("WENFENG_DSPARK_MULTI_GRAPH").as_deref() != Ok("0");
+            let rcfg = rt_env();
+            let use_multi_graph = rcfg.dspark_multi_graph;
             let mg_rc = if use_multi_graph {
                 unsafe { wenfeng_kernels::nr_engine_dspark_launch_full_multi_k(self.gpu, b as i32, blk_eff as i32) }
             } else {
@@ -3565,33 +3715,16 @@ impl ResidentClusterEngine {
             // Lets high-acceptance Code/JSON/Swarm slots sail through 5..7 neural tokens while pruning hard prose early!
             let is_sampled = inv_temps.map(|its| its.iter().any(|&v| v > 0.0)).unwrap_or(false);
             let surv_min_j: usize = if b <= 4 {
-                std::env::var("WENFENG_SURV_MIN_J_C2")
-                    .or_else(|_| std::env::var("WENFENG_SURV_MIN_J"))
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1)
+                rcfg.surv_min_j_c2.or(rcfg.surv_min_j).unwrap_or(1)
             } else {
-                std::env::var("WENFENG_SURV_MIN_J")
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(if is_sampled { 1 } else { 2 })
+                rcfg.surv_min_j.unwrap_or(if is_sampled { 1 } else { 2 })
             };
             let surv_tau: f32 = if b >= 24 {
-                std::env::var("WENFENG_SURV_TAU_C16")
-                    .or_else(|_| std::env::var("WENFENG_SURV_TAU"))
-                    .ok()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(if is_sampled { 0.22 } else { 0.10 })
+                rcfg.surv_tau_c16.or(rcfg.surv_tau).unwrap_or(if is_sampled { 0.22 } else { 0.10 })
             } else if b >= 6 {
-                std::env::var("WENFENG_SURV_TAU")
-                    .ok()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(if is_sampled { 0.20 } else { 0.08 })
+                rcfg.surv_tau.unwrap_or(if is_sampled { 0.20 } else { 0.08 })
             } else {
-                std::env::var("WENFENG_SURV_TAU_C2")
-                    .ok()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(if is_sampled { 0.20 } else { 0.14 })
+                rcfg.surv_tau_c2.unwrap_or(if is_sampled { 0.20 } else { 0.14 })
             };
             let use_marginal_conf = false;
             let mut drafts: Vec<Vec<i32>> = vec![Vec::with_capacity(steps_eff); b];
@@ -3764,18 +3897,14 @@ impl ResidentClusterEngine {
                     interleave_sp4, on_boundary,
                 );
             }
+            let rcfg = rt_env();
             let n_floats = m * HIDDEN_SIZE;
-            let ag4_on = std::env::var("WENFENG_AG4").map(|v| v != "0").unwrap_or(true);
-            let ag4_max_m: usize = std::env::var("WENFENG_AG4_MAX_M")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .map(|v| v.clamp(0, 512))
-                .unwrap_or(512);
-            let use_bf16 = if ag4_on && m >= 1 && m <= ag4_max_m { 2 } else if m >= 1 { 1 } else { 0 };
+            let ag4_on = rcfg.ag4_on;
+            let ag4_max_m: usize = rcfg.ag4_max_m;
+            let use_bf16 = if ag4_on && m >= 1 && m <= ag4_max_m { 2 } else { 1 };
             let rdma_ptr = self.ring.data_ptr();
             let n_eng = m * 6144;
-            let async_eng = m >= 1;
-            let use_rank0_worker = async_eng && self.rank == 0 && self.engram_worker.is_some();
+            let use_rank0_worker = self.rank == 0 && self.engram_worker.is_some();
             let mut rids_l1_vec = Vec::new();
             let mut rids_l14_vec = Vec::new();
             if use_rank0_worker {
@@ -3797,7 +3926,7 @@ impl ResidentClusterEngine {
 
             let vis_rows = std::mem::take(&mut self.pending_vis_rows);
             let vis_bf16 = std::mem::take(&mut self.pending_vis_bf16);
-            let step_loop_res: Result<(), String> = if async_eng {
+            let step_loop_res: Result<(), String> = {
                 let mut rx_l1_opt = None;
                 let mut rx_l14_opt = None;
                 if use_rank0_worker {
@@ -3918,7 +4047,7 @@ impl ResidentClusterEngine {
                         && m >= 1
                         && m <= 512
                         && max_pos <= 1_048_576
-                        && std::env::var("WENFENG_SEG_GRAPH").as_deref() != Ok("0");
+                        && rcfg.seg_graph;
 
                     let active_plugins = self.active_batch_has_plugins;
                     let run_seg = |seg_id: i32, l_start: usize, l_end: usize, ring: &mut wenfeng_fabric::Ring4Session| -> Result<(), String> {
@@ -3978,8 +4107,7 @@ impl ResidentClusterEngine {
                         Ok(())
                     };
 
-                    static DEC_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    let dec_prof = *DEC_PROF.get_or_init(|| std::env::var("WENFENG_DEC_PROF").as_deref() == Ok("1"));
+                    let dec_prof = rcfg.dec_prof;
                     let t_s0 = if dec_prof { Some(Instant::now()) } else { None };
                     // Segment A: L0 (2 RDMA ops)
                     run_seg(0, 0, 1, ring)?;
@@ -4069,86 +4197,6 @@ impl ResidentClusterEngine {
                     if let Ok(Ok(b)) = rx_l14_opt.unwrap().recv() { self.eng_bf16_buf_l14 = b; }
                 }
                 res
-            } else {
-                let rc = unsafe {
-                    wenfeng_kernels::nr_engine_embed_batch(
-                        self.gpu, tokens.as_ptr(), slots.as_ptr(), positions.as_ptr(), m as i32,
-                    )
-                };
-                if rc != 0 { return Err(format!("embed_batch rc={rc}")); }
-                if !vis_rows.is_empty() {
-                    let vrc = unsafe {
-                        wenfeng_kernels::nr_engine_inject_vision_h4(
-                            self.gpu,
-                            vis_rows.as_ptr(),
-                            vis_bf16.as_ptr(),
-                            vis_rows.len() as i32,
-                            m as i32,
-                        )
-                    };
-                    if vrc != 0 { return Err(format!("inject_vision_h4 tp4_s rc={vrc}")); }
-                }
-
-                for lid in 0..NUM_LAYERS {
-                    if lid == 1 || lid == 14 {
-                        let li = if lid == 1 { 0 } else { 1 };
-                        for (mi, toks4) in engram_toks4.iter().enumerate() {
-                            let rids = self.engram_hash.row_ids(li, *toks4);
-                            let dst = &mut self.eng_row_ids[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER];
-                            dst.copy_from_slice(&rids);
-                        }
-                        // Sync GPU before CPU overwrites mapped rdma_ptr (prevents race with L0/L13 async ffn_post!)
-                        unsafe { wenfeng_kernels::nr_engine_stream_sync(self.gpu); }
-                        let rdma_f32 = unsafe { std::slice::from_raw_parts_mut(rdma_ptr as *mut f32, n_eng) };
-                        if let Some(ref w) = self.engram_worker {
-                            let mut rdr = w.take_reader();
-                            let fr = rdr.fetch_batch_f32(
-                                lid as u32,
-                                &self.eng_row_ids[..m * ENGRAM_ROWS_PER_LAYER],
-                                m,
-                                rdma_f32,
-                            );
-                            w.put_reader(rdr);
-                            fr?;
-                        } else if let Some(ref mut rdr) = self.engram_reader {
-                            rdr.fetch_batch_f32(
-                                lid as u32,
-                                &self.eng_row_ids[..m * ENGRAM_ROWS_PER_LAYER],
-                                m,
-                                rdma_f32,
-                            )?;
-                        }
-                        self.ring.allreduce_inplace_f32(n_eng).map_err(|e| format!("AR engram L{lid}: {e}"))?;
-                        let rdma_f32_ro = unsafe { std::slice::from_raw_parts(rdma_ptr as *const f32, n_eng) };
-                        f32_slice_to_bf16_into(rdma_f32_ro, &mut self.eng_bf16_buf[..n_eng]);
-                        let rc = unsafe {
-                            wenfeng_kernels::nr_engine_engram_batch(self.gpu, lid as i32, self.eng_bf16_buf.as_ptr(), m as i32)
-                        };
-                        if rc != 0 { return Err(format!("engram_batch L{lid} rc={rc}")); }
-                    }
-                    let rc = unsafe {
-                        wenfeng_kernels::nr_engine_layer_attn_batch(
-                            self.gpu, lid as i32, slots.as_ptr(), positions.as_ptr(), m as i32,
-                            rdma_ptr, 0,
-                        )
-                    };
-                    if rc != 0 { return Err(format!("attn_batch L{lid} rc={rc}")); }
-                    self.ring.allreduce_inplace_f32(n_floats).map_err(|e| format!("AR attn L{lid}: {e}"))?;
-                    let rc = unsafe {
-                        wenfeng_kernels::nr_engine_layer_ffn_batch(
-                            self.gpu, lid as i32, rdma_ptr as *const std::ffi::c_void, m as i32, rdma_ptr, 0,
-                        )
-                    };
-                    if rc != 0 { return Err(format!("ffn_batch L{lid} rc={rc}")); }
-                    self.ring.allreduce_inplace_f32(n_floats).map_err(|e| format!("AR ffn L{lid}: {e}"))?;
-                    let rc = unsafe {
-                        wenfeng_kernels::nr_engine_layer_ffn_post_batch(
-                            self.gpu, rdma_ptr as *const std::ffi::c_void, m as i32, 0,
-                        )
-                    };
-                    if rc != 0 { return Err(format!("ffn_post L{lid} rc={rc}")); }
-                }
-                Ok(())
             };
             step_loop_res?;
 
@@ -4246,7 +4294,7 @@ impl ResidentClusterEngine {
                     }
                     return Ok(best_tokens);
                 }
-                let _t_lm_beg = if self.rank == 0 && std::env::var("WENFENG_DEC_PROF").as_deref() == Ok("1") {
+                let _t_lm_beg = if self.rank == 0 && rcfg.dec_prof {
                 Some(Instant::now())
             } else {
                 None
@@ -4308,7 +4356,7 @@ impl ResidentClusterEngine {
                 }
                 return Ok(out_toks);
             }
-            let t_lm_beg = if self.rank == 0 && std::env::var("WENFENG_DEC_PROF").as_deref() == Ok("1") {
+            let t_lm_beg = if self.rank == 0 && rcfg.dec_prof {
                 Some(Instant::now())
             } else {
                 None
@@ -4404,11 +4452,8 @@ impl ResidentClusterEngine {
                 unsafe { wenfeng_kernels::nr_engine_set_ced_swa_min_pos(self.0, 0); }
             }
         }
-        let ced_replay_win: i32 = std::env::var("WENFENG_CED_REPLAY_WIN")
-            .ok()
-            .and_then(|s| s.parse::<i32>().ok())
-            .map(|v| v.clamp(128, 2541))
-            .unwrap_or(128);
+        let rcfg = rt_env();
+        let ced_replay_win: i32 = rcfg.ced_replay_win;
         let chunk_end_pos = positions[m - 1] + 1;
         let ced_win_pos_l20 = if ced_target_pos > 0 { (ced_target_pos - ced_replay_win).max(0) } else { 0 };
         let ced_stop_l20 = ced_target_pos > 0 && ced_win_pos_l20 >= chunk_end_pos && lm_head_mode == LM_HEAD_SKIP;
@@ -4447,23 +4492,18 @@ impl ResidentClusterEngine {
             None
         };
 
-        let exact_f32_w2 = match std::env::var("WENFENG_PREFILL_MXFP4").as_deref() {
-            Ok("1") => false,
-            Ok("0") => true,
-            _ => self.mode == PrecisionMode::Lossless,
+        let exact_f32_w2 = match rcfg.prefill_mxfp4_env {
+            Some(true) => false,
+            Some(false) => true,
+            None => self.mode == PrecisionMode::Lossless,
         };
-        let w2_nb10_max_m: usize = std::env::var("WENFENG_W2_NB10_MAX_M")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(16384); // Keep dev_band <= 16 MiB so GB10 dynamic L2 persist accelerates ALL 4K..32K chunks!
-        let w2_f16_band = exact_f32_w2
-            && std::env::var("WENFENG_W2_F16_BAND").as_deref() != Ok("0")
-            && std::env::var("WENFENG_W2_DET_I32").as_deref() != Ok("1");
-        let w2_nb: i32 = if let Ok(v) = std::env::var("WENFENG_W2_NB").and_then(|s| s.parse::<i32>().map_err(|_| std::env::VarError::NotPresent)) {
+        let w2_nb10_max_m: usize = rcfg.w2_nb10_max_m; // Keep dev_band <= 16 MiB so GB10 dynamic L2 persist accelerates ALL 4K..32K chunks!
+        let w2_f16_band = exact_f32_w2 && rcfg.w2_f16_band_on && !rcfg.w2_det_i32;
+        let w2_nb: i32 = if let Some(v) = rcfg.w2_nb_override {
             if v == 40 || v == 20 || v == 10 || v == 5 || v == 4 { v } else { 20 }
         } else if w2_f16_band {
-            // 1-Pass 11-bit FP16 L2-Hot Band (16.4 MiB @ M=32K w2_nb=20 -> exp_w2 read 1x instead of 2x -> -99ms!)
-            let use_2half = std::env::var("WENFENG_W2_2HALF").as_deref() == Ok("1");
+            // 1-Pass 11-bit FP16 L2-Hot Band (16.4 MiB @ M=32K w2_nb=20 -> exp_w2 read once)
+            let use_2half = rcfg.w2_2half_f16;
             if m <= 8192 {
                 5
             } else if m <= w2_nb10_max_m || (use_2half && (m & 3) == 0) {
@@ -4472,8 +4512,8 @@ impl ResidentClusterEngine {
                 20
             }
         } else if exact_f32_w2 {
-            // P2-A: 2-Half L2-Hot 256n W2 keeps dev_band_f32 == 16 MiB (<= 24 MiB L2) even at M=32K with w2_nb=20!
-            let use_2half = std::env::var("WENFENG_W2_2HALF").as_deref() != Ok("0");
+            // 2-Half L2-Hot 256n W2 keeps dev_band_f32 == 16 MiB (<= 24 MiB L2) even at M=32K with w2_nb=20!
+            let use_2half = rcfg.w2_2half_f32;
             if m <= 4096 {
                 5
             } else if m <= 8192 {
@@ -4819,7 +4859,7 @@ impl ResidentClusterEngine {
             let _ = tx_rids14.send(rids_l14);
 
             {
-                let sp4_prof = self.rank == 0 && std::env::var("WENFENG_SP4_PROF").as_deref() == Ok("1");
+                let sp4_prof = self.rank == 0 && rcfg.sp4_prof;
                 let mut prof_ms = [0.0f64; 9]; // eng, kv, kv_ag+wqb, attn2moe, moe_ag+sh, w1w3, w2_enq, w2_a2a, post
                 let mut prev_post_mode: i32 = 0; // 0=none, 1=sub_bf16, 2=fused 4-rank W2 MXFP8 reduce!
                 for lid in 0..NUM_LAYERS {
@@ -4942,8 +4982,8 @@ impl ResidentClusterEngine {
                     if sp4_prof { let _ = unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu) }; }
                     if let Some(t) = tp5 { prof_ms[5] += t.elapsed().as_secs_f64() * 1e3; }
                     let tp6 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
-                    // P17: Zero-Bubble Decoupled W2 Pipeline!
-                    // Loop 1 enqueues ALL w2_nb bands (disjoint RDMA slots!) + sh_w2 upfront in 0.05 ms -> 0 GPU drain bubbles!
+                    // Zero-Bubble Decoupled W2 Pipeline:
+                    // Loop 1 enqueues all w2_nb bands (disjoint RDMA slots) + sh_w2 upfront in 0.05 ms -> 0 GPU drain bubbles.
                     // Loop 2 drives CX-7 RDMA A2A band-by-band as each ev_w2_copy[sb] completes while GPU runs at 100%!
                     for sb in 0..w2_nb {
                         let rdma_off = (sb as usize) * w2_slot_stride;

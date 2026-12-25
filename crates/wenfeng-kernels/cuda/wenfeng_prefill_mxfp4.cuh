@@ -584,7 +584,7 @@ static inline bool np4_cublaslt_mxfp8_bf16(
     return ok;
 }
 
-// P12: Strided Batched VEC32_UE8M0 MXFP8 -> BF16 (0.000000 bit-exact, 1 launch for wo_a g=0..7!)
+// Strided Batched VEC32_UE8M0 MXFP8 -> BF16 (0.000000 bit-exact, 1 launch for wo_a g=0..7!)
 static inline bool np4_cublaslt_mxfp8_bf16_batched(
     cublasLtHandle_t lt, void* ws, size_t ws_bytes, cudaStream_t stream,
     const uint8_t* d_W, const uint8_t* d_W_swz_sc,
@@ -660,7 +660,7 @@ static inline bool np4_cublaslt_bf16_f32(
     return ok;
 }
 
-// Goldmine #1: Cached VEC16_UE4M3 NVFP4 -> BF16 / FP16 GEMM via cuBLASLt 13.11 (~400 TF on GB10!)
+// Cached VEC16_UE4M3 NVFP4 -> BF16 / FP16 GEMM via cuBLASLt (~400 TF on GB10)
 static inline bool np4_cublaslt_nvfp4_bf16(
     cublasLtHandle_t lt, void* ws, size_t ws_bytes, cudaStream_t stream,
     const uint8_t* d_W_fp4, const uint8_t* d_W_swz_sc,
@@ -947,7 +947,7 @@ __global__ void np4_quant_bf16_to_mxfp4_kernel(
 // ============================================================================
 // 4. Zero-Host-Sync GPU CSR + 256-Token Chunked Worklist (ZERO Hot-Expert Stall!)
 // ============================================================================
-// P12: 48-SM Parallel GPU CSR + 256-Token Chunked Worklist (0.679 -> ~0.08 ms/L = -12 ms!)
+// 48-SM Parallel GPU CSR + 256-Token Chunked Worklist (~0.08 ms/L)
 static constexpr int kNp4CsrBlks = 48;
 
 __global__ void np4_moe_csr_hist48_kernel(
@@ -3753,7 +3753,7 @@ __global__ void np4_engram_unpack_raw272_to_mxfp8_kernel(
     const uint8_t* ent = bkt + 16ULL + static_cast<size_t>(idx) * 272ULL;
     const uint32_t lr = np4_ld_sys_u32(reinterpret_cast<const uint32_t*>(ent));
     if (static_cast<int>(lr) >= max_local_rows) return;
-    // P12: Vectorized 8-byte uint2 copy (256B = 32 lanes x 8B) + 8B scale copy (4x fewer instructions!)
+    // Vectorized 8-byte uint2 copy (256B = 32 lanes x 8B) + 8B scale copy (4x fewer instructions!)
     const uint8_t* raw_fp8 = ent + 4;
     const uint8_t* raw_sc  = ent + 260;
     uint32_t* dst_q32 = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(eng_q) + static_cast<size_t>(lr) * 256ULL);
@@ -4991,7 +4991,7 @@ void np4_moe_w1w3_mxfp4_256x64_k128_kernel(
     const size_t spk_off = (static_cast<size_t>(eid) * 576ULL + static_cast<size_t>(n0)) * 20ULL;
     const uint64_t w_pol = np4_l2_evict_first_policy();
     const uint64_t w_pol_el = np4_l2_evict_last_policy();
-    // Goldmine #2 + P11: 256-tok sibling chunks of same expert launch side-by-side in the same SM wave!
+    // 256-tok sibling chunks of same expert launch side-by-side in the same SM wave!
     // Pin W1+W3 with evict_last on non-final sibling chunks so cid+1 hits 100% L2 multicast!
     const bool share_w_l2 = (cid + 1 < n_big && chunk_eid[cid + 1] == eid);
 
@@ -5521,7 +5521,7 @@ void np4_moe_resw2_1shot_a_kernel(
     }
 }
 
-// P15: Double-Buffered 2x32 smA ResW2 (1024-token expert chunks -> 2.4x fewer W2 loads + 100% hidden act_fp4 latency!)
+// Double-Buffered 2x32 smA ResW2 (1024-token expert chunks -> 2.4x fewer W2 loads + 100% hidden act_fp4 latency!)
 // Live GB10 verified: 14.705 -> 13.629 ms/L (-21.5 ms across 20 layers), 0-Spill SASS, 98,816 B <= 99 KiB SMEM!
 struct alignas(128) Np4ResW2Dbuf32Smem {
     uint8_t  smW[256 * 288];       // 73,728 B
@@ -10042,7 +10042,7 @@ void np4_moe_resw2_mxfp8_fp4_dbuf32_kernel(
 }
 
 // ============================================================================
-// P0-C: 256-Col Resident Native MXFP8 x MXFP4 W2 (16x256, 2x higher AI on act_fp8!)
+// 256-Col Resident Native MXFP8 x MXFP4 W2 (16x256, 2x higher AI on act_fp8!)
 // - Cuts act_fp8 DRAM/SMEM reads in HALF per band and halves RDMA A2A barriers (w2_nb: 40 -> 20/10)!
 // - Exact FP32/FP16 accumulation (0.000000 ΔNLL, 0 spills, 97.75 KiB <= 99 KiB SMEM)!
 // ============================================================================
@@ -11691,10 +11691,8 @@ void np4_idx_splitk_merge_top512_kernel(
     smI[tid + 256] = part_i[q_base + tid + 256];
     __syncthreads();
 
-    const int n_pages = (cl + 79) >> 6;
-    const int p_per   = (n_pages + n_splits - 1) / n_splits;
+    // Producers initialize empty splits to (-1e30f, -1), so iterate all splits cleanly without boundary truncation.
     for (int s = 1; s < n_splits; ++s) {
-        if (s * p_per >= n_pages) break;
         const size_t sb = q_base + static_cast<size_t>(s) * 512ULL;
         // Fast skip if best element of split s cannot beat current 512th threshold!
         if (!ntc_idx_gt(part_v[sb], part_i[sb], smV[511], smI[511])) continue;
@@ -11722,19 +11720,19 @@ void np4_idx_splitk_merge_top512_kernel(
 }
 
 // ============================================================================
-// Breakthrough #3B: Unified 48-SM Multi-Slot Grouped Split-K Exact MXFP8 Paged Indexer!
-// - Groups consecutive same-slot verify rows (<= 16/group) across ANY B = 1..48 slots (M <= 128)!
-// - Eliminates 5x-8x redundant K DRAM reads on C4/C8/C16 (reads each slot's paged K ONCE across 48 SMs!)
+// Unified 48-SM Multi-Slot Grouped Split-K Exact MXFP8 Paged Indexer
+// - Groups consecutive same-slot verify rows (<= 16/group) across ANY B = 1..128 slots (M <= 128)!
+// - Eliminates redundant K DRAM reads on C4/C8/C16/C64 (reads each slot's paged K ONCE across 48 SMs!)
 // - 100.0000% Bit-Exact Top-512, 100% CUDA-Graph-safe, 0 extra GPU VRAM, 0 LOCAL / 0 STACK spills!
 // ============================================================================
 struct Np4IdxGrpMeta {
     int32_t num_grps;
-    int32_t grp_beg[48];
-    int32_t grp_len[48];
-    int32_t grp_slot[48];
-    int32_t grp_splits[48];
-    int32_t grp_part_off[48];   // in units of 512 floats
-    int32_t cta_grp[48];        // group index for CTA 0..47 (-1 if idle)
+    int32_t grp_beg[128];
+    int32_t grp_len[128];
+    int32_t grp_slot[128];
+    int32_t grp_splits[128];
+    int32_t grp_part_off[128];  // in units of 512 floats
+    int32_t cta_grp[48];        // group index for CTA 0..47 (-1 if idle; used when num_grps <= 48)
     int32_t cta_sub[48];        // split index within group for CTA 0..47
     int32_t row_part_base[128]; // in units of 512 floats
     int32_t row_nsplits[128];   // number of splits to merge for row q
@@ -11749,7 +11747,7 @@ void np4_idx_build_groups_kernel(
     if (threadIdx.x != 0) return;
     int g = 0;
     int i = 0;
-    while (i < M && g < 48) {
+    while (i < M && g < 128) {
         const int s = slots[i];
         int j = i + 1;
         while (j < M && slots[j] == s && (j - i) < 16) ++j;
@@ -11765,31 +11763,51 @@ void np4_idx_build_groups_kernel(
         for (int q = 0; q < M; ++q)  { meta->row_part_base[q] = 0; meta->row_nsplits[q] = 0; }
         return;
     }
-    const int base_sp = 48 / g;
-    const int rem_sp  = 48 % g;
-    int cta_cur = 0;
-    int part_cur = 0;
-    for (int gi = 0; gi < g; ++gi) {
-        const int sp = base_sp + ((gi < rem_sp) ? 1 : 0);
-        meta->grp_splits[gi]   = sp;
-        meta->grp_part_off[gi] = part_cur;
-        for (int s = 0; s < sp && cta_cur < 48; ++s) {
-            meta->cta_grp[cta_cur] = gi;
-            meta->cta_sub[cta_cur] = s;
+    if (g <= 48) {
+        const int base_sp = 48 / g;
+        const int rem_sp  = 48 % g;
+        int cta_cur = 0;
+        int part_cur = 0;
+        for (int gi = 0; gi < g; ++gi) {
+            const int sp = base_sp + ((gi < rem_sp) ? 1 : 0);
+            meta->grp_splits[gi]   = sp;
+            meta->grp_part_off[gi] = part_cur;
+            for (int s = 0; s < sp && cta_cur < 48; ++s) {
+                meta->cta_grp[cta_cur] = gi;
+                meta->cta_sub[cta_cur] = s;
+                ++cta_cur;
+            }
+            const int beg = meta->grp_beg[gi];
+            const int len = meta->grp_len[gi];
+            for (int ql = 0; ql < len; ++ql) {
+                meta->row_part_base[beg + ql] = part_cur + ql * sp;
+                meta->row_nsplits[beg + ql]   = sp;
+            }
+            part_cur += len * sp;
+        }
+        while (cta_cur < 48) {
+            meta->cta_grp[cta_cur] = -1;
+            meta->cta_sub[cta_cur] = 0;
             ++cta_cur;
         }
-        const int beg = meta->grp_beg[gi];
-        const int len = meta->grp_len[gi];
-        for (int ql = 0; ql < len; ++ql) {
-            meta->row_part_base[beg + ql] = part_cur + ql * sp;
-            meta->row_nsplits[beg + ql]   = sp;
+    } else {
+        // High-concurrency mode (e.g. C=64 distinct slots): 1 split per group, 48 CTAs stride over gi = bid, bid+48, ...
+        int part_cur = 0;
+        for (int gi = 0; gi < g; ++gi) {
+            meta->grp_splits[gi]   = 1;
+            meta->grp_part_off[gi] = part_cur;
+            const int beg = meta->grp_beg[gi];
+            const int len = meta->grp_len[gi];
+            for (int ql = 0; ql < len; ++ql) {
+                meta->row_part_base[beg + ql] = part_cur + ql;
+                meta->row_nsplits[beg + ql]   = 1;
+            }
+            part_cur += len;
         }
-        part_cur += len * sp;
-    }
-    while (cta_cur < 48) {
-        meta->cta_grp[cta_cur] = -1;
-        meta->cta_sub[cta_cur] = 0;
-        ++cta_cur;
+        for (int c = 0; c < 48; ++c) {
+            meta->cta_grp[c] = c;
+            meta->cta_sub[c] = 0;
+        }
     }
 }
 
@@ -11811,45 +11829,47 @@ void np4_idx_paged_grouped_splitk_mxfp8_kernel(
     extern __shared__ uint8_t raw_smem[];
     auto& S = *reinterpret_cast<Np4IdxQ16Fp8SlabSmem*>(raw_smem);
     const int bid = static_cast<int>(blockIdx.x); // 0..47
-    const int gi  = meta->cta_grp[bid];
-    if (gi < 0) return;
-
-    const int sub      = meta->cta_sub[bid];
-    const int q_beg    = meta->grp_beg[gi];
-    const int q_len    = meta->grp_len[gi];       // 1..16
-    const int slot     = meta->grp_slot[gi];
-    const int n_splits = meta->grp_splits[gi];
-    const int part_off = meta->grp_part_off[gi];  // in units of 512 floats
-
+    const int num_grps = meta->num_grps;
     const int tid = static_cast<int>(threadIdx.x), wid = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
 
-    if (tid < 16) {
-        S.smCLen[tid] = (tid < q_len) ? ((positions[q_beg + tid] + 1) / ratio) : 0;
-        S.smCnt[tid]  = 0;
-        S.smTau[tid]  = -1e30f;
-    }
-    __syncthreads();
-    int max_cl = 0;
-    #pragma unroll
-    for (int q = 0; q < 16; ++q) max_cl = max(max_cl, S.smCLen[q]);
-    if (max_cl <= 512) return;
+    for (int gi_iter = 0; ; ++gi_iter) {
+        const int gi = (num_grps <= 48) ? ((gi_iter == 0) ? meta->cta_grp[bid] : -1) : (bid + gi_iter * 48);
+        if (gi < 0 || gi >= num_grps) break;
 
-    const int n_pages = (max_cl + 63) >> 6;
-    const int p_per   = (n_pages + n_splits - 1) / n_splits;
-    const int p_beg   = sub * p_per;
-    const int p_end   = min(n_pages, p_beg + p_per);
+        const int sub      = (num_grps <= 48) ? meta->cta_sub[bid] : 0;
+        const int q_beg    = meta->grp_beg[gi];
+        const int q_len    = meta->grp_len[gi];       // 1..16
+        const int slot     = meta->grp_slot[gi];
+        const int n_splits = meta->grp_splits[gi];
+        const int part_off = meta->grp_part_off[gi];  // in units of 512 floats
 
-    if (p_beg >= p_end) {
-        for (int q = 0; q < q_len; ++q) {
-            if (S.smCLen[q] <= 512) continue;
-            const size_t base = static_cast<size_t>(part_off + q * n_splits + sub) * 512ULL;
-            part_v[base + tid]       = -1e30f;
-            part_v[base + tid + 256] = -1e30f;
-            part_i[base + tid]       = -1;
-            part_i[base + tid + 256] = -1;
+        if (tid < 16) {
+            S.smCLen[tid] = (tid < q_len) ? ((positions[q_beg + tid] + 1) / ratio) : 0;
+            S.smCnt[tid]  = 0;
+            S.smTau[tid]  = -1e30f;
         }
-        return;
-    }
+        __syncthreads();
+        int max_cl = 0;
+        #pragma unroll
+        for (int q = 0; q < 16; ++q) max_cl = max(max_cl, S.smCLen[q]);
+        if (max_cl <= 512) continue;
+
+        const int n_pages = (max_cl + 63) >> 6;
+        const int p_per   = (n_pages + n_splits - 1) / n_splits;
+        const int p_beg   = sub * p_per;
+        const int p_end   = min(n_pages, p_beg + p_per);
+
+        if (p_beg >= p_end) {
+            for (int q = 0; q < q_len; ++q) {
+                if (S.smCLen[q] <= 512) continue;
+                const size_t base = static_cast<size_t>(part_off + q * n_splits + sub) * 512ULL;
+                part_v[base + tid]       = -1e30f;
+                part_v[base + tid + 256] = -1e30f;
+                part_i[base + tid]       = -1;
+                part_i[base + tid + 256] = -1;
+            }
+            continue;
+        }
 
     for (int b = wid; b < q_len * 128; b += 8) {
         const int ql = b >> 7;
@@ -12078,6 +12098,8 @@ void np4_idx_paged_grouped_splitk_mxfp8_kernel(
     if (lane == 0) { S.smCnt[wid] = my_cnt0; S.smCnt[8 + wid] = my_cnt1; }
     __syncthreads();
     for (int q = 0; q < q_len; ++q) compact_q(q, true);
+    __syncthreads();
+    }
 }
 
 __global__ __launch_bounds__(256, 2)
@@ -12107,10 +12129,8 @@ void np4_idx_grouped_merge_top512_kernel(
     smI[tid + 256] = part_i[q_base + tid + 256];
     __syncthreads();
 
-    const int n_pages = (cl + 79) >> 6;
-    const int p_per   = (n_pages + n_splits - 1) / n_splits;
+    // Producers initialize empty splits to (-1e30f, -1), so iterate all splits cleanly without boundary truncation.
     for (int s = 1; s < n_splits; ++s) {
-        if (s * p_per >= n_pages) break;
         const size_t sb = q_base + static_cast<size_t>(s) * 512ULL;
         if (!ntc_idx_gt(part_v[sb], part_i[sb], smV[511], smI[511])) continue;
         smV[512 + tid]       = part_v[sb + tid];
@@ -12167,30 +12187,33 @@ void np4_idx_paged_grouped_score_mxfp8_kernel(
     extern __shared__ uint8_t raw_smem[];
     auto& S = *reinterpret_cast<Np4IdxGrpScoreFp8Smem*>(raw_smem);
     const int bid = static_cast<int>(blockIdx.x); // 0..47
-    const int gi  = meta->cta_grp[bid];
-    if (gi < 0) return;
-
-    const int sub      = meta->cta_sub[bid];
-    const int q_beg    = meta->grp_beg[gi];
-    const int q_len    = meta->grp_len[gi];       // 1..16
-    const int slot     = meta->grp_slot[gi];
-    const int n_splits = meta->grp_splits[gi];
+    const int num_grps = meta->num_grps;
     const int tid = static_cast<int>(threadIdx.x), wid = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
 
-    if (tid < 16) {
-        S.smCLen[tid] = (tid < q_len) ? ((positions[q_beg + tid] + 1) / ratio) : 0;
-    }
-    __syncthreads();
-    int max_cl = 0;
-    #pragma unroll
-    for (int q = 0; q < 16; ++q) max_cl = max(max_cl, S.smCLen[q]);
-    if (max_cl <= 512) return;
+    for (int gi_iter = 0; ; ++gi_iter) {
+        const int gi = (num_grps <= 48) ? ((gi_iter == 0) ? meta->cta_grp[bid] : -1) : (bid + gi_iter * 48);
+        if (gi < 0 || gi >= num_grps) break;
 
-    const int n_pages = (max_cl + 63) >> 6;
-    const int p_per   = (n_pages + n_splits - 1) / n_splits;
-    const int p_beg   = sub * p_per;
-    const int p_end   = min(n_pages, p_beg + p_per);
-    if (p_beg >= p_end) return;
+        const int sub      = (num_grps <= 48) ? meta->cta_sub[bid] : 0;
+        const int q_beg    = meta->grp_beg[gi];
+        const int q_len    = meta->grp_len[gi];       // 1..16
+        const int slot     = meta->grp_slot[gi];
+        const int n_splits = meta->grp_splits[gi];
+
+        if (tid < 16) {
+            S.smCLen[tid] = (tid < q_len) ? ((positions[q_beg + tid] + 1) / ratio) : 0;
+        }
+        __syncthreads();
+        int max_cl = 0;
+        #pragma unroll
+        for (int q = 0; q < 16; ++q) max_cl = max(max_cl, S.smCLen[q]);
+        if (max_cl <= 512) continue;
+
+        const int n_pages = (max_cl + 63) >> 6;
+        const int p_per   = (n_pages + n_splits - 1) / n_splits;
+        const int p_beg   = sub * p_per;
+        const int p_end   = min(n_pages, p_beg + p_per);
+        if (p_beg >= p_end) continue;
 
     for (int b = wid; b < q_len * 128; b += 8) {
         const int ql = b >> 7;
@@ -12333,6 +12356,8 @@ void np4_idx_paged_grouped_score_mxfp8_kernel(
                 if (k0_out + 1 < cl_ql) dst[k0_out + 1] = s1;
             }
         }
+    }
+    __syncthreads();
     }
 }
 

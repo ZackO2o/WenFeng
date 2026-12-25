@@ -425,6 +425,9 @@ pub fn load_peft_lora_dir(
             b_bf16,
         });
     }
+    if targets.is_empty() || detected_rank == 0 {
+        return Err(format!("no matched LoRA (lora_A, lora_B) target pairs found in '{path}'"));
+    }
     let eff_alpha = if cfg_alpha > 0.0 { cfg_alpha } else { (detected_rank * 2) as f32 };
     let eff_scale = scale_override.unwrap_or_else(|| {
         if detected_rank > 0 {
@@ -544,22 +547,47 @@ pub fn load_glp_safetensors(
         let v_bf16 = if let Some(vk) = raw.v {
             has_oblique_or_relu = true;
             let (raw_v, mv) = idx.read_raw(&vk)?;
-            raw_tensor_to_bf16(&raw_v, &mv.dtype)?
+            let (v_rank, v_dim, v_col_major) = match mv.shape.as_slice() {
+                [d] if *d as usize == HIDDEN_DIM => (1usize, *d as usize, false),
+                [r, d] if *d as usize == HIDDEN_DIM && *r as usize == rank => (*r as usize, *d as usize, false),
+                [d, r] if *d as usize == HIDDEN_DIM && *r as usize == rank => (*r as usize, *d as usize, true),
+                _ => return Err(format!("invalid GLP V shape {:?} for {vk} (expected [{rank}, {HIDDEN_DIM}] or [{HIDDEN_DIM}, {rank}])", mv.shape)),
+            };
+            let v_raw_bf16 = raw_tensor_to_bf16(&raw_v, &mv.dtype)?;
+            if v_col_major {
+                let mut out = vec![0u16; v_rank * v_dim];
+                for di in 0..v_dim {
+                    for ri in 0..v_rank {
+                        out[ri * v_dim + di] = v_raw_bf16[di * v_rank + ri];
+                    }
+                }
+                out
+            } else {
+                v_raw_bf16
+            }
         } else {
             w_bf16.clone()
         };
         let bias = if let Some(bk) = raw.bias {
             let (raw_b, mb) = idx.read_raw(&bk)?;
-            raw_tensor_to_f32(&raw_b, &mb.dtype)?
+            let v = raw_tensor_to_f32(&raw_b, &mb.dtype)?;
+            if v.len() != rank {
+                return Err(format!("invalid GLP bias length {} for {bk} (expected {rank})", v.len()));
+            }
+            v
         } else {
             vec![0.0f32; rank]
         };
         let (tau, layer_relu) = if let Some(tk) = raw.tau {
             has_oblique_or_relu = true;
             let (raw_t, mt) = idx.read_raw(&tk)?;
-            (raw_tensor_to_f32(&raw_t, &mt.dtype)?, true)
+            let v = raw_tensor_to_f32(&raw_t, &mt.dtype)?;
+            if v.len() != rank {
+                return Err(format!("invalid GLP tau length {} for {tk} (expected {rank})", v.len()));
+            }
+            (v, true)
         } else {
-            (vec![0.0f32; rank], true)
+            (vec![0.0f32; rank], false)
         };
         let layer_scale = if let Some(ak) = raw.alpha {
             let (raw_a, ma) = idx.read_raw(&ak)?;
@@ -581,12 +609,13 @@ pub fn load_glp_safetensors(
             tau,
         });
     }
+    let any_relu = layers.iter().any(|l| l.relu_mode);
     Ok(LoadedGlpBundle {
         name: name.to_string(),
         path: path.to_string(),
         version: if has_oblique_or_relu { 4 } else { 3 },
         default_alpha,
-        relu_mode: true,
+        relu_mode: any_relu,
         first_layer,
         last_layer,
         layers,

@@ -1262,6 +1262,9 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                                     for u in 0..hs {
                                         let bi = (my * vs + v) * bx_stride + (mx * hs + u);
                                         let t = br.decode_huff(dch)?;
+                                        if t > 11 {
+                                            return Err(format!("invalid JPEG DC category {t}"));
+                                        }
                                         let diff = br.receive_extend(t);
                                         comps[ci].dc_pred += diff;
                                         let dc_val = comps[ci].dc_pred as i16;
@@ -1288,39 +1291,77 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                         }
                     }
                 } else if ss == 0 && se == 0 {
-                    // Progressive DC scan
-                    for my in 0..mcu_y {
-                        for mx in 0..mcu_x {
-                            if restart_interval > 0 && mcu_done > 0 && (mcu_done % restart_interval) == 0 {
-                                handle_restart(&mut br, &mut comps, &mut eobrun);
-                            }
-                            for &ci in &scan_comps {
-                                let hs = if ns == 1 { 1 } else { comps[ci].h_samp };
-                                let vs = if ns == 1 { 1 } else { comps[ci].v_samp };
-                                let dch = &dc_huffs[comps[ci].dc_id];
-                                if ah == 0 && !dch.valid {
-                                    return Err("missing JPEG DC Huffman table".into());
+                    // Progressive DC scan (handle both interleaved ns>1 and non-interleaved ns==1 block grids!)
+                    if ns == 1 {
+                        let ci = scan_comps[0];
+                        let dch = &dc_huffs[comps[ci].dc_id];
+                        if ah == 0 && !dch.valid {
+                            return Err("missing JPEG DC Huffman table".into());
+                        }
+                        let bx_w = (w * comps[ci].h_samp + h_max * 8 - 1) / (h_max * 8);
+                        let by_h = (h * comps[ci].v_samp + v_max * 8 - 1) / (v_max * 8);
+                        let bx_stride = comps[ci].bx_stride;
+                        for by in 0..by_h {
+                            for bx in 0..bx_w {
+                                if restart_interval > 0 && mcu_done > 0 && (mcu_done % restart_interval) == 0 {
+                                    handle_restart(&mut br, &mut comps, &mut eobrun);
                                 }
-                                let bx_stride = comps[ci].bx_stride;
-                                for v in 0..vs {
-                                    for u in 0..hs {
-                                        let bi = (my * vs + v) * bx_stride + (mx * hs + u);
-                                        if bi >= comps[ci].blocks.len() {
-                                            return Err("JPEG progressive DC block index out of bounds".into());
-                                        }
-                                        if ah == 0 {
-                                            let t = br.decode_huff(dch)?;
-                                            let diff = br.receive_extend(t);
-                                            comps[ci].dc_pred += diff;
-                                            comps[ci].blocks[bi][0] = (comps[ci].dc_pred << al) as i16;
-                                        } else {
-                                            let bit = br.read_bits(1);
-                                            comps[ci].blocks[bi][0] |= (bit << al) as i16;
+                                let bi = by * bx_stride + bx;
+                                if bi >= comps[ci].blocks.len() {
+                                    return Err("JPEG progressive DC block index out of bounds".into());
+                                }
+                                if ah == 0 {
+                                    let t = br.decode_huff(dch)?;
+                                    if t > 11 {
+                                        return Err(format!("invalid JPEG DC category {t}"));
+                                    }
+                                    let diff = br.receive_extend(t);
+                                    comps[ci].dc_pred += diff;
+                                    comps[ci].blocks[bi][0] = (comps[ci].dc_pred << al) as i16;
+                                } else {
+                                    let bit = br.read_bits(1);
+                                    comps[ci].blocks[bi][0] |= (bit << al) as i16;
+                                }
+                                mcu_done += 1;
+                            }
+                        }
+                    } else {
+                        for my in 0..mcu_y {
+                            for mx in 0..mcu_x {
+                                if restart_interval > 0 && mcu_done > 0 && (mcu_done % restart_interval) == 0 {
+                                    handle_restart(&mut br, &mut comps, &mut eobrun);
+                                }
+                                for &ci in &scan_comps {
+                                    let hs = comps[ci].h_samp;
+                                    let vs = comps[ci].v_samp;
+                                    let dch = &dc_huffs[comps[ci].dc_id];
+                                    if ah == 0 && !dch.valid {
+                                        return Err("missing JPEG DC Huffman table".into());
+                                    }
+                                    let bx_stride = comps[ci].bx_stride;
+                                    for v in 0..vs {
+                                        for u in 0..hs {
+                                            let bi = (my * vs + v) * bx_stride + (mx * hs + u);
+                                            if bi >= comps[ci].blocks.len() {
+                                                return Err("JPEG progressive DC block index out of bounds".into());
+                                            }
+                                            if ah == 0 {
+                                                let t = br.decode_huff(dch)?;
+                                                if t > 11 {
+                                                    return Err(format!("invalid JPEG DC category {t}"));
+                                                }
+                                                let diff = br.receive_extend(t);
+                                                comps[ci].dc_pred += diff;
+                                                comps[ci].blocks[bi][0] = (comps[ci].dc_pred << al) as i16;
+                                            } else {
+                                                let bit = br.read_bits(1);
+                                                comps[ci].blocks[bi][0] |= (bit << al) as i16;
+                                            }
                                         }
                                     }
                                 }
+                                mcu_done += 1;
                             }
-                            mcu_done += 1;
                         }
                     }
                 } else {

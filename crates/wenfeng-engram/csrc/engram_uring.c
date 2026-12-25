@@ -81,18 +81,34 @@ static int uring_init(UringCtx* u, unsigned entries) {
     }
     u->sq_ptr = mmap(NULL, u->sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
                      u->fd, IORING_OFF_SQ_RING);
-    if (u->sq_ptr == MAP_FAILED) return -2;
+    if (u->sq_ptr == MAP_FAILED) {
+        u->sq_ptr = NULL;
+        close(u->fd); u->fd = -1;
+        return -2;
+    }
     if (u->params.features & IORING_FEAT_SINGLE_MMAP) {
         u->cq_ptr = u->sq_ptr;
     } else {
         u->cq_ptr = mmap(NULL, u->cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
                          u->fd, IORING_OFF_CQ_RING);
-        if (u->cq_ptr == MAP_FAILED) return -3;
+        if (u->cq_ptr == MAP_FAILED) {
+            u->cq_ptr = NULL;
+            munmap(u->sq_ptr, u->sq_sz); u->sq_ptr = NULL;
+            close(u->fd); u->fd = -1;
+            return -3;
+        }
     }
     u->sqes_sz = u->params.sq_entries * sizeof(struct io_uring_sqe);
     u->sqes = (struct io_uring_sqe*)mmap(NULL, u->sqes_sz, PROT_READ | PROT_WRITE,
                                          MAP_SHARED | MAP_POPULATE, u->fd, IORING_OFF_SQES);
-    if (u->sqes == MAP_FAILED) return -4;
+    if (u->sqes == MAP_FAILED) {
+        u->sqes = NULL;
+        if (u->cq_ptr && u->cq_ptr != u->sq_ptr) munmap(u->cq_ptr, u->cq_sz);
+        munmap(u->sq_ptr, u->sq_sz);
+        u->sq_ptr = NULL; u->cq_ptr = NULL;
+        close(u->fd); u->fd = -1;
+        return -4;
+    }
 
     u->sq_head  = (uint32_t*)((uint8_t*)u->sq_ptr + u->params.sq_off.head);
     u->sq_tail  = (uint32_t*)((uint8_t*)u->sq_ptr + u->params.sq_off.tail);
@@ -197,8 +213,8 @@ int wenfeng_bench_engram_uring(const char* path, WenfengEngramBenchResult* out) 
 }
 
 /* ============================================================================
- * Persistent 4-Queue Multi-Thread O_DIRECT io_uring Engram Reader (L1 & L14)
- * - 4 independent io_uring rings (QD=128 x 4 = 512) unlocking 669+ KIOPS (4.6x NVMe blk-mq!)
+ * Persistent 8-Queue Multi-Thread O_DIRECT io_uring Engram Reader (L1 & L14)
+ * - Up to 8 independent io_uring rings (QD=128 x 8 = 1024) unlocking full NVMe blk-mq IOPS
  * - Async-boot 100% RAM-resident UE8M0 scale tables (2.86 GiB x 2 = 5.72 GiB -> 0 scale NVMe IOPS!)
  * - 3-pass 10-bit LSD radix LBA sort + gid dedup + 8 KiB physical-page coalescing
  * - Persistent zero-page-fault scratch buffers + 256-stripe race-free row cache
@@ -562,8 +578,12 @@ static int engram_run_weight_slice(WenfengEngramReader* r, int qid) {
                 size_t in_off = (size_t)((w_base + g * 256ULL) - pg0);
                 uint8_t* dst0 = out_rows + (size_t)sorted[beg].dst_row * 264ULL;
                 memcpy(dst0, win + in_off, 256);
-                if (fs_ptr && g < fs_rows) {
-                    memcpy(dst0 + 256, fs_ptr + g * 8ULL, 8);
+                if (fs_ptr) {
+                    if (g < fs_rows) {
+                        memcpy(dst0 + 256, fs_ptr + g * 8ULL, 8);
+                    } else {
+                        memset(dst0 + 256, 0x7F, 8);
+                    }
                     engram_cache_insert_locked(r, li, g, dst0);
                     size_t end = (size_t)r->uniq_end[ui];
                     for (size_t j = beg + 1; j < end; ++j) {
@@ -721,7 +741,7 @@ static inline void engram_wait_scale_ready(WenfengEngramReader* r) {
     pthread_mutex_unlock(&r->scale_mu);
 }
 
-/* Direct Hugging Face Safetensors 4-Queue O_DIRECT + io_uring Reader (Rank 0 Head, 0 weight conversion!) */
+/* Direct Hugging Face Safetensors 8-Queue O_DIRECT + io_uring Reader (Rank 0 Head, 0 weight conversion!) */
 void* wenfeng_engram_reader_open_hf_head(
     const char* w_path_l1, uint64_t w_off_l1, const char* s_path_l1, uint64_t s_off_l1, uint32_t s_elem_l1, uint64_t s_rows_l1,
     const char* w_path_l14, uint64_t w_off_l14, const char* s_path_l14, uint64_t s_off_l14, uint32_t s_elem_l14, uint64_t s_rows_l14
@@ -761,7 +781,7 @@ void* wenfeng_engram_reader_open_hf_head(
     /* Keepalive uses hf_w_fd[0] */
     r->fd_l1 = r->hf_w_fd[0];
 
-    /* Initialize up to ENGRAM_NQ=4 independent io_uring queues (QD=128 each = 512 aggregate) */
+    /* Initialize up to ENGRAM_NQ=8 independent io_uring queues (QD=128 each = 1024 aggregate) */
     int want_nq = ENGRAM_NQ;
     const char* nq_env = getenv("WENFENG_ENGRAM_QUEUES");
     if (nq_env && nq_env[0]) {
@@ -1236,12 +1256,19 @@ static int engram_hf_read_rows_uring(
 static int engram_ensure_scratch(WenfengEngramReader* r, size_t total_rows) {
     if (total_rows > r->reqs_cap) {
         EngramReq* nr = (EngramReq*)realloc(r->reqs, total_rows * sizeof(EngramReq));
-        uint64_t* up  = (uint64_t*)realloc(r->uniq_pages, total_rows * sizeof(uint64_t));
-        uint32_t* ub  = (uint32_t*)realloc(r->uniq_beg, total_rows * sizeof(uint32_t));
-        uint32_t* ue  = (uint32_t*)realloc(r->uniq_end, total_rows * sizeof(uint32_t));
-        if (!nr || !up || !ub || !ue) return -2;
-        r->reqs = nr; r->uniq_pages = up; r->uniq_beg = ub; r->uniq_end = ue;
-        r->reqs_cap = total_rows; r->uniq_cap = total_rows;
+        if (!nr) return -2;
+        r->reqs = nr;
+        uint64_t* up = (uint64_t*)realloc(r->uniq_pages, total_rows * sizeof(uint64_t));
+        if (!up) return -2;
+        r->uniq_pages = up;
+        uint32_t* ub = (uint32_t*)realloc(r->uniq_beg, total_rows * sizeof(uint32_t));
+        if (!ub) return -2;
+        r->uniq_beg = ub;
+        uint32_t* ue = (uint32_t*)realloc(r->uniq_end, total_rows * sizeof(uint32_t));
+        if (!ue) return -2;
+        r->uniq_end = ue;
+        r->reqs_cap = total_rows;
+        r->uniq_cap = total_rows;
     }
     if (total_rows > r->miss_cap) {
         uint64_t* mi = (uint64_t*)realloc(r->miss_idx, total_rows * sizeof(uint64_t));

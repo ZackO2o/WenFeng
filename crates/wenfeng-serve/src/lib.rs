@@ -64,9 +64,9 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-/// Mixes optional request-level `cache_salt` (vLLM / SparkModelBench Protocol 3) or
-/// `prompt_cache_key` (OpenAI) into `plugin.kv_salt` so distinct salts isolate both Radix
-/// prefix cache lookups and short-prompt cache hits with zero cross-contamination.
+/// Mixes optional request-level `cache_salt` or `prompt_cache_key` into `plugin.kv_salt`
+/// so distinct salts isolate both Radix prefix cache lookups and short-prompt cache hits
+/// with zero cross-contamination.
 fn apply_request_cache_salt(val: &JsonVal, plugin: &mut PluginBinding) {
     let salt_str = val
         .get("cache_salt")
@@ -1401,7 +1401,7 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
         .or_else(|| val.get("max_output_tokens"))
         .and_then(|v| v.as_i64())
         .unwrap_or(4096)
-        .max(1) as u32;
+        .clamp(1, u32::MAX as i64) as u32;
     let effort_str = val
         .get("reasoning_effort")
         .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
@@ -1430,7 +1430,7 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
         .get("thinking")
         .and_then(|t| t.get("budget_tokens"))
         .and_then(|v| v.as_i64())
-        .map(|v| v.max(1) as u32);
+        .map(|v| v.clamp(1, u32::MAX as i64) as u32);
     let effort = effort_str.as_deref().map(map_reasoning_effort);
     let mut stop = Vec::new();
     for key in ["stop", "stop_sequences"] {
@@ -1475,7 +1475,7 @@ fn apply_explicit_effort_hint(effort_str: Option<&str>, thinking: bool, messages
 }
 
 /// Extracts plain text from either a JSON string `"content": "..."` OR an OpenAI/Anthropic
-/// multi-part array `"content": [{"type":"text","text":"..."}]` (used heavily by DS-Bot / DSH / OpenClaw!).
+/// multi-part array `"content": [{"type":"text","text":"..."}]`.
 fn extract_content_text(v: Option<&JsonVal>) -> String {
     let Some(val) = v else { return String::new(); };
     if let Some(s) = val.as_str() {
@@ -1855,7 +1855,7 @@ fn handle_models(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
         .iter()
         .map(|id| {
             format!(
-                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"max_output_tokens\":393216,\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"lora\":true,\"glp\":true}}}}",
+                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"max_output_tokens\":131072,\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"lora\":true,\"glp\":true}}}}",
                 json_escape(id)
             )
         })
@@ -2422,6 +2422,10 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
     if prompt_len == 0 {
         return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"empty prompt\"}");
     }
+    let vocab_limit = state.tok.vocab_size() as i32;
+    if prompt_ids.iter().any(|&id| id < 0 || id >= vocab_limit) {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"prompt contains out-of-range token id\"}");
+    }
     let req_id = next_unique_id("cmpl-wenfeng");
     let model = json_escape(&resolved_model);
 
@@ -2963,74 +2967,102 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        let ans_tail = ans_dec.finish();
-        if !ans_tail.is_empty() && !hit_stop {
-            let (e1, st1) = stop_flt.push(&ans_tail);
-            if st1 { hit_stop = true; }
+        if in_think {
+            let mut think_tail = think_dec.finish();
             if has_tools {
-                let (p1, c1) = tool_parser.push_content(&e1);
-                if !p1.is_empty() {
+                let rem = tool_parser.flush_reasoning_boundary();
+                if !rem.is_empty() {
+                    think_tail.push_str(&rem);
+                }
+            }
+            if !think_tail.is_empty() && !hit_stop {
+                if !block_open {
+                    let _ = open_block(stream, block_idx, true);
+                    block_open = true;
+                }
+                let ev = format!(
+                    "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{}\"}}}}",
+                    json_escape(&think_tail)
+                );
+                let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
+            }
+            if block_open {
+                let sig_ev = format!(
+                    "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"wenfeng-ds41-think-v1\"}}}}"
+                );
+                let _ = write_anthropic_sse(stream, "content_block_delta", &sig_ev);
+                let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
+            }
+        } else {
+            let ans_tail = ans_dec.finish();
+            if !ans_tail.is_empty() && !hit_stop {
+                let (e1, st1) = stop_flt.push(&ans_tail);
+                if st1 { hit_stop = true; }
+                if has_tools {
+                    let (p1, c1) = tool_parser.push_content(&e1);
+                    if !p1.is_empty() {
+                        if !block_open {
+                            let _ = open_block(stream, block_idx, false);
+                            block_open = true;
+                        }
+                        let ev = format!(
+                            "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
+                            json_escape(&p1)
+                        );
+                        let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
+                    }
+                    if !c1.is_empty() {
+                        emitted_tool_use = true;
+                        let _ = emit_anth_calls(stream, &c1, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
+                    }
+                } else if !e1.is_empty() {
                     if !block_open {
                         let _ = open_block(stream, block_idx, false);
                         block_open = true;
                     }
                     let ev = format!(
                         "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
-                        json_escape(&p1)
+                        json_escape(&e1)
                     );
                     let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
                 }
-                if !c1.is_empty() {
+            }
+            let flt_tail = stop_flt.finish();
+            if has_tools {
+                let (p1, c1) = tool_parser.push_content(&flt_tail);
+                let (p2, c2) = tool_parser.finish();
+                let rem_prose = format!("{p1}{p2}");
+                if !rem_prose.is_empty() {
+                    if !block_open {
+                        let _ = open_block(stream, block_idx, false);
+                        block_open = true;
+                    }
+                    let ev = format!(
+                        "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
+                        json_escape(&rem_prose)
+                    );
+                    let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
+                }
+                let mut rem_calls = c1;
+                rem_calls.extend(c2);
+                if !rem_calls.is_empty() {
                     emitted_tool_use = true;
-                    let _ = emit_anth_calls(stream, &c1, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
+                    let _ = emit_anth_calls(stream, &rem_calls, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
                 }
-            } else if !e1.is_empty() {
+            } else if !flt_tail.is_empty() {
                 if !block_open {
                     let _ = open_block(stream, block_idx, false);
                     block_open = true;
                 }
                 let ev = format!(
                     "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
-                    json_escape(&e1)
+                    json_escape(&flt_tail)
                 );
                 let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
             }
-        }
-        let flt_tail = stop_flt.finish();
-        if has_tools {
-            let (p1, c1) = tool_parser.push_content(&flt_tail);
-            let (p2, c2) = tool_parser.finish();
-            let rem_prose = format!("{p1}{p2}");
-            if !rem_prose.is_empty() {
-                if !block_open {
-                    let _ = open_block(stream, block_idx, false);
-                    block_open = true;
-                }
-                let ev = format!(
-                    "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
-                    json_escape(&rem_prose)
-                );
-                let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
+            if block_open {
+                let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
             }
-            let mut rem_calls = c1;
-            rem_calls.extend(c2);
-            if !rem_calls.is_empty() {
-                emitted_tool_use = true;
-                let _ = emit_anth_calls(stream, &rem_calls, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
-            }
-        } else if !flt_tail.is_empty() {
-            if !block_open {
-                let _ = open_block(stream, block_idx, false);
-                block_open = true;
-            }
-            let ev = format!(
-                "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
-                json_escape(&flt_tail)
-            );
-            let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
-        }
-        if block_open {
-            let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
         }
         let stop_reason = if emitted_tool_use {
             "tool_use"
@@ -3325,7 +3357,12 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        let mut tail = ans_dec.finish();
+        let mut tail = String::new();
+        let dec_tail = ans_dec.finish();
+        if !dec_tail.is_empty() && !hit_stop {
+            let (e1, _) = stop_flt.push(&dec_tail);
+            tail.push_str(&e1);
+        }
         tail.push_str(&stop_flt.finish());
         if has_tools {
             let (p1, c1) = tool_parser.push_content(&tail);
@@ -3406,7 +3443,11 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
         return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":{\"message\":\"inference aborted\",\"type\":\"server_error\"}}");
     }
-    out_text.push_str(&ans_dec.finish());
+    let dec_tail = ans_dec.finish();
+    if !dec_tail.is_empty() && !hit_stop {
+        let (e1, _) = stop_flt.push(&dec_tail);
+        out_text.push_str(&e1);
+    }
     out_text.push_str(&stop_flt.finish());
     let cleaned_resp_out = strip_leading_dsml_closing_wrappers(&out_text).to_string();
     if cleaned_resp_out.len() != out_text.len() {
@@ -3512,6 +3553,10 @@ fn handle_nll(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::
     };
     if prompt_ids.is_empty() || cont_ids.is_empty() {
         return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"prompt and continuation must be non-empty\"}");
+    }
+    let vocab_limit = state.tok.vocab_size() as i32;
+    if prompt_ids.iter().chain(cont_ids.iter()).any(|&id| id < 0 || id >= vocab_limit) {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"prompt_ids or continuation_ids contain out-of-range token id\"}");
     }
     let decode_ref = val.get("decode_ref").and_then(|v| v.as_bool()).unwrap_or(false);
     let use_ced = val.get("ced").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -3812,7 +3857,14 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
             return send_http(stream, "500 Internal Server Error", "application/json", &msg);
         }
         Err(_) => {
-            state.sched.abort_import_state_pages(&pts, snap_id);
+            // Do NOT abort/free KV pages while GpuCommand::StateLoad may still be queued or running on GPU
+            // (avoids UAF race on pages/snap_id); spawn a tiny reaper to release pages once the worker finishes.
+            let kv_pool_c = Arc::clone(&state.sched.kv_pool);
+            let pts_c = pts;
+            std::thread::spawn(move || {
+                let _ = reply_rx.recv();
+                kv_pool_c.lock().unwrap().abort_import_pages(&pts_c, snap_id);
+            });
             return send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"4-node state load timeout\"}");
         }
     };
@@ -4020,7 +4072,13 @@ fn handle_plugin_lora_load(stream: &mut TcpStream, state: &AppState, body: &str)
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("ultra");
-    let scale = val.get("scale").and_then(|v| v.as_f64()).map(|x| x as f32);
+    let scale = match val.get("scale").and_then(|v| v.as_f64()) {
+        Some(x) if !x.is_finite() => {
+            return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"scale must be finite\"}");
+        }
+        Some(x) => Some(x as f32),
+        None => None,
+    };
     match load_lora_into_state(state, name, path, scale) {
         Ok((m, ms)) => {
             let resp = format!(
@@ -4087,7 +4145,13 @@ fn handle_plugin_glp_load(stream: &mut TcpStream, state: &AppState, body: &str) 
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("uncensored");
-    let alpha = val.get("alpha").and_then(|v| v.as_f64()).map(|x| x as f32);
+    let alpha = match val.get("alpha").and_then(|v| v.as_f64()) {
+        Some(x) if !x.is_finite() => {
+            return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"alpha must be finite\"}");
+        }
+        Some(x) => Some(x as f32),
+        None => None,
+    };
     match load_glp_into_state(state, name, path, alpha) {
         Ok((m, ms)) => {
             let resp = format!(

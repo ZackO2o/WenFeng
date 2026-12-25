@@ -276,9 +276,8 @@ impl StreamToolParser {
         if !self.buffering_tools {
             self.push_non_buffering(delta, false, &mut emit_think, &mut emit_calls);
         } else {
-            let mut dummy = String::new();
             self.tool_buf.push_str(delta);
-            self.drain_complete_xml_calls(&mut dummy, &mut emit_calls, false);
+            self.drain_complete_xml_calls(&mut emit_think, &mut emit_calls, false);
         }
         (emit_think, emit_calls)
     }
@@ -286,11 +285,17 @@ impl StreamToolParser {
     /// Flush any buffered reasoning suffix at the `</think>` boundary.
     pub fn flush_reasoning_boundary(&mut self) -> String {
         self.eat_one_leading_nl = false;
-        if !self.buffering_tools && !self.pending.is_empty() {
-            std::mem::take(&mut self.pending)
-        } else {
-            String::new()
+        let mut out = String::new();
+        if self.buffering_tools {
+            self.buffering_tools = false;
+            if !self.tool_buf.is_empty() {
+                out.push_str(&std::mem::take(&mut self.tool_buf));
+            }
         }
+        if !self.pending.is_empty() {
+            out.push_str(&std::mem::take(&mut self.pending));
+        }
+        out
     }
 
     /// Flush everything remaining at EOS: parses trailing JSON/XML tool calls or falls back to prose

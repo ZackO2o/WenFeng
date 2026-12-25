@@ -98,7 +98,7 @@ impl LfuState {
     }
 
     fn decayed(&self, cur_min: u16) -> u8 {
-        let elapsed = cur_min.wrapping_sub(self.last_dec_min) as u8;
+        let elapsed = cur_min.wrapping_sub(self.last_dec_min).min(255) as u8;
         self.counter.saturating_sub(elapsed)
     }
 

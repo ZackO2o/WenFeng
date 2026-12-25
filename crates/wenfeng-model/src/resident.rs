@@ -1554,6 +1554,20 @@ impl PagedKvPool {
                     out_hashes.push(h);
                     parent_h = h;
                     continue;
+                } else {
+                    // Hash collision with an existing distinct block: free remaining imported pages safely and stop.
+                    for rem_k in k..n_blocks {
+                        for pg in [
+                            page_tables[0][rem_k] as u32,
+                            page_tables[1][rem_k] as u32,
+                            page_tables[2][rem_k] as u32,
+                            page_tables[3][rem_k * 2] as u32,
+                            page_tables[3][rem_k * 2 + 1] as u32,
+                        ] {
+                            self.free_page(pg);
+                        }
+                    }
+                    break;
                 }
             }
 
@@ -1635,7 +1649,7 @@ mod tests {
     #[test]
     fn test_dsbot_16agent_prefix_cache_isolation_and_lru_evict() {
         let mut pool = PagedKvPool::new(16, 4_096);
-        // Shared 512-token (4 blocks of 128) DS-Bot system + tool schema prefix
+        // Shared 512-token (4 blocks of 128) agent system + tool schema prefix
         let shared_sys: Vec<i32> = (1000..1512).collect();
 
         // Bot 0 populates the shared 512-token prefix + 160 unique tokens

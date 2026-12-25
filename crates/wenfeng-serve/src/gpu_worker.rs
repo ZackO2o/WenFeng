@@ -1,9 +1,9 @@
 //! Dedicated Continuous-Batching GPU Coordinator Thread for `wenfeng serve --cluster`.
 //! - Owns each active request's `SlotLease` so a slot ID is NEVER reused while GPU kernels run!
-//! - Interleaves 64-token chunked prefill (with 0-ULP 40-layer SWA-128 + CSA2 Prefix KV Caching!)
+//! - Interleaves chunked SP4/TP4 prefill (with 0-ULP 40-layer SWA-128 + CSA2 Prefix KV Caching!)
 //! and multi-slot batched decode (`B = 1..max_concurrency`) over our 4-Node CX-7 Ring4 engine.
 //! - Dynamically reserves & syncs KV pages on decode growth, enforces `ThinkingGuard` anti-overthink,
-//! and reclaims slots + wakes queued `DS-Bot` waiters within `< 10 ms` on client TCP abort!
+//! and reclaims slots + wakes queued client waiters within `< 10 ms` on client TCP abort!
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -1037,8 +1037,29 @@ pub fn spawn_gpu_coordinator(
         let c8_sync_on: bool = std::env::var("WENFENG_C8_SYNC").as_deref() == Ok("1");
         let spec_stats_on: bool = std::env::var("WENFENG_SPEC_STATS").as_deref() == Ok("1");
         let mut short_prefill_streak = 0usize;
+        let base_prefill_chunk = prefill_chunk_size();
         let interactive_chunk = interactive_prefill_chunk_size();
         let interactive_burst = interactive_decode_burst_size();
+        let max_pack_m: usize = std::env::var("WENFENG_MAX_PACK_M")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(if engine.is_lossless() { 256 } else { 1024 })
+            .clamp(64, 8192);
+        let bal_max_extra: usize = if std::env::var("WENFENG_BALANCED_32K").as_deref() == Ok("1") { 16384 } else { 0 };
+        let c1_max_k: usize = std::env::var("WENFENG_C1_SLOT_CAP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(11)
+            .clamp(1, 15);
+        let chain2_enabled: bool = std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0");
+        let c4_m16_en: bool = std::env::var("WENFENG_C4_M16_CAP").as_deref() == Ok("1");
+        let c4_long_m16_en: bool = std::env::var("WENFENG_C4_LONG_M16").as_deref() != Ok("0");
+        let c4_prose_k: usize = std::env::var("WENFENG_C4_PROSE_K")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(3)
+            .clamp(1, 7);
+        let c4_straggler_sync: bool = std::env::var("WENFENG_C4_STRAGGLER_SYNC").as_deref() == Ok("1");
         let sp4_interleave_on: bool = std::env::var("WENFENG_SP4_INTERLEAVE").as_deref() != Ok("0");
         let sp4_interleave_min_rem: usize = std::env::var("WENFENG_INTERLEAVE_MIN_REM")
             .ok()
@@ -1149,14 +1170,7 @@ pub fn spawn_gpu_coordinator(
                     }
                 }
             }
-            // Pack concurrent short/medium prompts into ONE LM_HEAD_SLOT_ENDS forward pass.
-            // In lossless mode cap at 256 (strict BINV=1 M<=256 envelope -> 0-ULP cold/cached/concurrent parity!);
-            // in turbo mode allow up to 1,024. Override via WENFENG_MAX_PACK_M.
-            let max_pack_m: usize = std::env::var("WENFENG_MAX_PACK_M")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(if engine.is_lossless() { 256 } else { 1024 })
-                .clamp(64, 8192);
+            // Pack concurrent short/medium prompts into ONE LM_HEAD_SLOT_ENDS forward pass (max_pack_m cached at boot).
             let mut pack_cands: Vec<(Instant, usize, usize)> = Vec::new();
             for (idx, j) in active.iter().enumerate() {
                 if j.ready_to_decode || j.cancel.load(Ordering::Acquire) {
@@ -1298,7 +1312,7 @@ pub fn spawn_gpu_coordinator(
                     .min_by_key(|(idx, j)| (j.prompt_len.saturating_sub(j.prefill_cursor) / 512, *idx))
                     .map(|(idx, _)| idx)
             }) {
-                let base_chunk = prefill_chunk_size();
+                let base_chunk = base_prefill_chunk;
                 let job = &mut active[pidx];
                 // .1 Pass 2: lazily upgrade ONLY the ONE selected prefill job into SWA-Bridge
                 // so it promotes the permanent fork snapshot ONCE for all other waiting agents!
@@ -1356,9 +1370,7 @@ pub fn spawn_gpu_coordinator(
                     base_chunk
                 };
                 let mut end = (start + pchunk).min(job.prompt_len);
-                // Keep full 32K resonance chunks by default (avoids splitting 33K..40K into two 16K chunks
-                // that read 384 MoE experts twice!). Optional WENFENG_BALANCED_32K=1 enables 512-aligned balanced split.
-                let bal_max_extra: usize = if std::env::var("WENFENG_BALANCED_32K").as_deref() == Ok("1") { 16384 } else { 0 };
+                // Keep full 32K resonance chunks by default; optional WENFENG_BALANCED_32K=1 splits 33K..48K evenly.
                 if bal_max_extra > 0 && !in_swa_bridge && !has_ready_decode && job.prompt_len > start + pchunk && job.prompt_len <= start + pchunk + bal_max_extra {
                     let rem = job.prompt_len - start;
                     let half = ((rem / 2) & !511).max(8192);
@@ -1455,11 +1467,20 @@ pub fn spawn_gpu_coordinator(
                     && job.json_fsm.as_ref().map(|f| f.is_active()).unwrap_or(false);
                 let job_slot_id = job.slot_id;
                 let (job_egid, job_egal) = job.effective_glp();
-                let row_lid = vec![job.plugin.lora_id; m];
-                let row_lsc = vec![job.plugin.lora_scale; m];
-                let row_gid = vec![job_egid; m];
-                let row_gal = vec![job_egal; m];
-                let _ = engine.set_batch_plugins_head(&row_lid, &row_lsc, &row_gid, &row_gal);
+                if vis_err.is_none() {
+                    let plug_res = if job_has_plugins {
+                        let row_lid = vec![job.plugin.lora_id; m];
+                        let row_lsc = vec![job.plugin.lora_scale; m];
+                        let row_gid = vec![job_egid; m];
+                        let row_gal = vec![job_egal; m];
+                        engine.set_batch_plugins_head(&row_lid, &row_lsc, &row_gid, &row_gal)
+                    } else {
+                        engine.set_batch_plugins_head(&[], &[], &[], &[])
+                    };
+                    if let Err(e) = plug_res {
+                        vis_err = Some(e);
+                    }
+                }
                 let do_interleave = want_sp4_interleave && !use_json_mask && vis_err.is_none() && m >= 8192 && (m & 3) == 0;
                 if use_json_mask {
                     if let Some(ref fsm) = job.json_fsm {
@@ -1698,7 +1719,7 @@ pub fn spawn_gpu_coordinator(
                 if can_spec && b_dec == 1 {
                     let idx = dec_indices[0];
                     let base_pos = active[idx].history.len() - 1;
-                    let max_verify_len = MAX_SPEC_EXTEND_K + 1; // up to 9 (anchor + 8 drafts)
+                    let max_verify_len = MAX_SPEC_EXTEND_K + 1; // up to 16 (anchor + 15 drafts)
                     if active[idx].lease.reserve(base_pos + max_verify_len).is_ok() {
                         let pt = active[idx].lease.snapshot_page_tables();
                         let cur_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
@@ -1718,19 +1739,12 @@ pub fn spawn_gpu_coordinator(
                             let slot_id = active[idx].slot_id;
                             let anchor_tok = active[idx].pending_next_tok;
                             let anchor_pos = (base_pos as i32) - 1;
-                            // Cap C=1 verify to M <= 12 (slot_cap <= 11) so 100% of C=1 runs stay inside
-                            // our 12-token 512B-burst FP16x2 GEMV (0 cliff + 100% T=0 bit-exact determinism!)
-                            let c1_max_k = std::env::var("WENFENG_C1_SLOT_CAP")
-                                .ok()
-                                .and_then(|s| s.parse::<usize>().ok())
-                                .unwrap_or(11)
-                                .clamp(1, 15);
+                            // Cap C=1 verify to M <= 12 (slot_cap <= 11) for FP16x2 GEMV + 100% T=0 determinism.
                             let rem_toks = (active[idx].max_tokens.saturating_sub(active[idx].decoded)) as usize;
                             let slot_cap = c1_max_k.min(MAX_SPEC_EXTEND_K).min(rem_toks.saturating_sub(1));
                             let ngram_cap = MAX_SPEC_EXTEND_K.min(rem_toks.saturating_sub(1));
                             let mut used_ngram_skip = false;
                             let mut sm_feedback: Option<(u8, u64)> = None;
-                            let chain2_enabled = std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0");
                             let want_blk = if !chain2_enabled && (active[idx].decoded < 6 || active[idx].last_spec_full_acc || active[idx].acc_ema >= 2.8) {
                                 7usize
                             } else {
@@ -2311,16 +2325,8 @@ pub fn spawn_gpu_coordinator(
                             .map(|&idx| active[idx].decoded)
                             .min()
                             .unwrap_or(0);
-                        // With 1-pass M32/M64 BINV=1 TC, M<=32 no longer pays a 2x weight-read penalty!
-                        // Optional WENFENG_C4_M16_CAP=1 restores the legacy M<=16 cap for A/B comparison.
-                        let c4_m16_en = std::env::var("WENFENG_C4_M16_CAP").as_deref() == Ok("1");
-                        let c4_long_m16_en = std::env::var("WENFENG_C4_LONG_M16").as_deref() != Ok("0");
+                        // With 1-pass M32/M64 BINV=1 TC, M<=32 no longer pays a 2x weight-read penalty.
                         let max_b_pos: i32 = b_base_pos.iter().copied().max().unwrap_or(0);
-                        let c4_prose_k: usize = std::env::var("WENFENG_C4_PROSE_K")
-                            .ok()
-                            .and_then(|s| s.parse::<usize>().ok())
-                            .unwrap_or(3)
-                            .clamp(1, 7);
                         // At long context (>= 4K), every rejected draft row costs ~3.5ms in CSA2+MoE;
                         // capping C4 long-context verify batch to M<=16 eliminates 74-93ms M=20..28 spikes
                         // while leaving short-context C4 (concurrency/4) untouched!
@@ -2387,7 +2393,7 @@ pub fn spawn_gpu_coordinator(
                                     } else if lead >= 56 {
                                         sc = sc.min(5);
                                     }
-                                } else if b_dec >= 4 && b_dec <= 5 && std::env::var("WENFENG_C4_STRAGGLER_SYNC").as_deref() == Ok("1") {
+                                } else if b_dec >= 4 && b_dec <= 5 && c4_straggler_sync {
                                     if lead >= 112 {
                                         sc = 0;
                                     } else if lead >= 64 {
@@ -2927,12 +2933,13 @@ fn run_interleave_boundary_step(
     }
     active.retain(|j| j.slot_id == suspended_slot_id || !j.cancel.load(Ordering::Acquire));
 
-    // 2. Prefill Bypass: drain up to 2 short queries (<= 256t each) or 1 medium probe (<= 1024t)
-    // immediately inside the long-prefill layer boundary so short queries finish in < 0.35s!
+    // 2. Prefill Bypass: drain up to 2 short queries (<= 511t / <= 256t, strictly pure-TP4 so suspended
+    // outer SP4 state is never re-entered; excludes prefill_only_state snapshot jobs) inside the layer boundary!
     for bypass_i in 0..2 {
-        let cap_rem = if bypass_i == 0 { 1024 } else { 256 };
+        let cap_rem = if bypass_i == 0 { 511 } else { 256 };
         let Some(pidx) = active.iter().enumerate()
             .filter(|(_, j)| j.slot_id != suspended_slot_id && !j.ready_to_decode
+                && !j.prefill_only_state
                 && j.fork_snap_pos == 0 && j.vision_spans.is_empty()
                 && j.prompt_len.saturating_sub(j.prefill_cursor) <= cap_rem)
             .min_by_key(|(_, j)| j.prompt_len.saturating_sub(j.prefill_cursor))
@@ -3208,6 +3215,63 @@ fn run_interleave_boundary_step(
             }
         }
         for &idx in finished_indices.iter().rev() {
+            active.remove(idx);
+        }
+    } else if any_json {
+        // Per-slot GPU bitmask JSON-constrained decode inside SP4 boundary step (preserves FSM exactness!)
+        let mut finished = Vec::new();
+        for &idx in &dec_indices {
+            let mask_opt = active[idx]
+                .json_fsm
+                .as_ref()
+                .filter(|f| f.is_active())
+                .map(|f| f.build_mask_words(json_vocab));
+            let j = &mut active[idx];
+            let pos = j.history.len() - 1;
+            let (egid, egal) = j.effective_glp();
+            let slots = [j.slot_id];
+            let toks = [j.pending_next_tok];
+            let poss = [pos as i32];
+            let et4 = [j.toks4_at(pos)];
+            let scfgs = [j.next_sample_cfg()];
+            let _ = engine.set_batch_plugins_head(&[j.plugin.lora_id], &[j.plugin.lora_scale], &[egid], &[egal]);
+            if let Some(ref m) = mask_opt {
+                let _ = engine.set_vocab_mask_head(Some(m));
+            }
+            let step_res = if mask_opt.is_some() {
+                engine.forward_batch_head_masked(&slots, &toks, &poss, &et4, LM_HEAD_ALL, &scfgs)
+            } else {
+                engine.forward_batch_head_sampled(&slots, &toks, &poss, &et4, LM_HEAD_ALL, &scfgs)
+            };
+            if mask_opt.is_some() {
+                let _ = engine.set_vocab_mask_head(None);
+            }
+            let next_toks = step_res?;
+            let mut tok = next_toks[0];
+            j.lease.filter_committed_token(&mut tok, metrics);
+            j.observe_shield_token(tok, shield_vocab);
+            if let Some(ref mut fsm) = j.json_fsm {
+                fsm.advance_committed(tok, json_vocab);
+            }
+            if !j.ignore_eos && tok == TOKEN_EOS {
+                let _ = j.out_tx.send(GpuTokenEvent::Done);
+                finished.push(idx);
+            } else if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
+                finished.push(idx);
+            } else {
+                j.decoded += 1;
+                if j.decoded >= j.max_tokens {
+                    let _ = j.out_tx.send(GpuTokenEvent::Done);
+                    finished.push(idx);
+                } else {
+                    j.history.push(tok);
+                    let asalt = j.alias_salt();
+                    spec_mem.record_tail(asalt, &j.history, 1);
+                    j.pending_next_tok = tok;
+                }
+            }
+        }
+        for &idx in finished.iter().rev() {
             active.remove(idx);
         }
     } else {

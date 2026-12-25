@@ -46,14 +46,13 @@ for iface in $(ls /sys/class/net/ 2>/dev/null | grep -E '^en(p1s0f|P2p1s0f)' || 
   ip link set dev "$iface" mtu 9000 2>/dev/null || true
 done
 
-# 5. Hybrid Grace ARM CPU Governor: performance on A725/X925 RDMA polling cores, powersave on idle cores
+# 5. Hybrid Grace ARM CPU Governor: performance on hot HTTP/RDMA/Tok/CUDA cores (0..4, 9, 18, 19), powersave on idle cores
 for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
   cid=$(basename "$(dirname "$(dirname "$cpu")")" | sed 's/cpu//')
-  if (( cid <= 6 || (cid >= 10 && cid <= 14) )); then
-    echo performance > "$cpu" 2>/dev/null || true
-  else
-    echo powersave > "$cpu" 2>/dev/null || true
-  fi
+  case "$cid" in
+    0|1|2|3|4|9|18|19) echo performance > "$cpu" 2>/dev/null || true ;;
+    *)                 echo powersave > "$cpu" 2>/dev/null || true ;;
+  esac
 done
 
 # 6. GB10 GPU Persistence Mode & Clock Policy

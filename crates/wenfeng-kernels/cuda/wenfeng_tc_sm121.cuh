@@ -3864,12 +3864,9 @@ __global__ void ntc_moe_build_csr_kernel(
     int32_t* __restrict__ csr_active_eid, // [384] (nullable)
     int32_t* __restrict__ csr_num_active, // [1] (nullable)
     int M,
-    uint32_t* __restrict__ work_ctr = nullptr, // [2] optional self-reset (deletes 40x cudaMemsetAsync!)
-    float oea_tau = 0.0f,                      // >0: Turbo Online Expert Amortization weight threshold (sum=1.5)
-    int oea_min_keep = 4,                      // min kept experts per token when OEA is active
-    int oea_max_cnt = 1                        // max batch multiplicity eligible for OEA pruning
+    uint32_t* __restrict__ work_ctr = nullptr // [2] optional self-reset (deletes 40x cudaMemsetAsync!)
 ) {
-    // 1 CTA, 256 threads -> builds exact (or OEA-amortized) CSR in < 15 us, ZERO host sync!
+    // 1 CTA, 256 threads -> builds exact full Top-6 CSR in < 15 us, ZERO host sync!
     const int tid = static_cast<int>(threadIdx.x);
     __shared__ int32_t sm_cnt[384];
     __shared__ int32_t sm_cur[384];
@@ -3882,66 +3879,6 @@ __global__ void ntc_moe_build_csr_kernel(
         if (eid >= 0 && eid < 384) atomicAdd(&sm_cnt[eid], 1);
     }
     __syncthreads();
-    if (oea_tau > 0.0f && M >= 2) {
-        for (int e = tid; e < 384; e += 256) sm_cur[e] = 0;
-        __syncthreads();
-        const int min_k = (oea_min_keep < 2) ? 2 : ((oea_min_keep > 6) ? 6 : oea_min_keep);
-        for (int m = tid; m < M; m += 256) {
-            int eids[6];
-            float rws[6];
-            #pragma unroll
-            for (int k = 0; k < 6; ++k) {
-                eids[k] = top6_ids[m * 6 + k];
-                rws[k]  = top6_rw[m * 6 + k];
-            }
-            int keep = 6;
-            int drop_mask = 0;
-            #pragma unroll
-            for (int step = 0; step < 4; ++step) {
-                if (keep <= min_k) break;
-                int best_k = -1;
-                float best_w = oea_tau;
-                #pragma unroll
-                for (int k = 0; k < 6; ++k) {
-                    if ((drop_mask & (1 << k)) == 0) {
-                        const int e = eids[k];
-                        if (e >= 0 && e < 384 && sm_cnt[e] <= oea_max_cnt && rws[k] < best_w) {
-                            best_w = rws[k];
-                            best_k = k;
-                        }
-                    }
-                }
-                if (best_k < 0) break;
-                drop_mask |= (1 << best_k);
-                keep--;
-            }
-            if (drop_mask != 0) {
-                float kept_sum = 0.0f;
-                #pragma unroll
-                for (int k = 0; k < 6; ++k) {
-                    if ((drop_mask & (1 << k)) == 0) kept_sum += rws[k];
-                }
-                const float renorm = (kept_sum > 1e-6f) ? (1.5f / kept_sum) : 1.0f;
-                #pragma unroll
-                for (int k = 0; k < 6; ++k) {
-                    if (drop_mask & (1 << k)) {
-                        eids[k] = -1;
-                        top6_ids[m * 6 + k] = -1;
-                        top6_rw[m * 6 + k]  = 0.0f;
-                    } else {
-                        top6_rw[m * 6 + k] = rws[k] * renorm;
-                    }
-                }
-            }
-            #pragma unroll
-            for (int k = 0; k < 6; ++k) {
-                if (eids[k] >= 0 && eids[k] < 384) atomicAdd(&sm_cur[eids[k]], 1);
-            }
-        }
-        __syncthreads();
-        for (int e = tid; e < 384; e += 256) sm_cnt[e] = sm_cur[e];
-        __syncthreads();
-    }
     // 8-Warp Parallel Prefix Sum + 4-Bucket Deterministic LPT Compaction (~3 us vs 22.6 us serial!)
     __shared__ int32_t sm_excl[384];
     __shared__ int32_t sm_ctot[12];

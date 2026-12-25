@@ -2,7 +2,7 @@
 //!
 //! - Rank 0 reads unmodified Hugging Face `*.safetensors` directly via `SafetensorsIndex`
 //!   (with `POSIX_FADV_DONTNEED` page-cache eviction) and streams tensors over the 200GbE
-//!   ConnectX-7 Ring4 RDMA fabric (`bcast_cmd` sync + 64 MiB `bcast_bytes` chunks + per-chunk barrier) to Ranks 1..3
+//!   ConnectX-7 Ring4 RDMA fabric (`bcast_cmd` sync + 60 MiB `bcast_bytes` chunks + per-chunk barrier) to Ranks 1..3
 //!   so Worker nodes require **0 GiB local disk** and boot at NVMe speed (~60s cluster-wide).
 //! - Shards TP4 attention (`wq_b`, `wo_a`, `wo_b`), shared experts (`sh_w1/w3/w2`), routed MoE
 //!   experts (`experts.{e}.w1/w3/w2`), and `head.weight` directly on the fly in memory.
@@ -21,7 +21,7 @@ use crate::{HIDDEN_SIZE, VOCAB_LOCAL};
 const RDMA_BCAST_CHUNK: usize = 60 * 1024 * 1024; // 60 MiB (stays 4 MiB below LIVE_MAILBOX_OFF at 256 MiB - 4 KiB!)
 
 /// Synchronizes via RDMA control plane (`bcast_cmd`, zero RDMA poll timeout while Rank 0
-/// reads NVMe), then streams `data` over 200GbE ConnectX-7 Ring4 RDMA in 64 MiB chunks
+/// reads NVMe), then streams `data` over 200GbE ConnectX-7 Ring4 RDMA in 60 MiB chunks
 /// (natively synced via 3-us RDMA ring-credit ACK inside `wenfeng_ring4_bcast_bytes`).
 fn ring4_bcast_blob(ring: &mut Ring4Session, rank: usize, src: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut lb = [0u8; 8];
@@ -47,7 +47,7 @@ fn ring4_bcast_blob(ring: &mut Ring4Session, rank: usize, src: Option<&[u8]>) ->
     Ok(buf)
 }
 
-/// P0-2: Native 4-rail 200GbE RDMA Scatter (`send_4x` on Rank 0 laid out as `[rk0 | rk1 | rk2 | rk3]`,
+/// Native 4-rail 200GbE RDMA Scatter (`send_4x` on Rank 0 laid out as `[rk0 | rk1 | rk2 | rk3]`,
 /// each `per_rank_len` bytes). Sends ONLY each worker's 1/4 shard (4x less RDMA traffic, 0 TCP barriers!).
 fn ring4_scatter_blob(
     ring: &mut Ring4Session,

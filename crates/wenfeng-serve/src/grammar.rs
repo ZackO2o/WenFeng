@@ -1,4 +1,4 @@
-//! Zero-Dependency Byte-Level JSON Pushdown Grammar FSM & Vocab Bitmask Engine (``).
+//! Zero-Dependency Byte-Level JSON Pushdown Grammar FSM & Vocab Bitmask Engine.
 //!
 //! Guarantees 100% syntactically valid JSON output for `response_format: {"type": "json_object"}`
 //! and `{"type": "json_schema", ...}` with zero external crates:

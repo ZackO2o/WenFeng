@@ -2,7 +2,7 @@
 // ============================================================================
 // 3. Engram Gate + RMSNorm + Tail-64 RoPE + SWA-128 & CSA2 Compressor/Indexer/Attn
 // ============================================================================
-// P12: 1-CTA/token FP32 uint4 Engram Gate+Add (replaces 1.68B 1/64-rate FP64 ops -> 21.9 -> 9.2 ms, -12.7 ms!)
+// 1-CTA/token FP32 uint4 Engram Gate+Add (replaces FP64 scalar path -> 9.2 ms)
 __global__ void nr_engram_gate_add_batch_kernel(
     __nv_bfloat16* __restrict__ h4,           // [M, 4, 5120]
     const __nv_bfloat16* __restrict__ kv_all, // [M, 25600]

@@ -320,9 +320,10 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
     } else {
         return Err("unsupported image URL scheme (expected data:, http://, or https://)".into());
     };
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    let (authority, path_owned) = match rest.find(|c| c == '/' || c == '?') {
+        Some(idx) if rest.as_bytes()[idx] == b'?' => (&rest[..idx], format!("/{}", &rest[idx..])),
+        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+        None => (rest, "/".to_string()),
     };
     if authority.is_empty() || authority.contains('@') {
         return Err("invalid image URL authority (credentials forbidden)".into());
@@ -346,7 +347,36 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
     if host.is_empty() {
         return Err("empty host in image URL".into());
     }
-    Ok((is_https, host, port, path.to_string()))
+    Ok((is_https, host, port, path_owned))
+}
+
+fn decode_http_chunked_body(body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < body.len() {
+        let rel_end = body[i..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("malformed chunked HTTP image response")?;
+        let sz_line = std::str::from_utf8(&body[i..i + rel_end])
+            .map_err(|_| "non-UTF8 chunk size in HTTP image response")?;
+        let sz_hex = sz_line.split(';').next().unwrap_or("").trim();
+        let sz = usize::from_str_radix(sz_hex, 16)
+            .map_err(|_| "invalid chunk size in HTTP image response")?;
+        i += rel_end + 2;
+        if sz == 0 {
+            break;
+        }
+        if i.saturating_add(sz).saturating_add(2) > body.len() {
+            return Err("truncated chunked HTTP image response".into());
+        }
+        if out.len().saturating_add(sz) > MAX_IMAGE_RAW_BYTES {
+            return Err("downloaded image exceeds 25 MiB limit".into());
+        }
+        out.extend_from_slice(&body[i..i + sz]);
+        i += sz + 2;
+    }
+    Ok(out)
 }
 
 fn fetch_http_direct_pinned(addr: SocketAddr, host: &str, path: &str) -> Result<Vec<u8>, String> {
@@ -354,8 +384,9 @@ fn fetch_http_direct_pinned(addr: SocketAddr, host: &str, path: &str) -> Result<
         .map_err(|e| format!("failed connecting to remote image host: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+    let host_hdr = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: WenFeng/1.0\r\nAccept: image/*\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: WenFeng/1.6\r\nAccept: image/*\r\nConnection: close\r\n\r\n"
     );
     s.write_all(req.as_bytes())
         .map_err(|e| format!("failed sending HTTP image request: {e}"))?;
@@ -377,17 +408,31 @@ fn fetch_http_direct_pinned(addr: SocketAddr, host: &str, path: &str) -> Result<
         .ok_or("malformed HTTP response downloading image URL")?;
     let hdr = std::str::from_utf8(&raw[..sep]).unwrap_or("");
     let status_line = hdr.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") {
+    let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
+    if status_code != "200" {
         return Err(format!("remote image HTTP error: {status_line}"));
     }
-    let body = &raw[sep + 4..];
+    let is_chunked = hdr.lines().skip(1).any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+    let raw_body = &raw[sep + 4..];
+    let body = if is_chunked {
+        decode_http_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
     if body.is_empty() {
         return Err("empty response downloading image URL".into());
     }
     if body.len() > MAX_IMAGE_RAW_BYTES {
         return Err("downloaded image exceeds 25 MiB limit".into());
     }
-    Ok(body.to_vec())
+    Ok(body)
 }
 
 pub fn fetch_image_bytes(src: &ImageSource) -> Result<Vec<u8>, String> {
@@ -429,7 +474,12 @@ pub fn fetch_image_bytes(src: &ImageSource) -> Result<Vec<u8>, String> {
                 return fetch_http_direct_pinned(pinned, &host, &path);
             }
             // For HTTPS, pin exact validated public IP + disable redirects & non-HTTPS protocols!
-            let resolve_arg = format!("{host}:{port}:{}", pinned.ip());
+            let resolve_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+            let resolve_ip = match pinned.ip() {
+                IpAddr::V6(v6) => format!("[{v6}]"),
+                IpAddr::V4(v4) => v4.to_string(),
+            };
+            let resolve_arg = format!("{resolve_host}:{port}:{resolve_ip}");
             let out = Command::new("curl")
                 .args([
                     "-fsS",

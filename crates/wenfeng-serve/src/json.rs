@@ -122,7 +122,9 @@ impl JsonVal {
             JsonVal::Null => out.push_str("null"),
             JsonVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             JsonVal::Num(n) => {
-                if n.fract() == 0.0 && n.abs() < 9e15 {
+                if !n.is_finite() {
+                    out.push_str("null");
+                } else if n.fract() == 0.0 && n.abs() < 9e15 {
                     out.push_str(&format!("{}", *n as i64));
                 } else {
                     out.push_str(&format!("{n}"));
@@ -160,6 +162,9 @@ pub fn parse_json(src: &str) -> Result<JsonVal, String> {
     let mut p = Parser { b: src.as_bytes(), i: 0, depth: 0 };
     let v = p.parse_val()?;
     p.skip_ws();
+    if p.i < p.b.len() {
+        return Err(format!("trailing garbage at byte {}", p.i));
+    }
     Ok(v)
 }
 

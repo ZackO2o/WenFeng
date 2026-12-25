@@ -336,7 +336,11 @@ impl PluginRegistry {
                 let seg = seg.trim();
                 if let Some(spec) = seg.strip_prefix("lora:") {
                     let (nm, sc) = if let Some((n, s)) = spec.split_once('@') {
-                        (n.trim(), s.trim().parse::<f32>().ok()?.clamp(-4.0, 4.0))
+                        let parsed = s.trim().parse::<f32>().ok()?;
+                        if !parsed.is_finite() {
+                            return None;
+                        }
+                        (n.trim(), parsed.clamp(-4.0, 4.0))
                     } else {
                         (spec.trim(), 1.0f32)
                     };
@@ -345,7 +349,11 @@ impl PluginRegistry {
                 } else if let Some(spec) = seg.strip_prefix("glp:") {
                     let (nm, al) = if let Some((n, s)) = spec.split_once('@') {
                         let m = self.find_glp(n.trim())?;
-                        (m, s.trim().parse::<f32>().ok()?.clamp(-4.0, 4.0))
+                        let parsed = s.trim().parse::<f32>().ok()?;
+                        if !parsed.is_finite() {
+                            return None;
+                        }
+                        (m, parsed.clamp(-4.0, 4.0))
                     } else {
                         let m = self.find_glp(spec.trim())?;
                         (m, m.default_alpha)
@@ -435,7 +443,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            bind_addr: "127.0.0.1:8299".into(),
+            bind_addr: "127.0.0.1:8199".into(),
             model_name: "DeepSeek-V4.1-Flash".into(),
             model_dir: "/data/models/DeepSeek-V4.1-Flash-1214".into(),
             mode: PrecisionMode::Lossless,
@@ -463,7 +471,7 @@ pub struct SamplingParams {
     pub json_strict: bool,
     /// True when the request binds external tools (activates Syntax-Exact DSML/JSON GLP Auto-Shield).
     pub has_tools: bool,
-    /// OpenAI / vLLM standard `ignore_eos`: continue generating until `max_tokens` even on EOS.
+    /// Standard `ignore_eos`: continue generating until `max_tokens` even on EOS.
     pub ignore_eos: bool,
 }
 
@@ -625,7 +633,7 @@ pub fn probe_gpu_telemetry_once() -> GpuTelemetry {
 }
 
 /// RAII Owned Slot Lease (`'static + Send`): guarantees O(1) KV page & slot release AFTER
-/// GPU kernels finish, AND wakes queued DS-Bot waiters even on panic or abrupt TCP disconnect!
+/// GPU kernels finish, AND wakes queued waiters even on panic or abrupt TCP disconnect!
 pub struct SlotLease {
     pool: Arc<Mutex<PagedKvPool>>,
     slot_cv: Arc<Condvar>,

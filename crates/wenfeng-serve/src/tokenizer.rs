@@ -344,9 +344,9 @@ impl BpeTokenizer {
 
     fn pretokenize(text: &str) -> Vec<&str> {
         // Exact 3-Stage DeepSeek-V4.1 `tokenizer.json` Pre-Tokenizer (zero external crates):
-        // Stage 1: Split(`\p{N}{1,3}`, Isolated) — spaces NEVER merge with digits!
-        // Stage 2: Split(`[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+`, Isolated) capped at <=12 chars!
-        // Stage 3: Punct+Word / Space+Word / Space+Punct / Newline / Space regex (capped at <=64B)!
+        // Stage 1: Split(`\p{N}{1,3}`, Isolated) — spaces never merge with digits.
+        // Stage 2: Split(`[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+`, Isolated) (unbounded run length).
+        // Stage 3: Official Punct+Word / Space+Word / Space+Punct / Newline / Space regex (unbounded run length).
         let mut chunks = Vec::with_capacity((text.len() / 4).max(16));
         let n = text.len();
         let mut seg_start = 0usize;
@@ -843,7 +843,7 @@ impl BpeTokenizer {
                                 let ord = last_tc_ids
                                     .iter()
                                     .position(|id| !id.is_empty() && id == &b.tool_use_id)
-                                    .unwrap_or(0);
+                                    .unwrap_or(usize::MAX);
                                 (ord, b.clone())
                             })
                             .collect();
