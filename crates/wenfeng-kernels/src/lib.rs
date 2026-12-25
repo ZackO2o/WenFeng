@@ -574,7 +574,6 @@ extern "C" {
         n_vit_w: i32,
         out_span_bf16_host: *mut u16,
     ) -> i32;
-    pub fn nr_engine_set_vocab_mask(handle: *mut std::ffi::c_void, mask_words: *const u32, n_words: i32) -> i32;
     pub fn nr_engine_set_vocab_mask_batch(
         handle: *mut std::ffi::c_void,
         mask_words: *const u32,

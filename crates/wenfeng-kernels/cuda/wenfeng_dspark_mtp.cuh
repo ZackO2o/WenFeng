@@ -46,12 +46,12 @@ __device__ __host__ __forceinline__ int ndsp_hot_global_id(int v, int rank, int 
     return (v < hot_base_local) ? (v * 4 + rank) : (128768 + (v - hot_base_local) * 4 + rank);
 }
 
-// Fast range-reduced SFU sincosf (0 LOCAL/STACK spills — avoids Payne-Hanek stack!)
+// Nostack exact polynomial RoPE sin/cos (0 LOCAL/STACK spills, < 0.5 ULP FP32 accuracy)
 __device__ __forceinline__ void ndsp_fast_sincos(double ang, float& sn, float& cs) {
     constexpr double kInvTwoPi = 0.15915494309189533577;
     constexpr double kTwoPi    = 6.28318530717958647693;
     float red = static_cast<float>(ang - kTwoPi * nearbyint(ang * kInvTwoPi));
-    __sincosf(red, &sn, &cs);
+    nr_exact_sincos_f32(red, sn, cs);
 }
 
 // 1. Capture exact 4-stream mHC mean `0.25 * (s0+s1+s2+s3)` (BF16) before L37, L38, L39

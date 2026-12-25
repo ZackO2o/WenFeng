@@ -409,22 +409,6 @@ fn parse_host_port(url: &str) -> Result<(String, String), String> {
     Ok((addr, host_port.to_string()))
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn build_chat_body(
     prompt: &str,
     max_tokens: usize,
@@ -441,7 +425,7 @@ fn build_chat_body(
     };
     format!(
         r#"{{"model":"deepseek-v4.1-flash","messages":[{{"role":"user","content":"{}"}}],"max_tokens":{},"temperature":{:.4},"top_p":{:.4},"seed":{},"stream":{}{},"chat_template_kwargs":{{"thinking":{}}}}}"#,
-        json_escape(prompt),
+        json::json_escape(prompt),
         max_tokens,
         temperature,
         top_p,
@@ -1376,8 +1360,31 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
     if any_fail { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
-/// Pure-Rust Zero-Spill SASS Gate (`wenfeng audit-sass [obj_or_binary...]`).
-/// Replaces Python tooling completely: verifies 0 `LDL`/`STL` local-memory spills across all sm_121a kernels.
+/// Counts `LDGSTS` instructions referencing any odd uniform register (`UR1`, `UR3`, `UR5`, ...),
+/// catching Blackwell `sm_121a` odd-UR `LDGSTS` descriptor/address hazards before deployment.
+fn count_odd_ur_ldgsts(sass_block: &str) -> usize {
+    sass_block
+        .lines()
+        .filter(|line| {
+            let has_ldgsts = line
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|tok| tok == "LDGSTS");
+            if !has_ldgsts {
+                return false;
+            }
+            line.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| {
+                    tok.strip_prefix("UR")
+                        .and_then(|num| num.parse::<u32>().ok())
+                        .is_some_and(|n| (n & 1) == 1)
+                })
+        })
+        .count()
+}
+
+/// Pure-Rust Zero-Spill & Zero-Odd-UR LDGSTS SASS Gate (`wenfeng audit-sass [obj_or_binary...]`).
+/// Replaces Python tooling completely: verifies 0 `LDL`/`STL` local-memory spills and 0 odd-UR `LDGSTS`
+/// instructions across all compiled Blackwell `sm_121a` kernels.
 pub fn cmd_audit_sass(args: &[String]) -> ExitCode {
     let mut targets: Vec<std::path::PathBuf> = args[1..].iter().map(std::path::PathBuf::from).collect();
     if targets.is_empty() {
@@ -1458,6 +1465,7 @@ pub fn cmd_audit_sass(args: &[String]) -> ExitCode {
 
     let mut total_k = 0usize;
     let mut fail = 0usize;
+    let mut total_odd_ur = 0usize;
     for obj in &targets {
         let mut cmd = std::process::Command::new(cuobjdump);
         if !child_path.is_empty() {
@@ -1490,15 +1498,21 @@ pub fn cmd_audit_sass(args: &[String]) -> ExitCode {
                         .any(|tok| tok == "LDL" || tok == "STL")
                 })
                 .count();
-            if ldl > 0 {
+            let odd_ur = count_odd_ur_ldgsts(blk);
+            total_odd_ur += odd_ur;
+            if ldl > 0 || odd_ur > 0 {
                 fail += 1;
             }
             let short = if name.len() > 68 { &name[..68] } else { name };
-            println!("  [{}] {:68} | LOCAL(LDL/STL)={ldl}", if ldl > 0 { "FAIL" } else { "PASS" }, short);
+            println!(
+                "  [{}] {:68} | LOCAL(LDL/STL)={ldl} | ODD_UR_LDGSTS={odd_ur}",
+                if ldl > 0 || odd_ur > 0 { "FAIL" } else { "PASS" },
+                short
+            );
         }
     }
     println!(
-        "\nSASS AUDIT SUMMARY: {}/{} kernels PASS (0 LOCAL/STACK spills) | objs={}",
+        "\nSASS AUDIT SUMMARY: {}/{} kernels PASS (0 LOCAL/STACK spills, {total_odd_ur} odd-UR LDGSTS) | objs={}",
         total_k.saturating_sub(fail),
         total_k,
         targets.len()
@@ -1874,5 +1888,22 @@ mod bench_cli_unit_tests {
         assert!(failures.failed(), "HTTP 500 must be recorded as a background failure");
         let msg = failures.first_error().unwrap_or_default();
         assert!(msg.contains("HTTP error"), "unexpected error message: {msg}");
+    }
+
+    #[test]
+    fn test_count_odd_ur_ldgsts_detects_odd_ur_and_passes_even_ur() {
+        let clean = "\
+            /*0100*/ LDGSTS.E.BYPASS.128 [R12+0x13400], desc[UR10][R14.64] ;\n\
+            /*0110*/ LDGSTS.E.BYPASS.128 [R14+UR6], [R18.64] ;\n\
+            /*0120*/ LDG.E.128 R4, [UR7+R2.64] ;\n\
+            /*0130*/ ULDC.64 UR7, c[0x0][0x180] ;\n";
+        assert_eq!(super::count_odd_ur_ldgsts(clean), 0);
+
+        let buggy = "\
+            /*0a90*/ LDGSTS.E.BYPASS.128 [R69+UR6], desc[UR7][R18.64] ;\n\
+            /*17a0*/ @P0 LDGSTS.E.BYPASS.128 [R12+0x13400], desc[UR10][R14.64] ;\n\
+            /*17b0*/ @!P0 LDGSTS.E.BYPASS.128 [R69+UR4+0x13400], desc[UR5][R14.64] ;\n\
+            /*17c0*/ LDGSTS.E.BYPASS.128 [R21+UR11], [R6.64] ;\n";
+        assert_eq!(super::count_odd_ur_ldgsts(buggy), 3);
     }
 }

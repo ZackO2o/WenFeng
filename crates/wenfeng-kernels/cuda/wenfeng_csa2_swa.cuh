@@ -753,13 +753,24 @@ void nr_idx_update_page_bbox_kernel(
     const int blk = d >> 5; // 0..3
     const size_t pg_base = static_cast<size_t>(phys_pg) * kNKvPageToks;
     float mn = 1e30f, mx = -1e30f;
+    bool has_nan_scale = false;
     for (int k = 0; k < cnt; ++k) {
         const size_t eidx = pg_base + k;
-        const float sc = nr_ue8m0_to_f32(__ldg(idx_k_sc + eidx * 4 + blk));
+        const uint8_t sc_u8 = __ldg(idx_k_sc + eidx * 4 + blk);
+        if (sc_u8 == 255u) {
+            has_nan_scale = true;
+            break;
+        }
+        const float sc = nr_ue8m0_to_f32(sc_u8);
         const uint8_t raw = *reinterpret_cast<const uint8_t*>(idx_k_fp8 + eidx * kNIdxDim + d);
         const float v = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&raw)) * sc;
         mn = fminf(mn, v);
         mx = fmaxf(mx, v);
+    }
+    if (has_nan_scale) {
+        // Conservative FP16 extremes on OCP MX NaN scale (UE8M0=255): never falsely prune this page!
+        mn = -65504.0f;
+        mx = 65504.0f;
     }
     const size_t out_off = static_cast<size_t>(phys_pg) * kNIdxDim + d;
     pmin[out_off] = __float2half(mn);
@@ -1077,7 +1088,7 @@ void nr_swa_csa2_1kernel_batch_invrope(
     float l_tot = 0.0f;
     #pragma unroll
     for (int w = 0; w < 8; ++w) l_tot = fmaf(sm_m[w], sm_l[w], l_tot);
-    const float inv_l = 1.0f / l_tot;
+    const float inv_l = nr_safe_inv_l(l_tot);
 
     __shared__ float sm_fin[kNHeadD];
     #pragma unroll
@@ -1095,7 +1106,7 @@ void nr_swa_csa2_1kernel_batch_invrope(
         const double cyc = static_cast<double>(pos) * static_cast<double>(freqs32[tid]) * 0.15915494309189533577;
         const float ang = static_cast<float>((cyc - rint(cyc)) * 6.28318530717958647692);
         float sn, cs;
-        __sincosf(ang, &sn, &cs);
+        nr_exact_sincos_f32(ang, sn, cs);
         float v0 = sm_fin[r0], v1 = sm_fin[r0 + 1];
         sm_fin[r0]     = v0 * cs + v1 * sn;
         sm_fin[r0 + 1] = -v0 * sn + v1 * cs;

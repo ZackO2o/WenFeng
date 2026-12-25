@@ -1082,8 +1082,6 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         const char* qm_env = std::getenv("WENFENG_QUEST_MIN_CL");
         c->quest_min_cl = (qm_env && qm_env[0]) ? std::max(4096, std::atoi(qm_env)) : 24576;
     }
-    cudaFuncSetAttribute(np4_moe_resw2_bf16atom_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4ResW2Smem)));
-    cudaFuncSetAttribute(np4_moe_resw2_band_compact_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4ResW2Smem)));
     cudaFuncSetAttribute(np4_moe_w1w3_mxfp4_256x64_k128_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4W13K128Smem)));
     cudaFuncSetAttribute(np4_moe_w1w3_mxfp4_64x64_k64_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4W13Small64Smem)));
     cudaFuncSetAttribute(np4_moe_w1w3_mxfp8_fp4_256x64_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4W13Fp8Fp4BigSmem)));
@@ -1097,7 +1095,6 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     cudaFuncSetAttribute(np4_idx_paged_grouped_splitk_mxfp8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4IdxQ16Fp8SlabSmem)));
     cudaFuncSetAttribute(np4_idx_paged_grouped_score_mxfp8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4IdxGrpScoreFp8Smem)));
     cudaFuncSetAttribute(np4_idx_paged_mxfp8_top512_batch_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4IdxPagedFp8Smem)));
-    cudaFuncSetAttribute(np4_moe_resw2_1shot_a_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4ResW2FullASmem)));
     cudaFuncSetAttribute(np4_moe_resw2_dbuf32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4ResW2Dbuf32Smem)));
     // Optional L2 Persisting Cache reservation (env WENFENG_L2_PERSIST_MB, default 0 so MoE gets full 24 MiB L2;
     // capped at <= 12 MiB on GB10 to stay strictly below the 14 MiB L2 way-partition cliff).
@@ -1110,8 +1107,6 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     }
     cudaFuncSetAttribute(np4_idx_q8_mxfp4_top512_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4IdxQ8Smem)));
     cudaFuncSetAttribute(np4_idx_q1_cand2048_mxfp4_top512_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4IdxCand2048Smem)));
-    cudaFuncSetAttribute(np4_swa_csa2_mqa64_tc_sm121_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4Mqa64Smem)));
-    cudaFuncSetAttribute(np4_mqa64_fp16_halfregq_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4Fp16HalfRegQSmem)));
     cudaFuncSetAttribute(np4_mqa64_fp16_v2_t_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4Fp16HalfRegQSmem)));
     cudaFuncSetAttribute(np4_mqa64_fp16_v2_t_kernel<true, false>,  cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4Fp16HalfRegQSmem)));
     cudaFuncSetAttribute(np4_mqa64_fp16_v2_t_kernel<false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4Fp16HalfRegQSmem)));
@@ -1122,7 +1117,6 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     cudaFuncSetAttribute(np4_mqa64_fp8_fast_v4_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4Fp8V4AttnSmem)));
     cudaFuncSetAttribute(np4_mqa64_fp8_v4_f16pv_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4Fp8V4AttnSmem)));
     cudaFuncSetAttribute(np4_mqa64_fp8_v4_f16pv_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4Fp8V4AttnSmem)));
-    cudaFuncSetAttribute(np4_swa_csa2_mqa16_rscore_k32_sm121_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Np4Mqa16RscoreSmem)));
 
     auto alloc = [&](auto** ptr, size_t bytes) -> bool {
         if (cudaMalloc(ptr, bytes) != cudaSuccess) return false;
@@ -1136,6 +1130,7 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     const size_t M = kNMaxBatch;
     const size_t MSP = kNMaxSpBatch;
     const size_t MS = kNMaxSmallBatch;
+    const size_t split_m = static_cast<size_t>(std::max(64, std::max(c->binv_max_m, std::min(256, max_slots * 8))));
     const bool vmm_kv_ok = nr_vmm_init_kv_pool(c, max_kv_pages);
     if (!alloc(&c->d_freqs, 2 * 32 * 4) ||
         !alloc(&c->d_swa_fp8, swa_e * kNHeadD) ||
@@ -1164,7 +1159,7 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         !alloc(&c->d_x_fp8, MSP * kNH) || !alloc(&c->d_x_sc, MSP * (kNH / 16)) ||
         !alloc(&c->d_qakv, MSP * 1792ULL * 2ULL) || !alloc(&c->d_qa_f16, MS * kNQLora * 2) ||
         !alloc(&c->d_qa_fp8, MSP * kNQLora) || !alloc(&c->d_qa_sc, MSP * (kNQLora / 32)) ||
-        !alloc(&c->d_qa_nvf4, MSP * (kNQLora / 2)) || !alloc(&c->d_qa_nvf4_sc, MSP * (kNQLora / 16)) ||
+        (c->sp4_nvfp4 && (!alloc(&c->d_qa_nvf4, MSP * (kNQLora / 2)) || !alloc(&c->d_qa_nvf4_sc, MSP * (kNQLora / 16)))) ||
         !alloc(&c->d_q_loc, MSP * 32768ULL * 2ULL) ||
         !alloc(&c->d_kv_cur_fp8, M * kNHeadD) || !alloc(&c->d_kv_cur_sc, M * 16) ||
         !alloc(&c->d_attn_o, MSP * 8192 * 2) || !alloc(&c->d_o_f16, MS * 8192 * 2) ||
@@ -1207,15 +1202,15 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         !alloc(&c->d_work_ctr, 64ULL) ||
         !alloc(&c->d_iq_fp4, MSP * 32ULL * 128ULL) || !alloc(&c->d_iq_sc4, MSP * 32ULL * 4ULL) ||
         !alloc(&c->d_idxk_flat_fp4, 1048576ULL * 128ULL) || !alloc(&c->d_idxk_flat_sc, 1048576ULL * 4ULL) ||
-        !alloc(&c->d_idxk_pg_mid_fp4, 16384ULL * 128ULL) || !alloc(&c->d_idxk_pg_mid_sc, 16384ULL * 4ULL) ||
-        !alloc(&c->d_idxk_pg_rad_fp4, 16384ULL * 128ULL) || !alloc(&c->d_idxk_pg_rad_sc, 16384ULL * 4ULL) ||
+        ((c->prefill_mxfp4 && c->prefill_quest) && (!alloc(&c->d_idxk_pg_mid_fp4, 16384ULL * 128ULL) || !alloc(&c->d_idxk_pg_mid_sc, 16384ULL * 4ULL))) ||
+        ((c->prefill_mxfp4 && c->prefill_quest) && (!alloc(&c->d_idxk_pg_rad_fp4, 16384ULL * 128ULL) || !alloc(&c->d_idxk_pg_rad_sc, 16384ULL * 4ULL))) ||
         !alloc(&c->d_idx_cand_v, 768ULL * 1024ULL * 4ULL) || !alloc(&c->d_idx_cand_i, 768ULL * 1024ULL * 4ULL) ||
         !alloc(&c->d_idx_blk_scores, 16ULL * 1024ULL * 1024ULL * 4ULL) ||
-        !alloc(&c->d_idx_cand_blks, MSP * 2048ULL * 4ULL) ||
+        ((c->idx_2lvl && c->prefill_mxfp4) && !alloc(&c->d_idx_cand_blks, MSP * 2048ULL * 4ULL)) ||
         !alloc(&c->d_idx_grp_meta, sizeof(Np4IdxGrpMeta)) ||
-        !alloc(&c->d_mqa_split_o, 256ULL * 8ULL * 8192ULL * 4ULL) ||
-        !alloc(&c->d_mqa_split_m, 256ULL * 8ULL * 16ULL * 4ULL) ||
-        !alloc(&c->d_mqa_split_l, 256ULL * 8ULL * 16ULL * 4ULL) ||
+        !alloc(&c->d_mqa_split_o, split_m * 8ULL * 8192ULL * 4ULL) ||
+        !alloc(&c->d_mqa_split_m, split_m * 8ULL * 16ULL * 4ULL) ||
+        !alloc(&c->d_mqa_split_l, split_m * 8ULL * 16ULL * 4ULL) ||
         !alloc(&c->d_xq, kNH) || !alloc(&c->d_xq_batch, MS * kNH) ||
         !alloc(&c->d_xmeta, 16) || !alloc(&c->d_xmeta_batch, MS * 3 * 4) ||
         !alloc(&c->d_cub, kNVocabL * 8) ||
@@ -8826,10 +8821,6 @@ extern "C" int nr_engine_set_vocab_mask_batch(
     c->vocab_mask_rows = n_rows;
     c->vocab_mask_stride = (n_rows > 1) ? n_words : 0;
     return 0;
-}
-
-extern "C" int nr_engine_set_vocab_mask(void* handle, const uint32_t* mask_words, int n_words) {
-    return nr_engine_set_vocab_mask_batch(handle, mask_words, 1, n_words);
 }
 
 extern "C" int nr_engine_clear_vocab_mask(void* handle) {

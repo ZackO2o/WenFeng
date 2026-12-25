@@ -498,7 +498,7 @@ impl TieredKvStore {
     }
 
     /// Releases all L2 RAM slab buffers under urgent MemGuard pressure (retaining L3 NVMe entries),
-    /// returning the number of MiB reclaimed back to the OS allocator.
+    /// returning the number of MiB reclaimed back to the OS allocator without shrinking the page table.
     pub fn clear_l2_ram(&mut self) -> usize {
         let mut freed_bytes = 0usize;
         self.entries.retain(|_, meta| meta.tier != KvTier::L2RamSlab);
@@ -506,7 +506,7 @@ impl TieredKvStore {
             freed_bytes += page.capacity();
             *page = Vec::new();
         }
-        self.l2_pages.clear();
+        self.l2_pages.resize_with(self.l2_capacity_pages, Vec::new);
         self.l2_free = (0..self.l2_capacity_pages).rev().collect();
         self.stats.l2_entries = 0;
         freed_bytes / (1024 * 1024)
@@ -785,5 +785,26 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_clear_l2_ram_preserves_table_len_and_allows_subsequent_put() {
+        let mut store = TieredKvStore::new(0, 4, 2, None, 0);
+        let k1 = PrefixHash128::from_tokens(&[1, 2, 3, 4]);
+        let k2 = PrefixHash128::from_tokens(&[5, 6, 7, 8]);
+        let payload = vec![0xABu8; 64_000];
+        store.put(k1, 128, &payload).expect("initial put");
+        assert_eq!(store.telemetry().l2_entries, 1);
+
+        let _ = store.clear_l2_ram();
+        assert_eq!(store.telemetry().l2_entries, 0);
+        assert!(store.get(k1).is_none());
+
+        // Subsequent put after clear_l2_ram must succeed cleanly (no index-out-of-bounds panic!)
+        store.put(k2, 256, &payload).expect("put after clear_l2_ram");
+        assert_eq!(store.telemetry().l2_entries, 1);
+        let (_, seq, got) = store.get(k2).expect("get after clear_l2_ram");
+        assert_eq!(seq, 256);
+        assert_eq!(got, payload);
     }
 }

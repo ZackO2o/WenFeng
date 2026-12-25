@@ -1752,13 +1752,17 @@ where
     let body_deadline = body_timeout.map(|d| Instant::now() + d);
     if is_chunked {
         return match read_chunked_body_bounded(reader, max_body, body_deadline, set_timeout) {
-            Ok(body) => HttpReadResult::Ok(ParsedHttpRequest {
-                method,
-                path,
-                body: String::from_utf8_lossy(&body).into_owned(),
-                keep_alive,
-                auth_token,
-            }),
+            Ok(body) => {
+                let body_str = String::from_utf8(body)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                HttpReadResult::Ok(ParsedHttpRequest {
+                    method,
+                    path,
+                    body: body_str,
+                    keep_alive,
+                    auth_token,
+                })
+            }
             Err(Ok(msg)) => HttpReadResult::BadRequest(msg),
             Err(Err(true)) => HttpReadResult::TooLarge,
             Err(Err(false)) => HttpReadResult::Closed,
@@ -1782,10 +1786,12 @@ where
             Err(_) => return HttpReadResult::Closed,
         }
     }
+    let body_str = String::from_utf8(body)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     HttpReadResult::Ok(ParsedHttpRequest {
         method,
         path,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body: body_str,
         keep_alive,
         auth_token,
     })

@@ -931,7 +931,7 @@ void ntc_gemm_mxfp8_m16_n32_k256_rope_kernel(
             double ang = static_cast<double>(__ldg(positions + gr0)) * freq;
             ang -= rint(ang * kInvTwoPi) * kTwoPi;
             float sn, cs;
-            __sincosf(static_cast<float>(ang), &sn, &cs);
+            nr_exact_sincos_f32(static_cast<float>(ang), sn, cs);
             const float x0 = __bfloat162float(__float2bfloat16(d0));
             const float x1 = __bfloat162float(__float2bfloat16(d1));
             const size_t i0 = static_cast<size_t>(gr0) * N + gc0;
@@ -942,7 +942,7 @@ void ntc_gemm_mxfp8_m16_n32_k256_rope_kernel(
             double ang = static_cast<double>(__ldg(positions + gr1)) * freq;
             ang -= rint(ang * kInvTwoPi) * kTwoPi;
             float sn, cs;
-            __sincosf(static_cast<float>(ang), &sn, &cs);
+            nr_exact_sincos_f32(static_cast<float>(ang), sn, cs);
             const float x0 = __bfloat162float(__float2bfloat16(d2));
             const float x1 = __bfloat162float(__float2bfloat16(d3));
             const size_t i1 = static_cast<size_t>(gr1) * N + gc0;
@@ -6766,8 +6766,8 @@ void ntc_swa_csa2_mqa16_tc_sm121_kernel(
 
     // 5. Normalize into smQ (dims 0..447) + FP32 smKV-reused (tail 448..511), exact FP32 Inv-RoPE, store O_out!
     float* sm_tail = reinterpret_cast<float*>(&smKV[0][0]);
-    const float inv_l0 = 1.0f / sm_l[g];
-    const float inv_l1 = 1.0f / sm_l[g + 8];
+    const float inv_l0 = nr_safe_inv_l(sm_l[g]);
+    const float inv_l1 = nr_safe_inv_l(sm_l[g + 8]);
     #pragma unroll
     for (int ni = 0; ni < 8; ++ni) {
         const int c = d_warp + ni * 8 + t * 2;
@@ -6796,7 +6796,7 @@ void ntc_swa_csa2_mqa16_tc_sm121_kernel(
         double ang = static_cast<double>(pos) * static_cast<double>(freqs32[tid]);
         ang -= rint(ang * kInvTwoPi) * kTwoPi;
         float sn, cs;
-        __sincosf(static_cast<float>(ang), &sn, &cs);
+        nr_exact_sincos_f32(static_cast<float>(ang), sn, cs);
         sm_sn[tid] = sn;
         sm_cs[tid] = cs;
     }
@@ -7170,7 +7170,7 @@ void ntc_mqa16_split4_combine_kernel(
         w_arr[s] = (ls_arr[s] > 0.0f) ? __expf(ms_arr[s] - m_all) : 0.0f;
         l_sum += ls_arr[s] * w_arr[s];
     }
-    const float inv_l = 1.0f / l_sum;
+    const float inv_l = nr_safe_inv_l(l_sum);
 
     const size_t ho = static_cast<size_t>(h) * 512ULL + static_cast<size_t>(d0);
     float acc0 = 0.0f, acc1 = 0.0f;
@@ -7192,7 +7192,7 @@ void ntc_mqa16_split4_combine_kernel(
         double ang = static_cast<double>(positions[m]) * static_cast<double>(freqs32[p]);
         ang -= rint(ang * kInvTwoPi) * kTwoPi;
         float sn, cs;
-        __sincosf(static_cast<float>(ang), &sn, &cs);
+        nr_exact_sincos_f32(static_cast<float>(ang), sn, cs);
         const float r0 = v0 * cs + v1 * sn;
         const float r1 = -v0 * sn + v1 * cs;
         v0 = r0;

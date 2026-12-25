@@ -324,6 +324,200 @@ pub fn sample_top256_spec_verify(cands: &mut [(i32, f32)], cfg: SlotSampleCfg, _
     sample_top256_exact(cands, cfg)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClusterAgreeFingerprint {
+    pub ver_hash: u64,
+    pub exe_hash: u64,
+    pub runtime_flags: u64,
+    pub max_slots: u32,
+    pub max_kv_pages: u32,
+    pub binv_max_m: u32,
+    pub model_index_hash: u64,
+    pub ced_replay_win: u32,
+    pub ag4_max_m: u32,
+}
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[cfg(target_os = "linux")]
+fn fnv1a_file_or_zero(path: &str) -> u64 {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let mut h = 0xcbf29ce484222325u64;
+    let mut buf = [0u8; 65536];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => return h | 1,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+            Err(_) => return 0,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_local_agree_fingerprint(cfg: &ClusterNodeConfig) -> ClusterAgreeFingerprint {
+    let env = rt_env();
+    let mode_turbo = cfg.mode == PrecisionMode::Turbo;
+    let prefill_mxfp4 = env.prefill_mxfp4_env.unwrap_or(mode_turbo);
+    let prefill_quest = std::env::var("WENFENG_PREFILL_QUEST").as_deref() == Ok("1")
+        || (mode_turbo && std::env::var("WENFENG_PREFILL_QUEST").as_deref() != Ok("0"));
+    let idx_2lvl = std::env::var("WENFENG_IDX_2LVL").as_deref() != Ok("0");
+    let dspark_diet = std::env::var("WENFENG_DSPARK_DIET").as_deref() != Ok("0");
+    let dspark_fp4_tc = std::env::var("WENFENG_DSPARK_FP4_TC").as_deref() != Ok("0");
+    let smallm_tc = std::env::var("WENFENG_SMALLM_TC").as_deref() != Ok("0");
+    let async_mhc = std::env::var("WENFENG_ASYNC_MHC").as_deref() != Ok("0");
+    let vmm_kv = std::env::var("WENFENG_VMM_KV").as_deref() != Ok("0");
+    let mut flags = 0u64;
+    for (bit, on) in [
+        (0u32, mode_turbo),
+        (1, prefill_mxfp4),
+        (2, prefill_quest),
+        (3, idx_2lvl),
+        (4, env.seg_graph),
+        (5, env.ag4_on),
+        (6, env.tree_dspark),
+        (7, env.w2_f16_band_on),
+        (8, env.w2_det_i32),
+        (9, env.chain2_on),
+        (10, dspark_diet),
+        (11, dspark_fp4_tc),
+        (12, smallm_tc),
+        (13, async_mhc),
+        (14, vmm_kv),
+        (15, env.dspark_multi_graph),
+    ] {
+        if on {
+            flags |= 1u64 << bit;
+        }
+    }
+    let local_binv_u32: u32 = std::env::var("WENFENG_BINV_MAX_M")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(16);
+    let idx_path = format!("{}/model.safetensors.index.json", cfg.model_dir.trim_end_matches('/'));
+    ClusterAgreeFingerprint {
+        ver_hash: fnv1a_bytes(env!("CARGO_PKG_VERSION").as_bytes()),
+        exe_hash: fnv1a_file_or_zero("/proc/self/exe"),
+        runtime_flags: flags,
+        max_slots: cfg.max_slots as u32,
+        max_kv_pages: cfg.max_kv_pages as u32,
+        binv_max_m: local_binv_u32,
+        model_index_hash: fnv1a_file_or_zero(&idx_path),
+        ced_replay_win: env.ced_replay_win as u32,
+        ag4_max_m: env.ag4_max_m as u32,
+    }
+}
+
+pub(crate) fn encode_wfc2_frame(fp: &ClusterAgreeFingerprint) -> [u8; 64] {
+    let mut agree = [0u8; 64];
+    agree[0..4].copy_from_slice(b"WFC2");
+    agree[4..12].copy_from_slice(&fp.ver_hash.to_le_bytes());
+    agree[12..20].copy_from_slice(&fp.exe_hash.to_le_bytes());
+    agree[20..28].copy_from_slice(&fp.runtime_flags.to_le_bytes());
+    agree[28..32].copy_from_slice(&fp.max_slots.to_le_bytes());
+    agree[32..36].copy_from_slice(&fp.max_kv_pages.to_le_bytes());
+    agree[36..40].copy_from_slice(&fp.binv_max_m.to_le_bytes());
+    agree[40..48].copy_from_slice(&fp.model_index_hash.to_le_bytes());
+    agree[48..52].copy_from_slice(&fp.ced_replay_win.to_le_bytes());
+    agree[52..56].copy_from_slice(&fp.ag4_max_m.to_le_bytes());
+    agree
+}
+
+pub(crate) fn verify_wfc2_frame(rank: i32, agree: &[u8; 64], local: &ClusterAgreeFingerprint) -> Result<(), String> {
+    if &agree[0..4] != b"WFC2" {
+        return Err(format!("rank {rank} received invalid WFC2 cluster agreement magic"));
+    }
+    let head = ClusterAgreeFingerprint {
+        ver_hash: u64::from_le_bytes(agree[4..12].try_into().unwrap()),
+        exe_hash: u64::from_le_bytes(agree[12..20].try_into().unwrap()),
+        runtime_flags: u64::from_le_bytes(agree[20..28].try_into().unwrap()),
+        max_slots: u32::from_le_bytes(agree[28..32].try_into().unwrap()),
+        max_kv_pages: u32::from_le_bytes(agree[32..36].try_into().unwrap()),
+        binv_max_m: u32::from_le_bytes(agree[36..40].try_into().unwrap()),
+        model_index_hash: u64::from_le_bytes(agree[40..48].try_into().unwrap()),
+        ced_replay_win: u32::from_le_bytes(agree[48..52].try_into().unwrap()),
+        ag4_max_m: u32::from_le_bytes(agree[52..56].try_into().unwrap()),
+    };
+    if head.ver_hash != local.ver_hash {
+        return Err(format!(
+            "rank {rank} version mismatch vs rank 0 (local={})",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    if head.exe_hash != 0 && local.exe_hash != 0 && head.exe_hash != local.exe_hash {
+        return Err(format!(
+            "rank {rank} binary build digest mismatch vs rank 0 (local={:#018x}, head={:#018x}); sync /root/WenFeng/bin/wenfeng across all 4 nodes",
+            local.exe_hash, head.exe_hash
+        ));
+    }
+    if (head.runtime_flags & 1) != (local.runtime_flags & 1) {
+        return Err(format!(
+            "rank {rank} precision mode mismatch vs rank 0 (local={}, head={})",
+            local.runtime_flags & 1,
+            head.runtime_flags & 1
+        ));
+    }
+    if head.runtime_flags != local.runtime_flags {
+        return Err(format!(
+            "rank {rank} runtime feature flags mismatch vs rank 0 (local={:#06x}, head={:#06x}, diff={:#06x})",
+            local.runtime_flags,
+            head.runtime_flags,
+            local.runtime_flags ^ head.runtime_flags
+        ));
+    }
+    if head.max_slots != local.max_slots {
+        return Err(format!(
+            "rank {rank} max_concurrency mismatch vs rank 0 (local={}, head={})",
+            local.max_slots, head.max_slots
+        ));
+    }
+    if head.max_kv_pages != local.max_kv_pages {
+        return Err(format!(
+            "rank {rank} max_kv_pages mismatch vs rank 0 (local={}, head={})",
+            local.max_kv_pages, head.max_kv_pages
+        ));
+    }
+    if head.binv_max_m != local.binv_max_m {
+        return Err(format!(
+            "rank {rank} WENFENG_BINV_MAX_M mismatch vs rank 0 (local={}, head={})",
+            local.binv_max_m, head.binv_max_m
+        ));
+    }
+    if head.model_index_hash != 0 && local.model_index_hash != 0 && head.model_index_hash != local.model_index_hash {
+        return Err(format!(
+            "rank {rank} model.safetensors.index.json mismatch vs rank 0 (local={:#018x}, head={:#018x})",
+            local.model_index_hash, head.model_index_hash
+        ));
+    }
+    if head.ced_replay_win != local.ced_replay_win {
+        return Err(format!(
+            "rank {rank} WENFENG_CED_REPLAY_WIN mismatch vs rank 0 (local={}, head={})",
+            local.ced_replay_win, head.ced_replay_win
+        ));
+    }
+    if head.ag4_max_m != local.ag4_max_m {
+        return Err(format!(
+            "rank {rank} WENFENG_AG4_MAX_M mismatch vs rank 0 (local={}, head={})",
+            local.ag4_max_m, head.ag4_max_m
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct ClusterNodeConfig {
     pub rank: i32,
@@ -542,55 +736,17 @@ impl ResidentClusterEngine {
             )
             .map_err(|rc| format!("Ring4Session::open failed rc={rc}"))?;
 
-            // 64-byte Cluster Startup Configuration Agreement Frame:
-            // Verifies all 4 ranks agree on engine version, precision mode, max_slots, max_kv_pages,
-            // and BINV threshold before loading weights so misconfigured clusters fail fast with the exact field name.
+            // 64-byte Cluster Startup Configuration Agreement Frame (WFC2):
+            // Verifies all 4 ranks agree on engine version, binary build digest (/proc/self/exe),
+            // precision mode, runtime feature bitmask, model.safetensors.index.json digest (when local),
+            // max_slots, max_kv_pages, BINV, CED replay window, and AG4 cap before loading weights.
             {
-                let mut ver_hash = 0xcbf29ce484222325u64;
-                for &b in env!("CARGO_PKG_VERSION").as_bytes() {
-                    ver_hash ^= b as u64;
-                    ver_hash = ver_hash.wrapping_mul(0x100000001b3);
-                }
-                let local_mode_u32 = if cfg.mode == PrecisionMode::Turbo { 1u32 } else { 0u32 };
-                let local_binv_u32: u32 = std::env::var("WENFENG_BINV_MAX_M")
-                    .ok()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(16);
-                let mut agree = [0u8; 64];
-                if cfg.rank == 0 {
-                    agree[0..4].copy_from_slice(b"WFC1");
-                    agree[4..12].copy_from_slice(&ver_hash.to_le_bytes());
-                    agree[12..16].copy_from_slice(&local_mode_u32.to_le_bytes());
-                    agree[16..20].copy_from_slice(&(cfg.max_slots as u32).to_le_bytes());
-                    agree[20..24].copy_from_slice(&(cfg.max_kv_pages as u32).to_le_bytes());
-                    agree[24..28].copy_from_slice(&local_binv_u32.to_le_bytes());
-                }
+                let local_fp = collect_local_agree_fingerprint(cfg);
+                let mut agree = if cfg.rank == 0 { encode_wfc2_frame(&local_fp) } else { [0u8; 64] };
                 ring.bcast_cmd(&mut agree)
                     .map_err(|rc| format!("cluster startup agreement broadcast failed rc={rc}"))?;
                 if cfg.rank != 0 {
-                    if &agree[0..4] != b"WFC1" {
-                        return Err(format!("rank {} received invalid cluster agreement magic", cfg.rank));
-                    }
-                    let head_ver = u64::from_le_bytes(agree[4..12].try_into().unwrap());
-                    let head_mode = u32::from_le_bytes(agree[12..16].try_into().unwrap());
-                    let head_slots = u32::from_le_bytes(agree[16..20].try_into().unwrap());
-                    let head_kv = u32::from_le_bytes(agree[20..24].try_into().unwrap());
-                    let head_binv = u32::from_le_bytes(agree[24..28].try_into().unwrap());
-                    if head_ver != ver_hash {
-                        return Err(format!("rank {} version mismatch vs rank 0 (local={})", cfg.rank, env!("CARGO_PKG_VERSION")));
-                    }
-                    if head_mode != local_mode_u32 {
-                        return Err(format!("rank {} precision mode mismatch vs rank 0 (local={}, head={})", cfg.rank, local_mode_u32, head_mode));
-                    }
-                    if head_slots != cfg.max_slots as u32 {
-                        return Err(format!("rank {} max_concurrency mismatch vs rank 0 (local={}, head={})", cfg.rank, cfg.max_slots, head_slots));
-                    }
-                    if head_kv != cfg.max_kv_pages as u32 {
-                        return Err(format!("rank {} max_kv_pages mismatch vs rank 0 (local={}, head={})", cfg.rank, cfg.max_kv_pages, head_kv));
-                    }
-                    if head_binv != local_binv_u32 {
-                        return Err(format!("rank {} WENFENG_BINV_MAX_M mismatch vs rank 0 (local={}, head={})", cfg.rank, local_binv_u32, head_binv));
-                    }
+                    verify_wfc2_frame(cfg.rank, &agree, &local_fp)?;
                 }
             }
 
@@ -1109,7 +1265,7 @@ impl ResidentClusterEngine {
                 ilv_layer_us_ewma_16k: 32_000,
                 pending_vis_rows: Vec::new(),
                 pending_vis_bf16: Vec::new(),
-                eng_bf16_buf: vec![0u16; MAX_STEP_BATCH * 6144],
+                eng_bf16_buf: Vec::new(),
                 eng_bf16_buf_l14: Vec::new(),
                 eng_sp4_buf_l1: Vec::new(),
                 eng_sp4_buf_l14: Vec::new(),
@@ -4979,8 +5135,10 @@ impl ResidentClusterEngine {
 
         let loop_res: Result<(), String> = if interleave_sp4 {
             // On-Demand 8-Segment Layer-Boundary Interleaved SP4 Prefill (`[2, 5, 8, 11, 14, 17, 20]`).
-            // Synchronous per-layer L1/L14 Engram (~1.2ms each) keeps `self.engram_reader` free for interleaved decode!
-            let _ = (tx_l1, rx_l1, tx_l14, rx_l14, tx_rids14, rx_rids14, tx_next_l1, rx_next_l1, b_next, next_l1_job, pre_l1_opt);
+            // Reuses already-prefetched L1 Engram when available (avoiding wasted NVMe I/O), and runs
+            // synchronous L1/L14 Engram only on misses so `self.engram_reader` stays free for decode!
+            let _ = (tx_l1, rx_l1, tx_l14, rx_l14, tx_rids14, rx_rids14, tx_next_l1, rx_next_l1, b_next, next_l1_job);
+            let mut ilv_pre_l1 = pre_l1_opt;
             unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(self.gpu, 0, 0, 0, 0, w2_nb); }
             let rc = unsafe {
                 wenfeng_kernels::nr_engine_sp4_embed_batch(
@@ -5002,20 +5160,29 @@ impl ResidentClusterEngine {
             let mut slice_layers = 0u64;
             for lid in 0..NUM_LAYERS {
                 if lid == 1 || lid == 14 {
-                    let mut rids = vec![0u64; m * ENGRAM_ROWS_PER_LAYER];
-                    let el_idx = if lid == 1 { 0 } else { 1 };
-                    for (mi, toks4) in engram_toks4.iter().enumerate() {
-                        rids[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER]
-                            .copy_from_slice(&self.engram_hash.row_ids(el_idx, *toks4));
-                    }
-                    let buf_ref = if lid == 1 { &mut b1 } else { &mut b14 };
-                    let cnts = if let Some(ref w) = self.engram_worker {
-                        let mut rdr = w.take_reader();
-                        let res = rdr.fetch_sp4_packed(lid as u32, &rids, m, buf_ref, eng_alloc_stride);
-                        w.put_reader(rdr);
-                        res?
+                    let (buf_ref, cnts, use_stride) = if lid == 1 && ilv_pre_l1.is_some() {
+                        let pre = ilv_pre_l1.take().unwrap();
+                        b1 = pre.buf;
+                        (&mut b1, pre.cnts, pre.alloc_stride)
                     } else {
-                        self.engram_reader.as_mut().unwrap().fetch_sp4_packed(lid as u32, &rids, m, buf_ref, eng_alloc_stride)?
+                        let mut rids = vec![0u64; m * ENGRAM_ROWS_PER_LAYER];
+                        let el_idx = if lid == 1 { 0 } else { 1 };
+                        for (mi, toks4) in engram_toks4.iter().enumerate() {
+                            rids[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER]
+                                .copy_from_slice(&self.engram_hash.row_ids(el_idx, *toks4));
+                        }
+                        let br = if lid == 1 { &mut b1 } else { &mut b14 };
+                        let c = if let Some(ref w) = self.engram_worker {
+                            let mut rdr = w.take_reader();
+                            let res = rdr.fetch_sp4_packed(lid as u32, &rids, m, br, eng_alloc_stride);
+                            w.put_reader(rdr);
+                            res?
+                        } else if let Some(ref mut rdr) = self.engram_reader {
+                            rdr.fetch_sp4_packed(lid as u32, &rids, m, br, eng_alloc_stride)?
+                        } else {
+                            return Err("engram_reader missing".into());
+                        };
+                        (br, c, eng_alloc_stride)
                     };
                     let local_max = cnts.iter().copied().max().unwrap_or(0);
                     let mut recv_4x = [0u8; 16];
@@ -5033,7 +5200,7 @@ impl ResidentClusterEngine {
                         let copy_len = 16 + (cnts[d] as usize) * 272;
                         unsafe {
                             std::ptr::copy_nonoverlapping(
-                                (src_addr + d * eng_alloc_stride) as *const u8,
+                                (src_addr + d * use_stride) as *const u8,
                                 (rdma_addr + d * tight_stride) as *mut u8,
                                 copy_len,
                             );
@@ -6208,5 +6375,41 @@ mod spec_sampling_tests {
         assert!(ResidentClusterEngine::validate_vocab_mask_batch(0, 1, words).is_err());
         assert!(ResidentClusterEngine::validate_vocab_mask_batch(1 * words, 1, 0).is_err());
         assert!(ResidentClusterEngine::validate_vocab_mask_batch(2 * words - 1, 2, words).is_err());
+    }
+
+    #[test]
+    fn test_wfc2_startup_agreement_catches_binary_flags_and_model_drift() {
+        let base = ClusterAgreeFingerprint {
+            ver_hash: fnv1a_bytes(env!("CARGO_PKG_VERSION").as_bytes()),
+            exe_hash: 0x1122_3344_5566_7789,
+            runtime_flags: 0x0000_0000_0000_fbf8,
+            max_slots: 64,
+            max_kv_pages: 48_000,
+            binv_max_m: 16,
+            model_index_hash: 0xaaaa_bbbb_cccc_dddd,
+            ced_replay_win: 128,
+            ag4_max_m: 512,
+        };
+        let frame = encode_wfc2_frame(&base);
+        assert!(verify_wfc2_frame(1, &frame, &base).is_ok());
+
+        // Zero-disk HF worker has model_index_hash == 0 and must still pass cleanly
+        let zero_disk_worker = ClusterAgreeFingerprint { model_index_hash: 0, ..base };
+        assert!(verify_wfc2_frame(2, &frame, &zero_disk_worker).is_ok());
+
+        // Stale binary on worker must fail fast with binary digest error
+        let stale_bin = ClusterAgreeFingerprint { exe_hash: 0xdead_beef_cafe_0001, ..base };
+        let err = verify_wfc2_frame(3, &frame, &stale_bin).unwrap_err();
+        assert!(err.contains("binary build digest mismatch"), "unexpected err: {err}");
+
+        // Runtime feature flag drift (e.g. SEG_GRAPH=0 on worker) must fail fast
+        let flag_drift = ClusterAgreeFingerprint { runtime_flags: base.runtime_flags ^ (1 << 4), ..base };
+        let err = verify_wfc2_frame(1, &frame, &flag_drift).unwrap_err();
+        assert!(err.contains("runtime feature flags mismatch"), "unexpected err: {err}");
+
+        // Model index mismatch when both nodes have local weights must fail fast
+        let model_drift = ClusterAgreeFingerprint { model_index_hash: 0x1234_5678_9abc_def1, ..base };
+        let err = verify_wfc2_frame(2, &frame, &model_drift).unwrap_err();
+        assert!(err.contains("model.safetensors.index.json mismatch"), "unexpected err: {err}");
     }
 }

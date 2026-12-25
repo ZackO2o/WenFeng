@@ -610,6 +610,92 @@ impl PagedKvPool {
         reclaimed
     }
 
+    /// SSD-TRIM High-Address-First Unpinned Tail Eviction:
+    /// Defeats VMM tail-pinning by evicting unpinned radix leaves and short-prefix entries whose
+    /// physical pages sit at the highest indices (above the live watermark), allowing `nr_engine_vmm_shrink`
+    /// to actually `cuMemUnmap` physical UMA slabs instead of returning 0 MiB behind a single high leaf.
+    pub fn evict_high_tail_unpinned(&mut self, max_evict_blocks: usize) -> usize {
+        let mut evicted_blocks = 0usize;
+        while evicted_blocks < max_evict_blocks {
+            let Some(cur_max) = self.max_allocated_page() else {
+                break;
+            };
+            // Find unpinned radix leaf holding the highest physical page index
+            let mut best_leaf: Option<(u32, u64)> = None;
+            for &h in &self.leaves {
+                if let Some(b) = self.prefix_cache.get(&h) {
+                    if b.refcount == 0 {
+                        let hi = b.pages.iter().copied().max().unwrap_or(0);
+                        if best_leaf.map_or(true, |(bh, _)| hi > bh) {
+                            best_leaf = Some((hi, h));
+                        }
+                    }
+                }
+            }
+            // Also check unpinned short-prefix entries holding high pages
+            let mut best_short: Option<(u32, usize)> = None;
+            for (i, e) in self.short_prefixes.iter().enumerate() {
+                let hi = e.pages.iter().copied().filter(|&p| p != u32::MAX).max().unwrap_or(0);
+                if best_short.map_or(true, |(bh, _)| hi > bh) {
+                    best_short = Some((hi, i));
+                }
+            }
+            // Only evict if the highest unpinned entry is actually near/at the live tail (within top 8,192 pages)
+            let tail_floor = cur_max.saturating_sub(8192) as u32;
+            let leaf_hi = best_leaf.map(|(p, _)| p).unwrap_or(0);
+            let short_hi = best_short.map(|(p, _)| p).unwrap_or(0);
+            if leaf_hi < tail_floor && short_hi < tail_floor {
+                break;
+            }
+            if short_hi >= leaf_hi {
+                let Some((_, sidx)) = best_short else { break };
+                let e = self.short_prefixes.swap_remove(sidx);
+                for &pg in &e.pages {
+                    if pg != u32::MAX {
+                        self.free_page(pg);
+                    }
+                }
+                self.free_swa_snaps.push(e.swa_snap_id);
+                self.prefix_evictions += 1;
+                evicted_blocks += 1;
+            } else {
+                let Some((_, vh)) = best_leaf else { break };
+                self.remove_leaf(vh);
+                if let Some(blk) = self.prefix_cache.remove(&vh) {
+                    for &pg in &blk.pages {
+                        self.free_page(pg);
+                    }
+                    if let Some(sid) = blk.swa_snap_id {
+                        self.remove_snap_owner(vh);
+                        self.free_swa_snaps.push(sid);
+                    }
+                    for &(_, sid) in &blk.alt_swa_snaps {
+                        if !self.free_swa_snaps.contains(&sid) {
+                            self.free_swa_snaps.push(sid);
+                        }
+                    }
+                    if !blk.alt_swa_snaps.is_empty() {
+                        self.remove_snap_owner(vh);
+                    }
+                    if blk.parent_hash != 0 {
+                        let parent_now_leaf = if let Some(parent) = self.prefix_cache.get_mut(&blk.parent_hash) {
+                            parent.child_count = parent.child_count.saturating_sub(1);
+                            parent.child_count == 0
+                        } else {
+                            false
+                        };
+                        if parent_now_leaf {
+                            self.add_leaf(blk.parent_hash);
+                        }
+                    }
+                    self.prefix_evictions += 1;
+                    evicted_blocks += 1;
+                }
+            }
+        }
+        evicted_blocks
+    }
+
     fn alloc_swa_snap_id(&mut self) -> Option<i32> {
         if let Some(id) = self.free_swa_snaps.pop() {
             return Some(id);
@@ -1304,6 +1390,7 @@ impl PagedKvPool {
 
         let mut out_snap: Option<i32> = None;
         let mut pt_swapped = false;
+        let mut committed_k = 0usize;
         for k in 0..new_blocks {
             let (h, p_hash, chunk, mm_h) = hashes[already_pinned + k];
             if let Some(existing_matches) = self.prefix_cache.get(&h).map(|e| e.tokens == chunk && e.mm_hash == mm_h) {
@@ -1313,11 +1400,12 @@ impl PagedKvPool {
                 }
                 // Exact prefix block already cached by another session: deduplicate & reclaim
                 // our private pages, pin the shared block, and CONTINUE caching the diverging tail!
-                let p0 = self.slot_pages[slot][0].remove(0);
-                let p1 = self.slot_pages[slot][1].remove(0);
-                let p2 = self.slot_pages[slot][2].remove(0);
-                let p3a = self.slot_pages[slot][3].remove(0);
-                let p3b = self.slot_pages[slot][3].remove(0);
+                let p0 = self.slot_pages[slot][0][k];
+                let p1 = self.slot_pages[slot][1][k];
+                let p2 = self.slot_pages[slot][2][k];
+                let p3a = self.slot_pages[slot][3][k * 2];
+                let p3b = self.slot_pages[slot][3][k * 2 + 1];
+                committed_k = k + 1;
                 for pg in [p0, p1, p2, p3a, p3b] {
                     self.free_page(pg);
                 }
@@ -1352,11 +1440,12 @@ impl PagedKvPool {
                 continue;
             }
 
-            let p0 = self.slot_pages[slot][0].remove(0);
-            let p1 = self.slot_pages[slot][1].remove(0);
-            let p2 = self.slot_pages[slot][2].remove(0);
-            let p3a = self.slot_pages[slot][3].remove(0);
-            let p3b = self.slot_pages[slot][3].remove(0);
+            let p0 = self.slot_pages[slot][0][k];
+            let p1 = self.slot_pages[slot][1][k];
+            let p2 = self.slot_pages[slot][2][k];
+            let p3a = self.slot_pages[slot][3][k * 2];
+            let p3b = self.slot_pages[slot][3][k * 2 + 1];
+            committed_k = k + 1;
             let snap_opt = if save_snap && k == new_blocks - 1 {
                 self.alloc_swa_snap_id()
             } else {
@@ -1408,6 +1497,13 @@ impl PagedKvPool {
             if k == new_blocks - 1 {
                 out_snap = snap_opt;
             }
+        }
+        // O(N) single drain instead of O(B^2) front-remove (saves ~536 MB memcpy on 1M commit!)
+        if committed_k > 0 {
+            self.slot_pages[slot][0].drain(0..committed_k);
+            self.slot_pages[slot][1].drain(0..committed_k);
+            self.slot_pages[slot][2].drain(0..committed_k);
+            self.slot_pages[slot][3].drain(0..(committed_k * 2));
         }
         (out_snap, pt_swapped)
     }
@@ -2850,5 +2946,26 @@ mod tests {
         assert_eq!(pool.used_pages(), 0, "all KV pages must reclaim cleanly after drain");
         assert_eq!(pool.free_pages(), max_pages);
         assert_eq!(pool.free_swa_snaps.len(), MAX_SWA_SNAPSHOTS);
+    }
+
+    #[test]
+    fn test_evict_high_tail_unpinned_lowers_max_allocated_page_for_vmm_trim() {
+        let mut pool = PagedKvPool::new(4, 256);
+        let s0 = pool.alloc_slot().unwrap();
+        let s1 = pool.alloc_slot().unwrap();
+        let p0: Vec<i32> = (1..=260).collect(); // 2 prefix blocks (10 pages) at low addresses
+        let p1: Vec<i32> = (1000..=1260).collect(); // 2 prefix blocks (10 pages) at higher addresses
+        let _ = pool.attach_prefix_and_reserve(s0, &p0).unwrap();
+        let _ = pool.attach_prefix_and_reserve(s1, &p1).unwrap();
+        let _ = pool.commit_computed_prefix(s0, &p0, 256);
+        let _ = pool.commit_computed_prefix(s1, &p1, 256);
+        // Free s1 so its high-index cached prefix blocks become unpinned tail leaves, keep s0 pinned!
+        pool.free_slot(s1);
+        let before = pool.max_allocated_page().unwrap();
+        let evicted = pool.evict_high_tail_unpinned(4);
+        let after = pool.max_allocated_page().unwrap();
+        assert!(evicted >= 2, "must evict unpinned high-tail blocks");
+        assert!(after < before, "max_allocated_page must drop ({before} -> {after}) so VMM can shrink");
+        pool.free_slot(s0);
     }
 }

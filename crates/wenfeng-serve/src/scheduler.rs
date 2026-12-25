@@ -498,7 +498,7 @@ impl SamplingParams {
         let temp = if temperature.is_finite() { temperature.clamp(0.0, 2.0) } else { 0.0 };
         let tp = if top_p.is_finite() { top_p.clamp(0.01, 1.0) } else { 1.0 };
         let tk = top_k.clamp(0, 64);
-        let mt = if max_tokens == 0 { 4096 } else { max_tokens.min(131_072) };
+        let mt = if max_tokens == 0 { 4096 } else { max_tokens.min(1_048_576) };
         let stop: Vec<String> = stop.into_iter().filter(|s| !s.is_empty()).take(8).collect();
         Self {
             temperature: temp,

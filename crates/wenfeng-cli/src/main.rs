@@ -605,6 +605,8 @@ mod tests {
         "inspect",
         "plan-memory",
         "probe",
+        "bench",
+        "audit-sass",
         "bench-ring4",
         "bench-engram",
     ];

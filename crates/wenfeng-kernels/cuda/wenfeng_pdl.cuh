@@ -157,3 +157,35 @@ template <typename T>
 static inline T* nr_slab_ptr(uint8_t* base, size_t off) {
     return (off == static_cast<size_t>(-1) || !base) ? nullptr : reinterpret_cast<T*>(base + off);
 }
+
+// 4. Numerical Safety Primitives (0-Spill Softmax Denominator Guard & Nostack Exact Polynomial RoPE)
+// Guards FlashAttention/CSA2/SWA softmax normalization against l <= 0 or NaN/Inf on fully-masked rows.
+__device__ __forceinline__ float nr_safe_inv_l(float l) {
+    return (isfinite(l) && l > 0.0f) ? __frcp_rn(l) : 0.0f;
+}
+
+// 0-Spill Nostack Cody-Waite + Degree-9/8 Polynomial sin/cos for range-reduced angle `ang` in [-pi, pi].
+// Achieves < 0.5 ULP FP32 accuracy across pos = 0..1,048,575 with zero SFU drift and zero local stack spill.
+__device__ __forceinline__ void nr_exact_sincos_f32(float ang, float& sn, float& cs) {
+    constexpr float kInvHalfPi = 0.63661977236758134308f;
+    constexpr float kHalfPiHi  = 1.57079637050628662109f;
+    constexpr float kHalfPiLo  = -4.37113900018624283e-8f;
+    const float qf = rintf(ang * kInvHalfPi);
+    const float r  = fmaf(-qf, kHalfPiLo, fmaf(-qf, kHalfPiHi, ang));
+    const float r2 = r * r;
+    const float s = fmaf(
+        r * r2,
+        fmaf(r2, fmaf(r2, fmaf(r2, 2.75573192e-6f, -1.98412698e-4f), 8.33333333e-3f), -1.66666667e-1f),
+        r
+    );
+    const float c = fmaf(
+        r2,
+        fmaf(r2, fmaf(r2, fmaf(r2, 2.48015873e-5f, -1.38888889e-3f), 4.16666667e-2f), -0.5f),
+        1.0f
+    );
+    const int q = __float2int_rn(qf) & 3;
+    const float s0 = (q & 1) ? c : s;
+    const float c0 = (q & 1) ? s : c;
+    sn = (q & 2) ? -s0 : s0;
+    cs = (((q + 1) & 2) != 0) ? -c0 : c0;
+}

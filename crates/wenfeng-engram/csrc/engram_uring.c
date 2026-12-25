@@ -878,7 +878,9 @@ void* wenfeng_engram_reader_open_hf_head(
             size_t alloc_b = (nbytes + 4095ULL) & ~4095ULL;
             void* p = NULL;
             if (posix_memalign(&p, 4096, alloc_b) == 0) {
-                madvise(p, alloc_b, MADV_NOHUGEPAGE);
+                /* full_scale (5.72 GiB) is eagerly loaded 100% into RAM at boot; enable THP
+                 * (MADV_HUGEPAGE) to cut ~1.46M 4KiB dTLB entries down to ~2,900 2MiB pages! */
+                madvise(p, alloc_b, MADV_HUGEPAGE);
                 r->full_scale[li] = (uint8_t*)p;
                 r->full_scale_rows[li] = r->hf_s_rows[li];
             } else {

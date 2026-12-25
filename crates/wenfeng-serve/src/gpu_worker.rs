@@ -103,12 +103,11 @@ struct SpecMemEntry {
     toks: [i32; SPECMEM_TOKS],
 }
 
-/// 0-ULP Lossless Confidence-Gated 4-Way LFU-Protected Set-Associative Multi-Order `{3, 5, 8, 12}` Speculative Memory (`SpecMem`):
-/// Learns 3/5/8/12-gram continuations (up to 12 tokens/entry!) across prompts & decoded outputs in O(1) (< 2 us)
+/// 0-ULP Lossless Confidence-Gated 4-Way LFU-Protected Set-Associative Multi-Order `{5, 8, 12}` Speculative Memory (`SpecMem`):
+/// Learns 5/8/12-gram continuations (up to 12 tokens/entry!) across prompts & decoded outputs in O(1) (< 2 us)
 /// with longest-match-first chaining up to K=15 + acceptance confidence gating + atomic persistence across restarts.
-/// 12-gram & 8-gram keys eliminate cross-agent collisions on C=8 / C=32 — 100% target-verified lossless!
+/// Lazily allocated only when enabled (0 B RAM when `WENFENG_SPEC_MEM=0`); dead `ways3` table removed (-8 MiB RAM, -25% writes).
 struct SpecMem {
-    ways3: Vec<[SpecMemEntry; 4]>,
     ways5: Vec<[SpecMemEntry; 4]>,
     ways8: Vec<[SpecMemEntry; 4]>,
     ways12: Vec<[SpecMemEntry; 4]>,
@@ -131,10 +130,9 @@ impl SpecMem {
             None
         };
         let mut sm = Self {
-            ways3: vec![[SpecMemEntry::default(); 4]; SPECMEM_SETS],
-            ways5: vec![[SpecMemEntry::default(); 4]; SPECMEM_SETS],
-            ways8: vec![[SpecMemEntry::default(); 4]; SPECMEM_SETS],
-            ways12: vec![[SpecMemEntry::default(); 4]; SPECMEM_SETS],
+            ways5: if enabled { vec![[SpecMemEntry::default(); 4]; SPECMEM_SETS] } else { Vec::new() },
+            ways8: if enabled { vec![[SpecMemEntry::default(); 4]; SPECMEM_SETS] } else { Vec::new() },
+            ways12: if enabled { vec![[SpecMemEntry::default(); 4]; SPECMEM_SETS] } else { Vec::new() },
             enabled,
             persist_path,
             dirty_writes: 0,
@@ -181,7 +179,6 @@ impl SpecMem {
                 toks[k] = i32::from_le_bytes(data[to..to + 4].try_into().unwrap());
             }
             let ways = match ord {
-                3 => &mut self.ways3,
                 5 => &mut self.ways5,
                 8 => &mut self.ways8,
                 12 => &mut self.ways12,
@@ -218,7 +215,7 @@ impl SpecMem {
             return;
         };
         let mut entries: Vec<(u8, SpecMemEntry)> = Vec::new();
-        for &(ord, ways) in &[(3u8, &self.ways3), (5u8, &self.ways5), (8u8, &self.ways8), (12u8, &self.ways12)] {
+        for &(ord, ways) in &[(5u8, &self.ways5), (8u8, &self.ways8), (12u8, &self.ways12)] {
             let min_h = if ord >= 8 { 2u8 } else { 3u8 };
             for set in ways.iter() {
                 for &e in set.iter() {
@@ -347,7 +344,6 @@ impl SpecMem {
             return;
         }
         let ways = match order {
-            3 => &mut self.ways3,
             5 => &mut self.ways5,
             8 => &mut self.ways8,
             12 => &mut self.ways12,
@@ -375,12 +371,6 @@ impl SpecMem {
         }
         for i in begin..end {
             let cont = &seq[i..end];
-            if i >= 3 {
-                let k3 = Self::hash_slice(alias_salt, &seq[i - 3..i]);
-                if Self::insert_into(&mut self.ways3, k3, cont, true) {
-                    self.dirty_writes += 1;
-                }
-            }
             if i >= 5 {
                 let k5 = Self::hash_slice(alias_salt, &seq[i - 5..i]);
                 if Self::insert_into(&mut self.ways5, k5, cont, true) {
@@ -469,14 +459,6 @@ impl SpecMem {
                     }
                 }
             }
-            if matched.is_none() && wlen >= 3 && min_order <= 3 {
-                let k = Self::hash_slice(alias_salt, &work[wlen - 3..wlen]);
-                if let Some((ext, h)) = Self::lookup_in(&self.ways3, k) {
-                    if h >= 2 {
-                        matched = Some((3, k, ext));
-                    }
-                }
-            }
             match matched {
                 Some((ord, k, ext)) => {
                     if first_key.is_none() {
@@ -497,12 +479,12 @@ impl SpecMem {
     }
 }
 
-const PLD_TABLE_LEN: usize = 32768;
+const PLD_TABLE_LEN: usize = 16384;
 const PLD_TABLE_MASK: usize = PLD_TABLE_LEN - 1;
-const PLD_WINDOW: usize = 131_072;
+const PLD_WINDOW: usize = 32_768; // Most-recent 32K tail indexed in <0.5 ms (never stalls coordinator on 131K-1M prompts!)
 
-/// Ultra-lightweight O(1) 4-Way Online 131K Multi-Order Suffix Lookup (`n = 12, 8, 6, 4`).
-/// Covers full long-context prompts (up to 131K tokens) strictly scoped per request (0% cross-request leakage),
+/// Ultra-lightweight O(1) 4-Way Online 32K Tail Multi-Order Suffix Lookup (`n = 12, 8, 6, 4`).
+/// Covers the active recent tail (up to 32K tokens) strictly scoped per request (0% cross-request leakage),
 /// exact token-slice verification on hit (0% false positives, 0-ULP lossless).
 struct PldIndex {
     t4: Vec<[u32; 4]>,
@@ -556,10 +538,11 @@ impl PldIndex {
             self.t8 = vec![[0u32; 4]; PLD_TABLE_LEN];
             self.t12 = vec![[0u32; 4]; PLD_TABLE_LEN];
         }
+        let tail_start = end.saturating_sub(PLD_WINDOW).max(4);
         let start = if self.indexed_end == 0 {
-            end.saturating_sub(PLD_WINDOW).max(4)
+            tail_start
         } else {
-            (self.indexed_end + 1).max(4)
+            (self.indexed_end + 1).max(tail_start)
         };
         for p in start..=end {
             let p32 = p as u32;
@@ -807,6 +790,138 @@ pub(crate) struct PrefillSchedCand {
     pub has_json_fsm: bool,
     pub prefill_only_state: bool,
     pub last_progress: Instant,
+    pub srtf_wait_turns: u32,
+    pub donor_waiters: usize,
+}
+
+/// Decides whether a deferred MemGuard VMM physical-slab `cuMemUnmap` should execute immediately.
+/// Avoids stalling active decode streams with a 4-node `cuMemUnmap` unless host RAM falls below the
+/// emergency floor (`emergency_floor_mib`, default 512 MiB). Runs immediately on idle gaps.
+#[inline]
+pub(crate) fn should_run_vmm_reclaim_now(
+    has_active_jobs: bool,
+    host_avail_mib: Option<u64>,
+    emergency_floor_mib: u64,
+) -> bool {
+    if !has_active_jobs {
+        return true;
+    }
+    host_avail_mib.is_some_and(|avail| avail < emergency_floor_mib)
+}
+
+/// Computes the exact common token prefix length between two prompt slices.
+#[inline]
+pub(crate) fn common_token_prefix_len(a: &[i32], b: &[i32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Reconciles In-Flight Live-Donor Prefix Sharing across `active` jobs:
+/// 1) Unparks any follower whose donor leader finished, committed `>= donor_target_pos`,
+///    cancelled/exited, or exceeded `max_wait`, resetting `reattach_checked = false` so
+///    Pass-1 immediately attaches the freshly committed Radix prefix + SWA-128 snapshot.
+/// 2) Parks newly arrived long cold jobs (`>= min_shared_tokens`) behind an already in-flight
+///    unparked leader sharing `>= min_shared_tokens` uncached block-aligned prefix tokens with
+///    the same `kv_salt`, eliminating redundant cold prefills during simultaneous multi-agent bursts.
+/// Guarantees acyclic depth <= 1 (leaders with parked followers are never parked).
+fn reconcile_live_donor_waiters(
+    active: &mut [ActiveJob],
+    now: Instant,
+    min_shared_tokens: usize,
+    max_wait: Duration,
+) {
+    // 1. Unpark followers whose leader has satisfied the target, exited, or timed out.
+    for i in 0..active.len() {
+        let Some(leader_slot) = active[i].donor_leader_slot else {
+            continue;
+        };
+        let target_pos = active[i].donor_target_pos;
+        let waited_too_long = active[i]
+            .donor_waited_since
+            .is_some_and(|t0| now.saturating_duration_since(t0) >= max_wait);
+        let leader_done_or_gone = match active.iter().find(|l| l.slot_id == leader_slot) {
+            None => true,
+            Some(l) => {
+                l.cancel.load(Ordering::Acquire)
+                    || l.ready_to_decode
+                    || l.donor_leader_slot.is_some()
+                    || l.prefill_cursor >= target_pos
+            }
+        };
+        if leader_done_or_gone || waited_too_long {
+            active[i].donor_leader_slot = None;
+            active[i].donor_target_pos = 0;
+            active[i].donor_waited_since = None;
+            active[i].reattach_checked = false;
+            active[i].last_prefill_progress = now;
+        }
+    }
+
+    if min_shared_tokens == 0 || active.len() < 2 {
+        return;
+    }
+
+    // 2. Park eligible fresh cold long prompts behind an already in-flight unparked leader.
+    for i in 0..active.len() {
+        let f_slot = active[i].slot_id;
+        if active[i].ready_to_decode
+            || active[i].cancel.load(Ordering::Acquire)
+            || active[i].donor_leader_slot.is_some()
+            || active[i].prefill_cursor != active[i].bridge_start_pos
+            || !active[i].vision_spans.is_empty()
+            || active[i].prefill_only_state
+            || active[i].prompt_len < min_shared_tokens + PREFIX_BLOCK_TOKENS
+        {
+            continue;
+        }
+        // Never park a job that already serves as another job's donor leader.
+        if active.iter().any(|w| w.donor_leader_slot == Some(f_slot)) {
+            continue;
+        }
+        let f_cur = active[i].prefill_cursor;
+        let f_salt = active[i].plugin.kv_salt;
+        let f_ptarget = active[i].prefix_target;
+        let mut best_leader: Option<(usize, usize, i32)> = None; // (shared_aligned, leader_cur, leader_slot)
+        for l_idx in 0..active.len() {
+            if l_idx == i {
+                continue;
+            }
+            let l = &active[l_idx];
+            if l.ready_to_decode
+                || l.cancel.load(Ordering::Acquire)
+                || l.donor_leader_slot.is_some()
+                || !l.vision_spans.is_empty()
+                || l.plugin.kv_salt != f_salt
+                || l.prefix_target < min_shared_tokens
+            {
+                continue;
+            }
+            // Strict total order breaks symmetry when identical prompts arrive in the same burst:
+            // job with higher prefill_cursor (or lower index on tie) is always the leader.
+            if l.prefill_cursor < f_cur || (l.prefill_cursor == f_cur && l_idx > i) {
+                continue;
+            }
+            let shared_raw = common_token_prefix_len(
+                &l.history[..l.prompt_len],
+                &active[i].history[..active[i].prompt_len],
+            );
+            let cap = shared_raw.min(l.prefix_target).min(f_ptarget);
+            let shared_aligned = (cap / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
+            if shared_aligned >= min_shared_tokens
+                && shared_aligned > f_cur
+                && l.prefill_cursor < shared_aligned
+            {
+                let cand = (shared_aligned, l.prefill_cursor, l.slot_id);
+                if best_leader.map_or(true, |b| (cand.0, cand.1) > (b.0, b.1)) {
+                    best_leader = Some(cand);
+                }
+            }
+        }
+        if let Some((shared_aligned, _, leader_slot)) = best_leader {
+            active[i].donor_leader_slot = Some(leader_slot);
+            active[i].donor_target_pos = shared_aligned;
+            active[i].donor_waited_since = Some(now);
+        }
+    }
 }
 
 /// Returns true when a waiting prefill job is eligible for packed `LM_HEAD_SLOT_ENDS` batching
@@ -821,12 +936,36 @@ pub(crate) fn is_packable_short_prefill(c: &PrefillSchedCand, max_pack_m: usize)
         && !c.prefill_only_state
 }
 
-/// Plans packed short prefill batching vs anti-starvation promotion without leaving a `257..=1024`
-/// starvation black hole when `max_pack_m` is 256.
+/// Decides whether a single newly-arrived packable short/medium prefill (`rem <= 1024`) should
+/// briefly defer while active decode streams are running so peer requests arriving within
+/// `coalesce_wait_ms` can pack into one `LM_HEAD_SLOT_ENDS` batch instead of repeatedly interrupting
+/// decode with serial 1-slot prefills. Returns `false` immediately when no decode is active, when
+/// `>= 2` packable jobs are already ready, when any non-packable job is waiting, or once `coalesce_wait_ms` elapses.
+#[inline]
+pub(crate) fn should_defer_solo_short_prefill_for_pack(
+    has_ready_decode: bool,
+    sched_cands_len: usize,
+    packed_jobs_len: usize,
+    solo_rem: usize,
+    solo_wait_elapsed: Duration,
+    coalesce_wait_ms: u64,
+) -> bool {
+    has_ready_decode
+        && coalesce_wait_ms > 0
+        && sched_cands_len == 1
+        && packed_jobs_len == 1
+        && solo_rem > 128
+        && solo_wait_elapsed < Duration::from_millis(coalesce_wait_ms)
+}
+
+/// Plans packed short prefill batching vs starvation-bounded SRTF rescue without leaving a `257..=1024`
+/// starvation black hole when `max_pack_m` is 256. Promotes any non-packable job that exceeds either
+/// `1200ms` wall-clock wait OR `srtf_starve_turns` scheduler turns (prioritizing active live-donor leaders).
 pub(crate) fn plan_short_pack_and_starvation(
     cands: &[PrefillSchedCand],
     max_pack_m: usize,
     now: Instant,
+    srtf_starve_turns: u32,
 ) -> (Vec<usize>, usize, Option<usize>) {
     let mut pack_cands: Vec<(Instant, usize, usize)> = Vec::new();
     for c in cands {
@@ -847,11 +986,34 @@ pub(crate) fn plan_short_pack_and_starvation(
         .iter()
         .filter(|c| {
             !is_packable_short_prefill(c, max_pack_m)
-                && now.saturating_duration_since(c.last_progress) >= Duration::from_millis(1200)
+                && (now.saturating_duration_since(c.last_progress) >= Duration::from_millis(1200)
+                    || c.srtf_wait_turns >= srtf_starve_turns)
         })
-        .max_by_key(|c| now.saturating_duration_since(c.last_progress))
+        .max_by_key(|c| {
+            (
+                c.donor_waiters > 0,
+                c.srtf_wait_turns,
+                now.saturating_duration_since(c.last_progress),
+            )
+        })
         .map(|c| c.idx);
     (packed_jobs, packed_total_m, starved_pidx)
+}
+
+/// Selects the next single-slot prefill candidate under Starvation-Bounded SRTF with Live-Donor boost:
+/// 1) Rescued starved job first (`starved_pidx`)
+/// 2) Active live-donor leaders (`donor_waiters > 0`) ahead of non-donor long prefills
+/// 3) Exact Shortest-Remaining-Tokens-First (`rem`), tie-broken by arrival index `idx`.
+pub(crate) fn select_srtf_prefill_idx(
+    cands: &[PrefillSchedCand],
+    starved_pidx: Option<usize>,
+) -> Option<usize> {
+    starved_pidx.or_else(|| {
+        cands
+            .iter()
+            .min_by_key(|c| (c.donor_waiters == 0, c.rem, c.idx))
+            .map(|c| c.idx)
+    })
 }
 
 /// Computes the chunk end offset, allowing balanced 32K split expansion only when
@@ -1250,6 +1412,10 @@ struct ActiveJob {
     acc_ema: f32,
     pld: PldIndex,
     last_prefill_progress: Instant,
+    srtf_wait_turns: u32,
+    donor_leader_slot: Option<i32>,
+    donor_target_pos: usize,
+    donor_waited_since: Option<Instant>,
     plugin: PluginBinding,
     has_tools: bool,
     ignore_eos: bool,
@@ -1472,8 +1638,13 @@ pub fn spawn_gpu_coordinator(
         let max_pack_m: usize = std::env::var("WENFENG_MAX_PACK_M")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(if engine.is_lossless() { 512 } else { 1024 })
+            .unwrap_or(4096)
             .clamp(64, 8192);
+        let interactive_pack_wait_ms: u64 = std::env::var("WENFENG_INTERACTIVE_PACK_WAIT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(120)
+            .clamp(0, 500);
         let bal_max_extra: usize = if std::env::var("WENFENG_BALANCED_32K").as_deref() == Ok("1") { 16384 } else { 0 };
         let c1_max_k: usize = std::env::var("WENFENG_C1_SLOT_CAP")
             .ok()
@@ -1500,6 +1671,27 @@ pub fn spawn_gpu_coordinator(
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| (v.clamp(8192, 32768)) & !3)
             .unwrap_or(16384);
+        let vmm_emergency_mib: u64 = std::env::var("WENFENG_VMM_EMERGENCY_MIB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(512)
+            .clamp(128, 4096);
+        let burst_hold_ms: u64 = std::env::var("WENFENG_BURST_HOLD_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(3)
+            .clamp(0, 20);
+        let srtf_starve_turns: u32 = std::env::var("WENFENG_SRTF_STARVE_TURNS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(24)
+            .clamp(4, 256);
+        let live_donor_min_tokens: usize = std::env::var("WENFENG_LIVE_DONOR_MIN_TOKENS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(4096);
+        let live_donor_max_wait = Duration::from_secs(90);
+        let mut pending_vmm_reclaim = false;
         loop {
             wd_hb_ms.store(now_epoch_ms(), Ordering::Release);
             // 0. Drain any commands deferred during an SP4 layer-boundary interleave (prevents re-entrancy!)
@@ -1511,21 +1703,42 @@ pub fn spawn_gpu_coordinator(
                     exit_if_fatal_cluster_err("deferred_accept_job", &e);
                 }
             }
-            // 0b. Honor urgent MemGuard VMM physical-slab reclamation requests immediately between steps!
+            // 0b. Active-Decode-Safe MemGuard VMM Reclamation:
+            // Never stall active decode streams with a 4-node `cuMemUnmap` unless host RAM falls below
+            // the emergency floor (`WENFENG_VMM_EMERGENCY_MIB`, default 512 MiB). Otherwise defer and run
+            // immediately on the next idle gap (`active.is_empty()`).
             if metrics.mem_reclaim_requested.swap(false, Ordering::AcqRel) {
-                let mlp = kv_pool.lock().ok().and_then(|p| p.max_allocated_page());
-                wd_busy.store(true, Ordering::Release);
-                match engine.reclaim_memory_head(mlp, true) {
-                    Ok(freed) if freed > 0 => {
-                        eprintln!("[WenFeng VMM] Reclaimed {freed} MiB physical UMA slabs under MemGuard pressure (max_live_page={mlp:?})");
+                pending_vmm_reclaim = true;
+            }
+            if pending_vmm_reclaim {
+                let has_active = !active.is_empty();
+                let avail_opt = if has_active {
+                    let avail = crate::scheduler::BatchScheduler::host_mem_mib().0;
+                    if avail > 0 { Some(avail) } else { None }
+                } else {
+                    None
+                };
+                if should_run_vmm_reclaim_now(has_active, avail_opt, vmm_emergency_mib) {
+                    pending_vmm_reclaim = false;
+                    let mlp = kv_pool.lock().ok().and_then(|mut p| {
+                        let _ = p.evict_high_tail_unpinned(256);
+                        p.max_allocated_page()
+                    });
+                    wd_busy.store(true, Ordering::Release);
+                    match engine.reclaim_memory_head(mlp, true) {
+                        Ok(freed) if freed > 0 => {
+                            eprintln!(
+                                "[WenFeng VMM] Reclaimed {freed} MiB physical UMA slabs (active={has_active}, avail_mib={avail_opt:?}, max_live_page={mlp:?})"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("[WenFeng VMM] reclaim_memory_head error: {e}");
+                            exit_if_fatal_cluster_err("reclaim_memory", &e);
+                        }
                     }
-                    Ok(_) => {}
-                    Err(e) => {
-                        eprintln!("[WenFeng VMM] reclaim_memory_head error: {e}");
-                        exit_if_fatal_cluster_err("reclaim_memory", &e);
-                    }
+                    wd_busy.store(false, Ordering::Release);
                 }
-                wd_busy.store(false, Ordering::Release);
             }
             // 1. Wait cleanly when completely idle (0% CPU/GPU burn!), persist SpecMem, and lazily shrink VMM slabs!
             let was_empty = active.is_empty();
@@ -1556,7 +1769,10 @@ pub fn spawn_gpu_coordinator(
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if !idle_reclaimed {
-                            let mlp = kv_pool.lock().ok().and_then(|p| p.max_allocated_page());
+                            let mlp = kv_pool.lock().ok().and_then(|mut p| {
+                                let _ = p.evict_high_tail_unpinned(64);
+                                p.max_allocated_page()
+                            });
                             wd_hb_ms.store(now_epoch_ms(), Ordering::Release);
                             wd_busy.store(true, Ordering::Release);
                             if let Ok(freed) = engine.reclaim_memory_head(mlp, false) {
@@ -1589,31 +1805,52 @@ pub fn spawn_gpu_coordinator(
                     exit_if_fatal_cluster_err("accept_job", &e);
                 }
             }
-            // Adaptive idle-to-burst coalesce (2ms for C=1, up to 10ms while C=2..C=32 burst arrives -> 0 prefill stagger!)
-            if was_empty && active.len() < 32 && active.iter().all(|j| j.prompt_len <= 1024) {
-                let mut idle_ticks = 0u32;
-                let mut total_ms = 0u32;
-                while active.len() < 32 && total_ms < 10 {
-                    let prev_n = active.len();
-                    thread::sleep(Duration::from_millis(2));
-                    total_ms += 2;
-                    while let Ok(job) = rx.try_recv() {
-                        if let GpuCommand::GracefulShutdown(ack) = job {
-                            shutdown_ack = Some(ack);
-                            continue;
-                        }
-                        if let Err(e) = accept_job(&mut engine, &mut active, job) {
-                            eprintln!("[WenFeng GPU] accept_job error: {e}");
-                            exit_if_fatal_cluster_err("coalesce_accept_job", &e);
-                        }
+            // Event-driven adaptive idle-to-burst coalesce (`WENFENG_BURST_HOLD_MS`, default 3ms, 0=off):
+            // Uses `rx.recv_timeout` so arriving peers wake immediately with zero fixed sleep waste,
+            // coalescing C=2..C=32 bursts up to 10ms into one packed `LM_HEAD_SLOT_ENDS` batch.
+            if was_empty && burst_hold_ms > 0 && active.len() < 32 && active.iter().all(|j| j.prompt_len <= 1024) {
+                let burst_start = Instant::now();
+                let max_burst = Duration::from_millis(10.max(burst_hold_ms));
+                let mut first_wait = true;
+                while active.len() < 32 {
+                    let elapsed = burst_start.elapsed();
+                    if elapsed >= max_burst {
+                        break;
                     }
-                    if active.len() == prev_n {
-                        idle_ticks += 1;
-                        if active.len() == 1 || idle_ticks >= 2 {
+                    let slice = if first_wait && active.len() == 1 {
+                        Duration::from_millis(burst_hold_ms)
+                    } else {
+                        Duration::from_millis(2)
+                    };
+                    let wait = slice.min(max_burst.saturating_sub(elapsed));
+                    first_wait = false;
+                    match rx.recv_timeout(wait) {
+                        Ok(GpuCommand::GracefulShutdown(ack)) => {
+                            shutdown_ack = Some(ack);
                             break;
                         }
-                    } else {
-                        idle_ticks = 0;
+                        Ok(job) => {
+                            if let Err(e) = accept_job(&mut engine, &mut active, job) {
+                                eprintln!("[WenFeng GPU] accept_job error: {e}");
+                                exit_if_fatal_cluster_err("coalesce_accept_job", &e);
+                            }
+                            while active.len() < 32 {
+                                match rx.try_recv() {
+                                    Ok(GpuCommand::GracefulShutdown(ack)) => {
+                                        shutdown_ack = Some(ack);
+                                        break;
+                                    }
+                                    Ok(j2) => {
+                                        if let Err(e) = accept_job(&mut engine, &mut active, j2) {
+                                            eprintln!("[WenFeng GPU] accept_job error: {e}");
+                                            exit_if_fatal_cluster_err("coalesce_accept_job", &e);
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Err(_) => break,
                     }
                 }
                 // Canonical prompt-hash ordering eliminates TCP thread-arrival jitter in packed batches!
@@ -1629,18 +1866,23 @@ pub fn spawn_gpu_coordinator(
             }
 
             // 2. Prefill Scheduler:
-            // 2a. Batched Concurrent Short Prefill: when >= 2 waiting jobs can complete in one packed
-            // batch (rem <= 256 each, total_m <= 1024, no prefix checkpoint split), pack them into
-            // ONE forward call with `LM_HEAD_SLOT_ENDS`! Eliminates serial C=8/C=32 ramp-up completely!
-            // 2b. Otherwise, Shortest-Remaining-Prefill-First (SJF) single-slot chunked prefill (SP=4)!
+            // 2a. In-Flight Live-Donor Prefix Sharing: park cold followers behind an active leader
+            //     sharing >=4096 uncached prefix tokens, and wake+reattach them on leader prefix commit!
+            // 2b. Batched Concurrent Short Prefill: pack >=2 waiting short prompts into ONE
+            //     `LM_HEAD_SLOT_ENDS` forward call (eliminates serial C=8/C=32 ramp-up!).
+            // 2c. Starvation-Bounded SRTF with Live-Donor Priority Boost for chunked SP4 prefill!
+            let now = Instant::now();
+            reconcile_live_donor_waiters(&mut active, now, live_donor_min_tokens, live_donor_max_wait);
+
             let has_ready_decode = active
                 .iter()
                 .any(|j| j.ready_to_decode && !j.cancel.load(Ordering::Acquire));
 
-            // In-Flight Cold-Burst Prefix Re-Attach (Pass 1: instant SWA-Snap upgrades ONLY across all queued jobs!)
+            // In-Flight Cold-Burst Prefix Re-Attach (Pass 1: instant SWA-Snap upgrades ONLY across unparked waiting jobs!)
             let mut reattach_failed: Vec<(usize, String)> = Vec::new();
             for (idx, j) in active.iter_mut().enumerate() {
                 if !j.ready_to_decode
+                    && j.donor_leader_slot.is_none()
                     && !j.cancel.load(Ordering::Acquire)
                     && !j.reattach_checked
                     && j.prefill_cursor == j.bridge_start_pos
@@ -1673,23 +1915,34 @@ pub fn spawn_gpu_coordinator(
                 exit_if_fatal_cluster_err("pass1_reattach", &e);
             }
             // Pack concurrent short/medium prompts into ONE LM_HEAD_SLOT_ENDS forward pass (max_pack_m cached at boot).
-            let now = Instant::now();
             let sched_cands: Vec<PrefillSchedCand> = active
                 .iter()
                 .enumerate()
-                .filter(|(_, j)| !j.ready_to_decode && !j.cancel.load(Ordering::Acquire))
-                .map(|(idx, j)| PrefillSchedCand {
-                    idx,
-                    rem: j.prompt_len.saturating_sub(j.prefill_cursor),
-                    fork_snap_pos: j.fork_snap_pos,
-                    has_vision: !j.vision_spans.is_empty(),
-                    has_json_fsm: j.json_fsm.is_some(),
-                    prefill_only_state: j.prefill_only_state,
-                    last_progress: j.last_prefill_progress,
+                .filter(|(_, j)| {
+                    !j.ready_to_decode
+                        && j.donor_leader_slot.is_none()
+                        && !j.cancel.load(Ordering::Acquire)
+                })
+                .map(|(idx, j)| {
+                    let waiters = active
+                        .iter()
+                        .filter(|w| w.donor_leader_slot == Some(j.slot_id))
+                        .count();
+                    PrefillSchedCand {
+                        idx,
+                        rem: j.prompt_len.saturating_sub(j.prefill_cursor),
+                        fork_snap_pos: j.fork_snap_pos,
+                        has_vision: !j.vision_spans.is_empty(),
+                        has_json_fsm: j.json_fsm.is_some(),
+                        prefill_only_state: j.prefill_only_state,
+                        last_progress: j.last_prefill_progress,
+                        srtf_wait_turns: j.srtf_wait_turns,
+                        donor_waiters: waiters,
+                    }
                 })
                 .collect();
             let (packed_jobs, packed_total_m, starved_pidx) =
-                plan_short_pack_and_starvation(&sched_cands, max_pack_m, now);
+                plan_short_pack_and_starvation(&sched_cands, max_pack_m, now, srtf_starve_turns);
             // Also allow packing >=2 concurrent short GPU-masked `json_schema`/`json_object` prefills
             // into ONE batched `LM_HEAD_SLOT_ENDS` masked forward pass (eliminates 6x serial prefill ramp!).
             let (json_packed_jobs, json_packed_m) = if starved_pidx.is_none() && packed_jobs.len() < 2 {
@@ -1718,10 +1971,33 @@ pub fn spawn_gpu_coordinator(
             } else {
                 (Vec::new(), 0)
             };
-            if starved_pidx.is_none() && (packed_jobs.len() >= 2 || json_packed_jobs.len() >= 2) {
+            let defer_solo_pack = starved_pidx.is_none()
+                && packed_jobs.len() == 1
+                && should_defer_solo_short_prefill_for_pack(
+                    has_ready_decode,
+                    sched_cands.len(),
+                    packed_jobs.len(),
+                    packed_total_m,
+                    now.saturating_duration_since(active[packed_jobs[0]].last_prefill_progress),
+                    interactive_pack_wait_ms,
+                );
+            if defer_solo_pack {
+                // Keep active decode streaming for up to `interactive_pack_wait_ms` so arriving
+                // medium-prompt peers pack together into one `LM_HEAD_SLOT_ENDS` forward pass.
+            } else if starved_pidx.is_none() && (packed_jobs.len() >= 2 || json_packed_jobs.len() >= 2) {
                 let is_json_pack = packed_jobs.len() < 2;
                 let batch_jobs = if is_json_pack { json_packed_jobs } else { packed_jobs };
                 let batch_m = if is_json_pack { json_packed_m } else { packed_total_m };
+                // Age non-selected unparked waiting prefill jobs for starvation-bounded SRTF
+                for (i, j) in active.iter_mut().enumerate() {
+                    if !j.ready_to_decode && j.donor_leader_slot.is_none() {
+                        if batch_jobs.contains(&i) {
+                            j.srtf_wait_turns = 0;
+                        } else {
+                            j.srtf_wait_turns = j.srtf_wait_turns.saturating_add(1);
+                        }
+                    }
+                }
                 let mut slots = Vec::with_capacity(batch_m);
                 let mut toks = Vec::with_capacity(batch_m);
                 let mut poss = Vec::with_capacity(batch_m);
@@ -1849,14 +2125,17 @@ pub fn spawn_gpu_coordinator(
                         exit_if_fatal_cluster_err("batched_short_prefill", &e);
                     }
                 }
-            } else if let Some(pidx) = starved_pidx.or_else(|| {
-                active
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, j)| !j.ready_to_decode)
-                    .min_by_key(|(idx, j)| (j.prompt_len.saturating_sub(j.prefill_cursor) / 512, *idx))
-                    .map(|(idx, _)| idx)
-            }) {
+            } else if let Some(pidx) = select_srtf_prefill_idx(&sched_cands, starved_pidx) {
+                // Age other non-parked waiting prefill jobs so long prompts never starve under continuous bursts
+                for (i, j) in active.iter_mut().enumerate() {
+                    if !j.ready_to_decode && j.donor_leader_slot.is_none() {
+                        if i == pidx {
+                            j.srtf_wait_turns = 0;
+                        } else {
+                            j.srtf_wait_turns = j.srtf_wait_turns.saturating_add(1);
+                        }
+                    }
+                }
                 let base_chunk = base_prefill_chunk;
                 let job = &mut active[pidx];
                 // Pass 2: lazily upgrade ONLY the ONE selected prefill job into SWA-Bridge
@@ -2266,6 +2545,7 @@ pub fn spawn_gpu_coordinator(
             // Preserves 100% bit-exact BINV=1 while cutting C=4 TTFT 4x (~0.84s -> ~0.20s) and boosting C=4 +25-35%!
             let has_short_pending_prefill = active.iter().any(|j| {
                 !j.ready_to_decode
+                    && j.donor_leader_slot.is_none()
                     && !j.cancel.load(Ordering::Acquire)
                     && j.fork_snap_pos == 0
                     && j.prompt_len.saturating_sub(j.prefill_cursor) <= 1024
@@ -2273,12 +2553,14 @@ pub fn spawn_gpu_coordinator(
             let has_fresh_pending_prefill = !has_ready_decode
                 && active.iter().any(|j| {
                     !j.ready_to_decode
+                        && j.donor_leader_slot.is_none()
                         && !j.cancel.load(Ordering::Acquire)
                         && j.fork_snap_pos == 0
                         && j.prefill_cursor == j.bridge_start_pos
                 });
             let short_streak_cap = if has_ready_decode { 4 } else { 8 };
-            if starved_pidx.is_none()
+            if !defer_solo_pack
+                && starved_pidx.is_none()
                 && (has_short_pending_prefill || has_fresh_pending_prefill)
                 && short_prefill_streak < short_streak_cap
             {
@@ -2304,6 +2586,11 @@ pub fn spawn_gpu_coordinator(
                 if burst_i > 0 {
                     let mut new_arrival = false;
                     while let Ok(job) = rx.try_recv() {
+                        if let GpuCommand::GracefulShutdown(ack) = job {
+                            shutdown_ack = Some(ack);
+                            new_arrival = true;
+                            break;
+                        }
                         if let Err(e) = accept_job(&mut engine, &mut active, job) {
                             eprintln!("[WenFeng GPU] accept_job error: {e}");
                             exit_if_fatal_cluster_err("coalesce_accept_job", &e);
@@ -3737,13 +4024,18 @@ fn run_batched_masked_decode_step(
                     }
                 }
             }
+            finished.sort_unstable();
+            finished.dedup();
             for &idx in finished.iter().rev() {
                 active.remove(idx);
             }
         }
         Err(e) => {
             eprintln!("[WenFeng GPU] batched masked decode error: {e}");
-            for &idx in json_dec.iter().rev() {
+            let mut err_rm: Vec<usize> = json_dec.to_vec();
+            err_rm.sort_unstable();
+            err_rm.dedup();
+            for &idx in err_rm.iter().rev() {
                 let _ = active[idx].out_tx.send(GpuTokenEvent::Error);
                 active.remove(idx);
             }
@@ -4021,7 +4313,7 @@ fn run_interleave_boundary_step(
             engine.forward_spec_verify_head_sampled(&verify_slots, &verify_toks, &verify_pos, &verify_et4, &row_cfgs, &row_drafts)?
         };
         let mut b_n_keep = Vec::with_capacity(b_dec);
-        let mut emitted_per_slot: Vec<(Vec<i32>, bool, usize)> = Vec::with_capacity(b_dec);
+        let mut emitted_per_slot: Vec<(Vec<i32>, bool, bool, usize)> = Vec::with_capacity(b_dec);
         let mut off = 0usize;
         for (bi, &idx) in dec_indices.iter().enumerate() {
             let vl = b_verify_len[bi] as usize;
@@ -4029,8 +4321,14 @@ fn run_interleave_boundary_step(
             let j = &mut active[idx];
             let mut emitted = Vec::with_capacity(vl);
             let mut finished = false;
+            let mut corrupt = false;
             for k in 0..vl {
                 let raw_y = target_toks[off + k];
+                if quarantine_if_corrupt_token(j, raw_y, "interleave_spec_decode") {
+                    corrupt = true;
+                    finished = true;
+                    break;
+                }
                 let mut tok = raw_y;
                 j.lease.filter_committed_token(&mut tok, metrics);
                 if !j.ignore_eos && tok == TOKEN_EOS {
@@ -4049,18 +4347,33 @@ fn run_interleave_boundary_step(
             }
             off += vl;
             b_n_keep.push(emitted.len().max(1) as i32);
-            emitted_per_slot.push((emitted, finished, k_draft));
+            emitted_per_slot.push((emitted, finished, corrupt, k_draft));
         }
         engine.spec_commit_multi_head(&b_slots, &b_base_pos, &b_n_keep, &b_verify_len)?;
         let mut finished_indices = Vec::new();
         for (bi, &idx) in dec_indices.iter().enumerate() {
-            let (ref emitted, mut finished, k_draft) = emitted_per_slot[bi];
+            let (ref emitted, mut finished, corrupt, k_draft) = emitted_per_slot[bi];
             let j = &mut active[idx];
+            if corrupt {
+                finished_indices.push(idx);
+                continue;
+            }
             let mut closed = false;
             for &tok in emitted {
                 if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
                     closed = true;
                     break;
+                }
+            }
+            if !finished && !closed && !emitted.is_empty() {
+                for &t in emitted {
+                    j.observe_shield_token(t, shield_vocab);
+                    j.history.push(t);
+                }
+                let full_wide = emitted.len() > k_draft;
+                if j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), full_wide) {
+                    metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                    finished = true;
                 }
             }
             if finished && !closed {
@@ -4075,15 +4388,12 @@ fn run_interleave_boundary_step(
             if finished {
                 finished_indices.push(idx);
             } else {
-                for &t in emitted {
-                    j.observe_shield_token(t, shield_vocab);
-                    j.history.push(t);
-                }
                 let asalt = j.alias_salt();
                 spec_mem.record_tail(asalt, &j.history, emitted.len());
                 j.pending_next_tok = *emitted.last().unwrap();
             }
         }
+        finished_indices.sort_unstable();
         for &idx in finished_indices.iter().rev() {
             active.remove(idx);
         }
@@ -4434,6 +4744,10 @@ fn accept_job(
         acc_ema: 3.5,
         pld: PldIndex::new(),
         last_prefill_progress: Instant::now(),
+        srtf_wait_turns: 0,
+        donor_leader_slot: None,
+        donor_target_pos: 0,
+        donor_waited_since: None,
         plugin: job.plugin,
         has_tools: job.has_tools,
         ignore_eos: job.ignore_eos,
@@ -4566,6 +4880,8 @@ mod pld_tests {
                 has_json_fsm: false,
                 prefill_only_state: false,
                 last_progress: now,
+                srtf_wait_turns: 0,
+                donor_waiters: 0,
             },
             PrefillSchedCand {
                 idx: 1,
@@ -4575,6 +4891,8 @@ mod pld_tests {
                 has_json_fsm: false,
                 prefill_only_state: false,
                 last_progress: old,
+                srtf_wait_turns: 0,
+                donor_waiters: 0,
             },
             PrefillSchedCand {
                 idx: 2,
@@ -4584,10 +4902,12 @@ mod pld_tests {
                 has_json_fsm: false,
                 prefill_only_state: false,
                 last_progress: now,
+                srtf_wait_turns: 0,
+                donor_waiters: 0,
             },
         ];
 
-        let (packed, packed_m, starved) = plan_short_pack_and_starvation(&cands, 256, now);
+        let (packed, packed_m, starved) = plan_short_pack_and_starvation(&cands, 256, now, 24);
         assert_eq!(packed, vec![2, 0]);
         assert_eq!(packed_m, 192);
         assert_eq!(
@@ -4595,6 +4915,95 @@ mod pld_tests {
             Some(1),
             "512t prompt exceeding max_pack_m=256 must be rescued by anti-starvation after 1.2s"
         );
+    }
+
+    #[test]
+    fn test_srtf_turn_bound_donor_priority_and_vmm_active_deferral() {
+        use super::{
+            plan_short_pack_and_starvation, select_srtf_prefill_idx, should_run_vmm_reclaim_now,
+            PrefillSchedCand,
+        };
+        use std::time::Instant;
+
+        // 1. VMM active-decode deferral: skip during active decode unless below emergency floor
+        assert!(should_run_vmm_reclaim_now(false, Some(16_000), 512));
+        assert!(!should_run_vmm_reclaim_now(true, Some(16_000), 512));
+        assert!(!should_run_vmm_reclaim_now(true, Some(512), 512));
+        assert!(!should_run_vmm_reclaim_now(true, None, 512));
+        assert!(should_run_vmm_reclaim_now(true, Some(480), 512));
+
+        // 2. SRTF turn-bound rescues a 64K prompt at srtf_wait_turns >= 24 even if < 1.2s elapsed
+        let now = Instant::now();
+        let cands = vec![
+            PrefillSchedCand {
+                idx: 0,
+                rem: 2048,
+                fork_snap_pos: 0,
+                has_vision: false,
+                has_json_fsm: false,
+                prefill_only_state: false,
+                last_progress: now,
+                srtf_wait_turns: 1,
+                donor_waiters: 0,
+            },
+            PrefillSchedCand {
+                idx: 1,
+                rem: 65536,
+                fork_snap_pos: 0,
+                has_vision: false,
+                has_json_fsm: false,
+                prefill_only_state: false,
+                last_progress: now,
+                srtf_wait_turns: 24,
+                donor_waiters: 0,
+            },
+        ];
+        let (_, _, starved) = plan_short_pack_and_starvation(&cands, 512, now, 24);
+        assert_eq!(starved, Some(1));
+
+        // 3. Active live-donor leader (with parked followers) preempts non-donor shorter long prefill
+        let cands_donor = vec![
+            PrefillSchedCand {
+                idx: 0,
+                rem: 4096,
+                fork_snap_pos: 0,
+                has_vision: false,
+                has_json_fsm: false,
+                prefill_only_state: false,
+                last_progress: now,
+                srtf_wait_turns: 0,
+                donor_waiters: 0,
+            },
+            PrefillSchedCand {
+                idx: 1,
+                rem: 65536,
+                fork_snap_pos: 0,
+                has_vision: false,
+                has_json_fsm: false,
+                prefill_only_state: false,
+                last_progress: now,
+                srtf_wait_turns: 0,
+                donor_waiters: 3,
+            },
+        ];
+        assert_eq!(select_srtf_prefill_idx(&cands_donor, None), Some(1));
+
+        // 4. Solo medium prefill defers briefly during active decode to pack arriving peers, never when idle or expired
+        assert!(super::should_defer_solo_short_prefill_for_pack(
+            true, 1, 1, 448, std::time::Duration::from_millis(40), 120
+        ));
+        assert!(!super::should_defer_solo_short_prefill_for_pack(
+            false, 1, 1, 448, std::time::Duration::from_millis(40), 120
+        ));
+        assert!(!super::should_defer_solo_short_prefill_for_pack(
+            true, 1, 1, 448, std::time::Duration::from_millis(125), 120
+        ));
+        assert!(!super::should_defer_solo_short_prefill_for_pack(
+            true, 2, 2, 896, std::time::Duration::from_millis(10), 120
+        ));
+        assert!(!super::should_defer_solo_short_prefill_for_pack(
+            true, 1, 1, 64, std::time::Duration::from_millis(10), 120
+        ));
     }
 
     #[test]
@@ -4677,6 +5086,10 @@ mod pld_tests {
             acc_ema: 3.5,
             pld: PldIndex::new(),
             last_prefill_progress: Instant::now(),
+            srtf_wait_turns: 0,
+            donor_leader_slot: None,
+            donor_target_pos: 0,
+            donor_waited_since: None,
             plugin: PluginBinding::default(),
             has_tools: false,
             ignore_eos: false,
@@ -4806,6 +5219,124 @@ mod pld_tests {
                 "forward prompt copy must be exempted"
             );
         }
+    }
+
+    #[test]
+    fn test_live_donor_prefix_sharing_parks_followers_and_wakes_on_commit() {
+        use super::{reconcile_live_donor_waiters, ActiveJob, GpuTokenEvent, PldIndex};
+        use crate::scheduler::{BatchScheduler, PluginBinding, SamplingParams, ServerConfig};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+        use wenfeng_guard::ThinkingGuardConfig;
+        use wenfeng_model::resident_engine::SlotSampleCfg;
+
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 2048;
+        let sched = BatchScheduler::new(cfg);
+        let params = SamplingParams::normalized(
+            0.0,
+            1.0,
+            0,
+            None,
+            64,
+            false,
+            None,
+            None,
+            Vec::new(),
+            &ThinkingGuardConfig::default(),
+        );
+        let shared_prefix: Vec<i32> = (10..=4205).collect(); // 4196 tokens (>= 4096 aligned = 4096)
+        let mut p0 = shared_prefix.clone();
+        p0.extend(5000..5150);
+        let mut p1 = shared_prefix.clone();
+        p1.extend(6000..6150);
+        let mut p2 = shared_prefix.clone();
+        p2.extend(7000..7150);
+
+        let make_job = |prompt: Vec<i32>, kv_salt: u64| -> ActiveJob {
+            let lease = sched.acquire_slot(&params, &prompt).unwrap();
+            let slot_id = lease.slot_id as i32;
+            let pt = lease.snapshot_page_tables();
+            let (tx, _rx) = mpsc::channel::<GpuTokenEvent>();
+            let plen = prompt.len();
+            let mut plugin = PluginBinding::default();
+            plugin.kv_salt = kv_salt;
+            ActiveJob {
+                lease,
+                slot_id,
+                history: prompt,
+                vision_spans: Vec::new(),
+                prefill_cursor: 0,
+                prompt_len: plen,
+                prefix_target: ((plen - 1) / 128) * 128,
+                readonly_kv_end: 0,
+                fork_snap_pos: 0,
+                bridge_start_pos: 0,
+                reattach_checked: false,
+                synced_pt_lens: [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()],
+                decoded: 0,
+                max_tokens: 64,
+                sample_cfg: SlotSampleCfg::default(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                out_tx: tx,
+                json_fsm: None,
+                prefill_only_state: false,
+                ready_to_decode: false,
+                pending_next_tok: 0,
+                last_spec_full_acc: false,
+                ngram_skip_cooldown: 0,
+                acc_ema: 3.5,
+                pld: PldIndex::new(),
+                last_prefill_progress: Instant::now(),
+                srtf_wait_turns: 0,
+                donor_leader_slot: None,
+                donor_target_pos: 0,
+                donor_waited_since: None,
+                plugin,
+                has_tools: false,
+                ignore_eos: false,
+                glp_shield_in_tag: false,
+                glp_json_depth: 0,
+                runaway: RunawayDetector::default(),
+                t_accept: Instant::now(),
+                t_first_tok: None,
+                init_start_pos: 0,
+                stat_steps: 0,
+                stat_toks: 0,
+                stat_m_sum: 0,
+                stat_dsp_us: 0,
+                stat_ver_us: 0,
+                stat_tree: 0,
+                stat_alt: 0,
+                stat_pld: 0,
+                stat_lt512_steps: 0,
+                stat_lt512_toks: 0,
+                stat_lt512_us: 0,
+                stat_ge512_steps: 0,
+                stat_ge512_toks: 0,
+                stat_ge512_us: 0,
+            }
+        };
+
+        let mut active = vec![make_job(p0, 0), make_job(p1, 0), make_job(p2, 999)];
+        let leader_slot = active[0].slot_id;
+        let now = Instant::now();
+        reconcile_live_donor_waiters(&mut active, now, 4096, Duration::from_secs(90));
+
+        // Job 0 is leader (unparked); Job 1 (same salt) parks behind Job 0; Job 2 (different salt) stays unparked!
+        assert_eq!(active[0].donor_leader_slot, None);
+        assert_eq!(active[1].donor_leader_slot, Some(leader_slot));
+        assert_eq!(active[1].donor_target_pos, 4096);
+        assert_eq!(active[2].donor_leader_slot, None);
+
+        // Once leader commits >= 4096 tokens, Job 1 wakes immediately with reattach_checked = false!
+        active[0].prefill_cursor = 4096;
+        active[1].reattach_checked = true;
+        reconcile_live_donor_waiters(&mut active, now, 4096, Duration::from_secs(90));
+        assert_eq!(active[1].donor_leader_slot, None);
+        assert!(!active[1].reattach_checked);
     }
 }
 
