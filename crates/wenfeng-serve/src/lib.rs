@@ -993,20 +993,64 @@ fn format_openai_tool_calls(calls: &[ParsedToolCall], call_prefix: &str, include
     out
 }
 
-fn inject_system_note_ex(messages: &mut Vec<ChatMessage>, note: &str, has_template_specials: bool) {
-    if let Some(sys_msg) = messages.iter_mut().find(|m| m.role == "system" || m.role == "developer") {
-        if !sys_msg.content.is_empty() {
-            sys_msg.content.push_str("\n\n");
+fn template_marker_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for m in ["<｜DSML｜>", "<think>", "</think>"] {
+        let mut from = 0usize;
+        while let Some(p) = text[from..].find(m) {
+            let a = from + p;
+            out.push((a, a + m.len()));
+            from = a + m.len();
         }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn inject_system_note_ex_ranges(
+    messages: &mut Vec<ChatMessage>,
+    note: &str,
+    note_ranges: &[(usize, usize)],
+    has_template_specials: bool,
+) {
+    if let Some(sys_msg) = messages.iter_mut().find(|m| m.role == "system" || m.role == "developer") {
+        // The official template always separates the system text from an injected
+        // `## Tools` / `## Response Format` block with a blank line; when there is no
+        // system text at all this is a leading `\n\n` after `<｜System｜>`.
+        sys_msg.content.push_str("\n\n");
+        let note_start = sys_msg.content.len();
         sys_msg.content.push_str(note);
+        for &(a, b) in note_ranges {
+            let a = (note_start + a).min(sys_msg.content.len());
+            let b = (note_start + b).min(sys_msg.content.len());
+            if b > a {
+                sys_msg.template_special_ranges.push((a, b));
+            }
+        }
         if has_template_specials {
             sys_msg.has_template_specials = true;
         }
     } else {
-        let mut msg = ChatMessage::text("system", note);
+        let mut content = String::with_capacity(note.len() + 2);
+        content.push_str("\n\n");
+        content.push_str(note);
+        let mut msg = ChatMessage::text("system", content);
         msg.has_template_specials = has_template_specials;
+        msg.template_special_ranges = note_ranges
+            .iter()
+            .filter_map(|&(a, b)| {
+                let a = a + 2;
+                let b = b + 2;
+                if b > a { Some((a, b)) } else { None }
+            })
+            .collect();
         messages.insert(0, msg);
     }
+}
+
+fn inject_system_note_ex(messages: &mut Vec<ChatMessage>, note: &str, has_template_specials: bool) {
+    let ranges = if has_template_specials { template_marker_ranges(note) } else { Vec::new() };
+    inject_system_note_ex_ranges(messages, note, &ranges, has_template_specials);
 }
 
 fn inject_system_note(messages: &mut Vec<ChatMessage>, note: &str) {
@@ -1021,8 +1065,15 @@ fn prepend_system_note(messages: &mut Vec<ChatMessage>, note: &str, trailing_bla
             } else {
                 note.to_string()
             };
+            sys_msg.template_special_ranges.clear();
         } else {
-            sys_msg.content = format!("{note}\n\n{}", sys_msg.content);
+            let prefix = format!("{note}\n\n");
+            let shift = prefix.len();
+            sys_msg.content = format!("{prefix}{}", sys_msg.content);
+            for r in &mut sys_msg.template_special_ranges {
+                r.0 += shift;
+                r.1 += shift;
+            }
         }
     } else {
         let content = if trailing_blank_if_solo {
@@ -1053,21 +1104,40 @@ fn format_dsml_assistant_calls(tc_arr: &[JsonVal]) -> (String, Vec<String>) {
         let ns_val = tc.get("namespace").or_else(|| fn_obj.get("namespace"));
         let name = qualified_tool_name(raw_name, ns_val);
         let args_parsed = match fn_obj.get("arguments") {
-            Some(JsonVal::Str(s)) => parse_json(s).ok(),
+            Some(JsonVal::Str(s)) => {
+                // Official template tolerates a JSON string that contains a JSON object
+                // (double-encoded tool arguments); unwrap one extra layer.
+                let first = parse_json(s).ok();
+                match first {
+                    Some(JsonVal::Str(inner)) => parse_json(&inner).ok().or(Some(JsonVal::Str(inner))),
+                    other => other,
+                }
+            }
             Some(other) => Some(other.clone()),
             None => None,
         };
         let mut params = Vec::new();
-        if let Some(JsonVal::Obj(map)) = args_parsed {
-            for (k, v) in map.iter() {
-                let (is_str, rendered) = match v {
-                    JsonVal::Str(s) => ("true", s.clone()),
-                    other => ("false", other.to_python_json_string()),
-                };
+        match args_parsed {
+            Some(JsonVal::Obj(map)) => {
+                for (k, v) in map.iter() {
+                    let (is_str, rendered) = match v {
+                        JsonVal::Str(s) => ("true", s.clone()),
+                        other => ("false", other.to_python_json_string()),
+                    };
+                    params.push(format!(
+                        "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
+                    ));
+                }
+            }
+            Some(other) => {
+                // Official fallback for non-object arguments (arrays/scalars): wrap the
+                // parsed value under a single `arguments` parameter.
+                let rendered = other.to_python_json_string();
                 params.push(format!(
-                    "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
+                    "<｜DSML｜ parameter name=\"arguments\" string=\"true\">{rendered}</｜DSML｜ parameter>"
                 ));
             }
+            None => {}
         }
         blocks.push(format!(
             "<｜DSML｜ invoke name=\"{name}\">\n{}\n</｜DSML｜ invoke>",
@@ -1146,11 +1216,18 @@ fn configure_tools_for_request(
         _ => "You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls."
             .to_string(),
     };
-    let tool_sys = format!(
-        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\n{directive}\n",
-        flat_schemas.join("\n")
-    );
-    inject_system_note_ex(messages, &tool_sys, true);
+    let header = "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n";
+    let schemas = flat_schemas.join("\n");
+    let footer = format!("\n\n{directive}\n");
+    let tool_sys = format!("{header}{schemas}{footer}");
+    // Only the generated preamble/directive are template specials; user system text and
+    // the embedded tool schemas (which may themselves mention <think>/</think>/｜DSML｜)
+    // must stay literal.
+    // Keep the `\n\n` separator glued to the preceding schema text so BPE can
+    // merge across the boundary exactly like the official single-string encode.
+    let footer_special_start = (header.len() + schemas.len() + 2).min(tool_sys.len());
+    let ranges = vec![(0, header.len()), (footer_special_start, tool_sys.len())];
+    inject_system_note_ex_ranges(messages, &tool_sys, &ranges, true);
     (true, valid_names)
 }
 
@@ -1544,6 +1621,10 @@ fn extract_image_source_from_part(part: &JsonVal) -> Option<ImageSource> {
 }
 
 /// Extracts interleaved text + images from an OpenAI or Responses content value.
+fn has_image_special_token(s: &str) -> bool {
+    s.contains("[图像]") || s.contains("[图像]") || s.contains("<｜deepseek_image｜>")
+}
+
 fn extract_multimodal_content(
     v: Option<&JsonVal>,
     allow_vision: bool,
@@ -1552,6 +1633,9 @@ fn extract_multimodal_content(
         return Ok((String::new(), Vec::new()));
     };
     if let Some(s) = val.as_str() {
+        if has_image_special_token(s) {
+            return Err("Message content contains image special token '[图像]'. Images should be provided as image content blocks.".into());
+        }
         return Ok((s.to_string(), Vec::new()));
     }
     let Some(arr) = val.as_arr() else {
@@ -1574,11 +1658,17 @@ fn extract_multimodal_content(
             continue;
         }
         if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+            if has_image_special_token(t) {
+                return Err("Text block contains image placeholder '[图像]': images must be provided as image content blocks.".into());
+            }
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
             out.push_str(t);
         } else if let Some(s) = part.as_str() {
+            if has_image_special_token(s) {
+                return Err("Message content contains image special token '[图像]'. Images should be provided as image content blocks.".into());
+            }
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
@@ -1903,6 +1993,16 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             } else {
                 None
             };
+            if let Some(ref rc) = reasoning_content {
+                if has_image_special_token(rc) {
+                    return send_http(
+                        stream,
+                        "400 Bad Request",
+                        "application/json",
+                        "{\"error\":{\"message\":\"reasoning_content contains image special token '[图像]'\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"image_special_token\"}}",
+                    );
+                }
+            }
             let tool_call_id = if role == "tool" {
                 m.get("tool_call_id")
                     .and_then(|v| v.as_str())
@@ -1934,6 +2034,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                 tool_call_ids,
                 dsml_calls,
                 has_template_specials: false,
+                template_special_ranges: Vec::new(),
             });
         }
     } else if let Some(prompt_s) = val.get("prompt").and_then(|v| v.as_str()) {
