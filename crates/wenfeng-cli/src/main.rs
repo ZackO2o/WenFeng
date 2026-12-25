@@ -64,8 +64,13 @@ fn enforce_gb10_clock_cap(role: &str) {
         .output()
     {
         Ok(out) if out.status.success() => {
+            let cap_note = if max_mhz > 2200 {
+                "overclock allowed"
+            } else {
+                "safe cap <= 2200 MHz"
+            };
             eprintln!(
-                "[WenFeng ClockGuard {role}] locked GB10 graphics clock to {range} MHz (safe cap <= 2200 MHz)"
+                "[WenFeng ClockGuard {role}] locked GB10 graphics clock to {range} MHz ({cap_note})"
             );
         }
         Ok(out) => {
@@ -212,7 +217,11 @@ fn parse_bench_ring4_args(args: &[String]) -> Result<BenchRing4Args, String> {
             "--rails" if i + 1 < args.len() => { rails_s = Some(args[i + 1].clone()); i += 2; }
             "--next" if i + 1 < args.len() => { next_s = args[i + 1].clone(); i += 2; }
             "--prev" if i + 1 < args.len() => { prev_s = args[i + 1].clone(); i += 2; }
-            _ => i += 1,
+            other => {
+                return Err(format!(
+                    "bench-ring4: unknown or incomplete argument '{other}'"
+                ));
+            }
         }
     }
     if head_ip.is_empty() {
@@ -310,7 +319,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             "--prev" if i + 1 < args.len() => { prev_s = args[i + 1].clone(); i += 2; }
             "--dry-verify" => { cfg.dry_verify = true; i += 1; }
             "-h" | "--help" => {
-                println!("Usage: wenfeng serve --cluster --model-dir <hf_dir> [--bind 0.0.0.0:8199] [--head-ip <ip>] [--port 29799] [--gid -1] [--mode lossless|turbo] [--max-concurrency 32] [--kv-pages 131072] [--next hca0,hca1] [--prev hca0,hca1]");
+                println!("Usage: wenfeng serve --cluster --model-dir <hf_dir> [--bind 0.0.0.0:8199] [--head-ip <ip>] [--port 29799] [--gid -1] [--mode lossless|turbo] [--max-concurrency 32] [--kv-pages 131072] [--rails hca0,hca1] [--next hca0,hca1] [--prev hca0,hca1]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -363,7 +372,16 @@ fn cmd_worker(args: &[String]) -> ExitCode {
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--rank" if i + 1 < args.len() => { rank = args[i + 1].parse().unwrap_or(1); i += 2; }
+            "--rank" if i + 1 < args.len() => {
+                match args[i + 1].parse::<i32>() {
+                    Ok(r) if (1..=3).contains(&r) => { rank = r; }
+                    _ => {
+                        eprintln!("[WenFeng Worker] ERROR: invalid --rank '{}' (expected 1, 2, or 3)", args[i + 1]);
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
             "--head-ip" if i + 1 < args.len() => { head_ip = args[i + 1].clone(); i += 2; }
             "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(29799); i += 2; }
             "--gid" if i + 1 < args.len() => { gid = args[i + 1].parse().unwrap_or(-1); i += 2; }
@@ -382,7 +400,7 @@ fn cmd_worker(args: &[String]) -> ExitCode {
             "--max-concurrency" if i + 1 < args.len() => { max_slots = args[i + 1].parse().unwrap_or(32).clamp(1, 256); i += 2; }
             "--kv-pages" if i + 1 < args.len() => { max_kv_pages = args[i + 1].parse().unwrap_or(131_072).clamp(512, 524_288); i += 2; }
             "-h" | "--help" => {
-                println!("Usage: wenfeng worker --rank <1|2|3> --head-ip <ip> [--port 29799] [--gid -1] [--model-dir <hf_dir>] [--mode lossless|turbo] [--max-concurrency 32] [--kv-pages 131072] [--next hca0,hca1] [--prev hca0,hca1]");
+                println!("Usage: wenfeng worker --rank <1|2|3> --head-ip <ip> [--port 29799] [--gid -1] [--model-dir <hf_dir>] [--mode lossless|turbo] [--max-concurrency 32] [--kv-pages 131072] [--rails hca0,hca1] [--next hca0,hca1] [--prev hca0,hca1]");
                 return ExitCode::SUCCESS;
             }
             other => {

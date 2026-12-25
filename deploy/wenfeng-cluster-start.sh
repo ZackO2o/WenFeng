@@ -44,6 +44,7 @@ ulimit -n 65536 || true
 nvme set-feature /dev/nvme0 -f 0x0c -v 0 >/dev/null 2>&1 || true
 
 echo "[wenfeng-start] waiting for 3 worker peers..."
+peers_ready=0
 for attempt in $(seq 1 40); do
   ok=1
   for ip in "${WORKERS[@]}"; do
@@ -54,10 +55,15 @@ for attempt in $(seq 1 40); do
   done
   if [ "$ok" -eq 1 ]; then
     echo "[wenfeng-start] all 4 peers reachable on attempt $attempt"
+    peers_ready=1
     break
   fi
   sleep 3
 done
+if [ "$peers_ready" -ne 1 ]; then
+  echo "[wenfeng-start] ERROR: not all worker peers became reachable after 40 attempts (120s); aborting" >&2
+  exit 1
+fi
 
 HEAD_SHA="$(sha256sum "$BIN" | awk '{print $1}')"
 echo "[wenfeng-start] verifying binary sha256=${HEAD_SHA:0:16} across workers..."
@@ -78,17 +84,19 @@ done
 # Rotate logs if > 50 MiB
 find "$LOG_DIR" -name '*.log' -size +50M -exec truncate -s 0 {} + 2>/dev/null || true
 
-# Collect all runtime tuning env vars (WENFENG_*) so workers rank1..rank3 stay 100% aligned with head!
-WORKER_ENV_EXPORTS=""
+# Collect all runtime tuning env vars (WENFENG_*) and base64-encode them so single quotes/spaces
+# in values never break remote `bash -lc '...'` quoting.
+WORKER_ENV_LINES=""
 while IFS='=' read -r k v; do
   case "$k" in
     WENFENG_BIN|WENFENG_MODEL_DIR|WENFENG_BIND|WENFENG_CTRL_PORT|WENFENG_ROCE_GID|WENFENG_RAILS|WENFENG_MODE|WENFENG_MAX_CONCURRENCY|WENFENG_KV_PAGES|WENFENG_LOG_DIR|WENFENG_SSH_KEY)
       continue ;;
     WENFENG_*)
       printf -v qv '%q' "$v"
-      WORKER_ENV_EXPORTS+="export ${k}=${qv}; " ;;
+      WORKER_ENV_LINES+="export ${k}=${qv}"$'\n' ;;
   esac
 done < <(env)
+WORKER_ENV_B64="$(printf '%s' "$WORKER_ENV_LINES" | base64 -w0)"
 
 # Launch workers rank1..rank3 first
 for idx in 0 1 2; do
@@ -104,7 +112,7 @@ for idx in 0 1 2; do
   echo "[wenfeng-start] launching worker rank=${rk}..."
   ssh "${SSH_OPTS[@]}" "$ip" "bash -lc '
     export LD_LIBRARY_PATH=\"${CUDA_HOME_EFF}/compat:${CUDA_HOME_EFF}/lib64:/usr/local/cuda/lib64:\${LD_LIBRARY_PATH:-}\"
-    ${WORKER_ENV_EXPORTS}
+    eval \"\$(echo \"${WORKER_ENV_B64}\" | base64 -d)\"
     ulimit -l unlimited || true
     ulimit -n 65536 || true
     nvme set-feature /dev/nvme0 -f 0x0c -v 0 >/dev/null 2>&1 || true

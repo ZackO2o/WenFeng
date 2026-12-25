@@ -49,10 +49,10 @@ __device__ __forceinline__ void ndsp_fast_sincos(double ang, float& sn, float& c
 }
 
 // 1. Capture exact 4-stream mHC mean `0.25 * (s0+s1+s2+s3)` (BF16) before L37, L38, L39
-// Captures tail `n_tap = min(M, 128)` rows starting at `m_off = M - n_tap`.
+// Captures tail `n_tap = min(M, kNDsparkTapCap)` rows starting at `m_off = M - n_tap`.
 __global__ void ndsp_capture_mhc_mean_tap_kernel(
     const __nv_bfloat16* __restrict__ h4,    // [M, 4, 5120]
-    __nv_bfloat16* __restrict__ taps,        // [128, 3, 5120]
+    __nv_bfloat16* __restrict__ taps,        // [kNDsparkTapCap=2048, 3, 5120]
     int m_off, int n_tap, int tap_idx
 ) {
     const int r = static_cast<int>(blockIdx.y);
@@ -1095,10 +1095,10 @@ __device__ __forceinline__ float ndsp_splitmix64_gumbel(uint64_t seed, int32_t g
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     z ^= (z >> 31);
-    // Hardware single-cycle SFU __logf (200x faster than FP64 log on SM121!), bit-identical to target Gumbel-Max!
+    // IEEE-754 logf matches target Gumbel-Max (`wenfeng_moe_head.cuh`) & Rust `f32::ln()` bit-for-bit.
     float u = static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
     u = fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
-    return -__logf(-__logf(u));
+    return -logf(-logf(u));
 }
 
 // 8b. 1-Pass Persistent Shared-`mk_head` Fused Markov Head Add + Coupled Gumbel-Max Argmax!

@@ -50,7 +50,11 @@ impl MiniJson {
         if let MiniJson::Str(s) = self { Some(s.as_str()) } else { None }
     }
     fn as_u64(&self) -> Option<u64> {
-        if let MiniJson::Num(n) = self { Some(*n as u64) } else { None }
+        if let MiniJson::Num(n) = self {
+            (*n >= 0).then_some(*n as u64)
+        } else {
+            None
+        }
     }
     fn as_arr(&self) -> Option<&[MiniJson]> {
         if let MiniJson::Arr(a) = self { Some(a.as_slice()) } else { None }
@@ -130,6 +134,8 @@ impl<'a> MiniParser<'a> {
                     b'n' => out.push('\n'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
                     b'u' => {
                         if self.i + 4 > self.b.len() {
                             return Err("truncated \\u escape".into());
@@ -366,16 +372,24 @@ impl SafetensorsIndex {
                 ));
             }
             let mut f = File::open(&spath).map_err(|e| format!("open {}: {e}", spath.display()))?;
+            let file_len = f.metadata().map_err(|e| format!("stat {}: {e}", spath.display()))?.len();
             let mut len_b = [0u8; 8];
             f.read_exact(&mut len_b).map_err(|e| format!("read header len {sname}: {e}"))?;
-            let hdr_len = u64::from_le_bytes(len_b) as usize;
-            if hdr_len == 0 || hdr_len > 256 * 1024 * 1024 {
-                return Err(format!("invalid safetensors header length {hdr_len} in {sname}"));
+            let hdr_len_u64 = u64::from_le_bytes(len_b);
+            if hdr_len_u64 == 0 || hdr_len_u64 > 256 * 1024 * 1024 {
+                return Err(format!("invalid safetensors header length {hdr_len_u64} in {sname}"));
             }
-            let mut hdr_raw = vec![0u8; hdr_len];
+            let data_base = 8u64
+                .checked_add(hdr_len_u64)
+                .ok_or_else(|| format!("safetensors header length overflow in {sname}"))?;
+            if data_base > file_len {
+                return Err(format!(
+                    "safetensors header length {data_base} exceeds file length {file_len} in {sname}"
+                ));
+            }
+            let mut hdr_raw = vec![0u8; hdr_len_u64 as usize];
             f.read_exact(&mut hdr_raw).map_err(|e| format!("read header {sname}: {e}"))?;
             let j = parse_mini_json(&hdr_raw)?;
-            let data_base = 8u64 + hdr_len as u64;
             if let Some(pairs) = j.as_obj() {
                 for (tname, meta) in pairs {
                     if tname == "__metadata__" {
@@ -388,19 +402,39 @@ impl SafetensorsIndex {
                         .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
                         .unwrap_or_default();
                     let offs = meta.get("data_offsets").and_then(|v| v.as_arr()).ok_or("missing data_offsets")?;
-                    if offs.len() < 2 {
-                        continue;
+                    if offs.len() != 2 {
+                        return Err(format!("invalid data_offsets length for {tname} in {sname}"));
                     }
-                    let s = offs[0].as_u64().unwrap_or(0);
-                    let e = offs[1].as_u64().unwrap_or(0);
+                    let s = offs[0]
+                        .as_u64()
+                        .ok_or_else(|| format!("invalid start data_offset for {tname} in {sname}"))?;
+                    let e = offs[1]
+                        .as_u64()
+                        .ok_or_else(|| format!("invalid end data_offset for {tname} in {sname}"))?;
+                    if e < s {
+                        return Err(format!(
+                            "inverted data_offsets [{s}, {e}] for {tname} in {sname}"
+                        ));
+                    }
+                    let abs_start = data_base
+                        .checked_add(s)
+                        .ok_or_else(|| format!("data_offset overflow for {tname} in {sname}"))?;
+                    let abs_end = data_base
+                        .checked_add(e)
+                        .ok_or_else(|| format!("data_offset end overflow for {tname} in {sname}"))?;
+                    if abs_end > file_len {
+                        return Err(format!(
+                            "tensor {tname} byte range [{abs_start}, {abs_end}) exceeds shard length {file_len} in {sname}"
+                        ));
+                    }
                     tensors.insert(
                         tname.clone(),
                         StTensorMeta {
                             shard_file: sname.clone(),
                             dtype,
                             shape,
-                            data_start: data_base + s,
-                            data_len: e.saturating_sub(s),
+                            data_start: abs_start,
+                            data_len: e - s,
                         },
                     );
                 }

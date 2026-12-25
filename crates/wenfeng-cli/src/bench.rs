@@ -35,18 +35,23 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-fn parse_host_port(url: &str) -> (String, String) {
-    let stripped = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
+fn parse_host_port(url: &str) -> Result<(String, String), String> {
+    if url.starts_with("https://") {
+        return Err(format!(
+            "HTTPS URLs are not supported by the zero-crate TCP bench client ('{url}'); use http://host:port"
+        ));
+    }
+    let stripped = url.strip_prefix("http://").unwrap_or(url);
     let host_port = stripped.split('/').next().unwrap_or("127.0.0.1:8199");
+    if host_port.is_empty() {
+        return Err(format!("invalid --url '{url}'"));
+    }
     let addr = if host_port.contains(':') {
         host_port.to_string()
     } else {
         format!("{host_port}:80")
     };
-    (addr, host_port.to_string())
+    Ok((addr, host_port.to_string()))
 }
 
 fn json_escape(s: &str) -> String {
@@ -174,11 +179,21 @@ fn http_post_chat(
     let mut cached = 0usize;
     let mut chunks_seen = 0usize;
 
+    let mut chunk_buf: Vec<u8> = Vec::new();
+    let mut chunk_rem: usize = 0;
+    let mut chunk_eof = false;
+
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| format!("read sse: {e}"))?;
-        if n == 0 {
-            break;
+        if is_chunked {
+            if !read_chunked_line(&mut reader, &mut chunk_buf, &mut chunk_rem, &mut chunk_eof, &mut line)? {
+                break;
+            }
+        } else {
+            let n = reader.read_line(&mut line).map_err(|e| format!("read sse: {e}"))?;
+            if n == 0 {
+                break;
+            }
         }
         let s = line.trim();
         if !s.starts_with("data:") {
@@ -236,6 +251,65 @@ fn http_post_chat(
     })
 }
 
+fn read_chunked_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    chunk_rem: &mut usize,
+    chunk_eof: &mut bool,
+    out_line: &mut String,
+) -> Result<bool, String> {
+    out_line.clear();
+    loop {
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+            out_line.push_str(&String::from_utf8_lossy(&line_bytes));
+            return Ok(true);
+        }
+        if *chunk_eof {
+            if buf.is_empty() {
+                return Ok(false);
+            }
+            let rem = std::mem::take(buf);
+            out_line.push_str(&String::from_utf8_lossy(&rem));
+            return Ok(true);
+        }
+        if *chunk_rem == 0 {
+            let mut sz_line = String::new();
+            loop {
+                sz_line.clear();
+                let n = reader.read_line(&mut sz_line).map_err(|e| format!("read chunk size: {e}"))?;
+                if n == 0 {
+                    *chunk_eof = true;
+                    break;
+                }
+                let trimmed = sz_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let hex = trimmed.split(';').next().unwrap_or("0").trim();
+                let sz = usize::from_str_radix(hex, 16)
+                    .map_err(|_| format!("invalid HTTP chunk size '{trimmed}'"))?;
+                if sz == 0 {
+                    *chunk_eof = true;
+                } else {
+                    *chunk_rem = sz;
+                }
+                break;
+            }
+            continue;
+        }
+        let take = (*chunk_rem).min(4096);
+        let start = buf.len();
+        buf.resize(start + take, 0);
+        reader.read_exact(&mut buf[start..start + take]).map_err(|e| format!("read chunk body: {e}"))?;
+        *chunk_rem -= take;
+        if *chunk_rem == 0 {
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf);
+        }
+    }
+}
+
 fn decode_chunked(raw: &[u8]) -> String {
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0usize;
@@ -247,11 +321,14 @@ fn decode_chunked(raw: &[u8]) -> String {
         let hex = std::str::from_utf8(&raw[i..nl]).unwrap_or("0").split(';').next().unwrap_or("0").trim();
         let sz = usize::from_str_radix(hex, 16).unwrap_or(0);
         i = (nl + 2).min(raw.len());
-        if sz == 0 || i + sz > raw.len() {
+        let Some(end) = i.checked_add(sz) else {
+            break;
+        };
+        if sz == 0 || end > raw.len() {
             break;
         }
-        out.extend_from_slice(&raw[i..i + sz]);
-        i = (i + sz + 2).min(raw.len());
+        out.extend_from_slice(&raw[i..end]);
+        i = end.saturating_add(2).min(raw.len());
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -395,11 +472,24 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             "--prefill-sizes" if i + 1 < args.len() => { prefill_raw = args[i + 1].clone(); i += 2; }
             "--concurrencies" if i + 1 < args.len() => { conc_raw = args[i + 1].clone(); i += 2; }
             "--src-dir" if i + 1 < args.len() => { src_dir = std::path::PathBuf::from(&args[i + 1]); i += 2; }
-            _ => { i += 1; }
+            "-h" | "--help" => {
+                println!("Usage: wenfeng bench [--url http://127.0.0.1:8199] [--suite all|single,prefill,conc,stall,det] [--prefill-sizes 32768,65536,...] [--concurrencies 4,8,16,32] [--src-dir .]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("[WenFeng Bench] ERROR: unknown or incomplete argument '{other}' (run 'wenfeng bench --help')");
+                return ExitCode::FAILURE;
+            }
         }
     }
 
-    let (addr, host) = parse_host_port(&url);
+    let (addr, host) = match parse_host_port(&url) {
+        Ok(hp) => hp,
+        Err(e) => {
+            eprintln!("[WenFeng Bench] ERROR: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let suites: HashSet<String> = if suites_raw == "all" {
         ["single", "prefill", "conc", "stall", "det"].iter().map(|s| s.to_string()).collect()
     } else {
@@ -753,7 +843,7 @@ pub fn cmd_audit_sass(args: &[String]) -> ExitCode {
         };
         for blk in out.split("\tFunction : ").skip(1) {
             let name = blk.split_whitespace().next().unwrap_or("");
-            if !["wenfeng_", "nf_", "nr_", "ntc_", "ndsp_", "np4_", "nv_", "fill_"]
+            if !["wenfeng_", "nr_", "ntc_", "ndsp_", "np4_", "nv_", "fill_"]
                 .iter()
                 .any(|tag| name.contains(tag))
             {

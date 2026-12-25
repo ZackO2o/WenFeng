@@ -133,11 +133,10 @@ int wenfeng_cx7_probe_hcas(WenfengHcaReport* out, int max_out, int gid_index) {
                     }
                 }
 
-                /* Self-loopback RDMA WRITE inline latency benchmark (64B & 924B!) */
+                /* Self-loopback RDMA WRITE inline latency benchmark (64B & 256B) */
                 if (qp && rep->active) {
                     int eff_gid = gid_index;
                     if (eff_gid < 0) {
-                        eff_gid = 3;
                         for (int gi = 0; gi < 16; ++gi) {
                             char gpath[256];
                             snprintf(gpath, sizeof(gpath),
@@ -162,7 +161,7 @@ int wenfeng_cx7_probe_hcas(WenfengHcaReport* out, int max_out, int gid_index) {
                         }
                     }
                     union ibv_gid gid;
-                    if (ibv_query_gid(ctx, 1, eff_gid, &gid) == 0) {
+                    if (eff_gid >= 0 && ibv_query_gid(ctx, 1, eff_gid, &gid) == 0) {
                         struct ibv_qp_attr attr;
                         memset(&attr, 0, sizeof(attr));
                         attr.qp_state = IBV_QPS_INIT;
@@ -247,8 +246,8 @@ int wenfeng_cx7_probe_hcas(WenfengHcaReport* out, int max_out, int gid_index) {
                             }
                         }
                     }
-                    ibv_destroy_qp(qp);
                 }
+                if (qp) ibv_destroy_qp(qp);
                 ibv_destroy_cq(cq);
             }
             if (parent_pd) ibv_dealloc_pd(parent_pd);

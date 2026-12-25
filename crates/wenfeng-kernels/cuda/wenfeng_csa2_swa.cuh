@@ -1069,7 +1069,9 @@ void nr_swa_csa2_1kernel_batch_invrope(
         float mg = sm_m[0];
         #pragma unroll
         for (int w = 1; w < 8; ++w) mg = fmaxf(mg, sm_m[w]);
-        sm_m[tid] = expf(sm_m[tid] - mg);
+        const float val = expf(sm_m[tid] - mg);
+        __syncwarp(0xFFu);
+        sm_m[tid] = val;
     }
     __syncthreads();
     float l_tot = 0.0f;

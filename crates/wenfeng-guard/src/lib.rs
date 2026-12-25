@@ -1,5 +1,4 @@
-//! `wenfeng-guard`: Production anti-overthinking guard, n-gram thinking loop breaker,
-//! and OpenAI/Anthropic sampling compatibility normalizer.
+//! `wenfeng-guard`: Production anti-overthinking guard and n-gram thinking/answer loop breaker.
 
 pub const TOKEN_EOS: i32 = 1;
 pub const TOKEN_THINK_START: i32 = 128_821;
@@ -11,7 +10,6 @@ pub struct ThinkingGuardConfig {
     pub max_thinking_tokens: u32,
     pub answer_reserve_tokens: u32,
     pub loop_ngram: usize,
-    pub compat_clamp_sampling: bool,
 }
 
 impl Default for ThinkingGuardConfig {
@@ -21,7 +19,6 @@ impl Default for ThinkingGuardConfig {
             max_thinking_tokens: 2048,
             answer_reserve_tokens: 512,
             loop_ngram: 16,
-            compat_clamp_sampling: true,
         }
     }
 }
@@ -77,32 +74,40 @@ impl RequestThinkingGuard {
                     budget = eb;
                 }
             } else {
-                if cfg.answer_reserve_tokens > 0 && max_tokens >= 4 {
+                if cfg.answer_reserve_tokens > 0 {
                     budget = reserve_budget;
                 }
                 if cfg.max_thinking_tokens > 0 {
+                    // Compute "low" effort cap first so medium/high/max stay strictly monotonic
+                    // across all `max_tokens` (including large requests like 16384).
+                    let low_cap = if max_tokens >= 2048 {
+                        let cap_low = std::env::var("WENFENG_LOW_THINK_CAP")
+                            .ok()
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .unwrap_or(6144);
+                        if cap_low == 0 { 0 } else { cap_low.min(max_tokens / 2) }
+                    } else {
+                        let lc = (cfg.max_thinking_tokens / 8).max(128).min(256);
+                        if max_tokens > 64 { lc.min(max_tokens / 3) } else { lc }
+                    };
                     let cap = if effort <= 10 {
                         // reasoning_effort="minimal": ultra-brief thinking cap
                         96u32.min(cfg.max_thinking_tokens / 8).max(32)
                     } else if effort <= 25 {
-                        // reasoning_effort="low": avoid prematurely chopping multi-thousand-token reasoning/agentic tasks
-                        // (rely on min(6144, max_tokens/2) + loop_ngram); keep tight cap for short max_tokens < 2048.
-                        if max_tokens >= 2048 {
-                            let cap_low = std::env::var("WENFENG_LOW_THINK_CAP")
-                                .ok()
-                                .and_then(|s| s.parse::<u32>().ok())
-                                .unwrap_or(6144);
-                            if cap_low == 0 { 0 } else { cap_low.min(max_tokens / 2) }
-                        } else {
-                            let low_cap = (cfg.max_thinking_tokens / 8).max(128).min(256);
-                            if max_tokens > 64 { low_cap.min(max_tokens / 3) } else { low_cap }
-                        }
+                        // reasoning_effort="low": keep rich reasoning headroom on long requests
+                        low_cap
                     } else if effort <= 60 {
-                        cfg.max_thinking_tokens
+                        // reasoning_effort="medium": at least cfg.max_thinking_tokens and never below low_cap
+                        cfg.max_thinking_tokens.max(low_cap)
                     } else if effort <= 90 {
-                        cfg.max_thinking_tokens.saturating_mul(3) / 2
+                        // reasoning_effort="high": 1.5x default, monotonically >= medium
+                        (cfg.max_thinking_tokens.saturating_mul(3) / 2)
+                            .max(low_cap.saturating_mul(5) / 4)
                     } else {
-                        cfg.max_thinking_tokens.saturating_mul(2)
+                        // reasoning_effort="max": 2x default, monotonically >= high
+                        cfg.max_thinking_tokens
+                            .saturating_mul(2)
+                            .max(low_cap.saturating_mul(3) / 2)
                     };
                     if cap > 0 && cap < max_tokens {
                         budget = if budget > 0 { budget.min(cap) } else { cap };
@@ -336,6 +341,16 @@ mod tests {
         assert_eq!(g_high.effective_budget(), 3072); // 1.5x default
         let g_tiny = RequestThinkingGuard::new(true, 32, 50, None, &cfg);
         assert_eq!(g_tiny.effective_budget(), 16); // reserves half for final answer!
+        // Tiny max_tokens (1..=3) must still respect reserve_budget (not fall back to unlimited).
+        let g_tiny3 = RequestThinkingGuard::new(true, 3, 50, None, &cfg);
+        assert_eq!(g_tiny3.effective_budget(), 2);
+        // Monotonicity at large max_tokens (16384): low <= medium <= high <= max
+        let g_med_16k = RequestThinkingGuard::new(true, 16384, 50, None, &cfg);
+        let g_high_16k = RequestThinkingGuard::new(true, 16384, 85, None, &cfg);
+        let g_max_16k = RequestThinkingGuard::new(true, 16384, 100, None, &cfg);
+        assert!(g_low_16k.effective_budget() <= g_med_16k.effective_budget());
+        assert!(g_med_16k.effective_budget() <= g_high_16k.effective_budget());
+        assert!(g_high_16k.effective_budget() <= g_max_16k.effective_budget());
     }
 
     #[test]

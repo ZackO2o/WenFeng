@@ -485,7 +485,36 @@ extern "C" void* nr_vision_load_from_mem(const uint8_t* data, size_t nbytes) {
     for (int i = 0; i < kVisExpectedTensors; ++i) {
         std::memcpy(&offs[i], data + 24 + i * 16, 8);
         std::memcpy(&lens[i], data + 24 + i * 16 + 8, 8);
-        if (offs[i] + lens[i] > total_data) return nullptr;
+        if (offs[i] > total_data || lens[i] > total_data - offs[i]) return nullptr;
+    }
+    // Validate exact expected BF16 tensor byte lengths for all 266 vision tensors before GPU upload / host copy.
+    auto check_len = [&](int idx, size_t expected_bytes) -> bool {
+        return idx >= 0 && idx < kVisExpectedTensors && lens[idx] == static_cast<uint64_t>(expected_bytes);
+    };
+    {
+        int vc = 0;
+        bool ok_lens = check_len(vc++, static_cast<size_t>(kVisHidden) * kVisPatchDim * 2ULL)
+                    && check_len(vc++, static_cast<size_t>(kVisHidden) * 2ULL);
+        for (int l = 0; l < kVisNumLayers && ok_lens; ++l) {
+            ok_lens = check_len(vc++, static_cast<size_t>(kVisHidden) * 2ULL)
+                   && check_len(vc++, static_cast<size_t>(3 * kVisHidden) * kVisHidden * 2ULL)
+                   && check_len(vc++, static_cast<size_t>(3 * kVisHidden) * 2ULL)
+                   && check_len(vc++, static_cast<size_t>(kVisHidden) * kVisHidden * 2ULL)
+                   && check_len(vc++, static_cast<size_t>(kVisHidden) * 2ULL)
+                   && check_len(vc++, static_cast<size_t>(kVisHidden) * 2ULL)
+                   && check_len(vc++, static_cast<size_t>(2 * kVisInter) * kVisHidden * 2ULL)
+                   && check_len(vc++, static_cast<size_t>(kVisHidden) * kVisInter * 2ULL);
+        }
+        ok_lens = ok_lens
+               && check_len(vc++, static_cast<size_t>(kVisHidden) * 2ULL)
+               && check_len(vc++, static_cast<size_t>(kVisOutDim) * kVisAlignIn * 2ULL)
+               && check_len(vc++, static_cast<size_t>(kVisOutDim) * 2ULL)
+               && check_len(vc++, static_cast<size_t>(kVisOutDim) * kVisOutDim * 2ULL)
+               && check_len(vc++, static_cast<size_t>(kVisOutDim) * 2ULL)
+               && check_len(vc++, static_cast<size_t>(kVisOutDim) * 2ULL)
+               && check_len(vc++, static_cast<size_t>(kVisOutDim) * 2ULL)
+               && check_len(vc++, static_cast<size_t>(kVisOutDim) * 2ULL);
+        if (!ok_lens || vc != kVisExpectedTensors) return nullptr;
     }
     const uint8_t* payload = data + kVisHeaderBytes;
 
@@ -686,5 +715,8 @@ extern "C" int nr_vision_encode_span_bf16(
     }
 
 cleanup:
+    if (err != cudaSuccess) {
+        (void)cudaStreamSynchronize(st);
+    }
     return static_cast<int>(err);
 }

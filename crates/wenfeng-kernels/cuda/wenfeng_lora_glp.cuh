@@ -22,7 +22,7 @@ static constexpr int kLoraNumTargets = 5;
 
 struct NrLoraTargetGpu {
     __nv_bfloat16* A; // [r, K] row-major
-    __nv_bfloat16* B; // [N, r] row-major (transposed for coalesced B * z)
+    __nv_bfloat16* B; // [r, N] row-major (coalesced across N threads)
     int rank;
     float scale;      // lora_alpha / r
 };
@@ -159,7 +159,9 @@ void nr_lora_stage_a_mxfp8_kernel(
     float acc = 0.0f;
     for (int k = tid; k < K; k += 256) {
         const float sc = nr_ue8m0_to_f32(__ldg(sm_x + (k >> 5)));
-        const float xv = static_cast<float>(__ldg(reinterpret_cast<const uint8_t*>(xm + k)) ? xm[k] : __nv_fp8_e4m3(0.0f)) * sc;
+        const uint8_t raw_x = __ldg(reinterpret_cast<const uint8_t*>(xm + k));
+        const __nv_fp8_e4m3 x_fp8_val = *reinterpret_cast<const __nv_fp8_e4m3*>(&raw_x);
+        const float xv = static_cast<float>(x_fp8_val) * sc;
         const float av = __bfloat162float(__ldcs(ar + k));
         acc = fmaf(xv, av, acc);
     }
@@ -189,7 +191,7 @@ void nr_lora_stage_b_add_bf16_kernel(
 ) {
     const int n = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     const int m = static_cast<int>(blockIdx.y);
-    if (m >= M || n >= N) return;
+    if (m >= M) return;
     const int aid = row_aid ? __ldg(row_aid + m) : 0;
     if (aid <= 0 || aid >= kNMaxLoraAdapters || !ptrs.B[aid]) return;
     const float req_sc = row_scale ? __ldg(row_scale + m) : 1.0f;
@@ -204,6 +206,7 @@ void nr_lora_stage_b_add_bf16_kernel(
         sm_z[tid] = z_in[static_cast<size_t>(m) * kNMaxLoraRank + tid];
     }
     __syncthreads();
+    if (n >= N) return;
 
     // B[aid] is stored [rank, N] row-major for 100% coalesced warp reads across n!
     const __nv_bfloat16* B_base = ptrs.B[aid];

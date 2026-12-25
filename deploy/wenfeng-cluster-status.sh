@@ -17,7 +17,7 @@ for idx in 0 1 2 3; do
     2) ip="$RANK2_IP" ;;
     3) ip="$RANK3_IP" ;;
   esac
-  cmd='pid=$(pgrep -x wenfeng | head -n1 || echo NONE); mem=$(LC_ALL=C free -m | awk '\''/Mem:/{print $7}'\''); swp=$(LC_ALL=C free -m | awk '\''/Swap:/{print $3}'\''); gpu=$(nvidia-smi --query-gpu=clocks.gr,temperature.gpu,power.draw --format=csv,noheader 2>/dev/null); echo "pid=$pid | MemAvail=${mem}MiB Swap=${swp}MiB | GPU: $gpu"'
+  cmd='pid=$(pgrep -x wenfeng | head -n1 || true); pid=${pid:-NONE}; mem=$(LC_ALL=C free -m | awk '\''/Mem:/{print $7}'\''); swp=$(LC_ALL=C free -m | awk '\''/Swap:/{print $3}'\''); gpu=$(nvidia-smi --query-gpu=clocks.gr,temperature.gpu,power.draw --format=csv,noheader 2>/dev/null); echo "pid=$pid | MemAvail=${mem}MiB Swap=${swp}MiB | GPU: $gpu"'
   if [ "$idx" -eq 0 ]; then
     echo "rank0: $(bash -lc "$cmd")"
   else

@@ -38,7 +38,7 @@ fi
 echo "[5/6] Checking kernel, NTP sync, and RoCE MTU=9000..."
 echo "  kernel: $(uname -r)"
 if command -v chronyc >/dev/null 2>&1; then
-  chronyc tracking | awk '/Leap status|System time/{printf "  %s\n", $0}'
+  chronyc tracking | awk '/Leap status|System time/{printf "  %s\n", $0}' || true
 elif command -v timedatectl >/dev/null 2>&1; then
   echo "  NTPSynchronized=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)"
 fi
