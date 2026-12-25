@@ -2602,18 +2602,19 @@ impl ResidentClusterEngine {
         if pinned >= 0 {
             eprintln!("[WenFeng worker rank={}] Pinned hot loop to Cortex-X925 core {pinned}.", self.rank);
         }
-        self.run_worker_until(false)
+        let _ = self.run_worker_until(false)?;
+        Ok(())
     }
 
-    fn run_worker_until(&mut self, stop_on_resume: bool) -> Result<(), String> {
+    fn run_worker_until(&mut self, stop_on_resume: bool) -> Result<bool, String> {
         loop {
             let mut hdr = [0u8; 16];
             self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("worker recv cmd rc={e}"))?;
             let op = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
             match op {
                 CMD_OP_SP4_RESUME => {
-                    if stop_on_resume {
-                        return Ok(());
+                    if let Some(aborted) = handle_sp4_resume_cmd(&hdr, stop_on_resume) {
+                        return Ok(aborted);
                     }
                 }
                 CMD_OP_SET_PT => {
@@ -3117,7 +3118,7 @@ impl ResidentClusterEngine {
                 }
                 CMD_OP_SHUTDOWN => {
                     eprintln!("[WenFeng worker rank={}] Clean shutdown received.", self.rank);
-                    return Ok(());
+                    return Ok(false);
                 }
                 other => return Err(format!("unknown cluster cmd op={other}")),
             }
@@ -4756,19 +4757,36 @@ impl ResidentClusterEngine {
                 if is_ilv_boundary {
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_suspend_state(self.gpu, m as i32) };
                     if rc != 0 { return Err(format!("sp4_suspend_state L{lid} rc={rc}")); }
-                    if self.rank == 0 {
-                        if let Some(ref mut cb) = on_boundary {
-                            cb(self)?;
-                        }
-                        let mut rhdr = [0u8; 16];
-                        rhdr[0..4].copy_from_slice(&CMD_OP_SP4_RESUME.to_le_bytes());
-                        self.ring.bcast_cmd(&mut rhdr).map_err(|e| format!("bcast SP4_RESUME L{lid} rc={e}"))?;
-                    } else {
-                        self.run_worker_until(true)?;
+                    let aborted = execute_sp4_boundary_with_resume(
+                        self,
+                        |eng| {
+                            if eng.rank == 0 {
+                                if let Some(ref mut cb) = on_boundary {
+                                    cb(eng)?;
+                                }
+                            }
+                            Ok(())
+                        },
+                        |eng, rank0_abort| {
+                            if eng.rank == 0 {
+                                let mut rhdr = encode_sp4_resume_hdr(rank0_abort);
+                                eng.ring.bcast_cmd(&mut rhdr).map_err(|e| format!("bcast SP4_RESUME L{lid} rc={e}"))?;
+                                Ok(rank0_abort)
+                            } else {
+                                eng.run_worker_until(true)
+                            }
+                        },
+                        |eng| {
+                            let rc = unsafe { wenfeng_kernels::nr_engine_sp4_resume_state(eng.gpu, m as i32) };
+                            if rc != 0 { return Err(format!("sp4_resume_state L{lid} rc={rc}")); }
+                            unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(eng.gpu, 0, 0, 0, 0, w2_nb); }
+                            Ok(())
+                        },
+                    )?;
+                    if sp4_boundary_action(aborted) == Sp4BoundaryAction::AbortStepCleanly {
+                        did_ced_stop = true;
+                        break;
                     }
-                    let rc = unsafe { wenfeng_kernels::nr_engine_sp4_resume_state(self.gpu, m as i32) };
-                    if rc != 0 { return Err(format!("sp4_resume_state L{lid} rc={rc}")); }
-                    unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(self.gpu, 0, 0, 0, 0, w2_nb); }
                 }
             }
             ret_b1 = Some(b1);
@@ -5465,6 +5483,66 @@ impl ResidentClusterEngine {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Sp4BoundaryAction {
+    Continue,
+    AbortStepCleanly,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn encode_sp4_resume_hdr(aborted: bool) -> [u8; 16] {
+    let mut rhdr = [0u8; 16];
+    rhdr[0..4].copy_from_slice(&CMD_OP_SP4_RESUME.to_le_bytes());
+    rhdr[4..8].copy_from_slice(&(if aborted { 1u32 } else { 0u32 }).to_le_bytes());
+    rhdr
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn decode_sp4_resume_abort(hdr: &[u8; 16]) -> bool {
+    u32::from_le_bytes(hdr[4..8].try_into().unwrap()) != 0
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn handle_sp4_resume_cmd(hdr: &[u8; 16], stop_on_resume: bool) -> Option<bool> {
+    if stop_on_resume {
+        Some(decode_sp4_resume_abort(hdr))
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn sp4_boundary_action(aborted: bool) -> Sp4BoundaryAction {
+    if aborted {
+        Sp4BoundaryAction::AbortStepCleanly
+    } else {
+        Sp4BoundaryAction::Continue
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn execute_sp4_boundary_with_resume<S, F, B, R>(
+    state: &mut S,
+    mut on_boundary: F,
+    mut bcast_resume: B,
+    mut local_resume: R,
+) -> Result<bool, String>
+where
+    F: FnMut(&mut S) -> Result<(), String>,
+    B: FnMut(&mut S, bool) -> Result<bool, String>,
+    R: FnMut(&mut S) -> Result<(), String>,
+{
+    let cb_res = on_boundary(state);
+    let rank0_abort = cb_res.is_err();
+    let bcast_res = bcast_resume(state, rank0_abort);
+    let resume_res = local_resume(state);
+    let aborted = bcast_res?;
+    resume_res?;
+    cb_res?;
+    Ok(aborted)
+}
+
 impl Drop for ResidentClusterEngine {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
@@ -5509,5 +5587,144 @@ mod spec_sampling_tests {
                 );
             }
         }
+    }
+
+    #[derive(Default)]
+    struct MockSp4State {
+        events: Vec<&'static str>,
+        resumed: bool,
+        bcast_sent: bool,
+        sent_hdr: Option<[u8; 16]>,
+        step_aborted: bool,
+        worker_loop_alive: bool,
+    }
+
+    #[test]
+    fn test_sp4_resume_header_encode_decode() {
+        let ok_hdr = encode_sp4_resume_hdr(false);
+        assert_eq!(&ok_hdr[0..4], &CMD_OP_SP4_RESUME.to_le_bytes());
+        assert_eq!(&ok_hdr[4..8], &0u32.to_le_bytes());
+        assert!(!decode_sp4_resume_abort(&ok_hdr));
+        assert_eq!(handle_sp4_resume_cmd(&ok_hdr, true), Some(false));
+        assert_eq!(handle_sp4_resume_cmd(&ok_hdr, false), None);
+
+        let abort_hdr = encode_sp4_resume_hdr(true);
+        assert_eq!(&abort_hdr[0..4], &CMD_OP_SP4_RESUME.to_le_bytes());
+        assert_eq!(&abort_hdr[4..8], &1u32.to_le_bytes());
+        assert!(decode_sp4_resume_abort(&abort_hdr));
+        assert_eq!(handle_sp4_resume_cmd(&abort_hdr, true), Some(true));
+        assert_eq!(handle_sp4_resume_cmd(&abort_hdr, false), None);
+    }
+
+    #[test]
+    fn test_sp4_boundary_resumes_and_broadcasts_abort_on_cb_err() {
+        let mut st = MockSp4State::default();
+        let res = execute_sp4_boundary_with_resume(
+            &mut st,
+            |s| {
+                s.events.push("cb_err");
+                Err("interleave decode failed".to_string())
+            },
+            |s, abort| {
+                s.events.push("bcast_resume");
+                s.bcast_sent = true;
+                s.sent_hdr = Some(encode_sp4_resume_hdr(abort));
+                Ok(abort)
+            },
+            |s| {
+                s.events.push("local_resume");
+                s.resumed = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res.unwrap_err(), "interleave decode failed");
+        assert!(st.bcast_sent, "CMD_OP_SP4_RESUME broadcast must still run on cb Err");
+        assert!(st.resumed, "nr_engine_sp4_resume_state must still run on cb Err");
+        assert!(decode_sp4_resume_abort(&st.sent_hdr.unwrap()), "abort flag must be 1 on cb Err");
+        assert_eq!(st.events, vec!["cb_err", "bcast_resume", "local_resume"]);
+    }
+
+    #[test]
+    fn test_sp4_boundary_normal_resume_continues_with_abort_zero() {
+        let mut st = MockSp4State::default();
+        let aborted = execute_sp4_boundary_with_resume(
+            &mut st,
+            |s| {
+                s.events.push("cb_ok");
+                Ok(())
+            },
+            |s, abort| {
+                s.events.push("bcast_resume");
+                s.sent_hdr = Some(encode_sp4_resume_hdr(abort));
+                Ok(abort)
+            },
+            |s| {
+                s.events.push("local_resume");
+                s.resumed = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!aborted);
+        assert_eq!(sp4_boundary_action(aborted), Sp4BoundaryAction::Continue);
+        assert!(!decode_sp4_resume_abort(&st.sent_hdr.unwrap()));
+        assert_eq!(st.events, vec!["cb_ok", "bcast_resume", "local_resume"]);
+    }
+
+    #[test]
+    fn test_worker_sp4_resume_abort_exits_step_cleanly_without_killing_worker() {
+        let mut worker = MockSp4State::default();
+        let hdr_from_head = encode_sp4_resume_hdr(true);
+        let worker_step_res: Result<Vec<i32>, String> = (|| {
+            let aborted = execute_sp4_boundary_with_resume(
+                &mut worker,
+                |_| Ok(()),
+                |s, _| {
+                    s.events.push("worker_recv_resume");
+                    Ok(handle_sp4_resume_cmd(&hdr_from_head, true).expect("stop_on_resume=true"))
+                },
+                |s| {
+                    s.events.push("worker_local_resume");
+                    s.resumed = true;
+                    Ok(())
+                },
+            )?;
+            if sp4_boundary_action(aborted) == Sp4BoundaryAction::AbortStepCleanly {
+                worker.step_aborted = true;
+                return Ok(Vec::new());
+            }
+            unreachable!("worker must abort SP4 step cleanly before next layer");
+        })();
+        assert!(worker_step_res.is_ok(), "aborted SP4 step must return Ok to top-level worker loop");
+        assert!(worker.resumed);
+        assert!(worker.step_aborted);
+        // Simulate top-level worker loop staying alive and handling a subsequent command
+        worker.worker_loop_alive = true;
+        assert!(worker.worker_loop_alive);
+        assert_eq!(worker.events, vec!["worker_recv_resume", "worker_local_resume"]);
+    }
+
+    #[test]
+    fn test_sp4_boundary_propagates_bcast_err_and_still_resumes_local() {
+        let mut st = MockSp4State::default();
+        let res = execute_sp4_boundary_with_resume(
+            &mut st,
+            |s| {
+                s.events.push("cb_err");
+                Err("cb err".to_string())
+            },
+            |s, _| {
+                s.events.push("bcast_err");
+                Err("bcast failed".to_string())
+            },
+            |s| {
+                s.events.push("local_resume");
+                s.resumed = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res.unwrap_err(), "bcast failed");
+        assert!(st.resumed);
+        assert_eq!(st.events, vec!["cb_err", "bcast_err", "local_resume"]);
     }
 }

@@ -153,8 +153,22 @@ static int recv_all(int fd, void* buf, size_t len) {
 }
 
 static int auto_detect_rocev2_ipv4_gid(struct ibv_context* ctx, const char* dev_name, uint8_t port_num) {
+    struct ibv_port_attr pattr;
+    memset(&pattr, 0, sizeof(pattr));
+    int gid_tbl_len = 16;
+    if (ibv_query_port(ctx, port_num, &pattr) == 0) {
+        if (pattr.gid_tbl_len > 0) {
+            gid_tbl_len = (pattr.gid_tbl_len > 256) ? 256 : pattr.gid_tbl_len;
+        }
+    } else {
+        fprintf(stderr,
+                "[WenFeng Ring4] WARN: ibv_query_port(dev='%s', port=%u) failed (errno=%d) during GID scan; probing first %d entries\n",
+                dev_name, (unsigned)port_num, errno, gid_tbl_len);
+    }
+
+    int fallback_v4_ll = -1;
     int fallback_v2 = -1;
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < gid_tbl_len; ++i) {
         char path[256];
         snprintf(path, sizeof(path),
                  "/sys/class/infiniband/%s/ports/%u/gid_attrs/types/%d",
@@ -178,10 +192,19 @@ static int auto_detect_rocev2_ipv4_gid(struct ibv_context* ctx, const char* dev_
         }
         if (is_v4 && g.raw[10] == 0xff && g.raw[11] == 0xff &&
             (g.raw[12] | g.raw[13] | g.raw[14] | g.raw[15]) != 0) {
-            return i;
+            if (g.raw[12] == 169 && g.raw[13] == 254) {
+                if (fallback_v4_ll < 0) fallback_v4_ll = i;
+            } else {
+                return i;
+            }
         }
     }
-    return (fallback_v2 >= 0) ? fallback_v2 : 3;
+    if (fallback_v4_ll >= 0) return fallback_v4_ll;
+    if (fallback_v2 >= 0) return fallback_v2;
+    fprintf(stderr,
+            "[WenFeng Ring4] ERROR: no non-zero RoCEv2 GID found on dev='%s' port=%u (scanned gid_tbl_len=%d, errno=%d)\n",
+            dev_name, (unsigned)port_num, gid_tbl_len, errno);
+    return -1;
 }
 
 static int init_rail(
@@ -211,7 +234,11 @@ static int init_rail(
     } else {
         int ndevs = 0;
         struct ibv_device** list = ibv_get_device_list(&ndevs);
-        if (!list) return -1;
+        if (!list) {
+            fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_get_device_list failed while opening dev='%s' port=1 (errno=%d)\n",
+                    dev_name, errno);
+            return -1;
+        }
         struct ibv_device* found = NULL;
         for (int i = 0; i < ndevs; ++i) {
             if (strcmp(ibv_get_device_name(list[i]), dev_name) == 0) {
@@ -243,7 +270,11 @@ static int init_rail(
         }
 
         r->base_pd = ibv_alloc_pd(r->ctx);
-        if (!r->base_pd) return -4;
+        if (!r->base_pd) {
+            fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_alloc_pd(dev='%s', port=1) failed (errno=%d)\n",
+                    dev_name, errno);
+            return -4;
+        }
 
         r->mr = ibv_reg_mr(r->base_pd, slab, slab_bytes,
                            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
@@ -268,7 +299,11 @@ static int init_rail(
     }
 
     r->cq = ibv_create_cq(r->ctx, 512, NULL, NULL, 0);
-    if (!r->cq) return -6;
+    if (!r->cq) {
+        fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_create_cq(dev='%s', port=1, gid=%d) failed (errno=%d)\n",
+                dev_name, gid_idx, errno);
+        return -6;
+    }
 
     const uint32_t tries[3] = {924, 512, 256};
     for (int k = 0; k < 3 && !r->qp; ++k) {
@@ -288,7 +323,11 @@ static int init_rail(
         r->qp = ibv_create_qp_ex(r->ctx, &qia);
         if (r->qp) r->max_inline = (int)qia.cap.max_inline_data;
     }
-    if (!r->qp) return -7;
+    if (!r->qp) {
+        fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_create_qp_ex(dev='%s', port=1, gid=%d) failed (errno=%d)\n",
+                dev_name, gid_idx, errno);
+        return -7;
+    }
     r->qpx = ibv_qp_to_qp_ex(r->qp);
 
     struct ibv_qp_attr attr;
@@ -298,14 +337,22 @@ static int init_rail(
     attr.port_num = 1;
     attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
     if (ibv_modify_qp(r->qp, &attr,
-            IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0)
+            IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
+        fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_modify_qp(INIT, dev='%s', port=1, gid=%d) failed (errno=%d)\n",
+                dev_name, gid_idx, errno);
         return -8;
+    }
 
     int eff_gid = (gid_idx >= 0) ? gid_idx : auto_detect_rocev2_ipv4_gid(r->ctx, dev_name, 1);
+    if (eff_gid < 0) {
+        fprintf(stderr, "[WenFeng Ring4] ERROR: failed to select RoCEv2 GID (dev='%s', port=1, gid=%d, errno=%d)\n",
+                dev_name, eff_gid, errno);
+        return -9;
+    }
     r->gid_idx = eff_gid;
     union ibv_gid gid;
     if (ibv_query_gid(r->ctx, 1, eff_gid, &gid) != 0) {
-        fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_query_gid('%s', gid=%d) failed (errno=%d) — check --gid / RoCEv2 IP config\n",
+        fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_query_gid(dev='%s', port=1, gid=%d) failed (errno=%d) -- check --gid / RoCEv2 IP config\n",
                 dev_name, eff_gid, errno);
         return -9;
     }
@@ -378,8 +425,8 @@ static int connect_rail(RailLink* r, const QpWireInfo* rem, int gid_idx, const R
     if (ibv_modify_qp(r->qp, &attr,
             IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
             IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0) {
-        fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_modify_qp(RTR, gid=%d, dest_qpn=%u) failed (errno=%d) — check RoCEv2 GID / MTU 9000 / cable wiring!\n",
-                eff_gid, rem->qpn, errno);
+        fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_modify_qp(RTR, dev='%s', port=1, gid=%d, dest_qpn=%u) failed (errno=%d) -- check RoCEv2 GID / MTU 9000 / cable wiring!\n",
+                r->dev_name, eff_gid, rem->qpn, errno);
         return -1;
     }
 
@@ -392,8 +439,11 @@ static int connect_rail(RailLink* r, const QpWireInfo* rem, int gid_idx, const R
     attr.max_rd_atomic = 4;
     if (ibv_modify_qp(r->qp, &attr,
             IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
-            IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0)
+            IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
+        fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_modify_qp(RTS, dev='%s', port=1, gid=%d, dest_qpn=%u) failed (errno=%d)\n",
+                r->dev_name, eff_gid, rem->qpn, errno);
         return -2;
+    }
 
     r->remote_rkey = rem->rkey;
     r->remote_vaddr = rem->vaddr;
@@ -617,7 +667,7 @@ static void vec_add_bf16_range(uint16_t* __restrict__ d, const uint16_t* __restr
     for (; i < n; ++i) d[i] = bf16_add_rn(d[i], s[i]);
 }
 
-static void vec_add_bf16_copy(uint16_t* __restrict__ d, const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, size_t n) {
+static inline void vec_add_bf16_copy(uint16_t* __restrict__ d, const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, size_t n) {
     size_t i = 0;
 #if defined(__aarch64__) && defined(__ARM_FEATURE_BF16)
     for (; i + 8 <= n; i += 8) {
@@ -1715,14 +1765,22 @@ int wenfeng_run_ring4_bench(
                 BENCH_FAIL(-15);
         }
     } else {
+        struct in_addr head_addr;
+        int pton_rc = head_ip ? inet_pton(AF_INET, head_ip, &head_addr) : 0;
+        if (pton_rc != 1) {
+            fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: invalid IPv4 head_ip '%s' (inet_pton rc=%d, errno=%d)\n",
+                    rank, head_ip ? head_ip : "(null)", pton_rc, (pton_rc < 0) ? errno : 0);
+            BENCH_FAIL(-16);
+        }
         int cfd = -1;
         for (int tries = 0; tries < 50; ++tries) {
             cfd = socket(AF_INET, SOCK_STREAM, 0);
+            if (cfd < 0) { usleep(100000); continue; }
             struct sockaddr_in sa;
             memset(&sa, 0, sizeof(sa));
             sa.sin_family = AF_INET;
             sa.sin_port = htons((uint16_t)port);
-            inet_pton(AF_INET, head_ip, &sa.sin_addr);
+            sa.sin_addr = head_addr;
             if (connect(cfd, (struct sockaddr*)&sa, sizeof(sa)) == 0) break;
             close(cfd);
             cfd = -1;
@@ -1976,12 +2034,20 @@ void* wenfeng_ring4_open(
     for (int r = 0; r < 4; ++r) h->peer_fds[r] = -1;
     h->slab_bytes = 528ULL * 1024ULL * 1024ULL; /* 528 MiB slab: 256M data + 256M rx + 16M flags (fits M=16384!) */
     void* raw = NULL;
-    if (posix_memalign(&raw, 4096, h->slab_bytes) != 0) { free(h); return NULL; }
+    int pm_rc = posix_memalign(&raw, 4096, h->slab_bytes);
+    if (pm_rc != 0) {
+        fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: posix_memalign(%zu bytes) failed (rc=%d: %s)\n",
+                rank, h->slab_bytes, pm_rc, strerror(pm_rc));
+        free(h);
+        return NULL;
+    }
     memset(raw, 0, h->slab_bytes);
     h->slab = (uint8_t*)raw;
 
     int unique_hcas = 4;
     if (init_all_rails(h->next_r, h->prev_r, next0, next1, prev0, prev1, h->slab, h->slab_bytes, gid_index, &unique_hcas) != 0) {
+        fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: init_all_rails failed (next=%s,%s prev=%s,%s gid=%d)\n",
+                rank, next0, next1, prev0, prev1, gid_index);
         goto fail;
     }
     const RoceLinkConfig rcfg = load_roce_link_config(unique_hcas < 4);
@@ -1996,7 +2062,11 @@ void* wenfeng_ring4_open(
 
     if (rank == 0) {
         h->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (h->listen_fd < 0) goto fail;
+        if (h->listen_fd < 0) {
+            fprintf(stderr, "[WenFeng Ring4 rank=0] ERROR: TCP listen socket failed on port %d (errno=%d)\n",
+                    port, errno);
+            goto fail;
+        }
         int one = 1;
         setsockopt(h->listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         struct sockaddr_in sa;
@@ -2005,11 +2075,17 @@ void* wenfeng_ring4_open(
         sa.sin_port = htons((uint16_t)port);
         sa.sin_addr.s_addr = INADDR_ANY;
         if (bind(h->listen_fd, (struct sockaddr*)&sa, sizeof(sa)) != 0 || listen(h->listen_fd, 8) != 0) {
+            fprintf(stderr, "[WenFeng Ring4 rank=0] ERROR: TCP bind/listen on port %d failed (errno=%d)\n",
+                    port, errno);
             goto fail;
         }
         for (int c = 0; c < 3; ++c) {
             int cfd = accept(h->listen_fd, NULL, NULL);
-            if (cfd < 0) goto fail;
+            if (cfd < 0) {
+                fprintf(stderr, "[WenFeng Ring4 rank=0] ERROR: TCP accept failed for peer %d on port %d (errno=%d)\n",
+                        c + 1, port, errno);
+                goto fail;
+            }
             int one2 = 1;
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one2, sizeof(one2));
             int32_t wrank = -1;
@@ -2017,6 +2093,8 @@ void* wenfeng_ring4_open(
             if (recv_all(cfd, &wrank, 4) != 0 || wrank < 1 || wrank > 3 ||
                 h->peer_fds[wrank] >= 0 ||
                 recv_all(cfd, wn, sizeof(wn)) != 0 || recv_all(cfd, wp, sizeof(wp)) != 0) {
+                fprintf(stderr, "[WenFeng Ring4 rank=0] ERROR: TCP handshake recv failed for peer wrank=%d on port %d (errno=%d)\n",
+                        wrank, port, errno);
                 close(cfd); goto fail;
             }
             h->peer_fds[wrank] = cfd;
@@ -2025,22 +2103,39 @@ void* wenfeng_ring4_open(
         }
         for (int r = 1; r < 4; ++r) {
             if (send_all(h->peer_fds[r], all_next, sizeof(all_next)) != 0 ||
-                send_all(h->peer_fds[r], all_prev, sizeof(all_prev)) != 0) goto fail;
+                send_all(h->peer_fds[r], all_prev, sizeof(all_prev)) != 0) {
+                fprintf(stderr, "[WenFeng Ring4 rank=0] ERROR: TCP handshake send to rank %d failed (errno=%d)\n",
+                        r, errno);
+                goto fail;
+            }
         }
     } else {
+        struct in_addr head_addr;
+        int pton_rc = head_ip ? inet_pton(AF_INET, head_ip, &head_addr) : 0;
+        if (pton_rc != 1) {
+            fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: invalid IPv4 head_ip '%s' (inet_pton rc=%d, errno=%d)\n",
+                    rank, head_ip ? head_ip : "(null)", pton_rc, (pton_rc < 0) ? errno : 0);
+            goto fail;
+        }
         int cfd = -1;
+        int last_errno = 0;
         for (int tries = 0; tries < 1200; ++tries) { /* up to 60s boot sync window */
             cfd = socket(AF_INET, SOCK_STREAM, 0);
-            if (cfd < 0) { usleep(50000); continue; }
+            if (cfd < 0) { last_errno = errno; usleep(50000); continue; }
             struct sockaddr_in sa;
             memset(&sa, 0, sizeof(sa));
             sa.sin_family = AF_INET;
             sa.sin_port = htons((uint16_t)port);
-            inet_pton(AF_INET, head_ip, &sa.sin_addr);
+            sa.sin_addr = head_addr;
             if (connect(cfd, (struct sockaddr*)&sa, sizeof(sa)) == 0) break;
+            last_errno = errno;
             close(cfd); cfd = -1; usleep(50000);
         }
-        if (cfd < 0) goto fail;
+        if (cfd < 0) {
+            fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: TCP connect to %s:%d timed out after 60s (errno=%d)\n",
+                    rank, head_ip, port, last_errno);
+            goto fail;
+        }
         int one2 = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one2, sizeof(one2));
         h->peer_fds[0] = cfd;
@@ -2049,7 +2144,11 @@ void* wenfeng_ring4_open(
             send_all(cfd, all_next[rank], sizeof(all_next[rank])) != 0 ||
             send_all(cfd, all_prev[rank], sizeof(all_prev[rank])) != 0 ||
             recv_all(cfd, all_next, sizeof(all_next)) != 0 ||
-            recv_all(cfd, all_prev, sizeof(all_prev)) != 0) goto fail;
+            recv_all(cfd, all_prev, sizeof(all_prev)) != 0) {
+            fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: TCP handshake exchange with %s:%d failed (errno=%d)\n",
+                    rank, head_ip, port, errno);
+            goto fail;
+        }
     }
 
     int next_rank = (rank + 1) & 3;
@@ -2057,9 +2156,17 @@ void* wenfeng_ring4_open(
     if (connect_rail(&h->next_r[0], &all_prev[next_rank][0], gid_index, &rcfg) != 0 ||
         connect_rail(&h->next_r[1], &all_prev[next_rank][1], gid_index, &rcfg) != 0 ||
         connect_rail(&h->prev_r[0], &all_next[prev_rank][0], gid_index, &rcfg) != 0 ||
-        connect_rail(&h->prev_r[1], &all_next[prev_rank][1], gid_index, &rcfg) != 0) goto fail;
+        connect_rail(&h->prev_r[1], &all_next[prev_rank][1], gid_index, &rcfg) != 0) {
+        fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: connect_rail failed (next_rank=%d prev_rank=%d gid=%d)\n",
+                rank, next_rank, prev_rank, h->next_r[0].gid_idx);
+        goto fail;
+    }
 
-    if (tcp_barrier(rank, h->peer_fds) != 0) goto fail;
+    if (tcp_barrier(rank, h->peer_fds) != 0) {
+        fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: initial TCP barrier failed (errno=%d)\n",
+                rank, errno);
+        goto fail;
+    }
     fprintf(
         stderr,
         "[WenFeng Fabric rank=%d] mode=%s (unique_hcas=%d, mr_regs=%d) next=%s,%s prev=%s,%s gid=%d mtu=%dB tc=%d sl=%d hop=%d timeout=%d\n",

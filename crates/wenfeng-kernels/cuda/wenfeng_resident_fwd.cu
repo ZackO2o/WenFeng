@@ -2254,6 +2254,7 @@ extern "C" int nr_engine_layer_attn_batch(
     const bool can_graph_m1 = (M == 1 && !use_bf16 && !c->batch_has_lora && !c->batch_has_glp && c->d_rdma_mapped && h_attn_partial == c->h_rdma_pinned
                                && !nr_is_idx_source_layer(layer_id) && c->inline_snap_id < 0);
     const bool can_graph_spec = (M >= 6 && M <= 16 && use_bf16 >= 2 && is_same_slot && c->spec_active_count > 0
+                                 && !c->batch_has_lora && !c->batch_has_glp
                                  && c->d_rdma_mapped && h_attn_partial == c->h_rdma_pinned
                                  && !nr_is_idx_source_layer(layer_id) && c->inline_snap_id < 0);
     cudaGraphExec_t* graph_slot = can_graph_m1 ? &c->attn_m1_graph[layer_id]
@@ -2907,8 +2908,9 @@ extern "C" int nr_engine_layer_ffn_batch(
 
     const bool can_graph_m1 = (M == 1 && !use_bf16 && !c->batch_has_lora && !c->batch_has_glp && c->d_rdma_mapped
                                && h_attn_reduced == c->h_rdma_pinned && h_ffn_partial == c->h_rdma_pinned);
-    const bool can_graph_spec = (M >= 6 && M <= 16 && use_bf16 >= 2 && c->d_rdma_mapped
-                                 && h_attn_reduced == c->h_rdma_pinned && h_ffn_partial == c->h_rdma_pinned);
+    const bool can_graph_spec = (M >= 6 && M <= 16 && use_bf16 >= 2
+                                 && !c->batch_has_lora && !c->batch_has_glp
+                                 && c->d_rdma_mapped && h_attn_reduced == c->h_rdma_pinned && h_ffn_partial == c->h_rdma_pinned);
     cudaGraphExec_t* graph_slot = can_graph_m1 ? &c->ffn_m1_graph[layer_id]
                                 : (can_graph_spec ? &c->ffn_spec_graph[M - 6][layer_id] : nullptr);
     if (graph_slot && *graph_slot != nullptr) {
@@ -3389,6 +3391,12 @@ extern "C" int nr_engine_layer_ffn_batch(
             c->d_sh_fp8, c->d_sh_sc, reinterpret_cast<const __nv_fp8_e4m3*>(L.sh_w2), L.sh_s2, nullptr, sh_out, kNH, kNMoeI, 1);
     }
     if (c->batch_has_lora) {
+        if (sh_async && !use_sh_m16_tc && M <= 16) {
+            nr_shared_swiglu_batch_kernel<<<(M * kNMoeI + 255) / 256, 256, 0, c->stream>>>(
+                c->d_sh_g, c->d_sh_u, c->d_sh_act, M * kNMoeI);
+            nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 18), 256, 0, c->stream>>>(
+                c->d_sh_act, c->d_sh_fp8, c->d_sh_sc, nullptr, M, kNMoeI);
+        }
         if (ffn_wrote_bf16) {
             nr_maybe_apply_lora_mxfp8(c, layer_id, kLoraTgtShW2, c->d_sh_fp8, c->d_sh_sc, ffn_bf16_dst, nullptr, M, kNMoeI, kNH, c->stream);
         } else {
@@ -8890,10 +8898,26 @@ extern "C" void nr_engine_destroy(void* handle) {
 // ============================================================================
 // WenFeng Hot-Plug PEFT LoRA & GLP v1-v4 C ABI
 // ============================================================================
+static inline void nr_invalidate_spec_graphs(NrEngineCtx* c) {
+    for (int s = 0; s < 11; ++s) {
+        for (int l = 0; l < kNLayers; ++l) {
+            if (c->attn_spec_graph[s][l]) {
+                cudaGraphExecDestroy(c->attn_spec_graph[s][l]);
+                c->attn_spec_graph[s][l] = nullptr;
+            }
+            if (c->ffn_spec_graph[s][l]) {
+                cudaGraphExecDestroy(c->ffn_spec_graph[s][l]);
+                c->ffn_spec_graph[s][l] = nullptr;
+            }
+        }
+    }
+}
+
 extern "C" int nr_engine_lora_clear(void* handle, int adapter_id) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || adapter_id <= 0 || adapter_id >= kNMaxLoraAdapters) return -1;
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    nr_invalidate_spec_graphs(c);
     auto& ad = c->loras[adapter_id];
     for (int l = 0; l < kNLayers; ++l) {
         for (int t = 0; t < kLoraNumTargets; ++t) {
@@ -8924,6 +8948,7 @@ extern "C" int nr_engine_lora_load_target(
     auto& slot = ad.tgt[layer_id][tgt_id];
     if (slot.A || slot.B) {
         WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        nr_invalidate_spec_graphs(c);
         const size_t old_bytes = static_cast<size_t>(slot.rank) * (static_cast<size_t>(K) + static_cast<size_t>(N)) * 2ULL;
         if (ad.gpu_bytes >= old_bytes) ad.gpu_bytes -= old_bytes;
         if (c->total_gpu_bytes >= old_bytes) c->total_gpu_bytes -= old_bytes;
@@ -8962,6 +8987,7 @@ extern "C" int nr_engine_glp_clear(void* handle, int profile_id) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || profile_id <= 0 || profile_id >= kNMaxGlpProfiles) return -1;
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    nr_invalidate_spec_graphs(c);
     auto& gp = c->glps[profile_id];
     for (int l = 0; l < kNLayers; ++l) {
         auto& gl = gp.layers[l];
@@ -8992,6 +9018,7 @@ extern "C" int nr_engine_glp_load_layer(
     auto& gl = gp.layers[layer_id];
     if (gl.W || gl.V || gl.bias || gl.tau) {
         WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        nr_invalidate_spec_graphs(c);
         size_t old_bytes = static_cast<size_t>(gl.rank) * kNH * 4ULL
             + (gl.bias ? static_cast<size_t>(gl.rank) * 4ULL : 0ULL)
             + (gl.tau  ? static_cast<size_t>(gl.rank) * 4ULL : 0ULL);
