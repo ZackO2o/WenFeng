@@ -3,14 +3,61 @@
 # Run as root on all 4 DGX Spark (GB10) nodes before starting the cluster.
 # Flags:
 # (default) 24/7 thermally & UMA stable GPU clock lock (2200 MHz, 0 Xids, prevents >2200 MHz OOM-crash)
-# --unlock  Reset GPU clocks to driver default (maintenance only)
+# --unlock     Reset GPU clocks to driver default (maintenance only)
+# --mtu <val>  Set ConnectX-7 RoCEv2 MTU (e.g. 1500 or 9000) and verify via readback;
+#              or set WENFENG_HW_TUNE_MTU=<val|keep>. Default preserves existing interface MTU
+#              so MTU-1500 switched fabrics (auto path_mtu=1024) are never broken silently.
 set -euo pipefail
 
-CLOCK_MODE="${1:-stable}"
 CLOCK_RANGE="2200,2200"
-case "$CLOCK_MODE" in
-  --unlock) CLOCK_RANGE="unlock" ;;
-  *)        CLOCK_RANGE="2200,2200" ;;
+MTU_SPEC="${WENFENG_HW_TUNE_MTU:-keep}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    "")
+      shift
+      ;;
+    --unlock)
+      CLOCK_RANGE="unlock"
+      shift
+      ;;
+    --mtu)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "[WenFeng hw-tune] ERROR: --mtu requires a value (e.g. 1500, 9000, or keep)" >&2
+        exit 1
+      fi
+      MTU_SPEC="$2"
+      shift 2
+      ;;
+    --mtu=*)
+      MTU_SPEC="${1#--mtu=}"
+      if [[ -z "$MTU_SPEC" ]]; then
+        echo "[WenFeng hw-tune] ERROR: --mtu= requires a non-empty value" >&2
+        exit 1
+      fi
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--unlock] [--mtu <1500|9000|keep>]"
+      exit 0
+      ;;
+    *)
+      echo "[WenFeng hw-tune] ERROR: unknown argument '$1'" >&2
+      exit 1
+      ;;
+  esac
+done
+
+case "$MTU_SPEC" in
+  keep|auto|0|"")
+    TARGET_MTU="keep"
+    ;;
+  *)
+    if ! [[ "$MTU_SPEC" =~ ^[0-9]+$ ]] || (( MTU_SPEC < 1280 || MTU_SPEC > 9216 )); then
+      echo "[WenFeng hw-tune] ERROR: invalid MTU '$MTU_SPEC' (expected 1280..9216 or keep)" >&2
+      exit 1
+    fi
+    TARGET_MTU="$MTU_SPEC"
+    ;;
 esac
 
 # 1. GB10 UMA / ATS VM Memory Policy (prevents kswapd storms & UVM page-fault stalls)
@@ -41,9 +88,36 @@ for bdf in $(lspci -D -d 15b3: | awk '{print $1}'); do
   fi
 done
 
-# 4. Align all ConnectX-7 RoCEv2 interfaces to Jumbo Frames (MTU 9000 -> active_mtu 4096)
-for iface in $(ls /sys/class/net/ 2>/dev/null | grep -E '^en(p1s0f|P2p1s0f)' || true); do
-  ip link set dev "$iface" mtu 9000 2>/dev/null || true
+# 4. ConnectX-7 RoCEv2 MTU policy (preserve existing MTU by default; set & verify when requested)
+NET_CLASS_DIR="${WENFENG_HW_TUNE_SYS_NET:-/sys/class/net}"
+for iface in $(ls -1 "$NET_CLASS_DIR" 2>/dev/null | grep -E '^en(p1s0f|P2p1s0f)' || true); do
+  if [[ "$TARGET_MTU" == "keep" ]]; then
+    cur_mtu=""
+    if command -v ip >/dev/null 2>&1; then
+      link_line="$(ip -o link show dev "$iface" 2>/dev/null || true)"
+      cur_mtu="$(printf '%s\n' "$link_line" | awk '{for(i=1;i<=NF;i++) if($i=="mtu"){print $(i+1); exit}}')"
+    fi
+    if [[ -z "$cur_mtu" && -r "$NET_CLASS_DIR/$iface/mtu" ]]; then
+      cur_mtu="$(tr -d '[:space:]' < "$NET_CLASS_DIR/$iface/mtu" 2>/dev/null || true)"
+    fi
+    echo "[WenFeng hw-tune] RoCE $iface mtu=${cur_mtu:-unknown} (preserved; pass --mtu 9000 or WENFENG_HW_TUNE_MTU=9000 for jumbo frames)"
+  else
+    if ! command -v ip >/dev/null 2>&1; then
+      echo "[WenFeng hw-tune] ERROR: 'ip' command not found; cannot set MTU=$TARGET_MTU on $iface" >&2
+      exit 1
+    fi
+    if ! ip link set dev "$iface" mtu "$TARGET_MTU"; then
+      echo "[WenFeng hw-tune] ERROR: failed to set MTU=$TARGET_MTU on $iface" >&2
+      exit 1
+    fi
+    link_line="$(ip -o link show dev "$iface")"
+    actual_mtu="$(printf '%s\n' "$link_line" | awk '{for(i=1;i<=NF;i++) if($i=="mtu"){print $(i+1); exit}}')"
+    if [[ -z "$actual_mtu" || "$actual_mtu" != "$TARGET_MTU" ]]; then
+      echo "[WenFeng hw-tune] ERROR: MTU readback mismatch on $iface (wanted=$TARGET_MTU, actual=${actual_mtu:-unknown})" >&2
+      exit 1
+    fi
+    echo "[WenFeng hw-tune] RoCE $iface mtu=$actual_mtu (verified)"
+  fi
 done
 
 # 5. Hybrid Grace ARM CPU Governor: performance on ALL active HTTP/RDMA/Engram/Tok/CUDA cores

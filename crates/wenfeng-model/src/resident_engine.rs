@@ -1895,12 +1895,15 @@ impl ResidentClusterEngine {
                     let _ = dir_f.sync_all();
                 }
             }
+            // Invalidate any stale L2/L3 entry for this snapshot name before repopulating
+            // so overwrites exceeding l2_cap_bytes (or read-back failures) never serve stale KV.
+            let key_toks: Vec<i32> = snap_name.bytes().map(|b| b as i32).collect();
+            let key = PrefixHash128::from_tokens(&key_toks);
+            let _ = self.tiered_kv.remove(key);
             // Populate L2 1 MiB Paged Slab -> L3 O_DIRECT NVMe 3-tier cache if blob fits within L2 budget
             let l2_cap_bytes = self.tiered_kv.telemetry().l2_capacity_pages * crate::kv_store::KV_SLAB_PAGE_BYTES;
             if (written as usize) <= l2_cap_bytes {
                 if let Ok(blob) = std::fs::read(&final_path) {
-                    let key_toks: Vec<i32> = snap_name.bytes().map(|b| b as i32).collect();
-                    let key = PrefixHash128::from_tokens(&key_toks);
                     let tot_pages: usize = page_tables.iter().map(|v| v.len()).sum();
                     let _ = self.tiered_kv.put(key, tot_pages, &blob);
                 }
@@ -5315,7 +5318,12 @@ impl ResidentClusterEngine {
                 if rc != 0 { return Err(format!("sp4_shared_w2(ilv) L{lid} rc={rc}")); }
                 for sb in 0..w2_nb {
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_w2_wait_copy(self.gpu, lid as i32, m as i32, sb) };
-                    if rc != 0 { return Err(format!("sp4_w2_wait_copy(ilv) L{lid} sb={sb} rc={rc}")); }
+                    if rc != 0 {
+                        if sb >= 1 {
+                            let _ = self.ring.async_wait();
+                        }
+                        return Err(format!("sp4_w2_wait_copy(ilv) L{lid} sb={sb} rc={rc}"));
+                    }
                     if sb >= 1 {
                         self.ring.async_wait().map_err(|e| format!("wait A2A w2(ilv) L{lid} sb={}: {e}", sb - 1))?;
                     }
@@ -5625,7 +5633,12 @@ impl ResidentClusterEngine {
                         let rc = unsafe {
                             wenfeng_kernels::nr_engine_sp4_layer_w2_wait_copy(gpu, lid as i32, m as i32, sb)
                         };
-                        if rc != 0 { return Err(format!("sp4_w2_wait_copy L{lid} sb={sb} rc={rc}")); }
+                        if rc != 0 {
+                            if sb >= 1 {
+                                let _ = ring.async_wait();
+                            }
+                            return Err(format!("sp4_w2_wait_copy L{lid} sb={sb} rc={rc}"));
+                        }
                         if sb >= 1 {
                             ring.async_wait().map_err(|e| format!("wait A2A w2 L{lid} sb={}: {e}", sb - 1))?;
                         }
@@ -5778,7 +5791,12 @@ impl ResidentClusterEngine {
                     if rc != 0 { return Err(format!("ced_sp4 shared_w2 L{lid} rc={rc}")); }
                     for sb in 0..CED_W2_NB {
                         let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_w2_wait_copy(gpu, lid as i32, cur_m as i32, sb) };
-                        if rc != 0 { return Err(format!("ced_sp4 w2w({sb}) L{lid} rc={rc}")); }
+                        if rc != 0 {
+                            if sb >= 1 {
+                                let _ = ring.async_wait();
+                            }
+                            return Err(format!("ced_sp4 w2w({sb}) L{lid} rc={rc}"));
+                        }
                         if sb >= 1 {
                             ring.async_wait().map_err(|e| format!("ced_sp4 wait A2A({}) L{lid}: {e}", sb - 1))?;
                         }

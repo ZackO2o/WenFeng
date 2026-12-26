@@ -595,6 +595,31 @@ impl TieredKvStore {
         true
     }
 
+    /// Synchronously invalidates and frees any L2 or L3 entry for `key`,
+    /// persisting the L3 hint index when an L3 NVMe entry is removed.
+    /// Returns `true` if an entry was present and removed.
+    pub fn remove(&mut self, key: PrefixHash128) -> bool {
+        let Some(old) = self.entries.remove(&key) else {
+            return false;
+        };
+        match old.tier {
+            KvTier::L2RamSlab => {
+                for p in old.pages {
+                    self.l2_free.push(p);
+                }
+                self.stats.l2_entries = self.stats.l2_entries.saturating_sub(1);
+            }
+            KvTier::L3NvmeDirect => {
+                if let Some(l3) = self.l3.as_mut() {
+                    l3.free_pages_back(&old.pages);
+                }
+                self.stats.l3_entries = self.stats.l3_entries.saturating_sub(1);
+                self.persist_l3_index();
+            }
+        }
+        true
+    }
+
     /// Inserts a serialized KV snapshot into L2 (automatically demoting cold LFU victims to L3 `O_DIRECT` NVMe).
     pub fn put(&mut self, key: PrefixHash128, seq_len: usize, payload: &[u8]) -> Result<(), String> {
         if payload.is_empty() {
@@ -608,19 +633,7 @@ impl TieredKvStore {
             ));
         }
         // Remove any prior entry for this key
-        if let Some(old) = self.entries.remove(&key) {
-            match old.tier {
-                KvTier::L2RamSlab => {
-                    for p in old.pages { self.l2_free.push(p); }
-                    self.stats.l2_entries = self.stats.l2_entries.saturating_sub(1);
-                }
-                KvTier::L3NvmeDirect => {
-                    if let Some(l3) = self.l3.as_mut() { l3.free_pages_back(&old.pages); }
-                    self.stats.l3_entries = self.stats.l3_entries.saturating_sub(1);
-                    self.persist_l3_index();
-                }
-            }
-        }
+        self.remove(key);
         while self.l2_free.len() < need_pages {
             if !self.demote_one_l2_to_l3() {
                 return Err("unable to reclaim L2 pages".into());
@@ -783,6 +796,52 @@ mod tests {
             assert!(s3.get(k1).is_none(), "corrupted slab must fail closed");
             assert_eq!(s3.telemetry().l3_entries, 0);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tiered_kv_remove_l2_and_l3_on_overwrite() {
+        let dir = std::env::temp_dir().join(format!("wenfeng_kv3_remove_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let id = [0x33u8; 32];
+        let snap_key = PrefixHash128::from_tokens(
+            &"ckpt-overwrite".bytes().map(|b| b as i32).collect::<Vec<_>>(),
+        );
+        let other_key = PrefixHash128::from_tokens(&[7, 8, 9, 10]);
+
+        // 1. L2 entry removal (simulating 100K snapshot overwritten by 600K snapshot > L2 budget)
+        let mut store = TieredKvStore::new_with_identity(0, 4, 1, Some(&dir), 4, id);
+        let small_blob = vec![0x11u8; 100_000];
+        store.put(snap_key, 100_000, &small_blob).unwrap();
+        assert_eq!(store.telemetry().l2_entries, 1);
+        assert_eq!(store.telemetry().l2_used_pages, 1);
+
+        // Overwrite > L2 cap: caller removes old key instead of leaving stale 100K entry cached
+        assert!(store.remove(snap_key));
+        assert!(!store.remove(snap_key), "second remove must return false");
+        assert!(store.get(snap_key).is_none());
+        assert_eq!(store.telemetry().l2_entries, 0);
+        assert_eq!(store.telemetry().l2_used_pages, 0);
+
+        // Freed L2 page is immediately reusable
+        store.put(other_key, 50_000, &vec![0x22u8; 50_000]).unwrap();
+        assert_eq!(store.telemetry().l2_entries, 1);
+
+        // 2. L3 NVMe entry removal + persisted WFPX0001 index invalidation across restart
+        store.put(snap_key, 128_000, &small_blob).unwrap(); // demotes other_key to L3
+        store.put(PrefixHash128::from_tokens(&[11, 12]), 10_000, &vec![0x44u8; 10_000]).unwrap();
+        // Ensure snap_key was demoted to L3 (or demote via one more put if needed)
+        if store.telemetry().l3_entries < 2 {
+            store.put(PrefixHash128::from_tokens(&[13, 14]), 10_000, &vec![0x55u8; 10_000]).unwrap();
+        }
+        assert!(store.remove(snap_key));
+        assert!(store.get(snap_key).is_none());
+        drop(store);
+
+        // Restart from disk: removed L3 entry must stay gone (not resurrected by WFPX0001 index!)
+        let mut reopened = TieredKvStore::new_with_identity(0, 4, 1, Some(&dir), 4, id);
+        assert!(reopened.get(snap_key).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
