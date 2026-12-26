@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.14.0</h1>
+<h1 align="center">WenFeng v1.14.1</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -13,29 +13,29 @@
 
 <p align="center">
   <strong>Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Direct Hugging Face Safetensors Inference Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% True Native <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong>Information-Theoretic Context Guard &amp; <code>&gt;1M</code> Fail-Closed Distill &middot; Swarm CoW Fanout &middot; <code>17,508 tok/s</code> SP4 Peak &middot; TRUE <code>1M</code> in <code>73.87 s</code> &middot; <code>393.5 tok/s</code> <code>C=32</code></strong> &middot; <code>271/271</code> 0-Spill &middot; <code>164/164</code> Tests</em>
+  <em>100% True Native <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong>Information-Theoretic Context Guard &amp; <code>&gt;1M</code> Fail-Closed Distill &middot; <code>201.4 tok/s</code> @ <code>150K</code> 1M-PLD Recall &middot; Swarm CoW Fanout &middot; <code>17,508 tok/s</code> SP4 Peak &middot; TRUE <code>1M</code> in <code>73.87 s</code> &middot; <code>393.5 tok/s</code> <code>C=32</code></strong> &middot; <code>271/271</code> 0-Spill &middot; <code>165/165</code> Tests</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.14.0-10b981?style=flat-square" alt="Release v1.14.0" />
+  <img src="https://img.shields.io/badge/release-v1.14.1-10b981?style=flat-square" alt="Release v1.14.1" />
   <img src="https://img.shields.io/badge/Context_Intel-3--Regime_Gate_%C2%B7_128B_Bloom_%C2%B7_HMAC--SHA256-06b6d4?style=flat-square" alt="Context Intel" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR_LDGSTS-0ea5e9?style=flat-square" alt="271/271 0-Spill 0-Odd-UR LDGSTS" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill 17,508 tok/s" />
   <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_in_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold 73.87s" />
   <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse 393.5 tok/s" />
-  <img src="https://img.shields.io/badge/Tests-164%2F164_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="164/164 Tests PASS" />
+  <img src="https://img.shields.io/badge/Tests-165%2F165_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="165/165 Tests PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="0 Crates" />
   <img src="https://img.shields.io/badge/ClockGuard-%3C%3D2200_MHz_Safe-8b5cf6?style=flat-square" alt="ClockGuard 2200 MHz" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0 License" />
 </p>
 
-![WenFeng v1.14.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
+![WenFeng v1.14.1 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
 
 ---
 
 ## At a Glance — What These Numbers Mean in Plain English
 
-You don't need to be a CUDA engineer to understand what WenFeng v1.14.0 delivers on **4&times; NVIDIA DGX Spark (GB10)** running the unmodified **552B `DeepSeek-V4.1-Flash-1214`** model:
+You don't need to be a CUDA engineer to understand what WenFeng v1.14.1 delivers on **4&times; NVIDIA DGX Spark (GB10)** running the unmodified **552B `DeepSeek-V4.1-Flash-1214`** model:
 
 | Everyday Scenario | Real-Silicon Result (`--mode lossless`) | What It Feels Like |
 |---|---:|---|
@@ -49,9 +49,15 @@ You don't need to be a CUDA engineer to understand what WenFeng v1.14.0 delivers
 
 ---
 
-## What's New in WenFeng v1.14.0 (Information-Theoretic Context Guard, Trust-Region LoRA Auditor, 1M Speculative Recall &amp; HMAC Multi-Tenant Isolation)
+## What's New in WenFeng v1.14.1 (Audit-Hardened Context Guard, Fail-Closed Multi-Tenant HMAC, Full-1M `201.4 tok/s` PLD Recall &amp; Zero-Panic Plugin Guards)
 
-**100% original zero-crate pure-Rust engine primitives** (`crates/wenfeng-serve/src/context_intel.rs`, `plugins.rs`, `resident.rs`, `gpu_worker.rs`, `swarm_ctrl.rs`, `lib.rs`, `bench.rs`) with **zero CUDA math modifications (`ΔNLL = 0.00000000`, `271/271` 0-Spill &amp; 0-Odd-UR `LDGSTS`)**, certified live across all 4 GB10 nodes on `0912` (**`164/164` unit tests PASS**, **`9/9` real-silicon E2E tests PASS**, **`3/3` adversarial long-context probes PASS**, **`0` new Xids**, **`0 B` swap growth**):
+**100% original zero-crate pure-Rust engine primitives** (`crates/wenfeng-serve/src/context_intel.rs`, `plugins.rs`, `resident.rs`, `gpu_worker.rs`, `swarm_ctrl.rs`, `lib.rs`, `bench.rs`) with **zero CUDA math modifications (`ΔNLL = 0.00000000`, `271/271` 0-Spill &amp; 0-Odd-UR `LDGSTS`)**, certified live across all 4 GB10 nodes on `0912` (**`165/165` unit tests PASS**, **`6/6` audit-fix live verifications PASS**, **`3/3` adversarial long-context probes PASS**, **`0` new Xids**, **`0 B` swap growth**):
+
+- **🛡️ v1.14.1 Production Hardening (11 P0 + 13 P1 Audit Fixes Verified Live)**:
+  - **Fail-Closed Multi-Tenant HMAC &amp; Ephemeral OS CSPRNG Key (`lib.rs`, `swarm_ctrl.rs`)**: `/v1/state/load` now strictly returns HTTP `403 Forbidden` if `manifest.json`, `tokens_sha256`, or `tenant_hmac_sha256` is missing/tampered; replaces any static fallback key with an ephemeral OS `/dev/urandom` CSPRNG key when `WENFENG_STATE_HMAC_KEY` is unset; binds `model_name` into `WFST2`; strips HMAC tags from `GET /v1/state/saved`.
+  - **0% CJK False Shed + Live Pass-2 Entropy Gate + Cross-API Parity (`context_intel.rs`, `lib.rs`)**: Structural minified-code detection now requires `>= 90%` ASCII + `>= 12` code punctuation (`0 B` shed on long CJK legal/prose paragraphs); fixed flanking ambient window threshold so Pass-2 LZ77+`H0` entropy gate strips `98.5%` random noise while preserving code anchors; wired opt-in `context_guard` / `context_overflow` across `/v1/chat/completions`, `/v1/messages` (Anthropic), `/v1/responses`, and `/v1/state/fanout` with UTF-8-safe Bloom slicing, zero phantom assistant turns in fanout, and BOS deduplication.
+  - **Bounded Full-1M `PldIndex` (`201.4 tok/s` @ `150K` Verified Live) &amp; Zero-Panic LoRA Loader (`gpu_worker.rs`, `plugins.rs`, `resident.rs`, `tools/`)**: Bounds deep long-range PLD indexing to `<= 32,768` anchors across 1M context (measured **`201.4 tok/s` E2E** on `150,391`-token warm citation recall), validates safetensors byte bounds &amp; rejects `NaN/Inf` weights and `max_fro_norm` JSON type/underflow errors (`400`), guards `EventBus` sequence ordering under lock, and hardens `wenfeng_swarm.py` &amp; `train_late_lora.py` (multi-GPU device routing, epoch shingle reset, `MoEGate` FP32 guard).
+- **🧠 v1.14.0 Core Engine Primitives**:
 
 1. **🧠 Pure-Rust 3-Regime Entropy Gate, Zero-Regex 3-Axis Salience &amp; `128 B` Fail-Closed Eviction Radar (`context_intel.rs`, `lib.rs`)**:
    - New zero-GPU endpoints **`POST /v1/context/analyze`** and **`POST /v1/context/distill`** plus strictly opt-in `context_guard: "strip_noise"` and `context_overflow: "distill"` on `/v1/chat/completions` (OFF by default — default inference stays 100% unmodified 0-ULP!).

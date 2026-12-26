@@ -169,9 +169,9 @@ pub struct CachedPrefixBlock {
 }
 
 /// Zero-allocation stack-only $O(128 \log 128)$ 2-bit block salience classifier:
-/// - `0` (Noise): `>= 94.5%` unique tokens (`>= 121 / 128`) typical of sustained SHA hashes / base64 / minified noise
-/// - `2` (Anchor): `35%..=78%` unique tokens (`44..=100 / 128`) typical of structured code, APIs, and contracts
-/// - `1` (Normal): all other blocks (repetitive tables or mixed prose)
+/// - `0` (Noise/Loop): `>= 124 / 128` (`>= 96.9%` unique random hashes) OR `<= 12 / 128` degenerate loops
+/// - `2` (Anchor): `36..=104 / 128` structured code, APIs, and contracts
+/// - `1` (Normal): all other blocks (rich CJK/English prose, mixed tables)
 #[inline]
 pub fn classify_prefix_block_salience(tokens: &[i32; PREFIX_BLOCK_TOKENS]) -> u8 {
     let mut tmp = *tokens;
@@ -182,9 +182,9 @@ pub fn classify_prefix_block_salience(tokens: &[i32; PREFIX_BLOCK_TOKENS]) -> u8
             uniq += 1;
         }
     }
-    if uniq >= 121 {
+    if uniq >= 124 || uniq <= 12 {
         0
-    } else if (44..=100).contains(&uniq) {
+    } else if (36..=104).contains(&uniq) {
         2
     } else {
         1
@@ -526,10 +526,11 @@ impl PagedKvPool {
     fn lfu_effective_score(blk: &CachedPrefixBlock, now_tick: u64) -> (u8, u64) {
         let elapsed = now_tick.saturating_sub(blk.lfu_decay_tick);
         let decayed = blk.lfu_counter.saturating_sub((elapsed / 64).min(255) as u8);
-        // Semantic salience weighting: evict Noise leaves (tier 0) first; protect Structured Anchors (tier 2)
+        // Semantic salience weighting: evict Noise/Loop leaves (tier 0) first; protect active
+        // Structured Anchors (tier 2) ONLY while `decayed > 0` so dead old anchors still evict!
         let weighted = match blk.salience_tier {
             0 => decayed.saturating_sub(3),
-            2 => decayed.saturating_add(4),
+            2 if decayed > 0 => decayed.saturating_add(4),
             _ => decayed,
         };
         (weighted, blk.last_used_tick)

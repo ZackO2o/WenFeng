@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.14.0</h1>
+<h1 align="center">WenFeng v1.14.1</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,22 +17,22 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.14.0-10b981?style=flat-square" alt="Release v1.14.0" />
+  <img src="https://img.shields.io/badge/release-v1.14.1-10b981?style=flat-square" alt="Release v1.14.1" />
   <img src="https://img.shields.io/badge/Context_Intel-3--Regime_%C2%B7_128B_Bloom_%C2%B7_HMAC--SHA256-06b6d4?style=flat-square" alt="Context Intel" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="271/271 0-Spill" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold" />
   <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse" />
-  <img src="https://img.shields.io/badge/Tests-164%2F164_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="164/164 PASS" />
+  <img src="https://img.shields.io/badge/Tests-165%2F165_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="165/165 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.14.0 実機ベンチマーク](assets/wenfeng_benchmarks.png)
+![WenFeng v1.14.1 実機ベンチマーク](assets/wenfeng_benchmarks.png)
 
 ---
 
-## ひと目でわかる WenFeng v1.14.0（専門知識なしで直感的に理解）
+## ひと目でわかる WenFeng v1.14.1（専門知識なしで直感的に理解）
 
 **4 台の NVIDIA DGX Spark (GB10)** 上で、未改変・無量子化の **552B `DeepSeek-V4.1-Flash-1214`** を動かしたときの実機体感です：
 
@@ -47,9 +47,9 @@
 
 ---
 
-## v1.14.0 の主な進化（情報理論コンテキストガード・LoRA 信頼領域監査・全 1M 投機インデックス・HMAC マルチテナント隔離）
+## v1.14.1 の主な進化（情報理論コンテキストガード・Fail-Closed HMAC・`150K` `201.4 tok/s` 全 1M 投機インデックス・全監査加固）
 
-**100% オリジナル Pure Rust（ゼロ外部 crate）** で `ΔNLL = 0.00000000`・`271/271` 0-Spill SASS を維持したまま **`164/164` 単体テスト**・**`9/9` 実機 E2E**・**`3/3` 敵対的長文プローブ** 全合格（新規 Xid `0`・Swap 増加 `0 B`）：
+**100% オリジナル Pure Rust（ゼロ外部 crate）** で `ΔNLL = 0.00000000`・`271/271` 0-Spill SASS を維持したまま **`165/165` 単体テスト**・**`6/6` 監査修正実機検証**・**`3/3` 敵対的長文プローブ** 全合格（`150K` 熱態引用 **`201.4 tok/s`** 実測・CJK 誤削除 `0 B`・Pass-2 雑音除去 `98.5%`・新規 Xid `0`・Swap 増加 `0 B`）：
 
 1. **🧠 3 領域ノイズゲート + ゼロ正規表現 3 軸顕著性 + `128 B` 追い出し Bloom (`POST /v1/context/analyze|distill`)**：クリーンコード誤削除 `0.00%`、ノイズ洪水プロンプトを **`8,707 → 86` tok (`-99.0%`)** に圧縮しつつ埋込シークレットを 100% 再現。
 2. **🔬 外部 PEFT LoRA `O(r²(K+N))` Gram-Trace 信頼領域監査 (`plugins.rs`)**：ロード時 `< 1 ms` で全層 Frobenius ノルムを監査（デフォルト重み無改変・任意 `max_fro_norm` 対称クランプ対応）。

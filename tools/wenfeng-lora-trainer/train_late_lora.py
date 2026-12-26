@@ -44,28 +44,36 @@ WENFENG_SUPPORTED_TARGETS = (
     "q_b_proj",
     "o_proj",
     "shared_experts.down_proj",
+    "wq_a",
+    "wkv",
+    "wq_b",
+    "wo_b",
+    "shared_experts.w2",
 )
 
 
 def enforce_fp32_routers(model: nn.Module) -> int:
-    """Pins all MoE `gate`/`router` linear projections to FP32 with autocast disabled."""
+    """Pins all MoE `gate`/`router` projections (both nn.Linear and custom DeepSeek MoEGate) to FP32."""
     guarded = 0
     for name, mod in model.named_modules():
         leaf = name.split(".")[-1]
         if leaf not in ("gate", "router"):
             continue
-        if not isinstance(mod, nn.Linear) or mod.out_features <= 1:
+        w = getattr(mod, "weight", None)
+        if not isinstance(w, nn.Parameter) or not w.is_floating_point() or w.ndim != 2 or w.shape[0] <= 1:
             continue
-        mod.weight.data = mod.weight.data.detach().float()
-        if mod.bias is not None:
-            mod.bias.data = mod.bias.data.detach().float()
+        w.data = w.data.detach().float()
+        b = getattr(mod, "bias", None)
+        if isinstance(b, nn.Parameter) and b.is_floating_point():
+            b.data = b.data.detach().float()
         if not getattr(mod, "_wf_fp32_router", False):
             orig = mod.forward
 
             def _make_fwd(m: nn.Module, fn: Any) -> Any:
                 def _fwd(x: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
-                    if m.weight.dtype != torch.float32:
-                        m.weight.data = m.weight.data.detach().float()
+                    mw = getattr(m, "weight", None)
+                    if isinstance(mw, nn.Parameter) and mw.dtype != torch.float32:
+                        mw.data = mw.data.detach().float()
                     dev = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
                     with torch.autocast(device_type=dev, enabled=False):
                         return fn(x.float(), *args, **kwargs)
@@ -225,28 +233,36 @@ def train_loop(args: argparse.Namespace) -> None:
         raise RuntimeError("No matching WenFeng LoRA target linear modules found in model.")
     print(f"[WenFeng Trainer] Guarded {n_routers} FP32 routers | Attached {len(attached)} LoRA modules (r={args.rank}, alpha={args.alpha})")
 
+    if args.lm_head_chunk <= 0:
+        raise ValueError("--lm-head-chunk must be >= 1")
     text = Path(args.corpus).read_text(encoding="utf-8")
     ids = tok.encode(text, add_special_tokens=False)
-    device = next(iter(attached.values())).lora_A.device
+    emb = model.get_input_embeddings()
+    embed_dev = emb.weight.device if emb is not None else next(iter(attached.values())).lora_A.device
     chunk_sz = max(64, args.chunk_size)
     chunks = [ids[i : i + chunk_sz] for i in range(0, len(ids), chunk_sz) if len(ids[i : i + chunk_sz]) > 2]
+    if not chunks:
+        raise ValueError("Corpus tokenized to <= 2 tokens; cannot train LoRA on empty corpus.")
     eff_lr = args.lr * min(1.0, 4.0 / max(1.0, float(len(chunks))))
 
     params = [p for m in attached.values() for p in (m.lora_A, m.lora_B)]
     opt = torch.optim.AdamW(params, lr=eff_lr, weight_decay=0.01)
     backbone = getattr(model, "model", None)
     lm_head = getattr(model, "lm_head", None)
-    seen_shingles: set[int] = set()
+    lm_dev = lm_head.weight.device if lm_head is not None else embed_dev
+    lm_dtype = lm_head.weight.dtype if lm_head is not None else torch.bfloat16
     clamps = 0
     steps = 0
 
     for epoch in range(args.epochs):
+        # Reset shingle set per epoch so multi-epoch training does not skip Epoch 2..N!
+        seen_shingles: set[int] = set()
         for ci, ch in enumerate(chunks):
             nov = chunk_shingle_novelty(ch, seen_shingles)
             if ci > 0 and nov < 0.08:
                 continue
             nov_scale = max(0.15 if ci == 0 else 0.08, nov)
-            c_tensor = torch.tensor([ch], dtype=torch.long, device=device)
+            c_tensor = torch.tensor([ch], dtype=torch.long, device=embed_dev)
 
             # 1-token-overlapping micro-chunks
             ranges: list[tuple[int, int]] = []
@@ -266,18 +282,19 @@ def train_loop(args: argparse.Namespace) -> None:
             n_ran = 0
             for ms, me in ranges:
                 sub = c_tensor[:, ms:me]
-                t_pred = sub[0, 1:]
+                t_pred = sub[0, 1:].to(device=lm_dev)
                 if backbone is not None and lm_head is not None:
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    amp_dev = "cuda" if embed_dev.type == "cuda" else "cpu"
+                    with torch.amp.autocast(amp_dev, dtype=torch.bfloat16, enabled=embed_dev.type == "cuda"):
                         h_full = backbone(input_ids=sub, use_cache=False).last_hidden_state
                     h_pred = h_full[0, :-1, :]
                     n_tok = int(t_pred.shape[0])
-                    # Fast no-grad sliced CE habituation gate
+                    # Fast no-grad sliced CE habituation gate (multi-GPU safe!)
                     ce_list = []
                     with torch.no_grad():
                         for rs in range(0, n_tok, args.lm_head_chunk):
                             re_i = min(n_tok, rs + args.lm_head_chunk)
-                            lg = lm_head(h_pred[rs:re_i])
+                            lg = lm_head(h_pred[rs:re_i].to(device=lm_dev, dtype=lm_dtype))
                             ce_list.append(F.cross_entropy(lg.float(), t_pred[rs:re_i], reduction="none"))
                     ce = torch.cat(ce_list, dim=0)
                     m_nll = float(ce.mean().item())
@@ -289,15 +306,15 @@ def train_loop(args: argparse.Namespace) -> None:
                     grad_h = torch.empty_like(h_pred)
                     for rs in range(0, n_tok, args.lm_head_chunk):
                         re_i = min(n_tok, rs + args.lm_head_chunk)
-                        h_s = h_pred[rs:re_i].detach().requires_grad_(True)
+                        h_s = h_pred[rs:re_i].detach().to(device=lm_dev, dtype=lm_dtype).requires_grad_(True)
                         lg = lm_head(h_s)
                         ls = (F.cross_entropy(lg.float(), t_pred[rs:re_i], reduction="none") * hab_w[rs:re_i]).sum() / denom
-                        grad_h[rs:re_i] = torch.autograd.grad(ls, h_s)[0].to(h_pred.dtype)
+                        grad_h[rs:re_i] = torch.autograd.grad(ls, h_s)[0].to(device=h_pred.device, dtype=h_pred.dtype)
                     h_pred.backward(grad_h)
                     n_ran += 1
                 else:
                     lg = model(input_ids=sub, use_cache=False).logits[0, :-1, :]
-                    ce = F.cross_entropy(lg.float(), t_pred, reduction="none")
+                    ce = F.cross_entropy(lg.float(), t_pred.to(device=lg.device), reduction="none")
                     m_nll = float(ce.mean().item())
                     nll_acc += m_nll
                     if m_nll < 0.35:

@@ -198,24 +198,28 @@ impl EventBus {
     }
 
     pub fn publish(&self, kind: &str, payload_json: String) -> u64 {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let safe_payload = redact_secrets(&payload_json);
-        let ev = TelemetryEvent {
-            seq,
-            ts_ms,
-            kind: kind.to_string(),
-            payload_json: safe_payload,
-        };
-        if let Ok(mut q) = self.inner.lock() {
+        let seq = if let Ok(mut q) = self.inner.lock() {
+            // Allocate `seq` strictly inside the mutex so event sequence numbers are monotonic
+            // and concurrent publishers can never cause SSE listeners to skip an event.
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
             if q.len() >= self.cap {
                 q.pop_front();
             }
-            q.push_back(ev);
-        }
+            q.push_back(TelemetryEvent {
+                seq,
+                ts_ms,
+                kind: kind.to_string(),
+                payload_json: safe_payload,
+            });
+            seq
+        } else {
+            self.next_seq.fetch_add(1, Ordering::Relaxed)
+        };
         self.cv.notify_all();
         seq
     }
@@ -294,7 +298,11 @@ where
     F: FnMut(&[i32]) -> String,
 {
     let n = gen_tokens.len().min(gen_logprobs.len());
-    let thr_prob = low_prob_threshold.clamp(0.01, 0.90);
+    let thr_prob = if low_prob_threshold.is_finite() {
+        low_prob_threshold.clamp(0.01, 0.90)
+    } else {
+        0.25
+    };
     let thr_lp = thr_prob.ln();
     let mut scored = 0usize;
     let mut sum_lp = 0.0f64;
@@ -334,11 +342,12 @@ where
     };
 
     for i in 0..n {
-        if let Some(lp) = gen_logprobs[i] {
-            if lp.is_finite() {
+        if let Some(raw_lp) = gen_logprobs[i] {
+            if !raw_lp.is_nan() && raw_lp <= 0.0 {
+                let lp = if raw_lp == f64::NEG_INFINITY { -100.0 } else { raw_lp };
                 scored += 1;
                 sum_lp += lp;
-                sum_prob += lp.exp().clamp(0.0, 1.0);
+                sum_prob += if raw_lp == f64::NEG_INFINITY { 0.0 } else { lp.exp().clamp(0.0, 1.0) };
                 if scored == 1 || lp < global_min_lp {
                     global_min_lp = lp;
                 }
@@ -676,26 +685,34 @@ fn is_token_char(b: u8) -> bool {
 /// Preserves short placeholder words while scrubbing live API keys and PEM private key blocks.
 pub fn redact_secrets(input: &str) -> String {
     let mut s = input.to_string();
-    // 1. Scrub PEM private key blocks
-    while let Some(start) = s.find("-----BEGIN ") {
-        if let Some(hdr_end) = s[start..].find("PRIVATE KEY-----") {
-            let after_hdr = start + hdr_end + "PRIVATE KEY-----".len();
-            let end_pos = s[after_hdr..]
-                .find("-----END ")
-                .and_then(|e| {
-                    let e_abs = after_hdr + e;
-                    s[e_abs..].find("-----").map(|_| {
-                        s[e_abs..]
-                            .find("PRIVATE KEY-----")
-                            .map(|k| e_abs + k + "PRIVATE KEY-----".len())
-                            .unwrap_or(s.len())
-                    })
-                })
-                .unwrap_or(s.len());
-            s.replace_range(start..end_pos, "[REDACTED_PRIVATE_KEY]");
-        } else {
-            break;
+    // 1. Scrub PEM private key blocks without matching non-private CERTIFICATE headers
+    //    or eating closing JSON quotes on unclosed strings.
+    let mut search_from = 0usize;
+    while let Some(rel) = s[search_from..].find("-----BEGIN ") {
+        let start = search_from + rel;
+        let line_end = s[start..].find('\n').map(|o| start + o).unwrap_or(s.len());
+        if !s[start..line_end].contains("PRIVATE KEY-----") {
+            search_from = line_end.max(start + 11);
+            continue;
         }
+        let after_hdr = start + s[start..line_end].find("PRIVATE KEY-----").unwrap() + "PRIVATE KEY-----".len();
+        let end_pos = s[after_hdr..]
+            .find("-----END ")
+            .and_then(|e| {
+                let e_abs = after_hdr + e;
+                s[e_abs..]
+                    .find("PRIVATE KEY-----")
+                    .map(|k| e_abs + k + "PRIVATE KEY-----".len())
+            })
+            .unwrap_or_else(|| {
+                // Unclosed PEM: stop at first quote or newline so JSON envelopes stay valid
+                s[start..]
+                    .find(|c| c == '"' || c == '\n')
+                    .map(|o| start + o)
+                    .unwrap_or(s.len())
+            });
+        s.replace_range(start..end_pos, "[REDACTED_PRIVATE_KEY]");
+        search_from = start + "[REDACTED_PRIVATE_KEY]".len();
     }
     // 2. Scrub prefixed bearer/API tokens
     let bytes = s.as_bytes();
@@ -843,6 +860,7 @@ pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
     }
     outer[64..96].copy_from_slice(&inner_hash);
     let mac = sha256_bytes(&outer);
+    k_block.fill(0);
     let mut hex = String::with_capacity(64);
     for b in mac {
         hex.push_str(&format!("{b:02x}"));
@@ -857,9 +875,9 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
+        diff |= std::hint::black_box(a[i]) ^ std::hint::black_box(b[i]);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 // ============================================================================

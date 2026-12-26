@@ -418,13 +418,30 @@ impl SpecMem {
         }
         let start = seq.len().saturating_sub(4096);
         let slice = &seq[start..];
+        // Group consecutive non-noise 128-token blocks into contiguous clean runs so
+        // `cont = &slice[i..run_end]` is never truncated at 128-token boundaries and
+        // prefixes never cross over a skipped noise block.
         let mut off = 0usize;
         while off < slice.len() {
-            let end = (off + 128).min(slice.len());
-            if !Self::block_is_low_value_noise(&slice[off..end]) {
-                self.record_range(alias_salt, slice, off.max(3), end);
+            let blk_end = (off + 128).min(slice.len());
+            if Self::block_is_low_value_noise(&slice[off..blk_end]) {
+                off = blk_end;
+                continue;
             }
-            off = end;
+            let run_start = off;
+            let mut run_end = blk_end;
+            while run_end < slice.len() {
+                let next_end = (run_end + 128).min(slice.len());
+                if Self::block_is_low_value_noise(&slice[run_end..next_end]) {
+                    break;
+                }
+                run_end = next_end;
+            }
+            let run = &slice[run_start..run_end];
+            if run.len() >= 4 {
+                self.record_range(alias_salt, run, 3, run.len());
+            }
+            off = run_end;
         }
     }
 
@@ -585,13 +602,10 @@ impl PldIndex {
             self.t12 = vec![[0u32; 4]; PLD_TABLE_LEN];
         }
         let tail_start = end.saturating_sub(PLD_WINDOW).max(4);
-        // Full-1M Noise-Gated Long-Range Anchor Indexing (0 extra RAM, 0-ULP lossless!):
-        // On first sync of long contexts (> 64K), scan `0..tail_start` in 128-token blocks,
-        // skipping sustained Regime-3 noise blocks so lockfile hashes never thrash buckets,
-        // and index deep `n = 8, 12` anchors so D-Spark+PLD drafts directly from symbols buried
-        // up to 1M tokens back!
+        // Full-1M Noise-Gated Long-Range Anchor Indexing (bounded <= 32K inserts -> < 1.5 ms even at 1M,
+        // prevents FIFO bucket thrashing so early 0..800K anchors survive inside the 65K-slot table!).
         if self.indexed_end == 0 && tail_start > 12 {
-            let step = if tail_start > 262_144 { 2usize } else { 1usize };
+            let step = (tail_start / 32_768).max(1);
             let mut blk = 0usize;
             while blk < tail_start {
                 let blk_end = (blk + 128).min(tail_start);

@@ -47,7 +47,8 @@ from typing import Any
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
-    ("api_key", re.compile(r"\bsk-(?:live_|test_)?[A-Za-z0-9_-]{18,}\b")),
+    ("stripe_key", re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{18,}\b")),
+    ("api_key", re.compile(r"\bsk-[A-Za-z0-9_-]{18,}\b")),
     ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("github_fine_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
     ("hf_token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
@@ -241,13 +242,17 @@ def ingest_context_bundle(paths: list[str], max_total_bytes: int = 512_000) -> t
         if not p.exists():
             continue
         if p.is_file() and p.suffix.lower() == ".zip":
-            with zipfile.ZipFile(p, "r") as zf:
-                for info in zf.infolist():
-                    if info.is_dir() or info.file_size > 200_000:
-                        continue
-                    if any(part in skip_dirs for part in Path(info.filename).parts):
-                        continue
-                    _add_blob(f"{p.name}:{info.filename}", zf.read(info.filename))
+            try:
+                with zipfile.ZipFile(p, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir() or info.file_size > 200_000:
+                            continue
+                        if any(part in skip_dirs for part in Path(info.filename).parts):
+                            continue
+                        with zf.open(info, "r") as zmember:
+                            _add_blob(f"{p.name}:{info.filename}", zmember.read(200_001)[:200_000])
+            except zipfile.BadZipFile:
+                print(f"[WenFeng Swarm] WARNING: skipping corrupt zip archive: {p}", file=sys.stderr)
         elif p.is_file():
             _add_blob(p.name, p.read_bytes())
         elif p.is_dir():
@@ -394,9 +399,9 @@ def write_state_handoff(
     lines.extend([
         "",
         "## Adversarial Verifier Verdict",
-        redact_secrets(verdict)[:1200],
     ])
-    # Enforce <80-line discipline
+    lines.extend(redact_secrets(verdict or "")[:1200].splitlines())
+    # Enforce strict <80 actual lines (splitting multi-line verdict first!)
     out_path.write_text("\n".join(lines[:78]) + "\n", encoding="utf-8")
 
 
@@ -570,17 +575,20 @@ def run_swarm(args: argparse.Namespace) -> int:
                 top_s = "; ".join(f"'{s['text']}' (p={s['min_prob']:.2f})" for s in spans[:3])
                 span_note = f"\nLow-confidence spans flagged by engine logits: {top_s}"
             worker_digest.append(
-                f"### Worker @{b['id']} ({b['role']}, finish={b['finish_reason']}){span_note}\n{b.get('content', '')}"
+                f"### Worker @{b.get('id', 'worker')} ({b.get('role', 'worker')}, finish={b.get('finish_reason', 'error')}){span_note}\n{b.get('content') or b.get('error') or ''}"
             )
         verify_shell_note = ""
         if args.verify_cmd:
-            proc = subprocess.run(args.verify_cmd, shell=True, cwd=args.workdir, capture_output=True, text=True, timeout=180)
-            tamper = verify_test_integrity(Path(args.workdir), test_hashes_before, test_globs) if test_globs else []
-            verify_shell_note = (
-                f"\n\n### Canonical Verification Command Output (`{args.verify_cmd}`, rc={proc.returncode})\n"
-                f"STDOUT (tail): {proc.stdout[-1500:]}\nSTDERR (tail): {proc.stderr[-1000:]}\n"
-                f"Test Anti-Cheat Check: {'PASS (0 tampering)' if not tamper else '; '.join(tamper)}"
-            )
+            try:
+                proc = subprocess.run(args.verify_cmd, shell=True, cwd=args.workdir, capture_output=True, text=True, timeout=180)
+                tamper = verify_test_integrity(Path(args.workdir), test_hashes_before, test_globs) if test_globs else []
+                verify_shell_note = (
+                    f"\n\n### Canonical Verification Command Output (`{args.verify_cmd}`, rc={proc.returncode})\n"
+                    f"STDOUT (tail): {proc.stdout[-1500:]}\nSTDERR (tail): {proc.stderr[-1000:]}\n"
+                    f"Test Anti-Cheat Check: {'PASS (0 tampering)' if not tamper else '; '.join(tamper)}"
+                )
+            except subprocess.TimeoutExpired:
+                verify_shell_note = f"\n\n### Canonical Verification Command (`{args.verify_cmd}`): TIMED OUT after 180s"
         verifier_prompt = (
             f"You are the independent Adversarial Verifier (@verifier). Audit all worker outputs below for:\n"
             f"1. Factual/logical contradictions or cross-entity contamination (build a Discrepancy Table if any).\n"
@@ -601,7 +609,7 @@ def run_swarm(args: argparse.Namespace) -> int:
             v_payload["state_id"] = fanout_res["shared_state_id"]
         print("[WenFeng Swarm] Running Critical-Priority Adversarial Verifier ...")
         v_res = client.chat(v_payload)
-        verdict_text = v_res["choices"][0]["message"].get("content", "")
+        verdict_text = (v_res.get("choices", [{}])[0].get("message", {}).get("content") or "")
 
     # Save structured trace + compact <80-line STATE_HANDOFF.md
     out_dir = Path(args.out_dir)

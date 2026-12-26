@@ -138,7 +138,7 @@ impl EvictionBloom128 {
         noise_shed_ratio: f32,
         saturated_fuse: bool,
     ) -> Option<Self> {
-        if bloom_hex.len() != 256 {
+        if bloom_hex.len() != 256 || !bloom_hex.is_ascii() {
             return None;
         }
         let mut bits = [0u8; 128];
@@ -148,8 +148,16 @@ impl EvictionBloom128 {
         let mut b = Self::new();
         b.bits = bits;
         b.evicted_symbol_count = evicted_symbol_count;
-        b.excess_dropped_bits = excess_dropped_bits;
-        b.noise_shed_ratio = noise_shed_ratio.clamp(0.0, 1.0);
+        b.excess_dropped_bits = if excess_dropped_bits.is_finite() && excess_dropped_bits >= 0.0 {
+            excess_dropped_bits
+        } else {
+            0.0
+        };
+        b.noise_shed_ratio = if noise_shed_ratio.is_finite() {
+            noise_shed_ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         b.saturated_fuse = saturated_fuse || b.fill_ratio() > b.saturation_threshold;
         Some(b)
     }
@@ -347,8 +355,8 @@ pub fn estimate_block_bpb(block: &[u8]) -> f32 {
         return 3.0;
     }
     let h0 = shannon_h0_bpb(block);
-    // Tiny 2048-slot direct-mapped 4-byte dictionary (zero heap allocation!)
-    let mut head = [u16::MAX; 2048];
+    // Tiny 2048-slot direct-mapped 4-byte dictionary (u32 avoids 64 KiB wraparound)
+    let mut head = [u32::MAX; 2048];
     let mut i = 0usize;
     let mut est_bits = 0.0f32;
     let literal_cost = h0.clamp(2.5, 8.0);
@@ -358,7 +366,7 @@ pub fn estimate_block_bpb(block: &[u8]) -> f32 {
                 .wrapping_mul(2654435761u32))
                 >> 21) as usize;
             let prev = head[key] as usize;
-            head[key] = i as u16;
+            head[key] = i as u32;
             if prev < i && i - prev <= 512 {
                 let mut mlen = 0usize;
                 let max_m = (n - i).min(64);
@@ -492,6 +500,7 @@ pub fn flanking_ambient_mask(
     if n == 0 {
         return (Vec::new(), Vec::new());
     }
+    let min_cnt = (flank_outer.saturating_sub(flank_inner) / 2).clamp(1, 8);
     let mut csum = vec![0.0f64; n + 1];
     for i in 0..n {
         csum[i + 1] = csum[i] + (eff_bpb[i] as f64);
@@ -502,7 +511,7 @@ pub fn flanking_ambient_mask(
         let l_lo = i.saturating_sub(flank_outer);
         let l_hi = i.saturating_sub(flank_inner);
         let l_cnt = l_hi.saturating_sub(l_lo);
-        let l_mean = if l_cnt >= 8 {
+        let l_mean = if l_cnt >= min_cnt {
             ((csum[l_hi] - csum[l_lo]) / (l_cnt as f64)) as f32
         } else {
             f32::INFINITY
@@ -510,7 +519,7 @@ pub fn flanking_ambient_mask(
         let r_lo = (i + flank_inner + 1).min(n);
         let r_hi = (i + flank_outer + 1).min(n);
         let r_cnt = r_hi.saturating_sub(r_lo);
-        let r_mean = if r_cnt >= 8 {
+        let r_mean = if r_cnt >= min_cnt {
             ((csum[r_hi] - csum[r_lo]) / (r_cnt as f64)) as f32
         } else {
             f32::INFINITY
@@ -562,11 +571,34 @@ impl NoiseStripReport {
     }
 }
 
+/// Returns true ONLY for predominantly ASCII minified JS/CSS/bundle lines (NEVER CJK/non-ASCII prose!).
+#[inline]
+fn is_minified_ascii_code_line(trimmed: &str) -> bool {
+    let llen = trimmed.len();
+    if llen < 300 {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let ascii_cnt = bytes.iter().filter(|&&b| b < 0x80).count();
+    if ascii_cnt * 10 < llen * 9 {
+        return false;
+    }
+    let ws = bytes.iter().filter(|&&b| b == b' ' || b == b'\t').count();
+    if ws * 25 >= llen {
+        return false;
+    }
+    let code_punct = bytes
+        .iter()
+        .filter(|&&b| matches!(b, b';' | b'{' | b'}' | b'(' | b')' | b'=' | b','))
+        .count();
+    code_punct >= 12
+}
+
 /// Opt-in 3-Regime Ambient & Structural Noise Stripper:
-/// - Strips sustained minified JS/CSS lines (`len >= 300 && ws < 4%`), sustained lockfile
-///   SHA-hash floods (`>= 2` hash lines spanning `>= 120 B`), and sustained random byte/ASCII
-///   blocks (`min(lz_bpb, H_0) > tau_noise_bpb` across flanking ambient windows).
-/// - Guarantees `0.0%` false shedding on clean code, short tails, and isolated UUIDs/secrets.
+/// - Strips sustained minified ASCII JS/CSS lines (`len >= 300 && ascii >= 90% && ws < 4%`),
+///   sustained lockfile SHA-hash floods (`>= 2` hash lines spanning `>= 120 B`), and sustained
+///   random byte/ASCII blocks (`min(lz_bpb, H_0) > tau_noise_bpb` across flanking ambient windows).
+/// - Guarantees `0.0%` false shedding on clean code, CJK prose, short tails, and isolated UUIDs/secrets.
 pub fn strip_ambient_noise(text: &str, tau_noise_bpb: f32) -> NoiseStripReport {
     let raw = text.as_bytes();
     let n = raw.len();
@@ -596,9 +628,7 @@ pub fn strip_ambient_noise(text: &str, tau_noise_bpb: f32) -> NoiseStripReport {
         let nl = raw[pos..].iter().position(|&b| b == b'\n').map(|o| pos + o + 1).unwrap_or(n);
         let line_str = &text[pos..nl];
         let trimmed = line_str.trim_end_matches(|c| c == '\r' || c == '\n');
-        let llen = trimmed.len();
-        let ws = trimmed.bytes().filter(|&b| b == b' ' || b == b'\t').count();
-        let is_minified = llen >= 300 && (ws * 25 < llen);
+        let is_minified = is_minified_ascii_code_line(trimmed);
         let is_hash = !is_minified && is_lockfile_hash_line(trimmed);
         lines.push(LineSpan {
             start: pos,
@@ -800,10 +830,10 @@ pub fn score_distribution_salience(
     if non_noise_surp.is_empty() {
         return Vec::new();
     }
-    let mean_bpb = ((sum_surp / (n as f64)) as f32) / bpt;
-    let is_calibrated = mean_bpb < 0.72 * max_ent;
+    let mean_surp = (sum_surp / (n as f64)) as f32;
+    let is_calibrated = mean_surp.is_finite() && mean_surp < 0.72 * max_ent;
 
-    non_noise_surp.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    non_noise_surp.sort_by(f32::total_cmp);
     let med_surp = non_noise_surp[non_noise_surp.len() / 2];
     let baseline_cap = (1.5 * med_surp + 0.5).max(2.0);
 
@@ -863,7 +893,7 @@ pub fn score_distribution_salience(
         .filter(|&i| !is_noise[i])
         .map(|i| fork_score[i])
         .collect();
-    non_noise_forks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    non_noise_forks.sort_by(f32::total_cmp);
     let q75 = non_noise_forks[(non_noise_forks.len() * 3) / 4];
     let eff_fork_thr = (q75 + 0.18).max(0.42);
 
@@ -934,7 +964,7 @@ pub fn score_distribution_salience(
     let mut raw_spans: Vec<SalienceSpan> = Vec::new();
     let collect_peaks = |vals: &[f32], min_val: f32, suppress: usize, max_k: usize| -> Vec<(usize, f32)> {
         let mut order: Vec<usize> = (0..n).filter(|&i| !is_noise[i] && vals[i] >= min_val).collect();
-        order.sort_by(|&a, &b| vals[b].partial_cmp(&vals[a]).unwrap_or(std::cmp::Ordering::Equal));
+        order.sort_by(|&a, &b| vals[b].total_cmp(&vals[a]));
         let mut blocked = vec![false; n];
         let mut peaks = Vec::new();
         for idx in order {
@@ -1018,8 +1048,7 @@ pub fn score_distribution_salience(
     // Merge & deduplicate with +14.0 multi-axis bonus
     raw_spans.sort_by(|a, b| {
         b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.score)
             .then_with(|| a.start_tok.cmp(&b.start_tok))
     });
     let mut merged: Vec<SalienceSpan> = Vec::new();
@@ -1125,8 +1154,8 @@ fn classify_anchor_line(trimmed: &str, line_idx: usize) -> Option<(f32, f32, Str
     if trimmed.is_empty() {
         return None;
     }
-    // Skip comments and minified lines
-    if trimmed.len() >= 300 && (trimmed.bytes().filter(|&b| b == b' ' || b == b'\t').count() * 25 < trimmed.len()) {
+    // Skip minified ASCII code lines (never CJK/natural prose!)
+    if is_minified_ascii_code_line(trimmed) {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -1287,14 +1316,25 @@ pub fn distill_context_fail_closed(
         p = nl;
     }
 
-    // Reserve recency tail (`20%` of target_bytes, at least 256 B)
-    let tail_budget = ((target_bytes / 5).max(256)).min(target_bytes / 2);
+    // Reserve recency tail (`20%` of target_bytes, at least 256 B) with strict byte ceiling
+    let tail_budget = ((target_bytes / 5).max(256)).min(target_bytes / 2).max(64);
     let mut tail_start_line = line_bounds.len();
     let mut tail_bytes = 0usize;
+    let mut clipped_tail_byte_start: Option<usize> = None;
     while tail_start_line > 0 {
         let (s, e) = line_bounds[tail_start_line - 1];
         let lsz = e - s;
-        if tail_bytes + lsz > tail_budget && tail_bytes > 0 {
+        if tail_bytes + lsz > tail_budget {
+            if tail_bytes == 0 {
+                // Single giant trailing line: take UTF-8-safe suffix <= tail_budget
+                let mut start_b = e.saturating_sub(tail_budget);
+                while start_b < e && !cleaned.is_char_boundary(start_b) {
+                    start_b += 1;
+                }
+                clipped_tail_byte_start = Some(start_b);
+                tail_bytes = e - start_b;
+                tail_start_line -= 1;
+            }
             break;
         }
         tail_bytes += lsz;
@@ -1335,9 +1375,8 @@ pub fn distill_context_fail_closed(
     // Sort descending by (priority, excess_bits)
     cands.sort_by(|a, b| {
         b.priority
-            .partial_cmp(&a.priority)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.excess_bits.partial_cmp(&a.excess_bits).unwrap_or(std::cmp::Ordering::Equal))
+            .total_cmp(&a.priority)
+            .then_with(|| b.excess_bits.total_cmp(&a.excess_bits))
             .then_with(|| a.line_start.cmp(&b.line_start))
     });
 
@@ -1385,7 +1424,7 @@ pub fn distill_context_fail_closed(
         if !out.is_empty() {
             out.push_str("\n--- [RECENT TAIL] ---\n");
         }
-        let ts = line_bounds[tail_start_line].0;
+        let ts = clipped_tail_byte_start.unwrap_or(line_bounds[tail_start_line].0);
         out.push_str(&cleaned[ts..]);
     }
 
@@ -1544,5 +1583,36 @@ def verify_access(user_role: str, score: int) -> bool:
         assert!(rep.distilled_text.contains("SECRET_KEY_39"), "recent tail secret must be retained");
         assert!(rep.spill.evicted_symbol_hit, "evicted middle secret must hit 128B EvictionBloom");
         assert!(rep.spill.should_escalate, "evicted overload must fail closed");
+    }
+
+    #[test]
+    fn test_cjk_paragraph_never_false_shed_and_random_pass2_strips() {
+        // 1. Long CJK legal paragraph (> 350 UTF-8 bytes, 0 ASCII spaces) must have 0% false shed
+        let cjk = "条款第三十三条：未经甲方书面授权，乙方不得向任何第三方披露、复制或转让本协议项下的核心算法参数、模型权重、密钥凭证及客户敏感数据；若发生违反上述保密义务的行为，系统应当立即禁止访问并触发全链路审计追责，同时保留合同编号 CTR-2026-8841 作为唯一证据锚点。".repeat(2);
+        assert!(cjk.len() > 600);
+        let rep_cjk = strip_ambient_noise(&cjk, DEFAULT_NOISE_TAU_BPB);
+        assert_eq!(rep_cjk.removed_bytes, 0, "CJK prose must NEVER be misclassified as minified JS");
+
+        // 2. Pass 2 entropy gate MUST strip sustained incompressible pseudo-random ASCII blocks
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/!@#$%^&*()_~";
+        let mut noisy = String::from("def keep_me() -> int:\n    return 42\n");
+        for _ in 0..32 {
+            for _ in 0..80 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                noisy.push(alpha[((rng >> 32) as usize) % alpha.len()] as char);
+            }
+            noisy.push('\n');
+        }
+        let rep_rand = strip_ambient_noise(&noisy, DEFAULT_NOISE_TAU_BPB);
+        assert!(rep_rand.removed_bytes > 1500, "Pass 2 entropy gate must strip random ASCII, removed={}", rep_rand.removed_bytes);
+        assert!(rep_rand.cleaned_text.contains("def keep_me()"));
+
+        // 3. Single giant line respects target_bytes ceiling + non-ASCII bloom_hex never panics
+        let giant = "x".repeat(20_000);
+        let d_giant = distill_context_fail_closed(&giant, 1024, &[]);
+        assert!(d_giant.distilled_bytes <= 1024, "giant single line must not blow budget: {}", d_giant.distilled_bytes);
+        let bad_hex = "中".repeat(85) + "a"; // 256 bytes, non-ASCII
+        assert!(EvictionBloom128::from_hex_fingerprint(&bad_hex, 1, f32::NAN, f32::NAN, false).is_none());
     }
 }

@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.14.0</h1>
+<h1 align="center">WenFeng v1.14.1</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,18 +17,18 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.14.0-10b981?style=flat-square" alt="Release v1.14.0" />
+  <img src="https://img.shields.io/badge/release-v1.14.1-10b981?style=flat-square" alt="Release v1.14.1" />
   <img src="https://img.shields.io/badge/Context_Intel-3--Regime_%C2%B7_128B_Bloom_%C2%B7_HMAC--SHA256-06b6d4?style=flat-square" alt="Context Intel" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="271/271 0-Spill" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold" />
   <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse" />
-  <img src="https://img.shields.io/badge/Tests-164%2F164_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="164/164 PASS" />
+  <img src="https://img.shields.io/badge/Tests-165%2F165_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="165/165 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.14.0 실측 벤치마크](assets/wenfeng_benchmarks.png)
+![WenFeng v1.14.1 실측 벤치마크](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -47,9 +47,9 @@ CUDA 전문가가 아니어도 **4대의 NVIDIA DGX Spark (GB10)** 에서 **순�
 
 ---
 
-## WenFeng v1.14.0 주요 혁신 (정보이론 컨텍스트 가드 · LoRA 신뢰영역 감사 · 전 1M 투기 색인 · HMAC 멀티테넌트 격리)
+## WenFeng v1.14.1 주요 혁신 (정보이론 컨텍스트 가드 · Fail-Closed HMAC · `150K` `201.4 tok/s` 전 1M 투기 색인 · 전 구간 감사 강화)
 
-**100% 오리지널 순수 Rust (외부 crate 제로)** 로 `ΔNLL = 0.00000000` · `271/271` 0-Spill SASS 를 유지하면서 **`164/164` 단위 테스트** · **`9/9` 실측 E2E** · **`3/3` 적대적 장문 프로브** 전 통과 (신규 Xid `0` · Swap 증가 `0 B`):
+**100% 오리지널 순수 Rust (외부 crate 제로)** 로 `ΔNLL = 0.00000000` · `271/271` 0-Spill SASS 를 유지하면서 **`165/165` 단위 테스트** · **`6/6` 감사 수정 실측 검증** · **`3/3` 적대적 장문 프로브** 전 통과 (`150K` 웜 인용 **`201.4 tok/s`** 실측 · CJK 오탐 `0 B` · Pass-2 잡음 제거 `98.5%` · 신규 Xid `0` · Swap 증가 `0 B`):
 
 1. **🧠 3-Regime 노이즈 게이트 + 제로 정규식 3축 현저성 + `128 B` Fail-Closed Bloom (`POST /v1/context/analyze|distill`)**: 클린 코드 오탐 `0.00%`, 노이즈 홍수 프롬프트를 **`8,707 → 86` tok (`-99.0%`)** 절감하면서도 매립 시크릿 100% 복원.
 2. **🔬 외부 PEFT LoRA `O(r²(K+N))` Gram-Trace 신뢰영역 감사 (`plugins.rs`)**: 로드 시 `< 1 ms` 로 전 레이어 Frobenius 노름 진단 (기본 가중치 무변조 · 옵션 `max_fro_norm` 대칭 클램프).

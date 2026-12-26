@@ -65,9 +65,15 @@ impl LoraTargetTensor {
     /// computed without materializing the `[N, K]` matrix:
     /// `||B A||_F = sqrt(tr((A A^T)(B^T B))) = sqrt(sum_{i,j} <A_i, A_j> * <B_i, B_j>)`.
     pub fn exact_fro_norm(&self) -> f32 {
-        let r = self.rank as usize;
-        if r == 0 || self.k_full == 0 || self.n_full == 0 || self.scale == 0.0 {
+        if self.rank <= 0 || self.k_full == 0 || self.n_full == 0 || self.scale == 0.0 {
             return 0.0;
+        }
+        if !self.scale.is_finite() {
+            return f32::NAN;
+        }
+        let r = self.rank as usize;
+        if self.a_bf16.len() < r * self.k_full || self.b_bf16.len() < r * self.n_full {
+            return f32::NAN;
         }
         let mut ga = vec![0.0f64; r * r];
         let mut gb = vec![0.0f64; r * r];
@@ -85,6 +91,9 @@ impl LoraTargetTensor {
                 for n in 0..self.n_full {
                     db += (bf16_to_f32(bi[n]) as f64) * (bf16_to_f32(bj[n]) as f64);
                 }
+                if !da.is_finite() || !db.is_finite() {
+                    return f32::NAN;
+                }
                 ga[i * r + j] = da;
                 ga[j * r + i] = da;
                 gb[i * r + j] = db;
@@ -95,20 +104,24 @@ impl LoraTargetTensor {
         for idx in 0..(r * r) {
             tr += ga[idx] * gb[idx];
         }
+        if !tr.is_finite() {
+            return f32::NAN;
+        }
         (self.scale.abs() as f64 * tr.max(0.0).sqrt()) as f32
     }
 
     /// Opt-in symmetric trust-region clamp: when `exact_fro_norm() > max_norm`, scales BOTH
-    /// `A` and `B` equally by `sqrt(max_norm / fro)` to preserve BF16 dynamic range.
+    /// `A` and `B` equally by `sqrt(0.99 * max_norm / fro)` to preserve BF16 dynamic range
+    /// without rounding overshoot.
     pub fn clamp_symmetric_fro_norm(&mut self, max_norm: f32) -> bool {
         if !max_norm.is_finite() || max_norm <= 0.0 {
             return false;
         }
         let fro = self.exact_fro_norm();
-        if fro <= max_norm || fro <= 1e-12 {
+        if !fro.is_finite() || fro <= max_norm || fro <= 1e-12 {
             return false;
         }
-        let factor = (max_norm / fro).sqrt();
+        let factor = ((max_norm * 0.99) / fro).sqrt();
         for v in &mut self.a_bf16 {
             *v = f32_to_bf16_rn(bf16_to_f32(*v) * factor);
         }
@@ -133,8 +146,15 @@ impl LoadedLoraBundle {
         let mut max_layer = -1i32;
         let mut max_tgt_id = -1i32;
         let mut sum = 0.0f64;
+        let mut has_non_finite = false;
         for t in targets {
             let fn_v = t.exact_fro_norm();
+            if !fn_v.is_finite() {
+                has_non_finite = true;
+                max_layer = t.layer_id;
+                max_tgt_id = t.tgt_id;
+                continue;
+            }
             norms.push(fn_v);
             sum += fn_v as f64;
             if fn_v >= max_n {
@@ -143,7 +163,18 @@ impl LoadedLoraBundle {
                 max_tgt_id = t.tgt_id;
             }
         }
-        norms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        if has_non_finite {
+            return LoraTrustAudit {
+                max_fro_norm: -1.0,
+                mean_fro_norm: -1.0,
+                p95_fro_norm: -1.0,
+                max_layer,
+                max_tgt_id,
+                clamped_targets,
+                risk_level: "corrupt",
+            };
+        }
+        norms.sort_by(f32::total_cmp);
         let p95_idx = ((norms.len() * 95) / 100).min(norms.len() - 1);
         let p95 = norms[p95_idx];
         let mean = (sum / (norms.len() as f64)) as f32;
@@ -246,6 +277,14 @@ impl LoadedGlpBundle {
 #[inline]
 pub fn f32_to_bf16_rn(v: f32) -> u16 {
     let bits = v.to_bits();
+    let abs_bits = bits & 0x7FFF_FFFF;
+    if abs_bits > 0x7F80_0000 {
+        // Preserve quiet NaN cleanly without wrapping to +-0 or +-Inf
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    if abs_bits == 0x7F80_0000 {
+        return (bits >> 16) as u16;
+    }
     let lsb = (bits >> 16) & 1;
     let rounding = 0x7FFFu32 + lsb;
     (bits.wrapping_add(rounding) >> 16) as u16
@@ -374,6 +413,9 @@ fn classify_lora_key(name: &str) -> Option<(i32, i32, bool)> {
         return None;
     }
     let sub = &after[dot + 1..];
+    if sub.contains("engram") || sub.contains("compressor") || sub.contains("indexer") {
+        return None;
+    }
     let tgt_id = if sub.contains("q_a_proj") || sub.contains("wq_a") {
         LORA_TGT_WQA
     } else if sub.contains("kv_a_proj") || sub.contains("wkv") {
@@ -512,6 +554,12 @@ pub fn load_peft_lora_dir_with_clamp(
         let (raw_b, _) = idx.read_raw(&kb)?;
         let ru = rank as usize;
         let a_raw_bf16 = raw_tensor_to_bf16(&raw_a, &ma.dtype)?;
+        if a_raw_bf16.len() != ru * k_dim {
+            return Err(format!("truncated LoRA A tensor '{ka}': got {} elems, expected {}", a_raw_bf16.len(), ru * k_dim));
+        }
+        if a_raw_bf16.iter().any(|&b| (b & 0x7F80) == 0x7F80) {
+            return Err(format!("corrupt non-finite (NaN/Inf) weight in LoRA A tensor '{ka}'"));
+        }
         let a_bf16 = if a_is_kr {
             // Transpose MLX A from [K, rank] -> [rank, K] once on load
             let mut out = vec![0u16; ru * k_dim];
@@ -525,6 +573,12 @@ pub fn load_peft_lora_dir_with_clamp(
             a_raw_bf16
         };
         let b_raw_bf16 = raw_tensor_to_bf16(&raw_b, &mb.dtype)?;
+        if b_raw_bf16.len() != ru * n_dim {
+            return Err(format!("truncated LoRA B tensor '{kb}': got {} elems, expected {}", b_raw_bf16.len(), ru * n_dim));
+        }
+        if b_raw_bf16.iter().any(|&b| (b & 0x7F80) == 0x7F80) {
+            return Err(format!("corrupt non-finite (NaN/Inf) weight in LoRA B tensor '{kb}'"));
+        }
         let b_bf16 = if b_is_rn {
             // MLX B is already [rank, N] row-major for coalesced GPU reads!
             b_raw_bf16
@@ -678,6 +732,12 @@ pub fn load_glp_safetensors(
             return Err(format!("GLP L{lid} invalid (rank={rank}, dim={dim})"));
         }
         let w_raw_bf16 = raw_tensor_to_bf16(&raw_w, &mw.dtype)?;
+        if w_raw_bf16.len() != rank * dim {
+            return Err(format!("truncated GLP W tensor '{wk}': got {}, expected {}", w_raw_bf16.len(), rank * dim));
+        }
+        if w_raw_bf16.iter().any(|&b| (b & 0x7F80) == 0x7F80) {
+            return Err(format!("corrupt non-finite weight in GLP W tensor '{wk}'"));
+        }
         let w_bf16 = if w_col_major {
             let mut out = vec![0u16; rank * dim];
             for di in 0..dim {
@@ -699,6 +759,12 @@ pub fn load_glp_safetensors(
                 _ => return Err(format!("invalid GLP V shape {:?} for {vk} (expected [{rank}, {HIDDEN_DIM}] or [{HIDDEN_DIM}, {rank}])", mv.shape)),
             };
             let v_raw_bf16 = raw_tensor_to_bf16(&raw_v, &mv.dtype)?;
+            if v_raw_bf16.len() != v_rank * v_dim {
+                return Err(format!("truncated GLP V tensor '{vk}': got {}, expected {}", v_raw_bf16.len(), v_rank * v_dim));
+            }
+            if v_raw_bf16.iter().any(|&b| (b & 0x7F80) == 0x7F80) {
+                return Err(format!("corrupt non-finite weight in GLP V tensor '{vk}'"));
+            }
             if v_col_major {
                 let mut out = vec![0u16; v_rank * v_dim];
                 for di in 0..v_dim {
