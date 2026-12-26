@@ -3842,14 +3842,8 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             // Scrub stray DSML/XML tool calls emitted inside `<think>` as well as normal answer tool calls (0 DSML leaks!)
             let mut all_calls: Vec<ParsedToolCall> = Vec::new();
             let mut final_content: Option<String> = Some(content.clone());
-            if !reasoning.is_empty() {
-                if let Some(rp) = parse_dsml_tool_calls(&reasoning, &valid_tool_names)
-                    .or_else(|| parse_legacy_deepseek_tool_calls(&reasoning, &valid_tool_names))
-                {
-                    reasoning = rp.residual_content.unwrap_or_default();
-                    all_calls.extend(rp.calls);
-                }
-            }
+            // Reasoning region is strip-only: never extract tool calls from think output.
+            reasoning = strip_dsml_tool_blocks(&reasoning);
             if let Some(parsed) = parse_model_tool_calls(&content, &valid_tool_names) {
                 final_content = parsed
                     .residual_content
@@ -4895,17 +4889,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
 
         let mut blocks = Vec::new();
         let mut all_calls: Vec<ParsedToolCall> = Vec::new();
-        if has_tools && !think_text.is_empty() {
-            if let Some(rp) = parse_dsml_tool_calls(&think_text, &valid_tool_names)
-                .or_else(|| parse_legacy_deepseek_tool_calls(&think_text, &valid_tool_names))
-            {
-                think_text = rp.residual_content.unwrap_or_default();
-                all_calls.extend(rp.calls);
-            } else {
-                think_text = strip_dsml_tool_blocks(&think_text);
-            }
-        } else if !has_tools {
-            think_text = strip_dsml_tool_blocks(&think_text);
+        // Reasoning region is strip-only: never extract tool calls from think output.
+        think_text = strip_dsml_tool_blocks(&think_text);
+        if !has_tools {
             out_text = strip_dsml_tool_blocks(&out_text);
         }
         if !think_text.is_empty() {
@@ -5630,16 +5616,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     let mut stored_calls: Vec<ParsedToolCall> = Vec::new();
     let final_txt;
     if has_tools {
-        if !think_text.is_empty() {
-            if let Some(rp) = parse_dsml_tool_calls(&think_text, &valid_tool_names)
-                .or_else(|| parse_legacy_deepseek_tool_calls(&think_text, &valid_tool_names))
-            {
-                think_text = rp.residual_content.unwrap_or_default();
-                stored_calls.extend(rp.calls);
-            } else {
-                think_text = strip_dsml_tool_blocks(&think_text);
-            }
-        }
+        // Reasoning region is strip-only: never extract tool calls from think output.
+        think_text = strip_dsml_tool_blocks(&think_text);
         if let Some(parsed) = parse_model_tool_calls(&out_text, &valid_tool_names) {
             final_txt = parsed
                 .residual_content
@@ -9461,5 +9439,55 @@ mod tests {
             }
         }
         assert!(caught, "genuine tight 32-token loop must be caught");
+    }
+
+    /// Non-streaming contract (chat / anthropic / responses): the reasoning region is
+    /// strip-only — tool markup inside think output is scrubbed and NEVER extracted into
+    /// tool calls, while complete tool calls in the answer region still parse normally.
+    #[test]
+    fn test_nonstream_reasoning_strip_only_answer_calls_preserved() {
+        const LT: char = '<';
+        let dopen = |tag: &str, attrs: &str| format!("{LT}\u{ff5c}DSML\u{ff5c} {tag}{attrs}>");
+        let dclose = |tag: &str| format!("{LT}/\u{ff5c}DSML\u{ff5c} {tag}>");
+        let valid = vec!["write_file".to_string()];
+        // Reasoning region: a full DSML example must be stripped, never extracted.
+        let mut reasoning = String::from("Let me plan: ");
+        reasoning.push_str(&dopen("calls", ""));
+        reasoning.push_str(&dopen("invoke", " name=\"write_file\""));
+        reasoning.push_str(&dopen("parameter", " name=\"p\" string=\"true\""));
+        reasoning.push_str("v");
+        reasoning.push_str(&dclose("parameter"));
+        reasoning.push_str(&dclose("invoke"));
+        reasoning.push_str(&dclose("calls"));
+        let cleaned_reasoning = strip_dsml_tool_blocks(&reasoning);
+        assert!(!cleaned_reasoning.contains("DSML"), "reasoning markup leaked");
+        assert!(!cleaned_reasoning.contains("invoke"), "reasoning invoke leaked");
+        assert!(cleaned_reasoning.contains("Let me plan:"), "safe reasoning prefix lost");
+        // Answer region: a complete tool call must still parse.
+        let mut answer = String::new();
+        answer.push_str(&dopen("calls", ""));
+        answer.push_str(&dopen("invoke", " name=\"write_file\""));
+        answer.push_str(&dopen("parameter", " name=\"p\" string=\"true\""));
+        answer.push_str("payload");
+        answer.push_str(&dclose("parameter"));
+        answer.push_str(&dclose("invoke"));
+        answer.push_str(&dclose("calls"));
+        let parsed = parse_model_tool_calls(&answer, &valid).expect("answer call must parse");
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].name, "write_file");
+        // Suppress behavior unchanged: strip path still removes stray blocks from prose.
+        // (strip consumes a truncated opener to end-of-string, so use a complete block here.)
+        let mut stray = String::new();
+        stray.push_str(&dopen("calls", ""));
+        stray.push_str(&dopen("invoke", " name=\"write_file\""));
+        stray.push_str(&dopen("parameter", " name=\"p\" string=\"true\""));
+        stray.push_str("v");
+        stray.push_str(&dclose("parameter"));
+        stray.push_str(&dclose("invoke"));
+        stray.push_str(&dclose("calls"));
+        let prose = format!("before {stray} after");
+        let cleaned_prose = strip_dsml_tool_blocks(&prose);
+        assert!(!cleaned_prose.contains("DSML"));
+        assert!(cleaned_prose.contains("before") && cleaned_prose.contains("after"));
     }
 }
