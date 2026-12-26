@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.11.0</h1>
+<h1 align="center">WenFeng v1.11.1</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,21 +13,21 @@
 
 <p align="center">
   <strong>의존성 제로 순수 Rust + Blackwell <code>sm_121a</code> Hugging Face Safetensors 직접 추론 엔진 (4&times; NVIDIA DGX Spark / GB10 전용)</strong><br/>
-  <em>100% 네이티브 무손실 <code>--mode lossless</code> &middot; <strong>에이전트 프리픽스 <code>96.4%</code> 재사용 &middot; Echo-Logprobs <code>0.000000</code> 완전 불변 &middot; <code>4×138K</code> 콜드 <code>15,068 tok/s</code></strong> &middot; <code>266/266</code> 0-Spill &amp; <code>0/589</code> 홀수 UR &middot; <code>141/141</code> 테스트 통과</em>
+  <em>100% 네이티브 무손실 <code>--mode lossless</code> &middot; <strong>에이전트 프리픽스 <code>96.4%</code> 재사용 &middot; Echo-Logprobs <code>0.000000</code> 완전 불변 &middot; <code>192K</code> 콜드 SP4 LoRA <code>14,833 tok/s</code></strong> &middot; <code>266/266</code> 0-Spill &amp; <code>0/589</code> 홀수 UR &middot; <code>150/150</code> 테스트 통과</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.11.0-10b981?style=flat-square" alt="Release v1.11.0" />
+  <img src="https://img.shields.io/badge/release-v1.11.1-10b981?style=flat-square" alt="Release v1.11.1" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-266%2F266_0--Spill_%C2%B7_0%2F589_Odd--UR-06b6d4?style=flat-square" alt="266/266 0-Spill" />
   <img src="https://img.shields.io/badge/Agent_Prefix-96.4%25_Hit_(3.15x)_%C2%B7_0%2F7_DSML_Leaks-059669?style=flat-square" alt="Agent Prefix" />
   <img src="https://img.shields.io/badge/Echo_Logprobs-0.000000_L100..256_%C2%B7_max__tokens%3D0-14b8a6?style=flat-square" alt="Echo Logprobs" />
   <img src="https://img.shields.io/badge/4x138K_Cold-15%2C068_tok%2Fs_%C2%B7_4%2F4_NIAH_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="4x138K Cold" />
-  <img src="https://img.shields.io/badge/Tests-141%2F141_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="141/141 PASS" />
+  <img src="https://img.shields.io/badge/Tests-150%2F150_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="150/150 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.11.0 실측 벤치마크](assets/wenfeng_benchmarks.png)
+![WenFeng v1.11.1 실측 벤치마크](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -46,7 +46,15 @@ CUDA 전문가가 아니어도 **4대의 NVIDIA DGX Spark (GB10)** 에서 **순�
 
 ---
 
-## WenFeng v1.11.0 주요 업그레이드 (5대 안정성 · Agent 완전 호환 · 정밀 Echo-Logprobs)
+## WenFeng v1.11.1 주요 개선 (커뮤니티 PR #21–#23 통합 &amp; 실측 검증)
+
+1. **🧬 CUDA &amp; Engram 정합성 수정 (`PR #21` by `@leaderlemon`)**: SP4 `wq_b` LoRA 버퍼 에일리어싱을 `c->d_sh_act` 분리로 제거(`192K` 콜드 SP4 LoRA NIAH `NearCyber` **`14,744 tok/s`** · `TinyERC3` **`14,833 tok/s`** 실측 통과), Indexer `__syncthreads()` 보강, Engram 전체 워커 스레드 join, FP64 RoPE 고정밀화(**`266/266` 0-Spill &amp; `0/589` 홀수 UR** 유지).
+2. **🔒 프리픽스 경계 · 워커 장애 격리 · 엄격한 SSE 벤치 검증 (`PR #22` by `@leaderlemon`)**: 프리픽스 토큰 캐시 절단 경계 강화(`96.7%` 적중), GPU 워커 장애 처리 보강, `wenfeng bench` 엄격 SSE `[DONE]`/`finish_reason` 검증(`C=4..32` TTFT 편차 `0–1 ms`, `C=32` `375.9 tok/s`).
+3. **📡 Ring4 2-Hop 고정 스트라이드 &amp; `TieredKvStore` / `hw_tune.sh` 강화 (`PR #23` by `@leaderlemon`)**: 2-hop Ring4 슬롯 플래그 오프셋·오류 전파 및 `TieredKvStore::remove` / MTU 검증 수정. 전체 **`150/150`** 단위 테스트 통과 · 7모델 동시 + 14스트림 프로덕션 폭주 전 통과(`13.34 s`, 신규 Xid `0`).
+
+---
+
+## WenFeng v1.11.0 기반 기능 (5대 안정성 · Agent 완전 호환 · 정밀 Echo-Logprobs)
 
 1. **📡 200GbE RDMA 대용량 제어 오프로드 &amp; Ring4 핸드셰이크 강화 (`resident_engine.rs`, `ring4_collective.c`)**:
    - `64 KiB` 초과 `CMD_OP_STEP` / `PREFETCH_L1` / `VISION_INJECT` 페이로드를 관리 TCP 대신 200GbE RDMA(`ring.bcast_bytes`)로 자동 전송해 `4×138K` 동시 콜드 프리필 시 랭크 간 편차를 제거했습니다. Ring4 부트/벤치에서 중복·비정상 랭크 내성, 10초 타임아웃, 3워커 접속 후 즉시 리슨 소켓 종료를 구현했습니다.
@@ -83,7 +91,7 @@ CUDA 전문가가 아니어도 **4대의 NVIDIA DGX Spark (GB10)** 에서 **순�
 # 1. 공식 DeepSeek-V4.1-Flash-1214 다운로드 (Rank 0 에만 저장, Worker 는 0 GiB)
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 경고 제로 빌드 · 141/141 테스트 · 266/266 듀얼 SASS 감사
+# 2. 경고 제로 빌드 · 150/150 테스트 · 266/266 듀얼 SASS 감사
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

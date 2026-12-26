@@ -1,4 +1,4 @@
-# WenFeng v1.11.0 — 1M-Context Paged KV Pool Capacity, Safety & High-Concurrency Analysis
+# WenFeng v1.11.1 — 1M-Context Paged KV Pool Capacity, Safety & High-Concurrency Analysis
 
 This document records the exact memory architecture, anti-explosion safety guards, and high-concurrency behavior of WenFeng's self-engineered **Radix-Superblock `PagedKvPool`** on **4× NVIDIA DGX Spark (GB10)** (`512 GiB` UMA cluster).
 

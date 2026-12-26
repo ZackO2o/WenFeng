@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.11.0</h1>
+<h1 align="center">WenFeng v1.11.1</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,28 +13,28 @@
 
 <p align="center">
   <strong>零依赖纯 Rust + Blackwell <code>sm_121a</code> 原生直读 Hugging Face Safetensors 推理引擎 · 专为 4&times; NVIDIA DGX Spark (GB10) 打造</strong><br/>
-  <em>100% 真原生无损 <code>--mode lossless</code> &middot; <strong>Agent 系统前缀 <code>96.4%</code> 命中 &middot; Echo-Logprobs <code>0.000000</code> 零漂移 &middot; <code>4×138K</code> 冷态 <code>15,068 tok/s</code></strong> &middot; <code>266/266</code> 零溢出 + <code>0/589</code> 奇号 UR &middot; <code>141/141</code> 单测 &middot; <code>0</code> Crate &middot; <code>0</code> Python</em>
+  <em>100% 真原生无损 <code>--mode lossless</code> &middot; <strong>Agent 系统前缀 <code>96.4%</code> 命中 &middot; Echo-Logprobs <code>0.000000</code> 零漂移 &middot; <code>192K</code> 冷态 SP4 LoRA <code>14,833 tok/s</code></strong> &middot; <code>266/266</code> 零溢出 + <code>0/589</code> 奇号 UR &middot; <code>150/150</code> 单测 &middot; <code>0</code> Crate &middot; <code>0</code> Python</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.11.0-10b981?style=flat-square" alt="Release v1.11.0" />
+  <img src="https://img.shields.io/badge/release-v1.11.1-10b981?style=flat-square" alt="Release v1.11.1" />
   <img src="https://img.shields.io/badge/SASS_双门控-266%2F266_零溢出_%C2%B7_0%2F589_奇号UR-06b6d4?style=flat-square" alt="266/266 零溢出" />
   <img src="https://img.shields.io/badge/Agent_前缀复用-96.4%25_命中_(3.15x)_%C2%B7_0%2F7_DSML泄漏-059669?style=flat-square" alt="Agent 前缀复用" />
   <img src="https://img.shields.io/badge/Echo_Logprobs-0.000000_长度不变_%C2%B7_max__tokens%3D0-14b8a6?style=flat-square" alt="Echo Logprobs" />
   <img src="https://img.shields.io/badge/4x138K_冷态并发-15%2C068_tok%2Fs_%C2%B7_4%2F4_命中_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="4x138K 并发" />
-  <img src="https://img.shields.io/badge/单测-141%2F141_PASS_%C2%B7_0_告警-3b82f6?style=flat-square" alt="141/141 PASS" />
+  <img src="https://img.shields.io/badge/单测-150%2F150_PASS_%C2%B7_0_告警-3b82f6?style=flat-square" alt="150/150 PASS" />
   <img src="https://img.shields.io/badge/零依赖-0_Crates_%C2%B7_0_Python-6366f1?style=flat-square" alt="零依赖" />
   <img src="https://img.shields.io/badge/锁频保护-%3C%3D2200_MHz-0ea5e9?style=flat-square" alt="ClockGuard 2200 MHz" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.11.0 实机基准数据](assets/wenfeng_benchmarks.png)
+![WenFeng v1.11.1 实机基准数据](assets/wenfeng_benchmarks.png)
 
 ---
 
 ## 一眼看懂：这些数据在真实使用中意味着什么？
 
-不需要懂 CUDA 汇编，你也能立刻看懂 **WenFeng v1.11.0** 在 **4 台 NVIDIA DGX Spark (GB10)** 上运行 **官方原版 552B `DeepSeek-V4.1-Flash-1214`** 的真实体验：
+不需要懂 CUDA 汇编，你也能立刻看懂 **WenFeng v1.11.1** 在 **4 台 NVIDIA DGX Spark (GB10)** 上运行 **官方原版 552B `DeepSeek-V4.1-Flash-1214`** 的真实体验：
 
 | 日常真实场景 | 实机实测成绩（`--mode lossless` 全无损） | 普通人直观体感 |
 |---|---:|---|
@@ -47,7 +47,19 @@
 
 ---
 
-## WenFeng v1.11.0 核心升级亮点（5 大生产稳定性、Agent 完整协议与 Echo-Logprobs 支柱）
+## WenFeng v1.11.1 更新亮点（合并社区 PR #21–#23 + 0912 真机全量验收）
+
+1. **🧬 CUDA 与 Engram 核心正确性修复（`PR #21` by `@leaderlemon`）**：
+   - **修复 SP4 `wq_b` LoRA 显存别名踩踏 (`wenfeng_resident_fwd.cu`)**：将 SP4 `wq_b` LoRA 输入暂存独立至空闲的 `c->d_sh_act`（零额外 UMA），彻底消除 `d_q_a == d_qakv` 跨 CTA 覆盖。`0912` 真机实测 **`192,059` Token** 冷态 SP4 LoRA NIAH 在 `NearCyber`（**`14,744 tok/s`**）与 `TinyERC3`（**`14,833 tok/s`**）上均 100% 精准召回。
+   - **Indexer WAR 同步屏障、Engram 线程池完整回收与全量程 FP64 RoPE**：补齐 `np4_idx_q8_quest_mxfp4_top512_kernel` 共享内存复用前 `__syncthreads()`，修复 `engram_uring_close` 线程退出遗漏，并将 RoPE `pos * inv_freq` 提升至 FP64 Cody-Waite；真机 `sm_121a` 仍保持 **`266/266` 零溢出 + `0/589` 奇号 UR `LDGSTS`**。
+2. **🔒 前缀分词切分安全、GPU Worker 容错加固与严格 Bench SSE 校验（`PR #22` by `@leaderlemon`）**：
+   - 加固前缀 Token 缓存切分边界（不同后缀实测 **`96.7%`** 命中）、GPU Worker 异常清理，以及 `wenfeng bench` 的严格 SSE `[DONE]` / `finish_reason` / `completion_tokens > 0` 校验（实测 `C=4/8/16/32` TTFT 抖动 `0–1 ms`、`C=32` `375.9 tok/s`、`T=0` `match=true`）。
+3. **📡 Ring4 2-Hop 固定步幅偏移、TieredKvStore 清理与 `hw_tune.sh` MTU 保护（`PR #23` by `@leaderlemon`）**：
+   - 修复 2-hop Ring4 槽位标志偏移与错误传播，加固 `TieredKvStore::remove` 与 `scripts/hw_tune.sh` MTU 检测。全工作区 **`150/150`** 单元测试零告警通过，`7/7` 多模型并发 + `14/14` 8 租户生产风暴（`13.34 s`，`active_slots=0`，`405,624` Token 缓存节省，**`0` 新增 Xid**）全量认证通过。
+
+---
+
+## WenFeng v1.11.0 架构与生产稳定性支柱
 
 1. **📡 200GbE RDMA 大包控制面卸载 &amp; Ring4 握手容错加固 (`resident_engine.rs`, `ring4_collective.c`)**：
    - 将超过 `64 KiB` 的 `CMD_OP_STEP`、`CMD_OP_PREFETCH_L1`、`CMD_OP_VISION_INJECT` 自动切走 `ring.bcast_bytes()`（200GbE CX-7 RDMA），彻底消除 `4×138K`–`4×154K` 超长并发 Prefill 下的串口 TCP 阻塞与跨节点延迟偏斜；同步加固 Ring4 启动/压测握手（容忍重复/非法 rank 与截断连接、10s 超时、3 Worker 就绪后立即关闭监听端口）。
@@ -101,7 +113,7 @@
 # 1. 下载官方原版 DeepSeek-V4.1-Flash-1214（仅 Rank 0 需要下载，Worker 节点 0 GiB 硬盘！）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 零告警编译 + 全工作区单测（141/141）+ 双门控 SASS 审计（266/266 零溢出 & 0/589 奇号 UR）
+# 2. 零告警编译 + 全工作区单测（150/150）+ 双门控 SASS 审计（266/266 零溢出 & 0/589 奇号 UR）
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

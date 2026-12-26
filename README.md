@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.11.0</h1>
+<h1 align="center">WenFeng v1.11.1</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -13,29 +13,29 @@
 
 <p align="center">
   <strong>Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Direct Hugging Face Safetensors Inference Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% True Native <code>--mode lossless</code> &middot; <strong><code>96.4%</code> Agent Prefix Reuse &middot; <code>0.000000</code> Exact Echo-Logprobs &middot; <code>4×138K</code> Cold @ <code>15,068 tok/s</code></strong> &middot; <code>266/266</code> 0-Spill &amp; <code>0/589</code> Odd-UR <code>LDGSTS</code> &middot; <code>141/141</code> Tests &middot; <code>0</code> Crates &middot; <code>0</code> Python</em>
+  <em>100% True Native <code>--mode lossless</code> &middot; <strong><code>96.4%</code> Agent Prefix Reuse &middot; <code>0.000000</code> Exact Echo-Logprobs &middot; <code>192K</code> Cold SP4 LoRA @ <code>14,833 tok/s</code></strong> &middot; <code>266/266</code> 0-Spill &amp; <code>0/589</code> Odd-UR <code>LDGSTS</code> &middot; <code>150/150</code> Tests &middot; <code>0</code> Crates &middot; <code>0</code> Python</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.11.0-10b981?style=flat-square" alt="Release v1.11.0" />
+  <img src="https://img.shields.io/badge/release-v1.11.1-10b981?style=flat-square" alt="Release v1.11.1" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-266%2F266_0--Spill_%C2%B7_0%2F589_Odd--UR_LDGSTS-06b6d4?style=flat-square" alt="266/266 0-Spill 0-Odd-UR LDGSTS" />
   <img src="https://img.shields.io/badge/Agent_Prefix_Reuse-96.4%25_Hit_(3.15x)_%C2%B7_0%2F7_DSML_Leaks-059669?style=flat-square" alt="Agent Prefix Reuse 96.4%" />
   <img src="https://img.shields.io/badge/Echo_Logprobs-0.000000_Exact_L100..256_%C2%B7_max__tokens%3D0-14b8a6?style=flat-square" alt="Echo Logprobs 0.000000" />
   <img src="https://img.shields.io/badge/4x138K_Cold_Prefill-15%2C068_tok%2Fs_%C2%B7_4%2F4_NIAH_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="4x138K Cold Prefill" />
   <img src="https://img.shields.io/badge/File--Edit_PLD-174.6_tok%2Fs_%C2%B7_0.225s_Disconnect_Cancel-8b5cf6?style=flat-square" alt="File-Edit PLD 174.6 tok/s" />
-  <img src="https://img.shields.io/badge/Tests-141%2F141_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="141/141 Tests PASS" />
+  <img src="https://img.shields.io/badge/Tests-150%2F150_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="150/150 Tests PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python-6366f1?style=flat-square" alt="0 Crates 0 Python" />
   <img src="https://img.shields.io/badge/ClockGuard-%3C%3D2200_MHz_Safe-0ea5e9?style=flat-square" alt="ClockGuard 2200 MHz" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0 License" />
 </p>
 
-![WenFeng v1.11.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
+![WenFeng v1.11.1 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
 
 ---
 
 ## At a Glance — What These Numbers Mean in Plain English
 
-You don't need to be a CUDA engineer to understand what WenFeng v1.11.0 delivers on **4&times; NVIDIA DGX Spark (GB10)** running the unmodified **552B `DeepSeek-V4.1-Flash-1214`** model:
+You don't need to be a CUDA engineer to understand what WenFeng v1.11.1 delivers on **4&times; NVIDIA DGX Spark (GB10)** running the unmodified **552B `DeepSeek-V4.1-Flash-1214`** model:
 
 | Everyday Scenario | Real-Silicon Result (`--mode lossless`) | What It Feels Like |
 |---|---:|---|
@@ -47,6 +47,21 @@ You don't need to be a CUDA engineer to understand what WenFeng v1.11.0 delivers
 | **🛡️ Production resilience (disconnects, memory pressure, 6-tenant storm)** | **`0.225 s`** disconnect cancel · **`7.50 s`** 6-tenant storm · **`0` new Xids** | Disconnected clients free GPU slots in 225 ms even mid-`<think>`; oversized requests under RAM pressure get selective HTTP `503` without killing healthy chat. |
 
 ---
+
+## What's New in WenFeng v1.11.1 (Community PRs #21–#23 Hardening + Real-Silicon Certification)
+
+1. **🧬 CUDA &amp; Engram Correctness Fixes (`PR #21` by `@leaderlemon`)**:
+   - **SP4 `wq_b` LoRA Buffer Aliasing Fix (`wenfeng_resident_fwd.cu`)**: Separates SP4 `wq_b` LoRA input staging onto idle `c->d_sh_act` (`[MSP, 2304]`) instead of aliasing `d_q_a == d_qakv` (stride `1280` vs `1792`), eliminating cross-CTA overwrite during long-context SP4 LoRA prefills with zero extra UMA. Certified live on `0912`: **`192,059`-token** cold SP4 LoRA NIAH PASS on both `NearCyber` (`wq_b` LoRA, **`14,744 tok/s`**) and `TinyERC3` (**`14,833 tok/s`**).
+   - **Indexer WAR Barrier, Engram Pool Join &amp; Full-Range FP64 RoPE (`wenfeng_prefill_mxfp4.cuh`, `engram_uring.c`, `wenfeng_csa2_swa.cuh`, `wenfeng_tc_sm121.cuh`)**: Adds missing `__syncthreads()` before shared-memory reuse in `np4_idx_q8_quest_mxfp4_top512_kernel`, joins every initialized worker thread in `engram_uring_close` (preventing shutdown leaks when pool size > active count), and promotes RoPE `pos * inv_freq` reduction to FP64 Cody-Waite for high-position precision — keeping **`266/266` kernels 0-Spill &amp; `0/589` Odd-UR `LDGSTS`** on real `sm_121a`.
+2. **🔒 Prefix-Cache Cut Safety, Worker Fault Containment &amp; Strict Bench SSE Gate (`PR #22` by `@leaderlemon`)**:
+   - **Exact Prefix Token Cache Cut &amp; Safe Multi-Block Commit (`tokenizer.rs`, `resident.rs`)**: Prevents prefix-cache cuts across merge-sensitive token boundaries (`96.7%` hit verified live on divergent suffixes) and hardens prefix tree commit/rollback edge cases.
+   - **GPU Worker Fault Isolation &amp; Hardened `wenfeng bench` SSE Validation (`gpu_worker.rs`, `bench.rs`)**: Hardens worker fault cleanup and enforces strict SSE `[DONE]` + `finish_reason` + `completion_tokens > 0` validation in `wenfeng bench` (certified live on `0912`: `C=4/8/16/32` `0–1 ms` TTFT spread, `C=32` `375.9 tok/s`, `T=0` repeat `match=true`, `32K` cache `0.044 s`).
+3. **📡 Ring4 2-Hop Fixed Stride, TieredKvStore Cleanup &amp; `hw_tune.sh` MTU Guard (`PR #23` by `@leaderlemon`)**:
+   - **Ring4 2-Hop Fixed Stride &amp; Fault Hardening (`ring4_collective.c`, `resident_engine.rs`)**: Fixes 2-hop Ring4 stride/slot flag offset (`LIVE_FLAG_OFF + 1664 + slot * 64`) and error-path fault propagation; hardens `TieredKvStore::remove` (`kv_store.rs`) and `scripts/hw_tune.sh` MTU probing.
+   - **Full Real-Silicon Certification (`0912`, `4× GB10`)**: **`150/150`** workspace unit tests PASS (`0` warnings), **`266/266`** 0-Spill &amp; **`0/589`** Odd-UR `LDGSTS`, **`0.000000`** Echo-Logprobs diff, **`7/7`** concurrent model aliases + **`14/14`** 8-tenant production storm (`13.34 s`, `active_slots=0`, `405,624` prefix tokens saved, `0` new Xids, `0 B` swap growth).
+
+<details>
+<summary>Previous Release Highlights (WenFeng v1.11.0 — 5 Production Stability, Agent Parity &amp; Exact Echo-Logprobs Pillars)</summary>
 
 ## What's New in WenFeng v1.11.0 (5 Production Stability, Agent Parity &amp; Exact Echo-Logprobs Pillars)
 
@@ -65,6 +80,8 @@ You don't need to be a CUDA engineer to understand what WenFeng v1.11.0 delivers
 5. **⚡ Agent System+Tools Prefix Splitting (`96.4%` Hit), `64K` File-Edit PLD (`174.6 tok/s`) &amp; `0.225 s` Universal Disconnect Cancel (`gpu_worker.rs`, `lib.rs`)**:
    - **Zero-Cost `TOK_USER` System+Tools Boundary Snapshotting**: Automatically detects the 128-token-aligned leading system+tools boundary (`sys_prefix_split_pos`) and splits+snapshots a 0-ULP SWA-128 checkpoint on the first cold pass (plus lowers `WENFENG_LIVE_DONOR_MIN_TOKENS=1024`), raising sequential Agent prefix reuse on `< 5,760`-token prompts from **`0% → 96.4%`** (`3,456/3,585` tokens, `680 ms → 216 ms`, `3.15×` faster) while sharing 4× simultaneous cold bursts via Live-Donor.
    - **64K Agent File-Edit PLD &amp; Universal `250 ms` / `500 ms` Disconnect Cancellation**: Doubles `PLD_WINDOW` to `65,536` with `ngram_skip_cooldown = 1` (**`174.6 tok/s`** end-to-end file-edit decode), and runs non-blocking `peer_socket_alive` checks across ALL streaming and non-streaming paths so clients disconnecting mid-`<think>` or mid-tool-buffering free GPU slots in **`0.225 s`**. All **`141/141`** workspace unit tests pass with `0` warnings.
+
+</details>
 
 <details>
 <summary>Previous Release Highlights (WenFeng v1.10.0 — Hardware/Runtime Hardening, Live-Donor &amp; SSD-Principle Hygiene)</summary>
