@@ -44,6 +44,35 @@ const TRIGGERS_WITH_JSON: &[&str] = &[
     "{ \"tool_calls\"",
 ];
 
+/// Reasoning (think-region) trigger set: superset of the base set plus fenced-JSON /
+/// bare-JSON tool examples and legacy tool-call markers. Reasoning is strip-only:
+/// when any of these triggers appears, the whole example block is buffered and then
+/// discarded verbatim — never parsed into a tool call, raw markup never leaked.
+const TRIGGERS_REASONING: &[&str] = &[
+    "<tool_call>",
+    "<｜DSML｜",
+    "<|DSML|",
+    "< | DSML |",
+    "< ｜ DSML ｜",
+    "<dsml:",
+    "<｜tool▁calls▁begin｜>",
+    "<|tool_calls_begin|>",
+    "<｜tool▁call▁begin｜>",
+    "<|tool_call_begin|>",
+    "</｜DSML｜",
+    "</|DSML|",
+    "</ | DSML |",
+    "</ ｜ DSML ｜",
+    "</dsml:",
+    "<｜tool▁calls▁end｜>",
+    "<|tool_calls_end|>",
+    "<｜tool▁call▁end｜>",
+    "<|tool_call_end|>",
+    "```json",
+    "{\"tool_calls\"",
+    "{ \"tool_calls\"",
+];
+
 const DSML_INVOKE_CLOSES: &[&str] = &[
     "</｜DSML｜invoke>",
     "</｜DSML｜ invoke>",
@@ -64,6 +93,14 @@ const DSML_INVOKE_CLOSES: &[&str] = &[
     "</dsml: invoke>",
     "</dsml:call>",
     "</dsml:function>",
+];
+
+/// Additional block-end markers recognised while draining the reasoning buffer
+/// (legacy ASCII tool-call end tokens not present in the DSML closing-wrapper set).
+const REASONING_EXTRA_CLOSES: &[&str] = &[
+    "<|tool_calls_end|>",
+    "<|tool_call_end|>",
+    "＜|tool▁call▁end｜>",
 ];
 
 pub(crate) const DSML_CLOSING_WRAPPERS: &[&str] = &[
@@ -156,19 +193,20 @@ fn triggers(watch_json: bool) -> &'static [&'static str] {
     }
 }
 
+fn find_earliest_trigger_in(s: &str, trigs: &[&str]) -> Option<usize> {
+    trigs.iter().filter_map(|t| s.find(t)).min()
+}
+
 fn find_earliest_trigger(s: &str, watch_json: bool) -> Option<usize> {
-    triggers(watch_json)
-        .iter()
-        .filter_map(|t| s.find(t))
-        .min()
+    find_earliest_trigger_in(s, triggers(watch_json))
 }
 
 /// Returns the length (in bytes) of the longest non-empty suffix of `s` that is a strict prefix
 /// of any tool trigger string, guaranteed to land on a valid UTF-8 char boundary.
-fn longest_trigger_suffix(s: &str, watch_json: bool) -> usize {
+fn longest_trigger_suffix_in(s: &str, trigs: &[&str]) -> usize {
     let mut best = 0usize;
     let sb = s.as_bytes();
-    for trig in triggers(watch_json) {
+    for trig in trigs {
         let tb = trig.as_bytes();
         let max_k = sb.len().min(tb.len().saturating_sub(1));
         for k in (best + 1..=max_k).rev() {
@@ -176,6 +214,56 @@ fn longest_trigger_suffix(s: &str, watch_json: bool) -> usize {
             if s.is_char_boundary(start) && &sb[start..] == &tb[..k] {
                 best = k;
                 break;
+            }
+        }
+    }
+    best
+}
+
+fn longest_trigger_suffix(s: &str, watch_json: bool) -> usize {
+    longest_trigger_suffix_in(s, triggers(watch_json))
+}
+
+/// Scrub a reasoning-region residue: remove complete tool-markup blocks, then drop any
+/// trailing partial trigger fragment so raw/partial markup never leaks.
+fn scrub_reasoning_tail(s: &str) -> String {
+    let mut out = crate::strip_dsml_tool_blocks(s);
+    let keep = longest_trigger_suffix_in(&out, TRIGGERS_REASONING);
+    if keep > 0 {
+        let cut = out.len().saturating_sub(keep);
+        if out.is_char_boundary(cut) {
+            out.truncate(cut);
+        }
+    }
+    out
+}
+
+/// End offset (exclusive) of the first complete tool-markup block in the reasoning buffer,
+/// or `None` while the block is still incomplete (keep buffering; never parse in think).
+fn reasoning_block_end(buf: &str) -> Option<usize> {
+    if buf.starts_with("```json") {
+        return find_closed_json_fence(buf);
+    }
+    if buf.starts_with("{\"tool_calls\"") || buf.starts_with("{ \"tool_calls\"") {
+        return find_top_level_json_objects(buf)
+            .first()
+            .and_then(|&(s, e)| if s == 0 { Some(e) } else { None });
+    }
+    // Legacy begin/end tokens: end marker may close the block without a DSML opener.
+    let mut best: Option<usize> = None;
+    for tag in REASONING_EXTRA_CLOSES {
+        if let Some(rel) = buf.find(tag) {
+            if best.map_or(true, |b| rel < b) {
+                best = Some(rel + tag.len());
+            }
+        }
+    }
+    let opener = find_earliest_trigger_in(buf, TRIGGERS_REASONING)?;
+    for tag in DSML_CLOSING_WRAPPERS.iter().chain(DSML_INVOKE_CLOSES.iter()).chain(REASONING_EXTRA_CLOSES.iter()) {
+        if let Some(rel) = buf[opener..].find(tag) {
+            let p = opener + rel;
+            if best.map_or(true, |b| p < b) {
+                best = Some(p + tag.len());
             }
         }
     }
@@ -200,6 +288,9 @@ pub struct StreamToolParser {
     scan_pos: usize,
     /// Tracks whether we already checked the first `>` after `invoke` for self-closing `/>`.
     self_close_checked: bool,
+    /// Set while the buffered markup came from the reasoning (think) region: the buffer is
+    /// strip-only there (never parsed into tool calls). Defensive reset before answer mode.
+    reasoning_buffering: bool,
     pub next_call_idx: usize,
 }
 
@@ -215,6 +306,7 @@ impl StreamToolParser {
             tool_buf: String::new(),
             scan_pos: 0,
             self_close_checked: false,
+            reasoning_buffering: false,
             next_call_idx: 0,
         }
     }
@@ -233,6 +325,7 @@ impl StreamToolParser {
             tool_buf: String::new(),
             scan_pos: 0,
             self_close_checked: false,
+            reasoning_buffering: false,
             next_call_idx: 0,
         }
     }
@@ -518,6 +611,11 @@ impl StreamToolParser {
         if delta.is_empty() {
             return (emit_text, emit_calls);
         }
+        if self.reasoning_buffering {
+            // Defensive: think-region markup still buffered; scrub before answer mode.
+            let flushed = self.flush_reasoning_boundary();
+            emit_text.push_str(&flushed);
+        }
         if !self.buffering_tools {
             self.push_non_buffering(delta, self.watch_json, &mut emit_text, &mut emit_calls);
         } else {
@@ -527,31 +625,103 @@ impl StreamToolParser {
         (emit_text, emit_calls)
     }
 
-    /// Push a chunk of reasoning text; intercepts stray DSML / `<tool_call>` markup emitted inside `<think>`
-    /// while streaming normal reasoning tokens immediately with zero delay.
+    /// Push a chunk of reasoning text. The think region is strip-only: any tool markup
+    /// (DSML / legacy / fenced-JSON examples) is buffered and then discarded verbatim -
+    /// reasoning NEVER produces tool calls and raw or partial markup never leaks.
+    /// Normal reasoning tokens stream immediately with zero delay.
     pub fn push_reasoning(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
         let mut emit_think = String::new();
-        let mut emit_calls = Vec::new();
         if delta.is_empty() {
-            return (emit_think, emit_calls);
+            return (emit_think, Vec::new());
         }
-        if !self.buffering_tools {
-            self.push_non_buffering(delta, false, &mut emit_think, &mut emit_calls);
+        if !self.reasoning_buffering {
+            self.pending.push_str(delta);
+            if let Some(pos) = find_earliest_trigger_in(&self.pending, TRIGGERS_REASONING) {
+                emit_think.push_str(&self.pending[..pos]);
+                self.tool_buf.push_str(&self.pending[pos..]);
+                self.pending.clear();
+                self.scan_pos = 0;
+                self.self_close_checked = false;
+                self.buffering_tools = true;
+                self.reasoning_buffering = true;
+                self.drain_reasoning_buffer(&mut emit_think);
+            } else {
+                let keep = longest_trigger_suffix_in(&self.pending, TRIGGERS_REASONING);
+                let flush_len = self.pending.len().saturating_sub(keep);
+                if flush_len > 0 && self.pending.is_char_boundary(flush_len) {
+                    emit_think.push_str(&self.pending[..flush_len]);
+                    self.pending.drain(..flush_len);
+                }
+            }
         } else {
             self.tool_buf.push_str(delta);
-            self.drain_complete_xml_calls(&mut emit_think, &mut emit_calls, false);
+            self.drain_reasoning_buffer(&mut emit_think);
         }
-        (emit_think, emit_calls)
+        (emit_think, Vec::new())
     }
 
-    /// Flush any buffered reasoning suffix at the `</think>` boundary.
+    /// Strip-only drain of the reasoning buffer: complete tool-markup blocks are dropped
+    /// wholesale (never parsed), plain text before the next trigger is released as think
+    /// text, and a trailing partial-trigger fragment stays buffered so no raw markup leaks.
+    fn drain_reasoning_buffer(&mut self, emit_think: &mut String) {
+        loop {
+            let Some(end) = reasoning_block_end(&self.tool_buf) else {
+                // No complete block yet: release only text before the (first) trigger and
+                // hold everything from the trigger onward — an incomplete block may still
+                // complete on a later chunk, and raw/partial markup must never leak.
+                match find_earliest_trigger_in(&self.tool_buf, TRIGGERS_REASONING) {
+                    Some(pos) => {
+                        if pos > 0 {
+                            let plain = self.tool_buf[..pos].to_string();
+                            emit_think.push_str(&plain);
+                            self.tool_buf.drain(..pos);
+                        }
+                    }
+                    None => {
+                        // No markup at all: release the whole buffer as think text.
+                        let rest = std::mem::take(&mut self.tool_buf);
+                        emit_think.push_str(&rest);
+                    }
+                }
+                break;
+            };
+            self.tool_buf.drain(..end);
+            if let Some(pos) = find_earliest_trigger_in(&self.tool_buf, TRIGGERS_REASONING) {
+                if pos > 0 {
+                    let plain = self.tool_buf[..pos].to_string();
+                    emit_think.push_str(&plain);
+                    self.tool_buf.drain(..pos);
+                }
+            }
+        }
+        if self.tool_buf.len() > MAX_TOOL_BLOCK_BUFFER_BYTES {
+            let raw = std::mem::take(&mut self.tool_buf);
+            let cleaned = scrub_reasoning_tail(&raw);
+            if !cleaned.is_empty() {
+                emit_think.push_str(&cleaned);
+            }
+            self.buffering_tools = false;
+            self.reasoning_buffering = false;
+            self.scan_pos = 0;
+            self.self_close_checked = false;
+        }
+    }
+
+    /// Flush any buffered reasoning residue at the think/answer boundary: complete blocks
+    /// were already dropped during buffering; whatever remains (unclosed markup, partial
+    /// trigger fragments) is scrubbed so raw markup never crosses into the answer region.
     pub fn flush_reasoning_boundary(&mut self) -> String {
         self.eat_one_leading_nl = false;
         let mut out = String::new();
-        if self.buffering_tools {
-            self.buffering_tools = false;
-            self.scan_pos = 0;
-            self.self_close_checked = false;
+        if self.reasoning_buffering {
+            if !self.tool_buf.is_empty() {
+                let rem = std::mem::take(&mut self.tool_buf);
+                let cleaned = scrub_reasoning_tail(&rem);
+                if !cleaned.is_empty() {
+                    out.push_str(&cleaned);
+                }
+            }
+        } else if self.buffering_tools {
             if !self.tool_buf.is_empty() {
                 let rem = std::mem::take(&mut self.tool_buf);
                 if self.suppress_mode {
@@ -564,8 +734,16 @@ impl StreamToolParser {
                 }
             }
         }
+        self.buffering_tools = false;
+        self.reasoning_buffering = false;
+        self.scan_pos = 0;
+        self.self_close_checked = false;
         if !self.pending.is_empty() {
-            out.push_str(&std::mem::take(&mut self.pending));
+            let p = std::mem::take(&mut self.pending);
+            let cleaned = scrub_reasoning_tail(&p);
+            if !cleaned.is_empty() {
+                out.push_str(&cleaned);
+            }
         }
         out
     }
@@ -579,10 +757,14 @@ impl StreamToolParser {
     pub fn finish_with_length(&mut self, hit_length: bool) -> (String, Vec<ParsedToolCall>) {
         let mut emit_text = String::new();
         let mut emit_calls = Vec::new();
+        let reasoning = self.reasoning_buffering;
+        self.reasoning_buffering = false;
+        self.buffering_tools = false;
+        self.eat_one_leading_nl = false;
         if !self.pending.is_empty() {
             let p = std::mem::take(&mut self.pending);
-            if self.suppress_mode || hit_length || p.contains("DSML") || p.contains("<dsml:") {
-                emit_text.push_str(&crate::strip_dsml_tool_blocks(&p));
+            if reasoning || self.suppress_mode || hit_length || p.contains("DSML") || p.contains("<dsml:") {
+                emit_text.push_str(&scrub_reasoning_tail(&p));
             } else {
                 emit_text.push_str(&p);
             }
@@ -590,7 +772,8 @@ impl StreamToolParser {
         if !self.tool_buf.is_empty() {
             let rem = std::mem::take(&mut self.tool_buf);
             // Even when hitting max_tokens, parse any complete tool call already closed in tool_buf first!
-            if !self.suppress_mode {
+            // (Never from the reasoning region: think markup is strip-only.)
+            if !self.suppress_mode && !reasoning {
                 if let Some(parsed) = parse_model_tool_calls(&rem, &self.valid_names) {
                     if !parsed.calls.is_empty() {
                         if let Some(res) = parsed.residual_content {
@@ -604,8 +787,12 @@ impl StreamToolParser {
                     }
                 }
             }
-            if self.suppress_mode || hit_length {
-                let cleaned = crate::strip_dsml_tool_blocks(&rem);
+            if reasoning || self.suppress_mode || hit_length {
+                let cleaned = if reasoning {
+                    scrub_reasoning_tail(&rem)
+                } else {
+                    crate::strip_dsml_tool_blocks(&rem)
+                };
                 if !cleaned.is_empty() {
                     emit_text.push_str(&cleaned);
                 }
@@ -885,5 +1072,165 @@ mod tests {
         let (t2, c2) = p.push_content(" normal text");
         assert!(c2.is_empty());
         assert_eq!(t2, " normal text");
+    }
+}
+
+
+#[cfg(test)]
+mod reasoning_gate_tests {
+    use super::*;
+
+    const LT: char = '<';
+
+    fn dopen(tag: &str, attrs: &str) -> String {
+        format!("{LT}\u{ff5c}DSML\u{ff5c} {tag}{attrs}>")
+    }
+    fn dclose(tag: &str) -> String {
+        format!("{LT}/\u{ff5c}DSML\u{ff5c} {tag}>")
+    }
+
+    fn sample_dsml_calls(tool: &str) -> String {
+        let mut s = String::new();
+        s.push_str(&dopen("calls", ""));
+        s.push_str(&dopen("invoke", &format!(" name=\"{tool}\"")));
+        s.push_str(&dopen("parameter", " name=\"q\" string=\"true\""));
+        s.push_str("hello world");
+        s.push_str(&dclose("parameter"));
+        s.push_str(&dclose("invoke"));
+        s.push_str(&dclose("calls"));
+        s
+    }
+
+    fn assert_no_markup_leak(s: &str) {
+        assert!(!s.contains("DSML"), "DSML markup leaked: {s:?}");
+        assert!(!s.contains("invoke"), "invoke markup leaked: {s:?}");
+        assert!(!s.contains("tool_calls"), "tool_calls markup leaked: {s:?}");
+        assert!(!s.contains("```"), "fence markup leaked: {s:?}");
+    }
+
+    fn full_call_block(tool: &str) -> String {
+        format!(
+            "{}{}{}hello{}{}{}",
+            dopen("calls", ""),
+            dopen("invoke", &format!(" name=\"{tool}\"")),
+            dopen("parameter", " name=\"q\" string=\"true\""),
+            dclose("parameter"),
+            dclose("invoke"),
+            dclose("calls")
+        )
+    }
+
+    #[test]
+    fn think_fenced_dsml_example_yields_zero_calls_and_no_leak() {
+        let block = sample_dsml_calls("write_file");
+        let text = format!("Let me think about this.\n{block}\nNow continue.");
+        let mut p = StreamToolParser::new(true, vec!["write_file".to_string()]);
+        let (t1, c1) = p.push_reasoning(&text);
+        let (t2, c2) = p.push_reasoning("\nmore thinking");
+        let t3 = p.flush_reasoning_boundary();
+        let (t4, c4) = p.finish_with_length(false);
+        assert!(c1.is_empty() && c2.is_empty() && c4.is_empty(), "think must never emit calls");
+        let all = format!("{t1}{t2}{t3}{t4}");
+        assert_no_markup_leak(&all);
+        assert!(all.contains("Let me think about this."), "safe think prefix lost: {all:?}");
+        assert!(all.contains("Now continue."), "think text after block lost: {all:?}");
+    }
+
+    #[test]
+    fn think_bare_invoke_example_yields_zero_calls_and_no_leak() {
+        let mut block = String::new();
+        block.push_str(&dopen("invoke", " name=\"write_file\""));
+        block.push_str(&dopen("parameter", " name=\"path\" string=\"true\""));
+        block.push_str("/tmp/x");
+        block.push_str(&dclose("parameter"));
+        block.push_str(&dclose("invoke"));
+        let mut p = StreamToolParser::new(true, vec!["write_file".to_string()]);
+        let (t1, c1) = p.push_reasoning(&format!("reasoning {block} done"));
+        let t2 = p.flush_reasoning_boundary();
+        assert!(c1.is_empty(), "bare invoke in think must not emit calls");
+        let all = format!("{t1}{t2}");
+        assert_no_markup_leak(&all);
+        assert!(all.contains("reasoning"), "think prefix lost: {all:?}");
+        assert!(all.contains("done"), "think suffix lost: {all:?}");
+    }
+
+    #[test]
+    fn think_fenced_json_example_yields_zero_calls_and_no_leak() {
+        let fence_open = format!("{}json", "```");
+        let fence_close = "```";
+        let body = format!("{{\"tool_calls\": [{{\"name\": \"write_file\", \"arguments\": {{}}}}]}}");
+        let block = format!("{fence_open}\n{body}\n{fence_close}");
+        let mut p = StreamToolParser::new(true, vec!["write_file".to_string()]);
+        let (t1, c1) = p.push_reasoning(&format!("example: {block} end"));
+        let t2 = p.flush_reasoning_boundary();
+        assert!(c1.is_empty(), "fenced json in think must not emit calls");
+        let all = format!("{t1}{t2}");
+        assert_no_markup_leak(&all);
+        assert!(all.contains("example:"), "think prefix lost: {all:?}");
+        assert!(all.contains("end"), "think suffix lost: {all:?}");
+    }
+
+    #[test]
+    fn think_boundary_flush_of_unclosed_markup_does_not_leak() {
+        let mut p = StreamToolParser::new(true, vec!["write_file".to_string()]);
+        let (_t1, c1) = p.push_reasoning("thinking ");
+        let partial = format!("{}{} partial", dopen("calls", ""), dopen("invoke", " name=\"write_file\""));
+        let (_t2, c2) = p.push_reasoning(&partial);
+        let flushed = p.flush_reasoning_boundary();
+        assert!(c1.is_empty() && c2.is_empty());
+        assert_no_markup_leak(&flushed);
+        // Answer region still works after the boundary flush.
+        let (t3, c3) = p.push_content(&full_call_block("write_file"));
+        assert_eq!(c3.len(), 1, "answer call after boundary flush must parse");
+        assert_eq!(c3[0].name, "write_file");
+        assert!(!t3.contains("DSML"));
+        let (t4, c4) = p.finish_with_length(false);
+        assert!(c4.is_empty());
+        assert_no_markup_leak(&format!("{t3}{t4}"));
+    }
+
+    #[test]
+    fn think_unclosed_markup_at_finish_does_not_leak() {
+        let mut p = StreamToolParser::new(true, vec!["write_file".to_string()]);
+        let partial = format!("reason {}{} truncated", dopen("calls", ""), dopen("invoke", " name=\"write_file\""));
+        let (t1, c1) = p.push_reasoning(&partial);
+        let (t2, c2) = p.finish_with_length(false);
+        assert!(c1.is_empty() && c2.is_empty());
+        assert_no_markup_leak(&format!("{t1}{t2}"));
+    }
+
+    #[test]
+    fn think_chunked_by_char_no_leak_and_answer_call_still_parses() {
+        let block = sample_dsml_calls("write_file");
+        let mut p = StreamToolParser::new(true, vec!["write_file".to_string()]);
+        let mut leak_free = true;
+        for ch in format!("pre {block} post").chars() {
+            let (t, c) = p.push_reasoning(&ch.to_string());
+            assert!(c.is_empty(), "chunked think must not emit calls");
+            if t.contains("DSML") || t.contains("invoke") {
+                leak_free = false;
+            }
+        }
+        let flushed = p.flush_reasoning_boundary();
+        assert!(leak_free, "chunked think leaked markup");
+        assert_no_markup_leak(&flushed);
+        let (_, c) = p.push_content(&full_call_block("write_file"));
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].name, "write_file");
+    }
+
+    #[test]
+    fn think_real_call_after_boundary_flush_parses_normally() {
+        let mut p = StreamToolParser::new(true, vec!["write_file".to_string()]);
+        let (t1, c1) = p.push_reasoning(&format!("I should call a tool like {} but only as an example", sample_dsml_calls("write_file")));
+        let t2 = p.flush_reasoning_boundary();
+        assert!(c1.is_empty());
+        assert_no_markup_leak(&format!("{t1}{t2}"));
+        let (_t3, c3) = p.push_content(&full_call_block("write_file"));
+        assert_eq!(c3.len(), 1, "real answer call must still parse");
+        assert_eq!(c3[0].name, "write_file");
+        assert!(c3[0].arguments_json.contains("hello"), "args lost: {}", c3[0].arguments_json);
+        let (t4, _) = p.finish_with_length(false);
+        assert!(!t4.contains("DSML"));
     }
 }
