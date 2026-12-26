@@ -512,6 +512,18 @@ All **31** WenFeng maintainers, collaborators, and community contributors (all c
 
 ---
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=ZackO2o%2FWenFeng&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&legend=top-left" />
+  </picture>
+</a>
+
+---
+
 ## Transparency &amp; Community Acknowledgments
 
 - **Removal of Third-Party Disk Formats**: An earlier development snapshot of this repository included compatibility loaders for [`knapcio/ds41-fast`](https://github.com/knapcio)'s custom disk formats (`DS41PACK` / `.ds41`, `DS41CI8H`, `engram-packed4k`, `DS41EGH1`, `DS41CSUF`) without attribution, and promotional assets inadvertently labeled approximate `--mode turbo` numbers as lossless. We sincerely apologize to **Zbigniew Majewski (`@majewskizby` / `knapcio`)** and the local AI community for both oversights. All third-party disk formats and legacy promotional assets have been **completely removed** from `WenFeng`: the engine now loads unmodified Hugging Face `*.safetensors` + `tokenizer.json` directly with zero offline weight conversion and strictly separates **True Native `--mode lossless`** (`2K ΔNLL = -0.0070` vs `M=1` ref; separate `CORPUS_643/1818`: `-0.0094 / -0.0059`; see [`docs/NLL_PROVENANCE.md`](docs/NLL_PROVENANCE.md)) from **Opt-In `--mode turbo`** (`+0.0107`–`+0.0188` approx vs native) everywhere.
