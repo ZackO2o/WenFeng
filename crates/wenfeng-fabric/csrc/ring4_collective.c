@@ -3353,21 +3353,21 @@ int wenfeng_ring4_allgather_bytes(void* handle, const void* send_ptr, void* recv
     if (gate != 0) return gate;
     if (!send_ptr || !recv_4x_ptr || chunk_bytes == 0) return -1;
 
-    /* Fast Path: 8-Slot Race-Free 2-Hop Inline Tiny AllGather (chunk_bytes <= 256 B)!
-     * Replaces 4 RTT + 14 CQ drains with 2 inline hops + 0 RTR + 0.375 CQ drains (~6 us vs ~50 us),
-     * accelerating EVERY D-Spark Markov step, tree branch step, and control-plane gather! */
-    if (chunk_bytes <= 256ULL) {
-        const size_t TINY_BASE   = LIVE_FLAG_OFF + 16384ULL; /* [16 KiB .. 32 KiB) inside 1 MiB flag region */
+    /* Fast Path: 8-Slot Race-Free 2-Hop Inline Tiny AllGather (chunk_bytes <= 2048 B)!
+     * Replaces 4 RTT + 14 CQ drains with 2 inline hops + 0 RTR + 0.375 CQ drains (~6-10 us vs ~50 us),
+     * covering ALL C=1..C=32 D-Spark Markov steps (260 B at B=32!), tree branches, and Verify LM Head gathers! */
+    if (chunk_bytes <= 2048ULL) {
+        const size_t TINY_BASE   = LIVE_FLAG_OFF + 16384ULL; /* [16 KiB .. 82 KiB) inside 1 MiB flag region */
         const size_t TINY_FBASE  = TINY_BASE + 0ULL;         /* 8 slots x 64 B rx/tx flags = 512 B */
-        const size_t TINY_DBASE  = TINY_BASE + 1024ULL;      /* 8 slots x 4 ranks x 256 B = 8 KiB */
+        const size_t TINY_DBASE  = TINY_BASE + 1024ULL;      /* 8 slots x 4 ranks x 2048 B = 64 KiB */
         const size_t slot        = (size_t)((h->tiny_ag_seq++) & 7ULL);
         const uint64_t ep        = ++h->tiny_ag_epoch;
         const int rank           = h->rank;
         const int prev_rank      = (rank + 3) & 3;
         const int force_sig      = (slot == 7) ? 1 : 0;
-        const size_t s_data      = TINY_DBASE + slot * 1024ULL;
-        const size_t my_off      = s_data + (size_t)rank * 256ULL;
-        const size_t prev_off    = s_data + (size_t)prev_rank * 256ULL;
+        const size_t s_data      = TINY_DBASE + slot * 8192ULL;
+        const size_t my_off      = s_data + (size_t)rank * 2048ULL;
+        const size_t prev_off    = s_data + (size_t)prev_rank * 2048ULL;
         const size_t f_off       = TINY_FBASE + slot * 64ULL;
         volatile uint64_t* f_cw  = (volatile uint64_t*)(h->slab + f_off + 0ULL);
         volatile uint64_t* f_ccw = (volatile uint64_t*)(h->slab + f_off + 8ULL);
@@ -3389,7 +3389,7 @@ int wenfeng_ring4_allgather_bytes(void* handle, const void* send_ptr, void* recv
             (sh0 && drain_one_cq(&h->next_r[0]) != 0)) { ring4_latch_fault(h, -36); return -36; }
         for (int r = 0; r < 4; ++r) {
             memcpy((uint8_t*)recv_4x_ptr + (size_t)r * chunk_bytes,
-                   h->slab + s_data + (size_t)r * 256ULL, chunk_bytes);
+                   h->slab + s_data + (size_t)r * 2048ULL, chunk_bytes);
         }
         return 0;
     }

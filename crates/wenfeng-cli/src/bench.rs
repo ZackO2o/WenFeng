@@ -1624,7 +1624,7 @@ pub fn cmd_audit_sass(args: &[String]) -> ExitCode {
         };
         for blk in out.split("\tFunction : ").skip(1) {
             let name = blk.split_whitespace().next().unwrap_or("");
-            if !["wenfeng_", "nr_", "ntc_", "ndsp_", "np4_", "nv_", "fill_"]
+            if !["wenfeng_", "nr_", "ntc_", "ndsp_", "np4_", "nv_", "wf_", "fill_"]
                 .iter()
                 .any(|tag| name.contains(tag))
             {

@@ -4130,11 +4130,38 @@ pub fn spawn_gpu_coordinator(
                             n_anchor_toks.push(b_anchor_toks[bi]);
                             n_anchor_pos.push(b_anchor_pos[bi]);
                         }
+                        // Wave E: Pre-allocate unequal Q16 draft widths BEFORE launching D-Spark multi-slot Markov,
+                        // scaling marginal survival threshold with b_dec so C=16..C=32 never wastes 7 draft steps
+                        // or dead 0.05-yield tail rows inside compute-bound M=192..256 verify!
+                        let pre_widths: Vec<usize> = if b_dec >= 4 && !neural_bi.is_empty() {
+                            let p_vec: Vec<u32> = neural_bi
+                                .iter()
+                                .map(|&bi| {
+                                    let jr = &active[dec_indices[bi]];
+                                    acc_ema_to_p_q16(jr.acc_ema, jr.decoded)
+                                })
+                                .collect();
+                            let avail_vec: Vec<usize> = neural_bi
+                                .iter()
+                                .map(|&bi| slot_caps[bi].min(neural_k_cap))
+                                .collect();
+                            let sum_avail: usize = avail_vec.iter().sum();
+                            let budget = sum_avail.min(neural_bi.len().saturating_mul(neural_k_cap));
+                            let min_marg_q16: u32 = 2_621; // ~0.04 marginal yield floor preserves full spec acceptance across C=4..32
+                            allocate_batch_draft_widths_q16(&p_vec, &avail_vec, budget, min_marg_q16)
+                        } else {
+                            Vec::new()
+                        };
+                        let eff_neural_k = if !pre_widths.is_empty() {
+                            pre_widths.iter().copied().max().unwrap_or(1).max(1).min(neural_k_cap)
+                        } else {
+                            neural_k_cap
+                        };
                         let t_mdsp0 = if spec_stats_on { Some(Instant::now()) } else { None };
                         let neural_res = if neural_bi.is_empty() {
                             Ok(Vec::new())
                         } else if all_greedy {
-                            engine.dspark_draft_multi_head_k_steps(&n_slots, &n_anchor_toks, &n_anchor_pos, want_multi_blk, neural_k_cap)
+                            engine.dspark_draft_multi_head_k_steps(&n_slots, &n_anchor_toks, &n_anchor_pos, want_multi_blk, eff_neural_k)
                         } else {
                             let mut n_inv_temps = Vec::with_capacity(neural_bi.len());
                             let mut n_base_seeds = Vec::with_capacity(neural_bi.len());
@@ -4148,7 +4175,7 @@ pub fn spawn_gpu_coordinator(
                                 n_base_seeds.push(cfg.seed);
                             }
                             engine.dspark_draft_multi_head_k_sampled_steps(
-                                &n_slots, &n_anchor_toks, &n_anchor_pos, want_multi_blk, neural_k_cap,
+                                &n_slots, &n_anchor_toks, &n_anchor_pos, want_multi_blk, eff_neural_k,
                                 Some(&n_inv_temps), Some(&n_base_seeds),
                             )
                         };
@@ -4157,29 +4184,11 @@ pub fn spawn_gpu_coordinator(
                                 let mdsp_us = t_mdsp0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
                                 let mut all_drafts: Vec<Vec<i32>> = vec![Vec::new(); b_dec];
                                 let mut used_pre: Vec<bool> = vec![false; b_dec];
-                                if b_dec >= 4 && !neural_bi.is_empty() {
-                                    // Pure-integer Q16 unequal draft-row allocation across heterogeneous concurrent slots:
-                                    // high-acceptance code slots retain full K while low-acceptance prose slots shed waste.
-                                    let p_vec: Vec<u32> = neural_bi
-                                        .iter()
-                                        .map(|&bi| {
-                                            let jr = &active[dec_indices[bi]];
-                                            acc_ema_to_p_q16(jr.acc_ema, jr.decoded)
-                                        })
-                                        .collect();
-                                    let avail_vec: Vec<usize> = neural_bi
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(ni, &bi)| base_drafts[ni].len().min(slot_caps[bi]).min(neural_k_cap))
-                                        .collect();
-                                    let sum_avail: usize = avail_vec.iter().sum();
-                                    let budget = sum_avail.min(neural_bi.len().saturating_mul(neural_k_cap));
-                                    // Minimum marginal survival threshold (~0.04 Q16) trims only truly dead tail drafts
-                                    // while preserving amortized Tensor-Core verify rows on C=4/C=8 diverse batches.
-                                    let widths = allocate_batch_draft_widths_q16(&p_vec, &avail_vec, budget, 2_621);
+                                if !pre_widths.is_empty() {
                                     for (ni, &bi) in neural_bi.iter().enumerate() {
                                         let mut d = base_drafts[ni].clone();
-                                        let k_keep = widths[ni].max(1.min(avail_vec[ni]));
+                                        let max_av = d.len().min(slot_caps[bi]).min(eff_neural_k);
+                                        let k_keep = pre_widths[ni].max(1.min(max_av)).min(max_av);
                                         if d.len() > k_keep {
                                             d.truncate(k_keep);
                                         }
@@ -4188,7 +4197,7 @@ pub fn spawn_gpu_coordinator(
                                 } else {
                                     for (ni, &bi) in neural_bi.iter().enumerate() {
                                         let mut d = base_drafts[ni].clone();
-                                        let k_keep = neural_k_cap.min(slot_caps[bi]);
+                                        let k_keep = eff_neural_k.min(slot_caps[bi]);
                                         if d.len() > k_keep {
                                             d.truncate(k_keep);
                                         }
@@ -4243,6 +4252,48 @@ pub fn spawn_gpu_coordinator(
                                     total_m += vl;
                                     b_verify_len.push(vl as i32);
                                 }
+                                // Wave E: Low-Waste Stride-16 SEG_BUCKETS + Bucket-Fit Tail Trimming (0 dummy pad rows!)
+                                const SEG_BUCKETS: [usize; 32] = [
+                                    16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 80, 96, 112,
+                                    128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416, 448, 480, 512,
+                                ];
+                                if b_dec >= 4 && total_m > 32 && total_m <= 512 {
+                                    if let Some(&prev_bkt) = SEG_BUCKETS.iter().rev().find(|&&bk| bk < total_m) {
+                                        let overshoot = total_m - prev_bkt;
+                                        if overshoot <= 3 {
+                                            let trimmable: usize = all_drafts.iter().map(|d| d.len().saturating_sub(1)).sum();
+                                            if trimmable >= overshoot {
+                                                for _ in 0..overshoot {
+                                                    // Drop 1 tail draft from the lowest-acceptance slot with len >= 2
+                                                    let mut worst_bi = None;
+                                                    let mut worst_score = u64::MAX;
+                                                    for bi in 0..b_dec {
+                                                        let dl = all_drafts[bi].len();
+                                                        if dl >= 2 {
+                                                            let jr = &active[dec_indices[bi]];
+                                                            let pq = acc_ema_to_p_q16(jr.acc_ema, jr.decoded) as u64;
+                                                            let mut surv = 65536u64;
+                                                            for _ in 0..dl {
+                                                                surv = (surv * pq) >> 16;
+                                                            }
+                                                            if surv < worst_score {
+                                                                worst_score = surv;
+                                                                worst_bi = Some(bi);
+                                                            }
+                                                        }
+                                                    }
+                                                    if let Some(bi) = worst_bi {
+                                                        all_drafts[bi].pop();
+                                                        b_verify_len[bi] -= 1;
+                                                        total_m -= 1;
+                                                    } else {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 let mut verify_slots = Vec::with_capacity(total_m);
                                 let mut verify_toks = Vec::with_capacity(total_m);
                                 let mut verify_pos = Vec::with_capacity(total_m);
@@ -4271,12 +4322,7 @@ pub fn spawn_gpu_coordinator(
                                         row_gal.push(egal);
                                     }
                                 }
-                                // Low-Waste Fine-Grained SEG_GRAPH Bucket Ladder up to M=512 (C=64 ready!)
                                 if b_dec >= 2 && total_m >= 16 && total_m <= 512 {
-                                    const SEG_BUCKETS: [usize; 28] = [
-                                        16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 80, 96, 112,
-                                        128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512,
-                                    ];
                                     if let Some(&m_bkt) = SEG_BUCKETS.iter().find(|&&bk| bk >= total_m) {
                                         let pad_slot = engine.pad_slot_id();
                                         while verify_slots.len() < m_bkt {
@@ -4291,6 +4337,8 @@ pub fn spawn_gpu_coordinator(
                                         }
                                     }
                                 }
+                                // Wave E: Prefire L1/L14 Engram NVMe io_uring for b_dec >= 2 BEFORE CMD_OP_STEP RDMA!
+                                engine.prefire_engram_decode_pair_head(&verify_et4);
                                 let _ = engine.set_batch_plugins_head(&row_lid, &row_lsc, &row_gid, &row_gal);
                                 let t_mver0 = if spec_stats_on { Some(Instant::now()) } else { None };
                                 let verify_res = if all_greedy {

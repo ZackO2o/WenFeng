@@ -2268,7 +2268,7 @@ impl ResidentClusterEngine {
             lm_valid_m
         };
         let use_gpu_gumbel = use_top64
-            && est_out_m >= 17
+            && est_out_m >= 1
             && sample_cfgs
                 .map(|cfgs| {
                     cfgs.len() >= est_out_m
@@ -4245,8 +4245,7 @@ impl ResidentClusterEngine {
             let full_rc = unsafe { wenfeng_kernels::nr_engine_dspark_launch_full_k(self.gpu, slot, anchor_pos, blk as i32) };
             if full_rc == 0 {
                 self.ring.mailbox_serve_ag4(6).map_err(|e| format!("MB dspark tree: {e}"))?;
-                let sc = unsafe { wenfeng_kernels::nr_engine_stream_sync(self.gpu) };
-                if sc != 0 { return Err(format!("dspark_tree sync rc={sc}")); }
+                // Markov j=0 executes on the same c->stream and syncs on its own D2H; skip redundant pre-Markov sync!
             } else {
                 let branch_a = self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed)?;
                 return Ok(TreeDraft { branch_a, ..Default::default() });
@@ -4400,6 +4399,12 @@ impl ResidentClusterEngine {
                     {
                         break;
                     }
+                    if ratio_gate_on && j >= 3 {
+                        let cur_m_a = 1 + branch_a.len();
+                        if (ev_toks + next_surv) / step_ms_of(cur_m_a + 1) <= ev_toks / step_ms_of(cur_m_a) {
+                            break;
+                        }
+                    }
                     cum_surv = next_surv;
                     ev_toks += cum_surv;
                     branch_a.push(b1_id);
@@ -4435,6 +4440,12 @@ impl ResidentClusterEngine {
                         && ((cum_surv_tau_c1 > 0.0 && next_surv < cum_surv_tau_c1) || (surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1))
                     {
                         break;
+                    }
+                    if ratio_gate_on && j >= 3 {
+                        let cur_m_a = 1 + branch_a.len();
+                        if (ev_toks + next_surv) / step_ms_of(cur_m_a + 1) <= ev_toks / step_ms_of(cur_m_a) {
+                            break;
+                        }
                     }
                     cum_surv = next_surv;
                     ev_toks += cum_surv;
@@ -5170,7 +5181,7 @@ impl ResidentClusterEngine {
                         && rcfg.seg_graph;
 
                     let active_plugins = self.active_batch_has_plugins || self.hidden_probe_active;
-                    let run_seg = |seg_id: i32, l_start: usize, l_end: usize, ring: &mut wenfeng_fabric::Ring4Session| -> Result<(), String> {
+                    let run_seg = |seg_id: i32, l_start: usize, l_end: usize, ring: &mut wenfeng_fabric::Ring4Session| -> Result<bool, String> {
                         if seg_graph_on {
                             let lrc = unsafe {
                                 wenfeng_kernels::nr_engine_launch_segment_ag4(
@@ -5180,9 +5191,13 @@ impl ResidentClusterEngine {
                             if lrc >= 0 {
                                 let n_ops = if lrc == 0 { ((l_end - l_start) * 2) as i32 } else { lrc };
                                 ring.mailbox_serve_ag4(n_ops).map_err(|e| format!("MB seg={seg_id}: {e}"))?;
-                                let sc = unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu) };
-                                if sc != 0 { return Err(format!("seg={seg_id} sync rc={sc}")); }
-                                return Ok(());
+                                // Segment 2 hands off directly to LM Head on the exact same c->stream (no CPU read of GPU buffers!).
+                                let did_sync = seg_id != 2 || rcfg.dec_prof || lm_head_mode == LM_HEAD_SKIP;
+                                if did_sync {
+                                    let sc = unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu) };
+                                    if sc != 0 { return Err(format!("seg={seg_id} sync rc={sc}")); }
+                                }
+                                return Ok(did_sync);
                             }
                         }
                         for lid in l_start..l_end {
@@ -5224,23 +5239,23 @@ impl ResidentClusterEngine {
                                 if rc != 0 { return Err(format!("ffn_post L{lid} rc={rc}")); }
                             }
                         }
-                        Ok(())
+                        Ok(false)
                     };
 
                     let dec_prof = rcfg.dec_prof;
                     let t_s0 = if dec_prof { Some(Instant::now()) } else { None };
                     // Segment A: L0 (2 RDMA ops)
-                    run_seg(0, 0, 1, ring)?;
+                    let seg0_synced = run_seg(0, 0, 1, ring)?;
                     let t_e1_beg = if dec_prof { Some(Instant::now()) } else { None };
 
-                    // L1 Engram: Rank 0 2-Hop Raw264 Broadcast + GPU Inline Dequant->MXFP8 (2x smaller payload, 4x less wire, 0 worker zero-fill!)
+                    // L1 Engram: Rank 0 2-Hop Raw264 Broadcast + GPU Inline Dequant->MXFP8 (sharded TP4 up to M<=512!)
                     {
                         if let Some(rx_l1) = rx_l1_opt.take() {
                             let buf = rx_l1.recv().map_err(|_| "async engram L1 dropped".to_string())??;
-                            unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); }
+                            if !seg0_synced { unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); } }
                             unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), rdma_ptr as *mut u8, n_eng_raw); }
                             ret_l1 = Some(buf);
-                        } else {
+                        } else if !seg0_synced {
                             unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); }
                         }
                         ring.bcast_from_rank_inplace(0, 0, n_eng_raw).map_err(|e| format!("BCAST engram raw264 L1: {e}"))?;
@@ -5258,17 +5273,17 @@ impl ResidentClusterEngine {
                     let t_s1_beg = if dec_prof { Some(Instant::now()) } else { None };
 
                     // Segment B: L1..L13 (26 RDMA ops in 1 single CUDA Graph!)
-                    run_seg(1, 1, 14, ring)?;
+                    let seg1_synced = run_seg(1, 1, 14, ring)?;
                     let t_e14_beg = if dec_prof { Some(Instant::now()) } else { None };
 
-                    // L14 Engram: Rank 0 2-Hop Raw264 Broadcast + GPU Inline Dequant->MXFP8 (0-ULP identical!)
+                    // L14 Engram: Rank 0 2-Hop Raw264 Broadcast + GPU Inline Dequant->MXFP8 (sharded TP4 up to M<=512!)
                     {
                         if let Some(rx_l14) = rx_l14_opt.take() {
                             let buf = rx_l14.recv().map_err(|_| "async engram L14 dropped".to_string())??;
-                            unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); }
+                            if !seg1_synced { unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); } }
                             unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), rdma_ptr as *mut u8, n_eng_raw); }
                             ret_l14 = Some(buf);
-                        } else {
+                        } else if !seg1_synced {
                             unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); }
                         }
                         ring.bcast_from_rank_inplace(0, 0, n_eng_raw).map_err(|e| format!("BCAST engram raw264 L14: {e}"))?;
@@ -5351,8 +5366,8 @@ impl ResidentClusterEngine {
                     lm_valid_m
                 };
                 // Exact 1-Pass Full-Vocab (129,280) GPU Coupled Gumbel-Max for `top_p >= 1.0 && top_k == 0`!
-                // Eliminates 128x bitonic sort + 64x RDMA AllGather + CPU sort on c8/c16/c32_sampled (`KL = 0.0000000`)!
-                let can_gpu_gumbel = est_out_m >= 17
+                // P0-5 Fix: est_out_m >= 1 activates 0-ULP Certified MXFP6/MXFP4 Gumbel-Max (out_m <= 16 -> -0.80 ms/step)!
+                let can_gpu_gumbel = est_out_m >= 1
                     && cfgs.len() >= est_out_m
                     && cfgs[..est_out_m].iter().all(|c| c.temperature > 0.0 && c.top_k <= 0 && (!c.top_p.is_finite() || c.top_p >= 0.9999));
                 if can_gpu_gumbel {

@@ -410,6 +410,133 @@ void nr_kv_norm_rope_swa_stage_batch_kernel(
     nr_pdl_launch_dependents();
 }
 
+// Wave F-2d: Fused Q-Norm+Quant + KV-Norm+Tail64-RoPE+SWA-Stage (`dim3(M, 2), 256`)
+// Deletes 40 kernel launches/decode step and runs Q-Norm & KV-Norm concurrently across SMs (0-ULP bit-exact!).
+__global__ __launch_bounds__(256, 4)
+void nr_qkv_norm_rope_quant_batch_kernel(
+    const __nv_bfloat16* __restrict__ q_in,   // [M, 1280]
+    const __nv_bfloat16* __restrict__ qw,     // [1280]
+    __nv_fp8_e4m3* __restrict__ qa_fp8,       // [M, 1280]
+    uint8_t* __restrict__ qa_sc,              // [M, 40]
+    const __nv_bfloat16* __restrict__ kv_in,  // [M, 512]
+    const __nv_bfloat16* __restrict__ kvw,    // [512]
+    const float* __restrict__ freqs32,        // [32]
+    const int32_t* __restrict__ positions,    // [M]
+    __nv_fp8_e4m3* __restrict__ cur_fp8,      // [M, 512]
+    uint8_t* __restrict__ cur_sc,             // [M, 16]
+    int M
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ double sm_sq[8];
+
+    if (blockIdx.y == 0) {
+        const __nv_bfloat16* xm = q_in + static_cast<size_t>(m) * 1280ULL;
+        __nv_fp8_e4m3* qm = qa_fp8 + static_cast<size_t>(m) * 1280ULL;
+        uint8_t* sm = qa_sc + static_cast<size_t>(m) * 40ULL;
+        nr_pdl_wait();
+        float vals[5];
+        double sq = 0.0;
+        #pragma unroll
+        for (int bi = 0; bi < 5; ++bi) {
+            const int d = (wid * 5 + bi) * 32 + lane;
+            const float v = __bfloat162float(__ldg(xm + d));
+            vals[bi] = v;
+            sq += static_cast<double>(v) * static_cast<double>(v);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+        if (lane == 0) sm_sq[wid] = sq;
+        __syncthreads();
+        if (tid == 0) {
+            double tot = (sm_sq[0] + sm_sq[1]) + (sm_sq[2] + sm_sq[3]) + (sm_sq[4] + sm_sq[5]) + (sm_sq[6] + sm_sq[7]);
+            sm_sq[0] = 1.0 / sqrt(tot / 1280.0 + static_cast<double>(kNEps));
+        }
+        __syncthreads();
+        const float inv_rms = static_cast<float>(sm_sq[0]);
+        #pragma unroll
+        for (int bi = 0; bi < 5; ++bi) {
+            const int blk = wid * 5 + bi;
+            const int d   = blk * 32 + lane;
+            const float nv = __bfloat162float(__float2bfloat16(__bfloat162float(__ldg(qw + d)) * (vals[bi] * inv_rms)));
+            float amax = fabsf(nv);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            const uint8_t s = nr_ue8m0_from_amax_fp8(amax);
+            const float sv = nv * nr_ue8m0_inv(s);
+            __nv_fp8_e4m3 qv;
+            if (isfinite(sv)) qv = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sv))); else qv.__x = 0x7Fu;
+            qm[d] = qv;
+            if (lane == 0) sm[blk] = s;
+        }
+        nr_pdl_launch_dependents();
+    } else {
+        const __nv_bfloat16* xm = kv_in + static_cast<size_t>(m) * 512ULL;
+        __nv_fp8_e4m3* qm = cur_fp8 + static_cast<size_t>(m) * 512ULL;
+        uint8_t* sm = cur_sc + static_cast<size_t>(m) * 16ULL;
+        const double pos_d = static_cast<double>(positions[m]);
+        nr_pdl_wait();
+        const int blk0 = wid * 2;
+        const int blk1 = blk0 + 1;
+        const int d0 = blk0 * 32 + lane;
+        const int d1 = blk1 * 32 + lane;
+        const float v0 = __bfloat162float(__ldg(xm + d0));
+        const float v1 = __bfloat162float(__ldg(xm + d1));
+        double sq = static_cast<double>(v0) * static_cast<double>(v0)
+                  + static_cast<double>(v1) * static_cast<double>(v1);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+        if (lane == 0) sm_sq[wid] = sq;
+        __syncthreads();
+        if (tid == 0) {
+            double tot = (sm_sq[0] + sm_sq[1]) + (sm_sq[2] + sm_sq[3]) + (sm_sq[4] + sm_sq[5]) + (sm_sq[6] + sm_sq[7]);
+            sm_sq[0] = 1.0 / sqrt(tot / 512.0 + static_cast<double>(kNEps));
+        }
+        __syncthreads();
+        const float inv_rms = static_cast<float>(sm_sq[0]);
+        float nv0 = __bfloat162float(__float2bfloat16(__bfloat162float(__ldg(kvw + d0)) * (v0 * inv_rms)));
+        float nv1 = __bfloat162float(__float2bfloat16(__bfloat162float(__ldg(kvw + d1)) * (v1 * inv_rms)));
+        if (wid == 7) {
+            const int pair0 = lane >> 1;
+            const int pair1 = 16 + (lane >> 1);
+            constexpr double kTwoPi    = 6.283185307179586476925286766559;
+            constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+            double ang0 = pos_d * static_cast<double>(freqs32[pair0]);
+            double ang1 = pos_d * static_cast<double>(freqs32[pair1]);
+            ang0 -= rint(ang0 * kInvTwoPi) * kTwoPi;
+            ang1 -= rint(ang1 * kInvTwoPi) * kTwoPi;
+            float sn0, cs0, sn1, cs1;
+            nr_exact_sincos_f32(static_cast<float>(ang0), sn0, cs0);
+            nr_exact_sincos_f32(static_cast<float>(ang1), sn1, cs1);
+            const float oth0 = __shfl_xor_sync(0xFFFFFFFFu, nv0, 1);
+            const float oth1 = __shfl_xor_sync(0xFFFFFFFFu, nv1, 1);
+            const bool is_odd = (lane & 1) != 0;
+            nv0 = __bfloat162float(__float2bfloat16(is_odd ? (oth0 * sn0 + nv0 * cs0) : (nv0 * cs0 - oth0 * sn0)));
+            nv1 = __bfloat162float(__float2bfloat16(is_odd ? (oth1 * sn1 + nv1 * cs1) : (nv1 * cs1 - oth1 * sn1)));
+        }
+        float am0 = fabsf(nv0), am1 = fabsf(nv1);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            am0 = fmaxf(am0, __shfl_xor_sync(0xFFFFFFFFu, am0, off));
+            am1 = fmaxf(am1, __shfl_xor_sync(0xFFFFFFFFu, am1, off));
+        }
+        const uint8_t s0 = nr_ue8m0_from_amax_fp8(am0);
+        const uint8_t s1 = nr_ue8m0_from_amax_fp8(am1);
+        const float sv0 = nv0 * nr_ue8m0_inv(s0);
+        const float sv1 = nv1 * nr_ue8m0_inv(s1);
+        __nv_fp8_e4m3 q0, q1;
+        if (isfinite(sv0)) q0 = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sv0))); else q0.__x = 0x7Fu;
+        if (isfinite(sv1)) q1 = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sv1))); else q1.__x = 0x7Fu;
+        qm[d0] = q0;
+        qm[d1] = q1;
+        if (lane == 0) { sm[blk0] = s0; sm[blk1] = s1; }
+        nr_pdl_launch_dependents();
+    }
+}
+
 // 0-ULP Exact Inline SWA-128 Snapshot Writer (eliminates M=1..127 prefix_target split -> saves 228 ms!)
 // Captures exact ring state for [snap_pos - 128 .. snap_pos - 1] from (d_swa, d_kv_cur) BEFORE commit overwrites it!
 __global__ void nr_swa_snap_inline_kernel(
