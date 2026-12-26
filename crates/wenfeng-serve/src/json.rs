@@ -75,6 +75,7 @@ impl<'a> IntoIterator for &'a JsonObj {
 pub enum JsonVal {
     Null,
     Bool(bool),
+    Int(i64),
     Num(f64),
     Str(String),
     Arr(Vec<JsonVal>),
@@ -86,10 +87,18 @@ impl JsonVal {
         match self { JsonVal::Str(s) => Some(s), _ => None }
     }
     pub fn as_f64(&self) -> Option<f64> {
-        match self { JsonVal::Num(n) => Some(*n), _ => None }
+        match self {
+            JsonVal::Int(n) => Some(*n as f64),
+            JsonVal::Num(n) => Some(*n),
+            _ => None,
+        }
     }
     pub fn as_i64(&self) -> Option<i64> {
-        match self { JsonVal::Num(n) => Some(*n as i64), _ => None }
+        match self {
+            JsonVal::Int(n) => Some(*n),
+            JsonVal::Num(n) => Some(*n as i64),
+            _ => None,
+        }
     }
     pub fn as_bool(&self) -> Option<bool> {
         match self { JsonVal::Bool(b) => Some(*b), _ => None }
@@ -121,6 +130,7 @@ impl JsonVal {
         match self {
             JsonVal::Null => out.push_str("null"),
             JsonVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            JsonVal::Int(n) => out.push_str(&format!("{n}")),
             JsonVal::Num(n) => {
                 if !n.is_finite() {
                     out.push_str("null");
@@ -284,20 +294,27 @@ impl<'a> Parser<'a> {
                     let cp = u16::from_str_radix(hex, 16).map_err(|_| "bad hex")?;
                     self.i += 4;
                     if (0xD800..=0xDBFF).contains(&cp) {
-                        if self.i + 6 <= n && &bytes[self.i..self.i + 2] == b"\\u" {
-                            let hex2 = std::str::from_utf8(&bytes[self.i + 2..self.i + 6]).map_err(|_| "bad low surr")?;
-                            let cp2 = u16::from_str_radix(hex2, 16).map_err(|_| "bad hex2")?;
-                            if (0xDC00..=0xDFFF).contains(&cp2) {
-                                self.i += 6;
-                                let full = 0x10000 + (((cp as u32 - 0xD800) << 10) | (cp2 as u32 - 0xDC00));
-                                if let Some(ch) = char::from_u32(full) { out.push(ch); }
-                            }
+                        if self.i + 6 > n || &bytes[self.i..self.i + 2] != b"\\u" {
+                            return Err("unpaired high UTF-16 surrogate in JSON string".into());
                         }
+                        let hex2 = std::str::from_utf8(&bytes[self.i + 2..self.i + 6]).map_err(|_| "bad low surr")?;
+                        let cp2 = u16::from_str_radix(hex2, 16).map_err(|_| "bad hex2")?;
+                        if !(0xDC00..=0xDFFF).contains(&cp2) {
+                            return Err("invalid low UTF-16 surrogate in JSON string".into());
+                        }
+                        self.i += 6;
+                        let full = 0x10000 + (((cp as u32 - 0xD800) << 10) | (cp2 as u32 - 0xDC00));
+                        let ch = char::from_u32(full).ok_or_else(|| "invalid unicode scalar".to_string())?;
+                        out.push(ch);
+                    } else if (0xDC00..=0xDFFF).contains(&cp) {
+                        return Err("unpaired low UTF-16 surrogate in JSON string".into());
                     } else if let Some(ch) = char::from_u32(cp as u32) {
                         out.push(ch);
+                    } else {
+                        return Err("invalid unicode escape in JSON string".into());
                     }
                 }
-                _ => out.push(e as char),
+                _ => return Err(format!("invalid escape '\\{}' in JSON string", e as char)),
             }
         }
         Err("unterminated string".into())
@@ -327,7 +344,9 @@ impl<'a> Parser<'a> {
             return Err("invalid num".into());
         }
         // Optional fractional part: '.' followed by >= 1 digit
+        let mut is_float = false;
         if self.i < n && bytes[self.i] == b'.' {
+            is_float = true;
             self.i += 1;
             let frac_start = self.i;
             while self.i < n && bytes[self.i].is_ascii_digit() {
@@ -339,6 +358,7 @@ impl<'a> Parser<'a> {
         }
         // Optional exponent part: [eE][+-]?[0-9]+
         if self.i < n && matches!(bytes[self.i], b'e' | b'E') {
+            is_float = true;
             self.i += 1;
             if self.i < n && matches!(bytes[self.i], b'+' | b'-') {
                 self.i += 1;
@@ -352,6 +372,11 @@ impl<'a> Parser<'a> {
             }
         }
         let s = std::str::from_utf8(&bytes[start..self.i]).map_err(|_| "bad num")?;
+        if !is_float {
+            if let Ok(iv) = s.parse::<i64>() {
+                return Ok(JsonVal::Int(iv));
+            }
+        }
         let v: f64 = s.parse().map_err(|_| format!("invalid num '{s}'"))?;
         if !v.is_finite() {
             return Err(format!("non-finite num '{s}'"));
@@ -431,6 +456,9 @@ pub fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{0085}' => out.push_str("\\u0085"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
@@ -450,5 +478,32 @@ mod tests {
         assert_eq!(v.get("stream").unwrap().as_bool(), Some(true));
         let msgs = v.get("messages").unwrap().as_arr().unwrap();
         assert_eq!(msgs[0].get("content").unwrap().as_str(), Some("Hello\n世界"));
+    }
+
+    #[test]
+    fn test_strict_escapes_and_unicode_line_separators() {
+        assert!(parse_json(r#"{"re":"\d+"}"#).is_err());
+        assert!(parse_json(r#"{"s":"\'hello"}"#).is_err());
+        assert!(parse_json(r#"{"s":"\uD800"}"#).is_err());
+        assert!(parse_json(r#"{"s":"\uDC00"}"#).is_err());
+        let ok = parse_json(r#"{"s":"\uD83D\uDE00"}"#).unwrap();
+        assert_eq!(ok.get("s").unwrap().as_str(), Some("😀"));
+        let esc = json_escape("a\u{0085}b\u{2028}c\u{2029}d");
+        assert_eq!(esc, r"a\u0085b\u2028c\u2029d");
+        assert!(!esc.contains('\u{2028}') && !esc.contains('\u{2029}') && !esc.contains('\u{0085}'));
+    }
+
+    #[test]
+    fn test_64bit_integer_precision() {
+        let raw = r#"{"snowflake":9007199254740993,"max_i64":9223372036854775807,"min_i64":-9223372036854775808,"flt":1.5}"#;
+        let v = parse_json(raw).unwrap();
+        assert_eq!(v.get("snowflake").unwrap().as_i64(), Some(9007199254740993));
+        assert_eq!(v.get("max_i64").unwrap().as_i64(), Some(i64::MAX));
+        assert_eq!(v.get("min_i64").unwrap().as_i64(), Some(i64::MIN));
+        assert_eq!(v.get("flt").unwrap().as_f64(), Some(1.5));
+        let rt = v.to_json_string();
+        assert!(rt.contains("9007199254740993"), "lost 64-bit precision: {rt}");
+        assert!(rt.contains("9223372036854775807"), "lost i64::MAX: {rt}");
+        assert!(rt.contains("-9223372036854775808"), "lost i64::MIN: {rt}");
     }
 }

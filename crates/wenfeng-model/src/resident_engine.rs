@@ -34,6 +34,9 @@ struct RuntimeEnvCfg {
     chain2_r2_cum_tau: f32,
     tree_ev_tau: f32,
     tree_c_on: bool,
+    ratio_gate_on: bool,
+    ratio_step_base_ms: f32,
+    ratio_step_slope_ms: f32,
     surv_min_j_c2: Option<usize>,
     surv_min_j: Option<usize>,
     surv_tau_c16: Option<f32>,
@@ -108,6 +111,15 @@ fn rt_env() -> &'static RuntimeEnvCfg {
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(0.06),
         tree_c_on: std::env::var("WENFENG_TREE_C").as_deref() != Ok("0"),
+        ratio_gate_on: std::env::var("WENFENG_RATIO_GATE").as_deref() == Ok("1"),
+        ratio_step_base_ms: std::env::var("WENFENG_RATIO_BASE_MS")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(24.5),
+        ratio_step_slope_ms: std::env::var("WENFENG_RATIO_SLOPE_MS")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.30),
         surv_min_j_c2: std::env::var("WENFENG_SURV_MIN_J_C2")
             .ok()
             .and_then(|s| s.parse::<usize>().ok()),
@@ -4250,6 +4262,10 @@ impl ResidentClusterEngine {
             let chain2_r2_cum_tau: f32 = rcfg.chain2_r2_cum_tau;
             let tree_ev_tau: f32 = rcfg.tree_ev_tau;
             let tree_c_on = rcfg.tree_c_on;
+            let ratio_gate_on = rcfg.ratio_gate_on;
+            let step_ms_base = rcfg.ratio_step_base_ms;
+            let step_ms_slope = rcfg.ratio_step_slope_ms;
+            let step_ms_of = |m: usize| -> f32 { step_ms_base + step_ms_slope * (m as f32) };
             let want_top2 = tree_ev_tau < 0.99;
 
             let mut branch_a = Vec::with_capacity(10);
@@ -4258,6 +4274,7 @@ impl ResidentClusterEngine {
             let mut conf1 = 1.0f32;
             let mut conf2 = 1.0f32;
             let mut cum_surv = 1.0f32;
+            let mut ev_toks = 1.0f32; // anchor always yields 1 verified token
             let mut top2_id0 = -1i32;
             let mut delta0 = 100.0f32;
             let mut top3_id0 = -1i32;
@@ -4322,10 +4339,11 @@ impl ResidentClusterEngine {
                         }
                     }
                     let r0_conf = f32::from_le_bytes(recv112[24..28].try_into().unwrap()).clamp(0.0, 1.0);
+                    delta0 = b1_lg - b2_lg;
                     cum_surv *= r0_conf;
+                    ev_toks += cum_surv;
                     conf0 = r0_conf;
                     top2_id0 = b2_id;
-                    delta0 = b1_lg - b2_lg;
                     top3_id0 = b3_id;
                     delta0_3 = b1_lg - b3_lg;
                     branch_a.push(b1_id);
@@ -4366,19 +4384,24 @@ impl ResidentClusterEngine {
                         }
                     }
                     let r0_conf = f32::from_le_bytes(recv80[16..20].try_into().unwrap()).clamp(0.0, 1.0);
-                    cum_surv *= r0_conf;
+                    let cur_delta = b1_lg - b2_lg;
+                    let next_surv = cum_surv * r0_conf;
                     if j == 1 {
                         conf1 = r0_conf;
                         top2_id1 = b2_id;
-                        delta1 = b1_lg - b2_lg;
+                        delta1 = cur_delta;
                     } else {
                         conf2 = r0_conf;
                         top2_id2 = b2_id;
-                        delta2 = b1_lg - b2_lg;
+                        delta2 = cur_delta;
                     }
-                    if j >= surv_min_j_c1 && ((cum_surv_tau_c1 > 0.0 && cum_surv < cum_surv_tau_c1) || (surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1)) {
+                    if j >= surv_min_j_c1
+                        && ((cum_surv_tau_c1 > 0.0 && next_surv < cum_surv_tau_c1) || (surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1))
+                    {
                         break;
                     }
+                    cum_surv = next_surv;
+                    ev_toks += cum_surv;
                     branch_a.push(b1_id);
                     prev_tok = b1_id;
                 } else {
@@ -4407,10 +4430,14 @@ impl ResidentClusterEngine {
                         }
                     }
                     let r0_conf = f32::from_le_bytes(recv48[8..12].try_into().unwrap()).clamp(0.0, 1.0);
-                    cum_surv *= r0_conf;
-                    if j >= surv_min_j_c1 && ((cum_surv_tau_c1 > 0.0 && cum_surv < cum_surv_tau_c1) || (surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1)) {
+                    let next_surv = cum_surv * r0_conf;
+                    if j >= surv_min_j_c1
+                        && ((cum_surv_tau_c1 > 0.0 && next_surv < cum_surv_tau_c1) || (surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1))
+                    {
                         break;
                     }
+                    cum_surv = next_surv;
+                    ev_toks += cum_surv;
                     branch_a.push(best_id);
                     prev_tok = best_id;
                 }
@@ -4523,64 +4550,147 @@ impl ResidentClusterEngine {
                 Ok((best_id, r0_conf))
             };
 
+            // Step-Cost Ratio-Gate for Tree Branches B, C, D, E:
+            // Admit each candidate branch node iff (ev_toks + p_node) / step_ms(cur_m + 1) > ev_toks / step_ms(cur_m)!
+            let mut cur_m = 1 + branch_a.len();
+            let admit_node = |p_node: f32, cur_m_ref: &mut usize, ev_ref: &mut f32| -> bool {
+                if *cur_m_ref >= c1_tree_max_m { return false; }
+                let pass = if ratio_gate_on {
+                    let min_floor = tree_ev_tau * 0.5;
+                    p_node >= min_floor
+                        && ((*ev_ref + p_node) / step_ms_of(*cur_m_ref + 1) > (*ev_ref) / step_ms_of(*cur_m_ref))
+                } else {
+                    p_node >= tree_ev_tau
+                };
+                if pass {
+                    *ev_ref += p_node;
+                    *cur_m_ref += 1;
+                }
+                pass
+            };
+
+            // Wave C-5: 1-Shot Batched Tree-Alt Markov (runs up to 4 independent alt-branch first-level
+            // probes [b1, c1, d1, e1] in ONE GPU kernel + ONE sync + ONE CX-7 AllGather -> 0-ULP identical!).
             let p_b0 = (conf0 * (-delta0.max(0.0)).exp()).min(1.0 - conf0);
-            if top2_id0 >= 0 && top2_id0 != 1 && top2_id0 != 2 && p_b0 >= tree_ev_tau
-                && (1 + branch_a.len() + 1) <= c1_tree_max_m
-            {
-                branch_b.push(top2_id0);
-                if blk >= 2 && p_b0 >= (tree_ev_tau * 1.25) && (1 + branch_a.len() + branch_b.len()) < c1_tree_max_m {
-                    let (b1, c_b1) = run_markov_step_conf(1, top2_id0, &mut self.ring)?;
-                    let p_b1 = p_b0 * c_b1;
-                    if p_b1 >= tree_ev_tau && b1 != 1 && b1 != 2 {
-                        branch_b.push(b1);
-                        if blk >= 3 && p_b1 >= (tree_ev_tau * 1.25) && (1 + branch_a.len() + branch_b.len()) < c1_tree_max_m {
-                            let (b2, c_b2) = run_markov_step_conf(2, b1, &mut self.ring)?;
-                            if (p_b1 * c_b2) >= tree_ev_tau && b2 != 1 && b2 != 2 {
-                                branch_b.push(b2);
-                            }
+            let p_c0 = conf0 * (conf1 * (-delta1.max(0.0)).exp()).min(1.0 - conf1);
+            let p_d0 = (conf0 * (-delta0_3.max(0.0)).exp()).min((1.0 - conf0 - p_b0).max(0.0));
+            let p_e0 = conf0 * conf1 * (conf2 * (-delta2.max(0.0)).exp()).min(1.0 - conf2);
+
+            let want_b0 = top2_id0 >= 0 && top2_id0 != 1 && top2_id0 != 2 && admit_node(p_b0, &mut cur_m, &mut ev_toks);
+            if want_b0 { branch_b.push(top2_id0); }
+            let want_c0 = tree_c_on && branch_a.len() >= 2 && top2_id1 >= 0 && top2_id1 != 1 && top2_id1 != 2
+                && admit_node(p_c0, &mut cur_m, &mut ev_toks);
+            if want_c0 { branch_c.push(top2_id1); }
+            let want_d0 = tree_c_on && top3_id0 >= 0 && top3_id0 != 1 && top3_id0 != 2
+                && admit_node(p_d0, &mut cur_m, &mut ev_toks);
+            if want_d0 { branch_d.push(top3_id0); }
+            let want_e0 = tree_c_on && branch_a.len() >= 3 && top2_id2 >= 0 && top2_id2 != 1 && top2_id2 != 2
+                && admit_node(p_e0, &mut cur_m, &mut ev_toks);
+            if want_e0 { branch_e.push(top2_id2); }
+
+            let probe_b1 = want_b0 && blk >= 2 && p_b0 >= (tree_ev_tau * 1.15) && cur_m < c1_tree_max_m;
+            let probe_c1 = want_c0 && blk >= 3 && p_c0 >= (tree_ev_tau * 1.15) && cur_m < c1_tree_max_m;
+            let probe_d1 = want_d0 && blk >= 2 && p_d0 >= (tree_ev_tau * 1.15) && cur_m < c1_tree_max_m;
+            let probe_e1 = want_e0 && blk >= 4 && p_e0 >= (tree_ev_tau * 1.15) && cur_m < c1_tree_max_m;
+
+            let mut q_steps = [0i32; 4];
+            let mut q_prevs = [0i32; 4];
+            let mut q_seeds = [0u64; 4];
+            let mut q_kind  = [0u8; 4]; // 1=b1, 2=c1, 3=d1, 4=e1
+            let mut q_cnt = 0usize;
+            let push_q = |kind: u8, sj: usize, ptok: i32,
+                          qs: &mut [i32; 4], qp: &mut [i32; 4], qg: &mut [u64; 4], qk: &mut [u8; 4], qc: &mut usize| {
+                let i = *qc;
+                qs[i] = sj as i32;
+                qp[i] = ptok;
+                qg[i] = if inv_temp > 0.0 {
+                    base_seed.wrapping_add((sj as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                } else {
+                    0u64
+                };
+                qk[i] = kind;
+                *qc = i + 1;
+            };
+            if probe_b1 { push_q(1, 1, top2_id0, &mut q_steps, &mut q_prevs, &mut q_seeds, &mut q_kind, &mut q_cnt); }
+            if probe_c1 { push_q(2, 2, top2_id1, &mut q_steps, &mut q_prevs, &mut q_seeds, &mut q_kind, &mut q_cnt); }
+            if probe_d1 { push_q(3, 1, top3_id0, &mut q_steps, &mut q_prevs, &mut q_seeds, &mut q_kind, &mut q_cnt); }
+            if probe_e1 { push_q(4, 3, top2_id2, &mut q_steps, &mut q_prevs, &mut q_seeds, &mut q_kind, &mut q_cnt); }
+
+            let mut b1_res: Option<(i32, f32)> = None;
+            let mut c1_res: Option<(i32, f32)> = None;
+            let mut d1_res: Option<(i32, f32)> = None;
+            let mut e1_res: Option<(i32, f32)> = None;
+            if q_cnt > 0 {
+                let mut loc_ids = [0i32; 4];
+                let mut loc_lgs = [0.0f32; 4];
+                let mut conf_ps = [1.0f32; 4];
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_dspark_markov_treeq_conf_sampled(
+                        gpu_ptr, blk as i32, q_cnt as i32,
+                        q_steps.as_ptr(), q_prevs.as_ptr(), inv_temp, q_seeds.as_ptr(),
+                        loc_ids.as_mut_ptr(), loc_lgs.as_mut_ptr(), conf_ps.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 { return Err(format!("dspark_markov_treeq rc={rc}")); }
+                let mut send_buf = [0u8; 48];
+                let mut recv_buf = [0u8; 192];
+                let sb_len = q_cnt * 12;
+                for q in 0..q_cnt {
+                    let gid = Self::dspark_local_to_global_raw(my_rank, my_hot_base, loc_ids[q]);
+                    let o = q * 12;
+                    send_buf[o..o + 4].copy_from_slice(&gid.to_le_bytes());
+                    send_buf[o + 4..o + 8].copy_from_slice(&loc_lgs[q].to_le_bytes());
+                    send_buf[o + 8..o + 12].copy_from_slice(&conf_ps[q].to_le_bytes());
+                }
+                self.ring.allgather_bytes(&send_buf[..sb_len], &mut recv_buf[..sb_len * 4])
+                    .map_err(|e| format!("AG dspark_treeq: {e}"))?;
+                for q in 0..q_cnt {
+                    let mut best_id = 0i32;
+                    let mut best_lg = f32::NEG_INFINITY;
+                    for r in 0..4 {
+                        let off = r * sb_len + q * 12;
+                        let tid = i32::from_le_bytes(recv_buf[off..off + 4].try_into().unwrap());
+                        let lg = f32::from_le_bytes(recv_buf[off + 4..off + 8].try_into().unwrap());
+                        if lg > best_lg || (lg == best_lg && tid < best_id) {
+                            best_lg = lg;
+                            best_id = tid;
+                        }
+                    }
+                    let r0_conf = f32::from_le_bytes(recv_buf[q * 12 + 8..q * 12 + 12].try_into().unwrap()).clamp(0.0, 1.0);
+                    match q_kind[q] {
+                        1 => b1_res = Some((best_id, r0_conf)),
+                        2 => c1_res = Some((best_id, r0_conf)),
+                        3 => d1_res = Some((best_id, r0_conf)),
+                        4 => e1_res = Some((best_id, r0_conf)),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((b1, c_b1)) = b1_res {
+                let p_b1 = p_b0 * c_b1;
+                if b1 != 1 && b1 != 2 && admit_node(p_b1, &mut cur_m, &mut ev_toks) {
+                    branch_b.push(b1);
+                    if blk >= 3 && p_b1 >= (tree_ev_tau * 1.15) && cur_m < c1_tree_max_m {
+                        let (b2, c_b2) = run_markov_step_conf(2, b1, &mut self.ring)?;
+                        if b2 != 1 && b2 != 2 && admit_node(p_b1 * c_b2, &mut cur_m, &mut ev_toks) {
+                            branch_b.push(b2);
                         }
                     }
                 }
             }
-            let p_c0 = conf0 * (conf1 * (-delta1.max(0.0)).exp()).min(1.0 - conf1);
-            if tree_c_on && branch_a.len() >= 2 && top2_id1 >= 0 && top2_id1 != 1 && top2_id1 != 2
-                && p_c0 >= tree_ev_tau && (1 + branch_a.len() + branch_b.len() + 1) <= c1_tree_max_m
-            {
-                branch_c.push(top2_id1);
-                if blk >= 3 && p_c0 >= (tree_ev_tau * 1.25) && (1 + branch_a.len() + branch_b.len() + branch_c.len()) < c1_tree_max_m {
-                    let (c1, c_c1) = run_markov_step_conf(2, top2_id1, &mut self.ring)?;
-                    if (p_c0 * c_c1) >= tree_ev_tau && c1 != 1 && c1 != 2 {
-                        branch_c.push(c1);
-                    }
+            if let Some((c1, c_c1)) = c1_res {
+                if c1 != 1 && c1 != 2 && admit_node(p_c0 * c_c1, &mut cur_m, &mut ev_toks) {
+                    branch_c.push(c1);
                 }
             }
-            let p_d0 = (conf0 * (-delta0_3.max(0.0)).exp()).min((1.0 - conf0 - p_b0).max(0.0));
-            if tree_c_on && top3_id0 >= 0 && top3_id0 != 1 && top3_id0 != 2
-                && p_d0 >= tree_ev_tau && (1 + branch_a.len() + branch_b.len() + branch_c.len() + 1) <= c1_tree_max_m
-            {
-                branch_d.push(top3_id0);
-                if blk >= 2 && p_d0 >= (tree_ev_tau * 1.25)
-                    && (1 + branch_a.len() + branch_b.len() + branch_c.len() + branch_d.len()) < c1_tree_max_m
-                {
-                    let (d1, c_d1) = run_markov_step_conf(1, top3_id0, &mut self.ring)?;
-                    if (p_d0 * c_d1) >= tree_ev_tau && d1 != 1 && d1 != 2 {
-                        branch_d.push(d1);
-                    }
+            if let Some((d1, c_d1)) = d1_res {
+                if d1 != 1 && d1 != 2 && admit_node(p_d0 * c_d1, &mut cur_m, &mut ev_toks) {
+                    branch_d.push(d1);
                 }
             }
-            let p_e0 = conf0 * conf1 * (conf2 * (-delta2.max(0.0)).exp()).min(1.0 - conf2);
-            if tree_c_on && branch_a.len() >= 3 && top2_id2 >= 0 && top2_id2 != 1 && top2_id2 != 2
-                && p_e0 >= tree_ev_tau
-                && (1 + branch_a.len() + branch_b.len() + branch_c.len() + branch_d.len() + 1) <= c1_tree_max_m
-            {
-                branch_e.push(top2_id2);
-                if blk >= 4 && p_e0 >= (tree_ev_tau * 1.25)
-                    && (1 + branch_a.len() + branch_b.len() + branch_c.len() + branch_d.len() + branch_e.len()) < c1_tree_max_m
-                {
-                    let (e1, c_e1) = run_markov_step_conf(3, top2_id2, &mut self.ring)?;
-                    if (p_e0 * c_e1) >= tree_ev_tau && e1 != 1 && e1 != 2 {
-                        branch_e.push(e1);
-                    }
+            if let Some((e1, c_e1)) = e1_res {
+                if e1 != 1 && e1 != 2 && admit_node(p_e0 * c_e1, &mut cur_m, &mut ev_toks) {
+                    branch_e.push(e1);
                 }
             }
             if let Some(t0) = t_dsp_beg {
@@ -5067,8 +5177,8 @@ impl ResidentClusterEngine {
                                     gpu, seg_id, m as i32, is_same_slot_dec as i32, spec_verify as i32, need_idx,
                                 )
                             };
-                            if lrc == 0 {
-                                let n_ops = ((l_end - l_start) * 2) as i32;
+                            if lrc >= 0 {
+                                let n_ops = if lrc == 0 { ((l_end - l_start) * 2) as i32 } else { lrc };
                                 ring.mailbox_serve_ag4(n_ops).map_err(|e| format!("MB seg={seg_id}: {e}"))?;
                                 let sc = unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu) };
                                 if sc != 0 { return Err(format!("seg={seg_id} sync rc={sc}")); }

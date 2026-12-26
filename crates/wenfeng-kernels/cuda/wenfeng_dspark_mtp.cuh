@@ -1557,6 +1557,49 @@ __global__ void ndsp_confidence_eval_one_kernel(
     }
 }
 
+// Wave C-5: Batched Q<=4 Tree-Alt Confidence Eval (1 launch for all 4 independent alt branches!)
+__global__ void ndsp_confidence_eval_treeq_kernel(
+    const __nv_bfloat16* __restrict__ x_norm,   // [blk, 5120]
+    const __nv_bfloat16* __restrict__ mk_embed, // [129280, 256]
+    const float* __restrict__ conf_wb,          // [5377]
+    int q_cnt,
+    int s0, int s1, int s2, int s3,
+    int p0, int p1, int p2, int p3,
+    float* __restrict__ out_probs               // [4]
+) {
+    const int q = static_cast<int>(blockIdx.x);
+    if (q >= q_cnt) return;
+    const int step_j   = (q == 0) ? s0 : ((q == 1) ? s1 : ((q == 2) ? s2 : s3));
+    const int prev_tok = (q == 0) ? p0 : ((q == 1) ? p1 : ((q == 2) ? p2 : p3));
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const __nv_bfloat16* x_row = x_norm + static_cast<size_t>(step_j) * 5120ULL;
+
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int i = tid; i < 2560; i += 256) {
+        const __nv_bfloat162 xv = __ldg(reinterpret_cast<const __nv_bfloat162*>(x_row) + i);
+        const float2 fx = __bfloat1622float2(xv);
+        const float2 fw = __ldg(reinterpret_cast<const float2*>(conf_wb) + i);
+        acc = fmaf(fx.x, fw.x, fmaf(fx.y, fw.y, acc));
+    }
+    if (mk_embed != nullptr && prev_tok >= 0 && prev_tok < 129280) {
+        const float me = __bfloat162float(__ldg(mk_embed + static_cast<size_t>(prev_tok) * 256ULL + tid));
+        acc = fmaf(me, __ldg(conf_wb + 5120 + tid), acc);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    __shared__ float sm_w[8];
+    if (lane == 0) sm_w[wid] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = (sm_w[0] + sm_w[1]) + (sm_w[2] + sm_w[3])
+                  + (sm_w[4] + sm_w[5]) + (sm_w[6] + sm_w[7]) + conf_wb[5376];
+        out_probs[q] = 1.0f / (1.0f + expf(-tot));
+    }
+}
+
 // 9b. Multi-Slot Per-Slot Exact Lossless Speculative Snapshot, Carry & Rollback Kernels!
 __global__ void ndsp_gather_taps_kernel(
     const __nv_bfloat16* __restrict__ src_taps, // [kNDsparkTapCap, 3 * 5120]
@@ -1816,6 +1859,128 @@ void ndsp_markov_argmax_kernel(
             if (sm_best[w] > blk_best) blk_best = sm_best[w];
         }
         if (blk_best != 0ULL) atomicMax(best_pack, blk_best);
+    }
+}
+
+// Wave C-5: 1-Pass Batched Q<=4 Tree-Alt INT8 __dp4a Markov Argmax!
+// Reads 8.27 MiB mk_head_i8 ONCE across all Q independent alt-branch probes (b1, c1, d1, e1) ->
+// -3x mk_head DRAM/L2 traffic, -3 GPU-CPU syncs, -3 CX-7 RDMA roundtrips per step (0-ULP bit-exact!).
+__global__ __launch_bounds__(256, 4)
+void ndsp_markov_argmax_treeq_kernel(
+    const float* __restrict__ base_logits_all,  // [blk, V_local]
+    const __nv_bfloat16* __restrict__ mk_embed, // [129280, 256] (nullable)
+    const int8_t* __restrict__ mk_head_i8,      // [V_local, 256]
+    const float* __restrict__ mk_head_sc,       // [V_local]
+    int V_local, int q_cnt,
+    int s0, int s1, int s2, int s3,
+    int p0, int p1, int p2, int p3,
+    uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3,
+    unsigned long long* __restrict__ best_packs,// [4]
+    int rank_vocab_base, float inv_temp, int hot_base_local, int hot_rank
+) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int v_stride = static_cast<int>(gridDim.x) * 8;
+    const int v_start  = static_cast<int>(blockIdx.x) * 8 + wid;
+
+    __shared__ __align__(16) int8_t sm_emb_q[4][256];
+    __shared__ float sm_red[8];
+    __shared__ float sm_emb_sc[4];
+    __shared__ uint8_t sm_use[4];
+    __shared__ unsigned long long sm_best[4][8];
+
+    const int ps[4] = { p0, p1, p2, p3 };
+    const int ss[4] = { s0, s1, s2, s3 };
+    const uint64_t gs[4] = { g0, g1, g2, g3 };
+    const bool has_mk = (mk_embed != nullptr && mk_head_i8 != nullptr && mk_head_sc != nullptr);
+
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        if (q < q_cnt) {
+            const int pt = ps[q];
+            const bool um = has_mk && (pt >= 0 && pt < 129280);
+            if (tid == 0) sm_use[q] = um ? 1u : 0u;
+            if (um) {
+                const float ev = __bfloat162float(__ldg(mk_embed + static_cast<size_t>(pt) * 256 + tid));
+                float amax = fabsf(ev);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                if (lane == 0) sm_red[wid] = amax;
+                __syncthreads();
+                if (wid == 0) {
+                    float bmax = (lane < 8) ? sm_red[lane] : 0.0f;
+                    #pragma unroll
+                    for (int off = 4; off > 0; off >>= 1) bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, off));
+                    if (lane == 0) sm_emb_sc[q] = (bmax > 0.0f) ? (bmax / 127.0f) : 0.0f;
+                }
+                __syncthreads();
+                const float sc = sm_emb_sc[q];
+                const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                sm_emb_q[q][tid] = static_cast<int8_t>(__float2int_rn(fmaxf(-127.0f, fminf(127.0f, ev * inv))));
+            } else if (tid == 0) {
+                sm_emb_sc[q] = 0.0f;
+            }
+            if (tid < 8) sm_best[q][tid] = 0ULL;
+            __syncthreads();
+        }
+    }
+
+    int2 my_ev[4];
+    float esc[4];
+    uint8_t use_q[4];
+    unsigned long long my_best[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        use_q[q] = (q < q_cnt) ? sm_use[q] : 0u;
+        my_ev[q] = use_q[q] ? reinterpret_cast<const int2*>(sm_emb_q[q])[lane] : make_int2(0, 0);
+        esc[q]   = use_q[q] ? sm_emb_sc[q] : 0.0f;
+    }
+
+    for (int v = v_start; v < V_local; v += v_stride) {
+        const int2 hv = has_mk ? __ldg(reinterpret_cast<const int2*>(mk_head_i8 + static_cast<size_t>(v) * 256) + lane) : make_int2(0, 0);
+        const float hsc = (has_mk && lane == 0) ? __ldg(mk_head_sc + v) : 0.0f;
+        const int gid = (lane == 0 && inv_temp > 0.0f)
+            ? ((hot_base_local > 0) ? ndsp_hot_global_id(v, hot_rank, hot_base_local) : (rank_vocab_base + v))
+            : 0;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            if (q < q_cnt) {
+                float mk_bias = 0.0f;
+                if (use_q[q]) {
+                    int32_t acc = __dp4a(hv.x, my_ev[q].x, __dp4a(hv.y, my_ev[q].y, 0));
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+                    if (lane == 0) mk_bias = static_cast<float>(acc) * (hsc * esc[q]);
+                }
+                if (lane == 0) {
+                    float score = __ldg(base_logits_all + static_cast<size_t>(ss[q]) * V_local + v) + mk_bias;
+                    if (inv_temp > 0.0f) {
+                        score = fmaf(score, inv_temp, ndsp_splitmix64_gumbel(gs[q], gid));
+                    }
+                    const uint32_t bits = __float_as_uint(score);
+                    const uint32_t ord  = (bits & 0x80000000u) ? (~bits) : (bits ^ 0x80000000u);
+                    const uint32_t inv  = 0xFFFFFFFFu - static_cast<uint32_t>(v);
+                    const unsigned long long pk = (static_cast<unsigned long long>(ord) << 32) | static_cast<unsigned long long>(inv);
+                    if (pk > my_best[q]) my_best[q] = pk;
+                }
+            }
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            if (q < q_cnt) sm_best[q][wid] = my_best[q];
+        }
+    }
+    __syncthreads();
+    if (tid < q_cnt) {
+        unsigned long long blk_best = sm_best[tid][0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sm_best[tid][w] > blk_best) blk_best = sm_best[tid][w];
+        }
+        if (blk_best != 0ULL) atomicMax(best_packs + tid, blk_best);
     }
 }
 

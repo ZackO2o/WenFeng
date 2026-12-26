@@ -373,6 +373,18 @@ extern "C" {
         h_out_local_logit: *mut f32,
         h_out_conf_prob: *mut f32,
     ) -> i32;
+    pub fn nr_engine_dspark_markov_treeq_conf_sampled(
+        handle: *mut std::ffi::c_void,
+        blk: i32,
+        q_cnt: i32,
+        h_step_js: *const i32,
+        h_prev_toks: *const i32,
+        inv_temp: f32,
+        h_gumbel_seeds: *const u64,
+        h_out_local_ids: *mut i32,
+        h_out_local_logits: *mut f32,
+        h_out_conf_probs: *mut f32,
+    ) -> i32;
     pub fn nr_engine_spec_snap_save_multi(
         handle: *mut std::ffi::c_void,
         h_slots: *const i32,

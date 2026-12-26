@@ -185,6 +185,8 @@ fn longest_trigger_suffix(s: &str, watch_json: bool) -> usize {
 /// Upper bounds preventing malformed or looping tool markup from holding an SSE stream silent indefinitely.
 const MAX_TOOL_HEADER_BUFFER_BYTES: usize = 16 * 1024;
 const MAX_TOOL_BLOCK_BUFFER_BYTES: usize = 256 * 1024;
+/// Longest closing tag byte length across `</tool_call>` and `DSML_INVOKE_CLOSES` (used for O(N) scan cursor).
+const MAX_CLOSE_TAG_BYTES: usize = 48;
 
 pub struct StreamToolParser {
     watch_json: bool,
@@ -194,6 +196,10 @@ pub struct StreamToolParser {
     eat_one_leading_nl: bool,
     pending: String,
     tool_buf: String,
+    /// O(N) watermark tracking the furthest byte offset already scanned for closing tool tags.
+    scan_pos: usize,
+    /// Tracks whether we already checked the first `>` after `invoke` for self-closing `/>`.
+    self_close_checked: bool,
     pub next_call_idx: usize,
 }
 
@@ -207,6 +213,8 @@ impl StreamToolParser {
             eat_one_leading_nl: false,
             pending: String::new(),
             tool_buf: String::new(),
+            scan_pos: 0,
+            self_close_checked: false,
             next_call_idx: 0,
         }
     }
@@ -223,6 +231,8 @@ impl StreamToolParser {
             eat_one_leading_nl: false,
             pending: String::new(),
             tool_buf: String::new(),
+            scan_pos: 0,
+            self_close_checked: false,
             next_call_idx: 0,
         }
     }
@@ -234,8 +244,17 @@ impl StreamToolParser {
         watch_json: bool,
     ) {
         loop {
+            // O(N) scan window start: advance past already-scanned prefix while retaining enough
+            // overlap (`MAX_CLOSE_TAG_BYTES`) to catch any closing tag split across chunks.
+            let mut win_start = self.scan_pos.saturating_sub(MAX_CLOSE_TAG_BYTES).min(self.tool_buf.len());
+            while win_start > 0 && !self.tool_buf.is_char_boundary(win_start) {
+                win_start -= 1;
+            }
+            let scan_slice = &self.tool_buf[win_start..];
+
             // 1. Complete `<tool_call>...</tool_call>` block
-            if let Some(close_rel) = self.tool_buf.find("</tool_call>") {
+            if let Some(rel) = scan_slice.find("</tool_call>") {
+                let close_rel = win_start + rel;
                 if self.tool_buf[..close_rel].contains("<tool_call>") {
                     let seg_end = close_rel + "</tool_call>".len();
                     let seg = self.tool_buf[..seg_end].to_string();
@@ -248,6 +267,8 @@ impl StreamToolParser {
                                 emit_calls.extend(parsed.calls);
                             }
                             self.tool_buf.drain(..seg_end);
+                            self.scan_pos = 0;
+                            self.self_close_checked = false;
                             continue;
                         }
                     }
@@ -256,6 +277,8 @@ impl StreamToolParser {
                             emit_text.push_str(&seg[..tc_pos]);
                         }
                         self.tool_buf.drain(..seg_end);
+                        self.scan_pos = 0;
+                        self.self_close_checked = false;
                         continue;
                     }
                 }
@@ -263,7 +286,7 @@ impl StreamToolParser {
             // 2. Complete DSML `<...invoke ...>...</...invoke>` block
             let dsml_close = DSML_INVOKE_CLOSES
                 .iter()
-                .filter_map(|t| self.tool_buf.find(t).map(|p| (p, t.len())))
+                .filter_map(|t| scan_slice.find(t).map(|p| (win_start + p, t.len())))
                 .min_by_key(|&(p, _)| p);
             if let Some((close_rel, clen)) = dsml_close {
                 if self.tool_buf[..close_rel].contains("invoke") {
@@ -278,6 +301,8 @@ impl StreamToolParser {
                                 emit_calls.extend(parsed.calls);
                             }
                             self.tool_buf.drain(..seg_end);
+                            self.scan_pos = 0;
+                            self.self_close_checked = false;
                             continue;
                         }
                     }
@@ -290,40 +315,49 @@ impl StreamToolParser {
                         }
                     }
                     self.tool_buf.drain(..seg_end);
+                    self.scan_pos = 0;
+                    self.self_close_checked = false;
                     continue;
                 }
             }
             // 2b. Self-closing `<｜DSML｜ invoke name="..."/>` without a separate closing tag.
-            // Only the first `>` after `invoke` can close the opening tag: a `/>` inside parameter bodies
-            // (e.g. SVG `<rect/>` or HTML `<meta/>`) must NOT be mistaken for a self-closing invoke!
-            if let Some(inv_start) = self.tool_buf.find("invoke") {
-                if let Some(gt_rel) = self.tool_buf[inv_start..].find('>') {
-                    let seg_end = inv_start + gt_rel + 1;
-                    if self.tool_buf[..seg_end].ends_with("/>") {
-                        let seg = self.tool_buf[..seg_end].to_string();
-                        if seg.contains("name=") {
-                            if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
-                                if !parsed.calls.is_empty() {
-                                    if let Some(res) = parsed.residual_content {
-                                        emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
+            // Only the first `>` after `invoke` can close the opening tag: once seen without `/>`,
+            // mark `self_close_checked = true` so subsequent tokens never rescan the header!
+            if !self.self_close_checked {
+                if let Some(inv_start) = self.tool_buf.find("invoke") {
+                    if let Some(gt_rel) = self.tool_buf[inv_start..].find('>') {
+                        let seg_end = inv_start + gt_rel + 1;
+                        self.self_close_checked = true;
+                        if self.tool_buf[..seg_end].ends_with("/>") {
+                            let seg = self.tool_buf[..seg_end].to_string();
+                            if seg.contains("name=") {
+                                if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
+                                    if !parsed.calls.is_empty() {
+                                        if let Some(res) = parsed.residual_content {
+                                            emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
+                                        }
+                                        if !self.suppress_mode {
+                                            emit_calls.extend(parsed.calls);
+                                        }
+                                        self.tool_buf.drain(..seg_end);
+                                        self.scan_pos = 0;
+                                        self.self_close_checked = false;
+                                        continue;
                                     }
-                                    if !self.suppress_mode {
-                                        emit_calls.extend(parsed.calls);
+                                }
+                                // Rejected self-closing invoke (unoffered tool name or suppress mode):
+                                // strip the DSML tag cleanly instead of stranding it until finish()!
+                                if let Some(inv_pos) = seg.find("<｜DSML｜").or_else(|| seg.find("<|DSML|")).or_else(|| seg.find("< | DSML |")).or_else(|| seg.find("<dsml:")) {
+                                    let pre = strip_leading_dsml_closing_wrappers(&seg[..inv_pos]);
+                                    if !pre.is_empty() {
+                                        emit_text.push_str(pre);
                                     }
-                                    self.tool_buf.drain(..seg_end);
-                                    continue;
                                 }
+                                self.tool_buf.drain(..seg_end);
+                                self.scan_pos = 0;
+                                self.self_close_checked = false;
+                                continue;
                             }
-                            // Rejected self-closing invoke (unoffered tool name or suppress mode):
-                            // strip the DSML tag cleanly instead of stranding it until finish()!
-                            if let Some(inv_pos) = seg.find("<｜DSML｜").or_else(|| seg.find("<|DSML|")).or_else(|| seg.find("< | DSML |")).or_else(|| seg.find("<dsml:")) {
-                                let pre = strip_leading_dsml_closing_wrappers(&seg[..inv_pos]);
-                                if !pre.is_empty() {
-                                    emit_text.push_str(pre);
-                                }
-                            }
-                            self.tool_buf.drain(..seg_end);
-                            continue;
                         }
                     }
                 }
@@ -346,6 +380,8 @@ impl StreamToolParser {
                     self.eat_one_leading_nl = false;
                 }
                 self.tool_buf.drain(..drain_end);
+                self.scan_pos = 0;
+                self.self_close_checked = false;
                 self.buffering_tools = false;
                 if !self.tool_buf.is_empty() {
                     let rest = std::mem::take(&mut self.tool_buf);
@@ -382,6 +418,8 @@ impl StreamToolParser {
                         emit_text.push_str(strip_leading_dsml_closing_wrappers(&seg));
                     }
                     self.tool_buf.drain(..seg_end);
+                    self.scan_pos = 0;
+                    self.self_close_checked = false;
                     self.buffering_tools = false;
                     if !self.tool_buf.is_empty() {
                         let rest = std::mem::take(&mut self.tool_buf);
@@ -392,7 +430,8 @@ impl StreamToolParser {
             }
             // 5. Silent-buffer runaway cap: if buffered markup exceeds limits without closing cleanly,
             // release buffered text and return to 0-delay streaming so SSE streams never appear frozen.
-            let has_known_open = self.tool_buf.contains("invoke")
+            let has_known_open = self.self_close_checked
+                || self.tool_buf.contains("invoke")
                 || self.tool_buf.contains("<tool_call>")
                 || self.tool_buf.contains('{');
             let over_header_cap = !has_known_open && self.tool_buf.len() > MAX_TOOL_HEADER_BUFFER_BYTES;
@@ -400,9 +439,12 @@ impl StreamToolParser {
             if over_header_cap || over_block_cap {
                 let raw = std::mem::take(&mut self.tool_buf);
                 emit_text.push_str(strip_leading_dsml_closing_wrappers(&raw));
+                self.scan_pos = 0;
+                self.self_close_checked = false;
                 self.buffering_tools = false;
                 return;
             }
+            self.scan_pos = self.tool_buf.len();
             break;
         }
     }
@@ -435,6 +477,8 @@ impl StreamToolParser {
             emit_text.push_str(&self.pending[..pos]);
             self.tool_buf.push_str(&self.pending[pos..]);
             self.pending.clear();
+            self.scan_pos = 0;
+            self.self_close_checked = false;
             self.buffering_tools = true;
             self.drain_complete_xml_calls(emit_text, emit_calls, watch_json);
         } else {
@@ -486,6 +530,8 @@ impl StreamToolParser {
         let mut out = String::new();
         if self.buffering_tools {
             self.buffering_tools = false;
+            self.scan_pos = 0;
+            self.self_close_checked = false;
             if !self.tool_buf.is_empty() {
                 let rem = std::mem::take(&mut self.tool_buf);
                 if self.suppress_mode {

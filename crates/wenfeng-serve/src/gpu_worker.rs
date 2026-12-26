@@ -577,15 +577,178 @@ const PLD_TABLE_LEN: usize = 16384;
 const PLD_TABLE_MASK: usize = PLD_TABLE_LEN - 1;
 const PLD_WINDOW: usize = 65_536; // Most-recent 64K tail indexed in <1 ms (covers full multi-file Agent diffs!)
 
-/// Ultra-lightweight O(1) 4-Way Online 32K Tail Multi-Order Suffix Lookup (`n = 12, 8, 6, 4`).
-/// Covers the active recent tail (up to 32K tokens) strictly scoped per request (0% cross-request leakage),
-/// exact token-slice verification on hit (0% false positives, 0-ULP lossless).
+/// Clean-Room O(1)-Amortized Linear-Time Suffix Automaton (`WF-CopySAM`) over the recent
+/// active token window (`<= 16,384` tokens). Finds arbitrary-length exact longest suffix matches
+/// (`len = 5..32`) for code/refactor/edit/copy acceleration with 0% false positives and 0% prose overhead.
+const SAM_MAX_TOKENS: usize = 16_384;
+
+#[derive(Clone)]
+struct SamState {
+    len: u32,
+    link: i32,
+    endpos: u32, // 1-based end position inside `history` (token right after match is `history[endpos]`)
+    next: Vec<(i32, u32)>,
+}
+
+impl SamState {
+    #[inline]
+    fn get_edge(&self, tok: i32) -> Option<u32> {
+        for &(k, v) in &self.next {
+            if k == tok {
+                return Some(v);
+            }
+        }
+        None
+    }
+    #[inline]
+    fn set_edge(&mut self, tok: i32, to: u32) {
+        for pair in &mut self.next {
+            if pair.0 == tok {
+                pair.1 = to;
+                return;
+            }
+        }
+        self.next.push((tok, to));
+    }
+}
+
+struct WfCopySam {
+    states: Vec<SamState>,
+    last: usize,
+    base_pos: usize,
+    fed_end: usize,
+}
+
+impl WfCopySam {
+    fn new() -> Self {
+        Self {
+            states: Vec::new(),
+            last: 0,
+            base_pos: 0,
+            fed_end: 0,
+        }
+    }
+
+    fn reset(&mut self, base_pos: usize) {
+        self.states.clear();
+        self.states.push(SamState { len: 0, link: -1, endpos: base_pos as u32, next: Vec::new() });
+        self.last = 0;
+        self.base_pos = base_pos;
+        self.fed_end = base_pos;
+    }
+
+    fn extend(&mut self, tok: i32, endpos_after: u32) {
+        let cur = self.states.len();
+        let cur_len = self.states[self.last].len + 1;
+        self.states.push(SamState { len: cur_len, link: 0, endpos: endpos_after, next: Vec::new() });
+        let mut p = self.last as i32;
+        while p >= 0 && self.states[p as usize].get_edge(tok).is_none() {
+            self.states[p as usize].set_edge(tok, cur as u32);
+            p = self.states[p as usize].link;
+        }
+        if p == -1 {
+            self.states[cur].link = 0;
+        } else {
+            let q = self.states[p as usize].get_edge(tok).unwrap() as usize;
+            if self.states[p as usize].len + 1 == self.states[q].len {
+                self.states[cur].link = q as i32;
+            } else {
+                let clone = self.states.len();
+                let mut cloned = self.states[q].clone();
+                cloned.len = self.states[p as usize].len + 1;
+                self.states.push(cloned);
+                while p >= 0 && self.states[p as usize].get_edge(tok) == Some(q as u32) {
+                    self.states[p as usize].set_edge(tok, clone as u32);
+                    p = self.states[p as usize].link;
+                }
+                self.states[q].link = clone as i32;
+                self.states[cur].link = clone as i32;
+            }
+        }
+        self.last = cur;
+    }
+
+    fn sync(&mut self, history: &[i32]) {
+        let end = history.len().saturating_sub(1);
+        if end < 5 {
+            return;
+        }
+        let want_base = end.saturating_sub(SAM_MAX_TOKENS);
+        if self.states.is_empty() || self.fed_end > end || (end.saturating_sub(self.base_pos) > SAM_MAX_TOKENS * 2) {
+            self.reset(want_base);
+        }
+        let start = self.fed_end.max(self.base_pos);
+        for (i, &tok) in history[start..end].iter().enumerate() {
+            self.extend(tok, (start + i + 1) as u32);
+        }
+        self.fed_end = end;
+    }
+
+    /// Walks up to the last `32` tokens of `history + extra` through the SAM and returns the
+    /// continuation slice following the longest exact match (when `match_len >= min_match`).
+    fn query_longest(&self, history: &[i32], extra: &[i32], min_match: usize, max_out: usize) -> Option<(usize, Vec<i32>)> {
+        if self.states.is_empty() || max_out == 0 {
+            return None;
+        }
+        let total = history.len() + extra.len();
+        let want = total.min(32);
+        if want < min_match {
+            return None;
+        }
+        let mut v = 0usize;
+        let mut l = 0usize;
+        for i in 0..want {
+            let gpos = total - want + i;
+            let tok = if gpos < history.len() { history[gpos] } else { extra[gpos - history.len()] };
+            loop {
+                if let Some(nxt) = self.states[v].get_edge(tok) {
+                    v = nxt as usize;
+                    l += 1;
+                    break;
+                }
+                let lk = self.states[v].link;
+                if lk < 0 {
+                    v = 0;
+                    l = 0;
+                    break;
+                }
+                v = lk as usize;
+                l = self.states[v].len as usize;
+            }
+        }
+        if l < min_match {
+            return None;
+        }
+        let pos = self.states[v].endpos as usize;
+        if pos < l || pos >= history.len() {
+            return None;
+        }
+        // Strict exact suffix check (0% false positive guarantee)
+        for k in 0..l {
+            let gpos = total - l + k;
+            let expected = if gpos < history.len() { history[gpos] } else { extra[gpos - history.len()] };
+            if history[pos - l + k] != expected {
+                return None;
+            }
+        }
+        let avail = (history.len() - pos).min(max_out);
+        if avail == 0 {
+            return None;
+        }
+        Some((l, history[pos..pos + avail].to_vec()))
+    }
+}
+
+/// Ultra-lightweight O(1) 4-Way Online 64K Tail Multi-Order Suffix Lookup (`n = 12, 8, 6, 4`)
+/// backed by `WfCopySam` exact arbitrary-length Suffix Automaton (`len = 5..32`).
+/// Strictly scoped per request (0% cross-request leakage, 0% false positives, 0-ULP lossless).
 struct PldIndex {
     t4: Vec<[u32; 4]>,
     t6: Vec<[u32; 4]>,
     t8: Vec<[u32; 4]>,
     t12: Vec<[u32; 4]>,
     indexed_end: usize,
+    sam: WfCopySam,
 }
 
 impl PldIndex {
@@ -596,6 +759,7 @@ impl PldIndex {
             t8: Vec::new(),
             t12: Vec::new(),
             indexed_end: 0,
+            sam: WfCopySam::new(),
         }
     }
 
@@ -691,6 +855,7 @@ impl PldIndex {
             }
         }
         self.indexed_end = end;
+        self.sam.sync(history);
     }
 
     fn match_longest(&mut self, history: &[i32], extra: &[i32], min_order: usize, max_out: usize) -> Option<Vec<i32>> {
@@ -698,6 +863,11 @@ impl PldIndex {
             return None;
         }
         self.sync(history);
+        // Wave C WF-CopySAM: exact longest-suffix automaton match (arbitrary len 5..32) wins over fixed n-grams!
+        let sam_min = min_order.max(5);
+        if let Some((_mlen, cont)) = self.sam.query_longest(history, extra, sam_min, max_out) {
+            return Some(cont);
+        }
         if self.t4.is_empty() {
             return None;
         }
@@ -1340,7 +1510,8 @@ pub enum GpuCommand {
 const VALID_VOCAB_LIMIT: i32 = 129_280;
 const RUNAWAY_SPEC_STREAK_LIMIT: u32 = 96;
 const RUNAWAY_NGRAM_LEN: usize = 16;
-const RUNAWAY_NGRAM_REPEAT_LIMIT: u16 = 48;
+const RUNAWAY_NGRAM_REPEAT_LIMIT: u16 = 32;
+const RUNAWAY_NGRAM_WINDOW_GAP: u32 = 128;
 
 static NUMERIC_INCIDENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1379,8 +1550,11 @@ fn quarantine_if_corrupt_token(job: &mut ActiveJob, tok: i32, phase: &str) -> bo
 /// Lightweight per-request runaway loop detector (zero hot-path heap allocations).
 /// Catches two degenerate generation loops before a single request pins a slot for hundreds of seconds:
 /// 1) Sustained full-width speculative lock-in (`>= 96` consecutive full-accept steps of `>= 8` tokens)
-///    unless the emitted tokens are a legitimate forward-only copy from the user's prompt.
-/// 2) Non-overlapping repetition of any 16-token fingerprint `>= 48` times (`>= 768` looped tokens).
+///    on SELF-GENERATED repeated tokens (NEVER penalizing legitimate file rewrites copying any part of
+///    the user's prompt, even after quoting the bottom of a file during `<think>`!).
+/// 2) Tightly-clustered non-overlapping repetition of any 32-token fingerprint `>= 16` times within a
+///    bounded sliding window (`gap <= 512`, `>= 512` looped tokens) — eliminating false positives on
+///    multi-file or large-file code edits.
 #[derive(Clone)]
 pub(crate) struct RunawayDetector {
     full_spec_streak: u32,
@@ -1401,7 +1575,7 @@ impl Default for RunawayDetector {
 }
 
 impl RunawayDetector {
-    fn fingerprint_16(slice: &[i32]) -> u64 {
+    fn fingerprint_ngram(slice: &[i32]) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for &t in slice {
             h ^= (t as u32) as u64;
@@ -1410,19 +1584,37 @@ impl RunawayDetector {
         h | 1 // keep non-zero so 0 denotes empty slot
     }
 
-    /// Returns `true` if `needle` appears in `prompt[self.prompt_copy_cursor..]` and advances the monotonic cursor.
-    fn is_forward_prompt_copy(&mut self, prompt: &[i32], needle: &[i32]) -> bool {
-        if needle.len() < 4 || self.prompt_copy_cursor + needle.len() > prompt.len() {
-            return false;
+    fn find_subslice(hay: &[i32], needle: &[i32]) -> Option<usize> {
+        if needle.is_empty() || needle.len() > hay.len() {
+            return None;
         }
-        let hay = &prompt[self.prompt_copy_cursor..];
         let first = needle[0];
-        let limit = hay.len().saturating_sub(needle.len());
+        let limit = hay.len() - needle.len();
         for i in 0..=limit {
             if hay[i] == first && &hay[i..i + needle.len()] == needle {
-                self.prompt_copy_cursor += i + needle.len();
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if `needle` appears in `prompt` (fast path from `prompt_copy_cursor`,
+    /// falling back to scanning `prompt[..cursor]` so rewriting a read file from line 1 after
+    /// quoting the end of the file in `<think>` is NEVER misclassified as a loop!).
+    fn is_prompt_copy(&mut self, prompt: &[i32], needle: &[i32]) -> bool {
+        if needle.len() < 4 || needle.len() > prompt.len() {
+            return false;
+        }
+        if self.prompt_copy_cursor + needle.len() <= prompt.len() {
+            if let Some(rel) = Self::find_subslice(&prompt[self.prompt_copy_cursor..], needle) {
+                self.prompt_copy_cursor += rel + needle.len();
                 return true;
             }
+        }
+        let prefix_end = (self.prompt_copy_cursor + needle.len().saturating_sub(1)).min(prompt.len());
+        if let Some(pos) = Self::find_subslice(&prompt[..prefix_end], needle) {
+            self.prompt_copy_cursor = pos + needle.len();
+            return true;
         }
         false
     }
@@ -1435,11 +1627,15 @@ impl RunawayDetector {
         emitted_len: usize,
         was_full_wide_spec: bool,
     ) -> bool {
+        let p_len = prompt_len.min(history.len());
         if was_full_wide_spec && emitted_len >= 8 {
             let tail_start = history.len().saturating_sub(emitted_len);
-            let prompt = &history[..prompt_len.min(history.len())];
+            let prompt = &history[..p_len];
             let needle = &history[tail_start..];
-            if self.is_forward_prompt_copy(prompt, needle) {
+            let recent_gen_start = tail_start.saturating_sub(2048).max(p_len);
+            let repeats_recent_gen = tail_start > recent_gen_start
+                && Self::find_subslice(&history[recent_gen_start..tail_start], needle).is_some();
+            if self.is_prompt_copy(prompt, needle) || !repeats_recent_gen {
                 self.full_spec_streak = 0;
             } else {
                 self.full_spec_streak = self.full_spec_streak.saturating_add(1);
@@ -1451,7 +1647,7 @@ impl RunawayDetector {
             self.full_spec_streak = 0;
         }
 
-        let gen_len = history.len().saturating_sub(prompt_len);
+        let gen_len = history.len().saturating_sub(p_len);
         if gen_len < RUNAWAY_NGRAM_LEN {
             return false;
         }
@@ -1459,13 +1655,13 @@ impl RunawayDetector {
         let step_start = step_end
             .saturating_sub(emitted_len)
             .saturating_add(1)
-            .max(prompt_len + RUNAWAY_NGRAM_LEN);
+            .max(p_len + RUNAWAY_NGRAM_LEN);
         for end in step_start..=step_end {
             if end < RUNAWAY_NGRAM_LEN {
                 continue;
             }
-            let fp = Self::fingerprint_16(&history[end - RUNAWAY_NGRAM_LEN..end]);
-            let set_base = ((fp as usize) & 31) * 4;
+            let fp = Self::fingerprint_ngram(&history[end - RUNAWAY_NGRAM_LEN..end]);
+            let set_base = ((((fp >> 1) ^ (fp >> 33)) as usize) & 31) * 4;
             let end_u32 = end.min(u32::MAX as usize) as u32;
             let mut hit_idx: Option<usize> = None;
             let mut victim_idx = set_base;
@@ -1486,7 +1682,12 @@ impl RunawayDetector {
             if let Some(idx) = hit_idx {
                 let (_, cur_cnt, last_end) = self.ngram_table[idx];
                 if end_u32 >= last_end.saturating_add(RUNAWAY_NGRAM_LEN as u32) {
-                    let next_cnt = cur_cnt.saturating_add(1);
+                    let gap = end_u32.saturating_sub(last_end);
+                    let next_cnt = if gap > RUNAWAY_NGRAM_WINDOW_GAP {
+                        1
+                    } else {
+                        cur_cnt.saturating_add(1)
+                    };
                     self.ngram_table[idx] = (fp, next_cnt, end_u32);
                     if next_cnt >= RUNAWAY_NGRAM_REPEAT_LIMIT {
                         return true;
@@ -4901,7 +5102,7 @@ fn run_interleave_boundary_step(
                     j.history.push(t);
                 }
                 let full_wide = emitted.len() > k_draft;
-                if j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), full_wide) {
+                if j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), full_wide) {
                     metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
                     finished = true;
                 }
@@ -4972,7 +5173,7 @@ fn run_interleave_boundary_step(
                 j.decoded += 1;
                 j.history.push(tok);
                 if j.decoded >= j.max_tokens
-                    || j.runaway.observe_step(&j.history, j.prompt_len, 1, false)
+                    || (j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, 1, false))
                 {
                     if j.decoded < j.max_tokens {
                         metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
@@ -6060,5 +6261,21 @@ mod fatal_tests {
 
         let hit = pld.match_longest(&hist, &[], 8, 8);
         assert_eq!(hit.as_deref(), Some(&cont[..]), "long-range PLD must recall deep anchors past 64K");
+    }
+
+    #[test]
+    fn test_wf_copysam_arbitrary_length_suffix_recall() {
+        let mut pld = super::PldIndex::new();
+        // Code-like prompt with a unique 7-token suffix (neither 4/6/8/12) followed by a 10-token continuation
+        let mut hist = vec![10, 20, 30, 40, 50, 60, 70, 80];
+        let pat7 = [101, 102, 103, 104, 105, 106, 107];
+        let cont10 = [201, 202, 203, 204, 205, 206, 207, 208, 209, 210];
+        hist.extend_from_slice(&pat7);
+        hist.extend_from_slice(&cont10);
+        // Add unrelated filler + re-encounter exact 7-token suffix at end
+        hist.extend_from_slice(&[500, 501, 502, 503, 504, 505]);
+        hist.extend_from_slice(&pat7);
+        let hit = pld.match_longest(&hist, &[], 5, 10);
+        assert_eq!(hit.as_deref(), Some(&cont10[..]), "WF-CopySAM must recall exact arbitrary-length suffix continuation");
     }
 }

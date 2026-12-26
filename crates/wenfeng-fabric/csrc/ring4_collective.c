@@ -58,6 +58,7 @@ typedef struct {
     struct ibv_qp*      qp;
     struct ibv_qp_ex*   qpx;
     struct ibv_mr*      mr;
+    struct ibv_mr*      mr_ro; /* PCIe Relaxed Ordering MR for bulk payload lkey (fallback to mr) */
     int                 max_inline;
     int                 gid_idx;
     uint32_t            unsignaled;
@@ -282,6 +283,7 @@ static int init_rail(
         r->ctx = donor->ctx;
         r->base_pd = donor->base_pd;
         r->mr = donor->mr;
+        r->mr_ro = donor->mr_ro;
         r->active_mtu = donor->active_mtu;
         r->owns_device_res = 0;
     } else {
@@ -366,6 +368,12 @@ static int init_rail(
                     dev_name, slab_bytes >> 20, errno);
             return -5;
         }
+#ifdef IBV_ACCESS_RELAXED_ORDERING
+        r->mr_ro = ibv_reg_mr(r->base_pd, slab, slab_bytes,
+                              IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+                              IBV_ACCESS_RELAXED_ORDERING);
+#endif
+        if (!r->mr_ro) r->mr_ro = r->mr;
     }
 
     struct ibv_td_init_attr tda;
@@ -459,6 +467,8 @@ static void destroy_rails(RailLink next_r[2], RailLink prev_r[2]) {
     /* Pass 2: deregister MRs, dealloc base PDs, and close device contexts on owners only */
     for (int i = 0; i < 4; ++i) {
         if (all[i]->owns_device_res) {
+            if (all[i]->mr_ro && all[i]->mr_ro != all[i]->mr) { ibv_dereg_mr(all[i]->mr_ro); }
+            all[i]->mr_ro = NULL;
             if (all[i]->mr)      { ibv_dereg_mr(all[i]->mr);        all[i]->mr = NULL; }
             if (all[i]->base_pd) { ibv_dealloc_pd(all[i]->base_pd); all[i]->base_pd = NULL; }
             if (all[i]->ctx)     { ibv_close_device(all[i]->ctx);   all[i]->ctx = NULL; }
@@ -585,7 +595,8 @@ static int post_write_and_flag_opt(
             if ((int)payload_bytes <= r->max_inline) {
                 ibv_wr_set_inline_data(r->qpx, slab + local_off, payload_bytes);
             } else {
-                ibv_wr_set_sge(r->qpx, r->mr->lkey, (uintptr_t)(slab + local_off), (uint32_t)payload_bytes);
+                uint32_t data_lkey = r->mr_ro ? r->mr_ro->lkey : r->mr->lkey;
+                ibv_wr_set_sge(r->qpx, data_lkey, (uintptr_t)(slab + local_off), (uint32_t)payload_bytes);
             }
         }
     }
@@ -2195,7 +2206,123 @@ typedef struct {
     size_t          async_arg;
     int             async_rc;
     int             peer_faulted; /* atomically CAS-latched to first non-zero fault code so close() skips blocking barrier */
+    /* Optional cuMemCreate(HOST_NUMA) VA backing for 236 GB/s GPU-direct RDMA reads (fallback: posix_memalign) */
+    int             slab_is_cumem;
+    uint64_t        slab_cumem_handle;
+    size_t          slab_cumem_size;
 } WenfengRing4Handle;
+
+/* Clean-room dynamic CUDA Driver VMM HOST_NUMA allocator (zero -lcuda link dep!).
+ * Unlocks full 236 GB/s GPU read bandwidth on GB10 UMA RDMA slab vs 163 GB/s cudaHostRegisterMapped. */
+typedef int (*wf_cuInit_fn)(unsigned int);
+typedef int (*wf_cuMemGetGran_fn)(size_t*, const void*, int);
+typedef int (*wf_cuMemCreate_fn)(uint64_t*, size_t, const void*, unsigned long long);
+typedef int (*wf_cuMemAddressReserve_fn)(uint64_t*, size_t, size_t, uint64_t, unsigned long long);
+typedef int (*wf_cuMemMap_fn)(uint64_t, size_t, size_t, uint64_t, unsigned long long);
+typedef int (*wf_cuMemSetAccess_fn)(uint64_t, size_t, const void*, size_t);
+typedef int (*wf_cuMemUnmap_fn)(uint64_t, size_t);
+typedef int (*wf_cuMemRelease_fn)(uint64_t);
+typedef int (*wf_cuMemAddressFree_fn)(uint64_t, size_t);
+
+typedef struct {
+    int type;
+    int id;
+} WfCuMemLocation;
+
+typedef struct {
+    int type;
+    int requestedHandleTypes;
+    WfCuMemLocation location;
+    void* win32HandleMetaData;
+    struct {
+        unsigned char compressionType;
+        unsigned char gpuDirectRDMACapable;
+        unsigned short usage;
+        unsigned char reserved[4];
+    } allocFlags;
+} WfCuMemAllocationProp;
+
+typedef struct {
+    WfCuMemLocation location;
+    int flags;
+} WfCuMemAccessDesc;
+
+static void* ring4_try_alloc_host_numa_slab(size_t bytes, uint64_t* out_handle, size_t* out_mapped_bytes) {
+    const char* disable = getenv("WENFENG_RDMA_HOST_NUMA");
+    if (disable && disable[0] == '0') return NULL;
+    void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return NULL;
+    wf_cuInit_fn              p_init    = (wf_cuInit_fn)dlsym(lib, "cuInit");
+    wf_cuMemGetGran_fn        p_gran    = (wf_cuMemGetGran_fn)dlsym(lib, "cuMemGetAllocationGranularity");
+    wf_cuMemCreate_fn         p_create  = (wf_cuMemCreate_fn)dlsym(lib, "cuMemCreate");
+    wf_cuMemAddressReserve_fn p_reserve = (wf_cuMemAddressReserve_fn)dlsym(lib, "cuMemAddressReserve");
+    wf_cuMemMap_fn            p_map     = (wf_cuMemMap_fn)dlsym(lib, "cuMemMap");
+    wf_cuMemSetAccess_fn      p_access  = (wf_cuMemSetAccess_fn)dlsym(lib, "cuMemSetAccess");
+    wf_cuMemUnmap_fn          p_unmap   = (wf_cuMemUnmap_fn)dlsym(lib, "cuMemUnmap");
+    wf_cuMemRelease_fn        p_release = (wf_cuMemRelease_fn)dlsym(lib, "cuMemRelease");
+    wf_cuMemAddressFree_fn    p_afree   = (wf_cuMemAddressFree_fn)dlsym(lib, "cuMemAddressFree");
+    if (!p_init || !p_gran || !p_create || !p_reserve || !p_map || !p_access || !p_unmap || !p_release || !p_afree) {
+        return NULL;
+    }
+    if (p_init(0) != 0) return NULL;
+    WfCuMemAllocationProp prop;
+    memset(&prop, 0, sizeof(prop));
+    prop.type = 1; /* CU_MEM_ALLOCATION_TYPE_PINNED */
+    prop.location.type = 3; /* CU_MEM_LOCATION_TYPE_HOST_NUMA */
+    prop.location.id = 0;
+    size_t gran = 2ULL * 1024ULL * 1024ULL;
+    if (p_gran(&gran, &prop, 0 /* CU_MEM_ALLOC_GRANULARITY_MINIMUM */) != 0 || gran == 0) return NULL;
+    size_t aligned = ((bytes + gran - 1ULL) / gran) * gran;
+    uint64_t handle = 0;
+    if (p_create(&handle, aligned, &prop, 0) != 0) return NULL;
+    uint64_t ptr = 0;
+    if (p_reserve(&ptr, aligned, gran, 0, 0) != 0) {
+        p_release(handle);
+        return NULL;
+    }
+    if (p_map(ptr, aligned, 0, handle, 0) != 0) {
+        p_afree(ptr, aligned);
+        p_release(handle);
+        return NULL;
+    }
+    WfCuMemAccessDesc desc[2];
+    memset(desc, 0, sizeof(desc));
+    desc[0].location.type = 3; /* HOST_NUMA */
+    desc[0].location.id = 0;
+    desc[0].flags = 3; /* CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
+    desc[1].location.type = 1; /* CU_MEM_LOCATION_TYPE_DEVICE */
+    desc[1].location.id = 0;
+    desc[1].flags = 3;
+    if (p_access(ptr, aligned, desc, 2) != 0) {
+        p_unmap(ptr, aligned);
+        p_afree(ptr, aligned);
+        p_release(handle);
+        return NULL;
+    }
+    *out_handle = handle;
+    *out_mapped_bytes = aligned;
+    return (void*)(uintptr_t)ptr;
+}
+
+static void ring4_free_slab(WenfengRing4Handle* h) {
+    if (!h || !h->slab) return;
+    if (h->slab_is_cumem) {
+        void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (lib) {
+            wf_cuMemUnmap_fn       p_unmap   = (wf_cuMemUnmap_fn)dlsym(lib, "cuMemUnmap");
+            wf_cuMemRelease_fn     p_release = (wf_cuMemRelease_fn)dlsym(lib, "cuMemRelease");
+            wf_cuMemAddressFree_fn p_afree   = (wf_cuMemAddressFree_fn)dlsym(lib, "cuMemAddressFree");
+            uint64_t ptr = (uint64_t)(uintptr_t)h->slab;
+            if (p_unmap)   p_unmap(ptr, h->slab_cumem_size);
+            if (p_afree)   p_afree(ptr, h->slab_cumem_size);
+            if (p_release) p_release(h->slab_cumem_handle);
+        }
+    } else {
+        free(h->slab);
+    }
+    h->slab = NULL;
+    h->slab_is_cumem = 0;
+}
 
 static inline void ring4_latch_fault(WenfengRing4Handle* h, int code) {
     if (!h) return;
@@ -2312,13 +2439,17 @@ void* wenfeng_ring4_open(
     h->listen_fd = -1;
     for (int r = 0; r < 4; ++r) h->peer_fds[r] = -1;
     h->slab_bytes = 528ULL * 1024ULL * 1024ULL; /* 528 MiB slab: 256M data + 256M rx + 16M flags (fits M=16384!) */
-    void* raw = NULL;
-    int pm_rc = posix_memalign(&raw, 4096, h->slab_bytes);
-    if (pm_rc != 0) {
-        fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: posix_memalign(%zu bytes) failed (rc=%d: %s)\n",
-                rank, h->slab_bytes, pm_rc, strerror(pm_rc));
-        free(h);
-        return NULL;
+    void* raw = ring4_try_alloc_host_numa_slab(h->slab_bytes, &h->slab_cumem_handle, &h->slab_cumem_size);
+    if (raw) {
+        h->slab_is_cumem = 1;
+    } else {
+        int pm_rc = posix_memalign(&raw, 4096, h->slab_bytes);
+        if (pm_rc != 0) {
+            fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: posix_memalign(%zu bytes) failed (rc=%d: %s)\n",
+                    rank, h->slab_bytes, pm_rc, strerror(pm_rc));
+            free(h);
+            return NULL;
+        }
     }
     memset(raw, 0, h->slab_bytes);
     h->slab = (uint8_t*)raw;
@@ -2496,11 +2627,13 @@ void* wenfeng_ring4_open(
     }
     fprintf(
         stderr,
-        "[WenFeng Fabric rank=%d] mode=%s (unique_hcas=%d, mr_regs=%d) next=%s,%s prev=%s,%s gid=%d mtu=%dB tc=%d sl=%d hop=%d timeout=%d\n",
+        "[WenFeng Fabric rank=%d] mode=%s (unique_hcas=%d, mr_regs=%d, slab=%s, ro_mr=%d) next=%s,%s prev=%s,%s gid=%d mtu=%dB tc=%d sl=%d hop=%d timeout=%d\n",
         rank,
         (unique_hcas < 4) ? "switched-shared-hca" : "ring4-4hca",
         unique_hcas,
         unique_hcas,
+        h->slab_is_cumem ? "host-numa" : "posix",
+        (h->next_r[0].mr_ro && h->next_r[0].mr_ro != h->next_r[0].mr) ? 1 : 0,
         next0, next1, prev0, prev1,
         h->next_r[0].gid_idx,
         mtu_enum_to_bytes(resolve_path_mtu(rcfg.mtu_bytes, h->next_r[0].active_mtu)),
@@ -2517,7 +2650,7 @@ fail:
     }
     if (h->listen_fd >= 0) { close(h->listen_fd); h->listen_fd = -1; }
     destroy_rails(h->next_r, h->prev_r);
-    free(h->slab);
+    ring4_free_slab(h);
     free(h);
     return NULL;
 }
@@ -3391,6 +3524,6 @@ void wenfeng_ring4_close(void* handle) {
     for (int r = 0; r < 4; ++r) if (h->peer_fds[r] >= 0) close(h->peer_fds[r]);
     if (h->listen_fd >= 0) close(h->listen_fd);
     destroy_rails(h->next_r, h->prev_r);
-    free(h->slab);
+    ring4_free_slab(h);
     free(h);
 }

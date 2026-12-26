@@ -339,6 +339,7 @@ struct NrEngineCtx {
         int is_same_slot;
         int spec_active;
         int need_idx;
+        int n_ops;
         cudaGraphExec_t exec;
     } seg_graphs[kNrSegGraphCap];
     int seg_graph_next;
@@ -429,7 +430,7 @@ struct NrEngineCtx {
     int            seg_fork_join;        // Explicit Multi-Stream Fork/Join DAG in SEG_GRAPH (default 1)
     int            pdl_enabled;          // Blackwell sm_121a PDL (griddepcontrol + cudaLaunchKernelEx, default 1)
     int            pdl_max_m;            // Balanced PDL cutoff (default 16: prevents C=8+ SM starvation!)
-    int            l2_prefetch;          // In-Graph Shadow L2 Prefetch during CX-7 AG4 dead window (default 1)
+    int            l2_prefetch;          // In-Graph Shadow L2 Prefetch during CX-7 AG4 dead window (default 0)
     int32_t       *d_dspark_prev_toks, *d_spec_base_pos_tbl;
     float         *d_dspark_inv_temps;   // [max_slots] Coupled Gumbel-Max inv_temp
     uint64_t      *d_dspark_seeds;       // [max_slots] Coupled Gumbel-Max step_j seed
@@ -3511,7 +3512,8 @@ extern "C" int nr_engine_layer_ffn_batch(
     } else if (use_decode_moe_tc) {
         ntc_moe_build_csr_kernel<<<1, 256, 0, c->stream>>>(
             c->d_top6_ids, c->d_top6_rw, c->d_csr_offs, c->d_csr_tok, c->d_csr_pair, c->d_csr_rw,
-            c->d_csr_active_eid, c->d_csr_num_active, M, c->d_work_ctr);
+            c->d_csr_active_eid, c->d_csr_num_active, M, c->d_work_ctr,
+            c->d_slots, c->max_slots - 1);
         // Disable lossy BF16 atomic reduction (direct_red_sh) in lossless mode: exact FP32 reduce6+sh gives 0.000000 determinism!
         const bool direct_red_sh = (c->prefill_mxfp4 != 0 && M >= 41 && sh_async && use_bf16);
         if (M <= 384) {
@@ -3540,7 +3542,7 @@ extern "C" int nr_engine_layer_ffn_batch(
                         c->d_work_ctr + 1 + st, c->d_moe_out_bf16, L.exp_s2_pk, st * 20, 20, 2560);
                     if (st == 0) cudaStreamWaitEvent(c->stream, c->ev_sh_done, 0);
                     ntc_moe_reduce6_plus_sh_bf16_kernel<<<dim3(2, M), 160, 0, c->stream>>>(
-                        c->d_moe_out_bf16, c->d_sh_out_bf16, ffn_bf16_dst, M, nullptr, st * 2560, 2560);
+                        c->d_moe_out_bf16, c->d_sh_out_bf16, ffn_bf16_dst, M, c->d_top6_ids, st * 2560, 2560);
                 }
                 sh_fused_done = true;
                 ffn_wrote_bf16 = true;
@@ -3577,7 +3579,7 @@ extern "C" int nr_engine_layer_ffn_batch(
                         c->d_work_ctr + 1 + st, c->d_moe_out_bf16, L.exp_s2_pk, st * 20, 20, 2560);
                     if (st == 0) cudaStreamWaitEvent(c->stream, c->ev_sh_done, 0);
                     ntc_moe_reduce6_plus_sh_bf16_kernel<<<dim3(2, M), 160, 0, c->stream>>>(
-                        c->d_moe_out_bf16, c->d_sh_out_bf16, ffn_bf16_dst, M, nullptr, st * 2560, 2560);
+                        c->d_moe_out_bf16, c->d_sh_out_bf16, ffn_bf16_dst, M, c->d_top6_ids, st * 2560, 2560);
                 }
                 sh_fused_done = true;
                 ffn_wrote_bf16 = true;
@@ -3844,7 +3846,7 @@ extern "C" int nr_engine_launch_segment_ag4(
         if (e.exec && e.seg_id == seg_id && e.M == M && e.is_same_slot == is_same_slot
             && e.spec_active == spec_active && e.need_idx == need_idx) {
             WENFENG_CHECK(cudaGraphLaunch(e.exec, c->stream));
-            return 0;
+            return e.n_ops;
         }
     }
 
@@ -3864,6 +3866,7 @@ extern "C" int nr_engine_launch_segment_ag4(
     const bool ffn_need_x_f16    = (M >= 2 && M <= 16 && (!use_decode_moe_tc || !use_sh_m16_tc));
     const bool ffn_need_x_fp8    = (M == 1 || M >= 17 || use_decode_moe_tc || use_sh_m16_tc);
     uint8_t* mb_base = reinterpret_cast<uint8_t*>(c->d_rdma_mapped);
+    int n_ops = 0;
 
     const bool use_pdl = (c->pdl_enabled != 0) && (M <= c->pdl_max_m);
     // In pure lossless MXFP8 (dec_nvfp4==0), 128B-coalesced m16 MXFP8 Tensor Core beats scalar GEMV by 1.6x-2.1x!
@@ -4380,12 +4383,14 @@ extern "C" int nr_engine_launch_segment_ag4(
                                                 : (L.gate_p12_data ? L.gate_p12_data : reinterpret_cast<const uint8_t*>(L.gate_w));
             const size_t pf_gate_bytes = L.gate_wi8 ? (static_cast<size_t>(kNExp) * kNH)
                                                     : (L.gate_p12_data ? (static_cast<size_t>(kNExp) * (kNH / 32) * 48ULL) : (static_cast<size_t>(kNExp) * kNH * 2ULL));
-            nr_l2_prefetch_bytes_kernel<<<4, 256, 0, c->copy_stream>>>(
+            nr_l2_prefetch_bytes_kernel<<<1, 32, 0, c->copy_stream>>>(
                 L.sh_w1, static_cast<size_t>(kNMoeI) * kNH,
                 L.sh_w3, static_cast<size_t>(kNMoeI) * kNH,
-                pf_gate, pf_gate_bytes);
+                pf_gate, pf_gate_bytes,
+                c->d_mb_seq, 25000ULL);
         }
         nr_rdma_mailbox_ag4_kernel<<<1, 1, 0, c->stream>>>(mb_base, c->d_mb_seq, static_cast<uint32_t>(M * kNH), 0u);
+        n_ops++;
         if (c->async_mhc) {
             cudaStreamWaitEvent(c->stream, c->ev_mhc_done, 0);
         }
@@ -4490,7 +4495,8 @@ extern "C" int nr_engine_launch_segment_ag4(
         __nv_bfloat16* ffn_dst = nr_ag4_slot(c->d_rdma_mapped, 1, c->rank, M);
         nr_launch_maybe_pdl(use_pdl, dim3(1), dim3(256), 0, c->stream, ntc_moe_build_csr_kernel,
             c->d_top6_ids, c->d_top6_rw, c->d_csr_offs, c->d_csr_tok, c->d_csr_pair, c->d_csr_rw,
-            c->d_csr_active_eid, c->d_csr_num_active, M, c->d_work_ctr);
+            c->d_csr_active_eid, c->d_csr_num_active, M, c->d_work_ctr,
+            static_cast<const int32_t*>(c->d_slots), c->max_slots - 1);
         static const int seg_sub1_max_m = []() {
             const char* e = std::getenv("WENFENG_SEG_SUB1_MAX_M");
             return (e && e[0]) ? std::max(16, std::min(512, std::atoi(e))) : 256;
@@ -4521,7 +4527,7 @@ extern "C" int nr_engine_launch_segment_ag4(
                             c->d_work_ctr + 1 + st, c->d_moe_out_bf16, L.exp_s2_pk, st * nb_per, nb_per, strip_cols);
                         if (st == 0) cudaStreamWaitEvent(c->stream, c->ev_sh_done, 0);
                         nr_launch_maybe_pdl(use_pdl, dim3(red_gx, M), dim3(160), 0, c->stream, ntc_moe_reduce6_plus_sh_bf16_kernel,
-                            c->d_moe_out_bf16, c->d_sh_out_bf16, ffn_dst, M, static_cast<const int32_t*>(nullptr), st * strip_cols, strip_cols);
+                            c->d_moe_out_bf16, c->d_sh_out_bf16, ffn_dst, M, static_cast<const int32_t*>(c->d_top6_ids), st * strip_cols, strip_cols);
                     }
                 } else {
                     nr_launch_maybe_pdl(use_pdl, dim3(144), dim3(128), 0, c->stream, ntc_moe_decode_w2_fast576_sm121_kernel<1, false>,
@@ -4530,7 +4536,7 @@ extern "C" int nr_engine_launch_segment_ag4(
                         c->d_work_ctr + 1, c->d_moe_out_bf16, L.exp_s2_pk, 0, 40, 5120);
                     cudaStreamWaitEvent(c->stream, c->ev_sh_done, 0);
                     nr_launch_maybe_pdl(use_pdl, dim3((640 + 255) / 256, M), dim3(256), 0, c->stream, ntc_moe_reduce6_plus_sh_bf16_kernel,
-                        c->d_moe_out_bf16, c->d_sh_out_bf16, ffn_dst, M, static_cast<const int32_t*>(nullptr), 0, 5120);
+                        c->d_moe_out_bf16, c->d_sh_out_bf16, ffn_dst, M, static_cast<const int32_t*>(c->d_top6_ids), 0, 5120);
                 }
             } else {
                 const int w13_grid_l = c->w13_ctas_overridden ? c->w13_ctas : 144;
@@ -4547,7 +4553,7 @@ extern "C" int nr_engine_launch_segment_ag4(
                         c->d_work_ctr + 1 + st, c->d_moe_out_bf16, L.exp_s2_pk, st * nb_per, nb_per, strip_cols);
                     if (st == 0) cudaStreamWaitEvent(c->stream, c->ev_sh_done, 0);
                     nr_launch_maybe_pdl(use_pdl, dim3(red_gx, M), dim3(160), 0, c->stream, ntc_moe_reduce6_plus_sh_bf16_kernel,
-                        c->d_moe_out_bf16, c->d_sh_out_bf16, ffn_dst, M, static_cast<const int32_t*>(nullptr), st * strip_cols, strip_cols);
+                        c->d_moe_out_bf16, c->d_sh_out_bf16, ffn_dst, M, static_cast<const int32_t*>(c->d_top6_ids), st * strip_cols, strip_cols);
                 }
             }
         } else if (M <= seg_sub1_max_m) {
@@ -4588,13 +4594,15 @@ extern "C" int nr_engine_launch_segment_ag4(
             cudaEventRecord(c->ev_sh_start, c->stream);
             cudaStreamWaitEvent(c->copy_stream, c->ev_sh_start, 0);
             // Overlap L2 pre-warming of next layer's wqa (6.55 MB) + wkv (2.62 MB) + top 4 MB of wqb behind ~30 us CX-7 AG4!
-            nr_l2_prefetch_bytes_kernel<<<4, 256, 0, c->copy_stream>>>(
+            nr_l2_prefetch_bytes_kernel<<<1, 32, 0, c->copy_stream>>>(
                 NL.wqa_w, 1280ULL * kNH,
                 NL.wkv_w, 512ULL * kNH,
-                NL.wqb_w, 4ULL * 1024ULL * 1024ULL);
+                NL.wqb_w, 4ULL * 1024ULL * 1024ULL,
+                c->d_mb_seq, 32000ULL);
             cudaEventRecord(c->ev_sh_done, c->copy_stream);
         }
         nr_rdma_mailbox_ag4_kernel<<<1, 1, 0, c->stream>>>(mb_base, c->d_mb_seq, static_cast<uint32_t>(M * kNH), 1u);
+        n_ops++;
         if (did_ffn_pf) {
             cudaStreamWaitEvent(c->stream, c->ev_sh_done, 0);
         }
@@ -4640,9 +4648,9 @@ extern "C" int nr_engine_launch_segment_ag4(
     int slot = c->seg_graph_next % NrEngineCtx::kNrSegGraphCap;
     c->seg_graph_next = (slot + 1) % NrEngineCtx::kNrSegGraphCap;
     if (c->seg_graphs[slot].exec) cudaGraphExecDestroy(c->seg_graphs[slot].exec);
-    c->seg_graphs[slot] = {seg_id, M, is_same_slot, spec_active, need_idx, exec};
+    c->seg_graphs[slot] = {seg_id, M, is_same_slot, spec_active, need_idx, n_ops, exec};
     WENFENG_CHECK(cudaGraphLaunch(exec, c->stream));
-    return 0;
+    return n_ops;
 }
 
 static int nr_engine_lm_head_from_x_bf16(
@@ -4891,16 +4899,66 @@ static int nr_engine_lm_head_gumbel_from_x_bf16(
     uint64_t* d_sd = reinterpret_cast<uint64_t*>(c->d_top64_ids);
     WENFENG_CHECK(cudaMemcpyAsync(d_it, h_inv_temps, static_cast<size_t>(out_m) * 4ULL, cudaMemcpyHostToDevice, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(d_sd, h_seeds, static_cast<size_t>(out_m) * 8ULL, cudaMemcpyHostToDevice, c->stream));
-    if (out_m >= 2 && np4_cublaslt_bf16_f32(
-            c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, c->head_bf16, c->d_x_bf16, c->d_sub_f32, out_m, kNVocabL, kNH)) {
-        // cuBLASLt BF16 TC exact logits -> d_sub_f32 [out_m, 32320]
+    static const bool cert_gumbel_on = []() {
+        const char* e = std::getenv("WENFENG_CERT_GUMBEL");
+        return !(e && e[0] == '0');
+    }();
+    static const bool cert_fp6_gumbel_on = []() {
+        const char* e = std::getenv("WENFENG_CERT_FP6");
+        return !(e && e[0] == '0');
+    }();
+    const int vocab_off = c->rank * kNVocabL;
+    if (cert_gumbel_on && vmask == nullptr && out_m >= 1 && out_m <= 16
+        && c->dspark_head_fp4 != nullptr && c->cert_fp4_bd != nullptr && c->cert_wi8 != nullptr) {
+        // Wave A: 0-ULP Certified MXFP4/MXFP6 Coupled Gumbel-Max LM Head (87.8-124 MiB vs 331 MiB BF16 -> -0.80 ms/step!)
+        float* d_xmeta_i8 = c->d_xmeta_batch + 64;
+        nr_cert_fp4_prep_batch_kernel<<<out_m, 256, 0, c->stream>>>(
+            c->d_x_bf16, c->d_x_fp8, c->d_x_sc, c->d_xmeta_batch,
+            c->d_xq_batch, d_xmeta_i8,
+            c->d_blb_batch, c->d_sv_batch, c->d_bpk, c->d_nsurv_batch, out_m);
+        if (cert_fp6_gumbel_on && out_m >= 2 && c->dspark_head_fp6_lo != nullptr && c->cert_fp6_bd != nullptr) {
+            nr_cert_mxfp6_pass1_batch_kernel<<<(kNVocabL + 63) / 64, 256, 0, c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
+                c->dspark_head_fp6_lo, c->dspark_head_fp6_hi, c->dspark_head_sc6,
+                c->cert_fp6_bd, c->cert_fp6_wn,
+                c->d_xmeta_batch, c->d_sub_f32, c->d_blb_batch, c->d_sv_batch, out_m, kNVocabL,
+                d_it, d_sd, vocab_off);
+        } else {
+            nr_cert_mxfp4_pass1_batch_kernel<<<(kNVocabL + 63) / 64, 256, 0, c->stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
+                c->dspark_head_fp4, c->dspark_head_sc4, c->cert_fp4_bd, c->cert_fp4_wn,
+                c->d_xmeta_batch, c->d_sub_f32, c->d_blb_batch, c->d_sv_batch, out_m, kNVocabL,
+                d_it, d_sd, vocab_off);
+        }
+        nr_cert_seed_bf16_batch_kernel<<<out_m, 32, 0, c->stream>>>(
+            c->d_x_bf16, c->head_bf16, c->d_sv_batch, c->d_blb_batch, out_m, kNVocabL, kNH,
+            d_it, d_sd, vocab_off);
+        if (out_m <= 4) {
+            nr_cert_i8_refine_batch_kernel<<<144, 256, 0, c->stream>>>(
+                c->d_sub_f32, c->d_xq_batch, c->cert_wi8, c->cert_sc, c->cert_bd, c->cert_wn,
+                d_xmeta_i8, c->d_blb_batch, c->d_surv_batch, c->d_nsurv_batch, out_m, kNVocabL,
+                d_it, d_sd, vocab_off);
+        } else {
+            nr_cert_i8_refine_batch_m16_kernel<<<144, 256, 0, c->stream>>>(
+                c->d_sub_f32, c->d_xq_batch, c->cert_wi8, c->cert_sc, c->cert_bd, c->cert_wn,
+                d_xmeta_i8, c->d_blb_batch, c->d_surv_batch, c->d_nsurv_batch, out_m, kNVocabL,
+                d_it, d_sd, vocab_off);
+        }
+        nr_cert_rescore_bf16_batch_kernel<<<dim3(16, out_m), 256, 0, c->stream>>>(
+            c->d_x_bf16, c->head_bf16, c->d_surv_batch, c->d_nsurv_batch, c->d_bpk, out_m, kNVocabL, kNH,
+            d_it, d_sd, vocab_off);
     } else {
-        nr_linear_bf16_batch_kernel<<<dim3((kNVocabL + 7) / 8, out_m), 256, 0, c->stream>>>(
-            c->d_x_bf16, c->head_bf16, c->d_sub_f32, out_m, kNVocabL, kNH);
+        if (out_m >= 2 && np4_cublaslt_bf16_f32(
+                c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, c->head_bf16, c->d_x_bf16, c->d_sub_f32, out_m, kNVocabL, kNH)) {
+            // cuBLASLt BF16 TC exact logits -> d_sub_f32 [out_m, 32320]
+        } else {
+            nr_linear_bf16_batch_kernel<<<dim3((kNVocabL + 7) / 8, out_m), 256, 0, c->stream>>>(
+                c->d_x_bf16, c->head_bf16, c->d_sub_f32, out_m, kNVocabL, kNH);
+        }
+        const int vmask_stride = (vmask && c->vocab_mask_rows >= out_m) ? c->vocab_mask_stride : 0;
+        nr_argmax_rows_f32_gumbel_kernel<<<out_m, 256, 0, c->stream>>>(
+            c->d_sub_f32, d_it, d_sd, c->d_bpk, out_m, kNVocabL, vmask, vmask_stride, vocab_off);
     }
-    const int vmask_stride = (vmask && c->vocab_mask_rows >= out_m) ? c->vocab_mask_stride : 0;
-    nr_argmax_rows_f32_gumbel_kernel<<<out_m, 256, 0, c->stream>>>(
-        c->d_sub_f32, d_it, d_sd, c->d_bpk, out_m, kNVocabL, vmask, vmask_stride, c->rank * kNVocabL);
     std::vector<unsigned long long> h_pk(out_m);
     WENFENG_CHECK(cudaMemcpyAsync(h_pk.data(), c->d_bpk, static_cast<size_t>(out_m) * 8ULL, cudaMemcpyDeviceToHost, c->stream));
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
@@ -6362,6 +6420,66 @@ extern "C" int nr_engine_dspark_markov_step_conf_sampled(
     std::memcpy(&lg, &raw_f, 4);
     *h_out_local_id    = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(pk & 0xFFFFFFFFu));
     *h_out_local_logit = lg;
+    return 0;
+}
+
+extern "C" int nr_engine_dspark_markov_treeq_conf_sampled(
+    void* handle, int blk, int q_cnt,
+    const int32_t* h_step_js, const int32_t* h_prev_toks,
+    float inv_temp, const uint64_t* h_gumbel_seeds,
+    int32_t* h_out_local_ids, float* h_out_local_logits, float* h_out_conf_probs
+) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c || !c->dspark_loaded || q_cnt <= 0 || q_cnt > 4) return -1;
+    (void)blk;
+    const bool do_conf = (h_out_conf_probs != nullptr && c->dspark_conf_w != nullptr);
+    const bool pinned  = (c->h_dspark_stage != nullptr);
+    uint8_t* h_mk = pinned ? (reinterpret_cast<uint8_t*>(c->h_dspark_stage) + 8192) : nullptr;
+    static const bool c1_force_int8_mk = (std::getenv("WENFENG_C1_HEAD_INT8") != nullptr && std::getenv("WENFENG_C1_HEAD_INT8")[0] == '1');
+    const bool use_hot = (c->dspark_hot_v > 0 && c->dspark_hot_fp4 != nullptr && !c1_force_int8_mk);
+    const int V_mk = use_hot ? c->dspark_hot_v : kNVocabL;
+    const int8_t* mk_i8 = use_hot ? c->dspark_hot_mk_i8 : c->dspark_mk_head_i8;
+    const float*  mk_sc = use_hot ? c->dspark_hot_mk_sc : c->dspark_mk_head_sc;
+
+    int ss[4] = { 0, 0, 0, 0 };
+    int ps[4] = { -1, -1, -1, -1 };
+    uint64_t gs[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    for (int q = 0; q < q_cnt; ++q) {
+        ss[q] = h_step_js[q];
+        ps[q] = h_prev_toks[q];
+        gs[q] = h_gumbel_seeds ? h_gumbel_seeds[q] : 0ULL;
+    }
+    WENFENG_CHECK(cudaMemsetAsync(c->d_bpk, 0, static_cast<size_t>(q_cnt) * 8, c->stream));
+    ndsp_markov_argmax_treeq_kernel<<<192, 256, 0, c->stream>>>(
+        c->d_dspark_base_logits, c->dspark_mk_embed, mk_i8, mk_sc, V_mk, q_cnt,
+        ss[0], ss[1], ss[2], ss[3], ps[0], ps[1], ps[2], ps[3],
+        gs[0], gs[1], gs[2], gs[3], c->d_bpk,
+        c->rank * kNVocabL, inv_temp, use_hot ? c->dspark_hot_base_local : 0, c->rank);
+    if (do_conf) {
+        ndsp_confidence_eval_treeq_kernel<<<q_cnt, 256, 0, c->stream>>>(
+            c->d_x_bf16, c->dspark_mk_embed, c->dspark_conf_w, q_cnt,
+            ss[0], ss[1], ss[2], ss[3], ps[0], ps[1], ps[2], ps[3], c->d_dspark_conf_out);
+        WENFENG_CHECK(cudaMemcpyAsync(pinned ? reinterpret_cast<float*>(h_mk + 1600) : h_out_conf_probs,
+                                      c->d_dspark_conf_out, static_cast<size_t>(q_cnt) * 4, cudaMemcpyDeviceToHost, c->stream));
+    } else if (h_out_conf_probs != nullptr) {
+        for (int q = 0; q < q_cnt; ++q) h_out_conf_probs[q] = 1.0f;
+    }
+    unsigned long long pk_stack[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    unsigned long long* pk_dst = pinned ? reinterpret_cast<unsigned long long*>(h_mk + 1024) : pk_stack;
+    WENFENG_CHECK(cudaMemcpyAsync(pk_dst, c->d_bpk, static_cast<size_t>(q_cnt) * 8, cudaMemcpyDeviceToHost, c->stream));
+    WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    if (pinned && do_conf) {
+        std::memcpy(h_out_conf_probs, h_mk + 1600, static_cast<size_t>(q_cnt) * 4);
+    }
+    for (int q = 0; q < q_cnt; ++q) {
+        const unsigned long long pk = pk_dst[q];
+        uint32_t ord_f = static_cast<uint32_t>(pk >> 32);
+        uint32_t raw_f = (ord_f & 0x80000000u) ? (ord_f ^ 0x80000000u) : (~ord_f);
+        float best_f = 0.0f;
+        std::memcpy(&best_f, &raw_f, 4);
+        h_out_local_ids[q]    = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(pk & 0xFFFFFFFFu));
+        h_out_local_logits[q] = best_f;
+    }
     return 0;
 }
 

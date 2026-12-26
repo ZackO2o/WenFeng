@@ -1184,7 +1184,10 @@ __global__ void nr_cert_seed_bf16_batch_kernel(
     const __nv_bfloat16* __restrict__ head_bf16,
     const unsigned long long* __restrict__ seed_v,
     unsigned long long* __restrict__ best_lb,
-    int M, int V, int K
+    int M, int V, int K,
+    const float* __restrict__ inv_temps = nullptr,
+    const uint64_t* __restrict__ gumbel_seeds = nullptr,
+    int vocab_rank_offset = 0
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -1206,7 +1209,15 @@ __global__ void nr_cert_seed_bf16_batch_kernel(
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-    if (lane == 0) atomicMax(best_lb + m, nr_f64_to_ord(static_cast<double>(acc)));
+    if (lane == 0) {
+        double sc = static_cast<double>(acc);
+        if (inv_temps != nullptr && inv_temps[m] > 0.0f) {
+            const float it = inv_temps[m];
+            const float g = nr_splitmix64_gumbel(gumbel_seeds[m], vocab_rank_offset + r);
+            sc = static_cast<double>(fmaf(acc, it, g));
+        }
+        atomicMax(best_lb + m, nr_f64_to_ord(sc));
+    }
 }
 
 __global__ void nr_cert_filter_batch_kernel(
@@ -1232,7 +1243,10 @@ __global__ void nr_cert_rescore_bf16_batch_kernel(
     const int32_t* __restrict__ surv,
     const int32_t* __restrict__ nsurv,
     unsigned long long* __restrict__ best_pack,
-    int M, int V, int K
+    int M, int V, int K,
+    const float* __restrict__ inv_temps = nullptr,
+    const uint64_t* __restrict__ gumbel_seeds = nullptr,
+    int vocab_rank_offset = 0
 ) {
     const int m = static_cast<int>(blockIdx.y);
     if (m >= M) return;
@@ -1244,6 +1258,8 @@ __global__ void nr_cert_rescore_bf16_batch_kernel(
     const int sw = static_cast<int>(gridDim.x) * 8;
     const uint4* xr = reinterpret_cast<const uint4*>(X + static_cast<size_t>(m) * K);
     const int32_t* surv_m = surv + static_cast<size_t>(m) * 2048;
+    const float it = (inv_temps != nullptr) ? inv_temps[m] : 0.0f;
+    const uint64_t gseed = (it > 0.0f && gumbel_seeds != nullptr) ? gumbel_seeds[m] : 0ULL;
     __shared__ unsigned long long sm_p[8];
     unsigned long long bp = 0ULL;
     for (int s = gw; s < ns; s += sw) {
@@ -1263,7 +1279,8 @@ __global__ void nr_cert_rescore_bf16_batch_kernel(
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
         if (lane == 0) {
-            unsigned long long pk = (static_cast<unsigned long long>(nr_f32_to_ord_u32(acc)) << 32)
+            const float score = (it > 0.0f) ? fmaf(acc, it, nr_splitmix64_gumbel(gseed, vocab_rank_offset + r)) : acc;
+            unsigned long long pk = (static_cast<unsigned long long>(nr_f32_to_ord_u32(score)) << 32)
                                   | static_cast<unsigned long long>(0xFFFFFFFFu - static_cast<uint32_t>(r));
             if (pk > bp) bp = pk;
         }
@@ -1518,28 +1535,77 @@ void nr_cert_top64_rescore_bf16_kernel(
 }
 
 // ============================================================================
-// 5d. In-Graph Shadow L2 Prefetch Kernel (runs on copy_stream during CX-7 AG4 dead window!)
-// Zero SMEM, zero spills, zero data hazard, 100% CUDA-Graphable, 0-ULP bit-exact!
+// 5d. Paced 1-Warp Blackwell Bulk L2 Prefetch Kernel (runs on copy_stream during RDMA dead window!)
+// Issues 8 KiB `cp.async.bulk.prefetch.L2.global` paced at ~200 GB/s with GPU-scope sequence-counter
+// early-stop (exits within 41 ns the instant CX-7 AG4 increments d_mb_seq!) + hard max_ns ceiling.
 // ============================================================================
-__global__ __launch_bounds__(256, 1)
+__global__ __launch_bounds__(32, 1)
 void nr_l2_prefetch_bytes_kernel(
     const uint8_t* __restrict__ ptr0, size_t bytes0,
     const uint8_t* __restrict__ ptr1, size_t bytes1,
-    const uint8_t* __restrict__ ptr2, size_t bytes2
+    const uint8_t* __restrict__ ptr2, size_t bytes2,
+    const uint64_t* __restrict__ seq_ptr = nullptr,
+    uint64_t max_ns = 30000ULL
 ) {
-    const size_t tid = static_cast<size_t>(blockIdx.x) * 256ULL + static_cast<size_t>(threadIdx.x);
-    const size_t stride = static_cast<size_t>(gridDim.x) * 256ULL * 128ULL;
-    auto pf = [&](const uint8_t* p, size_t n) {
-        if (!p || n == 0) return;
-        for (size_t off = tid * 128ULL; off < n; off += stride) {
+    const int lane = static_cast<int>(threadIdx.x);
+    if (lane != 0) return;
+    constexpr size_t kChunk = 8192ULL; // 8 KiB bulk L2 prefetch
+    constexpr uint64_t kNsPerChunk = 41ULL; // ~200 GB/s pacing (8192 B / 200 GB/s = 40.96 ns)
+    auto ld_seq = [&]() -> uint64_t {
+        uint64_t v = 0ULL;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        asm volatile("ld.relaxed.gpu.u64 %0, [%1];" : "=l"(v) : "l"(seq_ptr));
+#else
+        v = *seq_ptr;
+#endif
+        return v;
+    };
+    const uint64_t start_seq = seq_ptr ? ld_seq() : 0ULL;
+    uint64_t t0 = 0ULL;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(p + off));
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+#endif
+    uint64_t issued = 0ULL;
+    auto should_stop = [&]() -> bool {
+        if (seq_ptr && ld_seq() != start_seq) return true;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        if (max_ns > 0ULL) {
+            uint64_t now = 0ULL;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+            if (now >= t0 + max_ns) return true;
+        }
+#endif
+        return false;
+    };
+    auto pf = [&](const uint8_t* p, size_t n) -> bool {
+        if (!p || n == 0) return true;
+        for (size_t off = 0; off < n; off += kChunk) {
+            if (should_stop()) return false;
+            const uint32_t len = static_cast<uint32_t>((n - off < kChunk) ? (n - off) : kChunk);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(p + off), "r"(len));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            for (uint32_t k = 0; k < len; k += 128u) {
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(p + off + k));
+            }
+#endif
+            issued++;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            const uint64_t target = t0 + issued * kNsPerChunk;
+            for (;;) {
+                if (seq_ptr && ld_seq() != start_seq) return false;
+                uint64_t now = 0ULL;
+                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+                if (max_ns > 0ULL && now >= t0 + max_ns) return false;
+                if (now >= target) break;
+            }
 #endif
         }
+        return true;
     };
-    pf(ptr0, bytes0);
-    pf(ptr1, bytes1);
-    pf(ptr2, bytes2);
+    if (!pf(ptr0, bytes0)) return;
+    if (!pf(ptr1, bytes1)) return;
+    (void)pf(ptr2, bytes2);
 }
 
 // ============================================================================
@@ -1791,7 +1857,10 @@ void nr_cert_mxfp6_pass1_batch_kernel(
     float* __restrict__ coarse_ub_f32,        // [M, V]
     unsigned long long* __restrict__ best_lb, // [M]
     unsigned long long* __restrict__ seed_v,  // [M]
-    int M, int V
+    int M, int V,
+    const float* __restrict__ inv_temps = nullptr,
+    const uint64_t* __restrict__ gumbel_seeds = nullptr,
+    int vocab_rank_offset = 0
 ) {
     // 20-Stage 128B+64B cp.async Certified MXFP6 (e3m2) Pass-1 (4x tighter bounds -> kills Stage-2 INT8 traffic!)
     // Grid: ((V + 63) / 64), Block: 256, 42.25 KiB SMEM (2 CTAs/SM), 0 spills!
@@ -1904,10 +1973,22 @@ void nr_cert_mxfp6_pass1_batch_kernel(
                 const double exn = static_cast<double>(__ldg(x_meta + m * 3 + 2));
                 const double y   = static_cast<double>(sm.smY[m][tid]);
                 const double er  = rb * xn + wn * exn + fabs(y) * 2e-4 + 1e-4;
-                coarse_ub_f32[static_cast<size_t>(m) * V + r] = nextafterf(static_cast<float>(y + er), 1e38f);
-                lb = y - er;
-                sv = (static_cast<unsigned long long>(nr_f32_to_ord_u32(static_cast<float>(y))) << 32)
-                   | static_cast<unsigned int>(r);
+                const float it   = (inv_temps != nullptr) ? __ldg(inv_temps + m) : 0.0f;
+                if (it > 0.0f) {
+                    const double itd = static_cast<double>(it);
+                    const double gd  = static_cast<double>(nr_splitmix64_gumbel(gumbel_seeds[m], vocab_rank_offset + r));
+                    const double ym  = y * itd + gd;
+                    const double em  = er * itd + 1e-4;
+                    coarse_ub_f32[static_cast<size_t>(m) * V + r] = nextafterf(static_cast<float>(ym + em), 1e38f);
+                    lb = ym - em;
+                    sv = (static_cast<unsigned long long>(nr_f32_to_ord_u32(static_cast<float>(ym))) << 32)
+                       | static_cast<unsigned int>(r);
+                } else {
+                    coarse_ub_f32[static_cast<size_t>(m) * V + r] = nextafterf(static_cast<float>(y + er), 1e38f);
+                    lb = y - er;
+                    sv = (static_cast<unsigned long long>(nr_f32_to_ord_u32(static_cast<float>(y))) << 32)
+                       | static_cast<unsigned int>(r);
+                }
             }
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
@@ -1936,7 +2017,10 @@ void nr_cert_mxfp4_pass1_batch_kernel(
     float* __restrict__ coarse_ub_f32,        // [M, V]
     unsigned long long* __restrict__ best_lb, // [M]
     unsigned long long* __restrict__ seed_v,  // [M]
-    int M, int V
+    int M, int V,
+    const float* __restrict__ inv_temps = nullptr,
+    const uint64_t* __restrict__ gumbel_seeds = nullptr,
+    int vocab_rank_offset = 0
 ) {
     // 20-Stage 128B Full-Cache-Line cp.async Double-Buffered MXFP4 Pass-1 (2x faster, 0 scale overfetch, 0 spills!)
     // Grid: ((V + 63) / 64), Block: 256 (8 warps = 64 vocab rows, M <= 16 in 1 pass, 34.3 KiB SMEM)
@@ -2047,10 +2131,22 @@ void nr_cert_mxfp4_pass1_batch_kernel(
                 const double exn = static_cast<double>(__ldg(x_meta + m * 3 + 2));
                 const double y   = static_cast<double>(sm.smY[m][tid]);
                 const double er  = rb * xn + wn * exn + fabs(y) * 2e-4 + 1e-4;
-                coarse_ub_f32[static_cast<size_t>(m) * V + r] = nextafterf(static_cast<float>(y + er), 1e38f);
-                lb = y - er;
-                sv = (static_cast<unsigned long long>(nr_f32_to_ord_u32(static_cast<float>(y))) << 32)
-                   | static_cast<unsigned int>(r);
+                const float it   = (inv_temps != nullptr) ? __ldg(inv_temps + m) : 0.0f;
+                if (it > 0.0f) {
+                    const double itd = static_cast<double>(it);
+                    const double gd  = static_cast<double>(nr_splitmix64_gumbel(gumbel_seeds[m], vocab_rank_offset + r));
+                    const double ym  = y * itd + gd;
+                    const double em  = er * itd + 1e-4;
+                    coarse_ub_f32[static_cast<size_t>(m) * V + r] = nextafterf(static_cast<float>(ym + em), 1e38f);
+                    lb = ym - em;
+                    sv = (static_cast<unsigned long long>(nr_f32_to_ord_u32(static_cast<float>(ym))) << 32)
+                       | static_cast<unsigned int>(r);
+                } else {
+                    coarse_ub_f32[static_cast<size_t>(m) * V + r] = nextafterf(static_cast<float>(y + er), 1e38f);
+                    lb = y - er;
+                    sv = (static_cast<unsigned long long>(nr_f32_to_ord_u32(static_cast<float>(y))) << 32)
+                       | static_cast<unsigned int>(r);
+                }
             }
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
@@ -2085,7 +2181,10 @@ void nr_cert_i8_refine_batch_kernel(
     unsigned long long* __restrict__ best_lb,   // [M]
     int32_t* __restrict__ surv,                 // [M, 2048]
     int32_t* __restrict__ nsurv,                // [M]
-    int M, int V
+    int M, int V,
+    const float* __restrict__ inv_temps = nullptr,
+    const uint64_t* __restrict__ gumbel_seeds = nullptr,
+    int vocab_rank_offset = 0
 ) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int wid  = tid >> 5;
@@ -2103,15 +2202,19 @@ void nr_cert_i8_refine_batch_kernel(
     __syncthreads();
 
     double lb[4], xn[4], sx[4], exn[4];
+    float it_a[4];
+    uint64_t gs_a[4];
     #pragma unroll
     for (int m = 0; m < 4; ++m) {
         if (m < M) {
-            lb[m]  = nr_ord_to_f64(best_lb[m]);
-            xn[m]  = static_cast<double>(__ldg(x_meta_i8 + m * 3 + 0));
-            sx[m]  = static_cast<double>(__ldg(x_meta_i8 + m * 3 + 1));
-            exn[m] = static_cast<double>(__ldg(x_meta_i8 + m * 3 + 2));
+            lb[m]   = nr_ord_to_f64(best_lb[m]);
+            xn[m]   = static_cast<double>(__ldg(x_meta_i8 + m * 3 + 0));
+            sx[m]   = static_cast<double>(__ldg(x_meta_i8 + m * 3 + 1));
+            exn[m]  = static_cast<double>(__ldg(x_meta_i8 + m * 3 + 2));
+            it_a[m] = (inv_temps != nullptr) ? __ldg(inv_temps + m) : 0.0f;
+            gs_a[m] = (it_a[m] > 0.0f && gumbel_seeds != nullptr) ? gumbel_seeds[m] : 0ULL;
         } else {
-            lb[m] = 1e300; xn[m] = 0.0; sx[m] = 0.0; exn[m] = 0.0;
+            lb[m] = 1e300; xn[m] = 0.0; sx[m] = 0.0; exn[m] = 0.0; it_a[m] = 0.0f; gs_a[m] = 0ULL;
         }
     }
 
@@ -2148,7 +2251,13 @@ void nr_cert_i8_refine_batch_kernel(
             auto emit = [&](int m, int32_t acc) {
                 const double y  = static_cast<double>(acc) * rs * sx[m];
                 const double er = rb * xn[m] + wn * exn[m];
-                if (y + er >= lb[m]) {
+                double ub = y + er;
+                if (it_a[m] > 0.0f) {
+                    const double itd = static_cast<double>(it_a[m]);
+                    const double gd  = static_cast<double>(nr_splitmix64_gumbel(gs_a[m], vocab_rank_offset + r));
+                    ub = (y + er) * itd + gd + 1e-4;
+                }
+                if (ub >= lb[m]) {
                     const int idx = atomicAdd(nsurv + m, 1);
                     if (idx < 2048) surv[static_cast<size_t>(m) * 2048 + idx] = r;
                 }
@@ -2180,7 +2289,10 @@ void nr_cert_i8_refine_batch_m16_kernel(
     unsigned long long* __restrict__ best_lb,   // [M]
     int32_t* __restrict__ surv,                 // [M, 2048]
     int32_t* __restrict__ nsurv,                // [M]
-    int M, int V
+    int M, int V,
+    const float* __restrict__ inv_temps = nullptr,
+    const uint64_t* __restrict__ gumbel_seeds = nullptr,
+    int vocab_rank_offset = 0
 ) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int wid  = tid >> 5;
@@ -2192,11 +2304,15 @@ void nr_cert_i8_refine_batch_m16_kernel(
     __shared__ double sm_xn[16];
     __shared__ double sm_sx[16];
     __shared__ double sm_exn[16];
+    __shared__ float  sm_it[16];
+    __shared__ uint64_t sm_gs[16];
     if (tid < M) {
         sm_lb[tid]  = nr_ord_to_f64(best_lb[tid]);
         sm_xn[tid]  = static_cast<double>(__ldg(x_meta_i8 + tid * 3 + 0));
         sm_sx[tid]  = static_cast<double>(__ldg(x_meta_i8 + tid * 3 + 1));
         sm_exn[tid] = static_cast<double>(__ldg(x_meta_i8 + tid * 3 + 2));
+        sm_it[tid]  = (inv_temps != nullptr) ? __ldg(inv_temps + tid) : 0.0f;
+        sm_gs[tid]  = (sm_it[tid] > 0.0f && gumbel_seeds != nullptr) ? gumbel_seeds[tid] : 0ULL;
     }
     __syncthreads();
 
@@ -2249,7 +2365,13 @@ void nr_cert_i8_refine_batch_m16_kernel(
                     const int m = m_id[k];
                     const double y  = static_cast<double>(accs[k]) * rs * sm_sx[m];
                     const double er = rb * sm_xn[m] + wn * sm_exn[m];
-                    if (y + er >= sm_lb[m]) {
+                    double ub = y + er;
+                    if (sm_it[m] > 0.0f) {
+                        const double itd = static_cast<double>(sm_it[m]);
+                        const double gd  = static_cast<double>(nr_splitmix64_gumbel(sm_gs[m], vocab_rank_offset + r));
+                        ub = (y + er) * itd + gd + 1e-4;
+                    }
+                    if (ub >= sm_lb[m]) {
                         const int idx = atomicAdd(nsurv + m, 1);
                         if (idx < 2048) surv[static_cast<size_t>(m) * 2048 + idx] = r;
                     }

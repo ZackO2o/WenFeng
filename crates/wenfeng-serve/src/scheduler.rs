@@ -2270,12 +2270,16 @@ impl BatchScheduler {
                 p = guard_p;
             }
         };
+        let mut eff_guard_cfg = self.cfg.guard_cfg.clone();
+        if !params.loop_guard {
+            eff_guard_cfg.loop_ngram = 0;
+        }
         let guard = RequestThinkingGuard::new(
             params.thinking,
             params.max_tokens,
             params.effort,
             params.explicit_think_budget,
-            &self.cfg.guard_cfg,
+            &eff_guard_cfg,
         );
         let lid = plugin.lora_id as usize;
         if lid > 0 && lid < MAX_LORA_ADAPTERS {

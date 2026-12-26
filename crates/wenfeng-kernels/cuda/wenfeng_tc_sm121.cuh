@@ -762,7 +762,7 @@ void ntc_gemm_mxfp8_m16_n32_k256_sm121_kernel(
     const int ld_r = tid >> 4; // 0..7
     const int ld_c = tid & 15; // 0..15 (x16B = 256B!)
 
-    auto issue_stage = [&](int s_idx, int buf) {
+    auto issue_w_stage = [&](int s_idx, int buf) {
         const int kb0   = s_idx * 8;
         const int k_off = kb0 * 32;
         #pragma unroll
@@ -773,6 +773,14 @@ void ntc_gemm_mxfp8_m16_n32_k256_sm121_kernel(
             ntc_cp_async_ef_16(&smB[buf][r][ld_c ^ (r & 7)],
                 pb ? (W_grp + static_cast<size_t>(gn) * K + k_off + ld_c * 16) : W_grp, ev_first, pb);
         }
+        if (tid < 8) {
+            const int sgn = w_row_base + n0;
+            smSFB[buf][tid] = __ldg(W_s + static_cast<size_t>(sgn >> 5) * kb_total + kb0 + tid);
+        }
+    };
+    auto issue_a_stage = [&](int s_idx, int buf) {
+        const int kb0   = s_idx * 8;
+        const int k_off = kb0 * 32;
         #pragma unroll
         for (int ri = 0; ri < 2; ++ri) {
             const int r  = ri * 8 + ld_r;
@@ -786,19 +794,21 @@ void ntc_gemm_mxfp8_m16_n32_k256_sm121_kernel(
         smSFA[buf][sr][sk] = ((m0 + sr) < M)
             ? __ldg(As_grp + static_cast<size_t>(m0 + sr) * asb + kb0 + sk)
             : 127u;
-        if (tid < 8) {
-            const int sgn = w_row_base + n0;
-            smSFB[buf][tid] = __ldg(W_s + static_cast<size_t>(sgn >> 5) * kb_total + kb0 + tid);
-        }
+    };
+    auto issue_stage = [&](int s_idx, int buf) {
+        issue_w_stage(s_idx, buf);
+        issue_a_stage(s_idx, buf);
     };
 
+    // Wave A PDL pre2: preload Stage-0 read-only weights BEFORE waiting on previous kernel's activation!
+    if (n_stages > 0) issue_w_stage(0, 0);
     nr_pdl_wait();
-    if (n_stages > 0) issue_stage(0, 0);
+    if (n_stages > 0) issue_a_stage(0, 0);
 
     for (int s = 0; s < n_stages; ++s) {
         const int cur = s & 1;
         if (s + 1 < n_stages) { issue_stage(s + 1, cur ^ 1); ntc_cp_async_wait<1>(); }
-        else                  { ntc_cp_async_wait<0>(); }
+        else                  { ntc_cp_async_wait<0>(); nr_pdl_launch_dependents(); }
         __syncthreads();
 
         const int br = wn + g;
@@ -829,7 +839,7 @@ void ntc_gemm_mxfp8_m16_n32_k256_sm121_kernel(
         if (Y_bf16) { Y_bf16[i1] = __float2bfloat16(d2); Y_bf16[i1 + 1] = __float2bfloat16(d3); }
         if (Y_f32)  { Y_f32[i1] = add_f32 ? (Y_f32[i1] + d2) : d2; Y_f32[i1 + 1] = add_f32 ? (Y_f32[i1 + 1] + d3) : d3; }
     }
-    nr_pdl_launch_dependents();
+    if (n_stages <= 0) nr_pdl_launch_dependents();
 }
 
 // Fused `wqb` + Tail-64 RoPE (0-ULP Bit-Exact, TRUE K=256 24.4 KiB SMEM -> 4 CTAs/SM, 5 stages = half barriers!)
@@ -869,7 +879,7 @@ void ntc_gemm_mxfp8_m16_n32_k256_rope_kernel(
     const int ld_r = tid >> 4; // 0..7
     const int ld_c = tid & 15; // 0..15 (x16B = 256B full cache-line bursts!)
 
-    auto issue_stage = [&](int s_idx, int buf) {
+    auto issue_w_stage = [&](int s_idx, int buf) {
         const int kb0   = s_idx * 8;
         const int k_off = kb0 * 32;
         #pragma unroll
@@ -878,6 +888,13 @@ void ntc_gemm_mxfp8_m16_n32_k256_rope_kernel(
             ntc_cp_async_ef_16(&smB[buf][r][ld_c ^ (r & 7)],
                 W_q + static_cast<size_t>(n0 + r) * K + k_off + ld_c * 16, ev_first, true);
         }
+        if (tid < 8) {
+            smSFB[buf][tid] = __ldg(W_s + static_cast<size_t>(n0 >> 5) * kb_total + kb0 + tid);
+        }
+    };
+    auto issue_a_stage = [&](int s_idx, int buf) {
+        const int kb0   = s_idx * 8;
+        const int k_off = kb0 * 32;
         #pragma unroll
         for (int ri = 0; ri < 2; ++ri) {
             const int r = ri * 8 + ld_r;
@@ -891,17 +908,19 @@ void ntc_gemm_mxfp8_m16_n32_k256_rope_kernel(
         smSFA[buf][sr][sk] = ((m0 + sr) < M)
             ? __ldg(A_s + static_cast<size_t>(m0 + sr) * kb_total + kb0 + sk)
             : 127u;
-        if (tid < 8) {
-            smSFB[buf][tid] = __ldg(W_s + static_cast<size_t>(n0 >> 5) * kb_total + kb0 + tid);
-        }
+    };
+    auto issue_stage = [&](int s_idx, int buf) {
+        issue_w_stage(s_idx, buf);
+        issue_a_stage(s_idx, buf);
     };
 
+    if (n_stages > 0) issue_w_stage(0, 0);
     nr_pdl_wait();
-    if (n_stages > 0) issue_stage(0, 0);
+    if (n_stages > 0) issue_a_stage(0, 0);
     for (int s = 0; s < n_stages; ++s) {
         const int cur = s & 1;
         if (s + 1 < n_stages) { issue_stage(s + 1, cur ^ 1); ntc_cp_async_wait<1>(); }
-        else                  { ntc_cp_async_wait<0>(); }
+        else                  { ntc_cp_async_wait<0>(); nr_pdl_launch_dependents(); }
         __syncthreads();
         const int br = wn + g;
         const int r0 = g, r1 = g + 8;
@@ -1011,7 +1030,7 @@ void ntc_gemm_mxfp8_m16_n32_k256_quant_kernel(
     const int ld_r = tid >> 4;
     const int ld_c = tid & 15;
 
-    auto issue_stage = [&](int s_idx, int buf) {
+    auto issue_w_stage = [&](int s_idx, int buf) {
         const int kb0   = s_idx * 8;
         const int k_off = kb0 * 32;
         #pragma unroll
@@ -1022,6 +1041,14 @@ void ntc_gemm_mxfp8_m16_n32_k256_quant_kernel(
             ntc_cp_async_ef_16(&sm.p.smB[buf][r][ld_c ^ (r & 7)],
                 pb ? (W_grp + static_cast<size_t>(gn) * K + k_off + ld_c * 16) : W_grp, ev_first, pb);
         }
+        if (tid < 8) {
+            const int sgn = w_row_base + n0;
+            smSFB[buf][tid] = __ldg(W_s + static_cast<size_t>(sgn >> 5) * kb_total + kb0 + tid);
+        }
+    };
+    auto issue_a_stage = [&](int s_idx, int buf) {
+        const int kb0   = s_idx * 8;
+        const int k_off = kb0 * 32;
         #pragma unroll
         for (int ri = 0; ri < 2; ++ri) {
             const int r  = ri * 8 + ld_r;
@@ -1035,18 +1062,19 @@ void ntc_gemm_mxfp8_m16_n32_k256_quant_kernel(
         smSFA[buf][sr][sk] = ((m0 + sr) < M)
             ? __ldg(As_grp + static_cast<size_t>(m0 + sr) * asb + kb0 + sk)
             : 127u;
-        if (tid < 8) {
-            const int sgn = w_row_base + n0;
-            smSFB[buf][tid] = __ldg(W_s + static_cast<size_t>(sgn >> 5) * kb_total + kb0 + tid);
-        }
+    };
+    auto issue_stage = [&](int s_idx, int buf) {
+        issue_w_stage(s_idx, buf);
+        issue_a_stage(s_idx, buf);
     };
 
+    if (n_stages > 0) issue_w_stage(0, 0);
     nr_pdl_wait();
-    if (n_stages > 0) issue_stage(0, 0);
+    if (n_stages > 0) issue_a_stage(0, 0);
     for (int s = 0; s < n_stages; ++s) {
         const int cur = s & 1;
         if (s + 1 < n_stages) { issue_stage(s + 1, cur ^ 1); ntc_cp_async_wait<1>(); }
-        else                  { ntc_cp_async_wait<0>(); }
+        else                  { ntc_cp_async_wait<0>(); nr_pdl_launch_dependents(); }
         __syncthreads();
         const int br = wn + g;
         const int r0 = g, r1 = g + 8;
@@ -1144,7 +1172,7 @@ void ntc_gemm_mxfp8_m16_n32_k256_sk2_kernel(
     const int ld_r = tid >> 4;
     const int ld_c = tid & 15;
 
-    auto issue_stage = [&](int s_idx, int buf) {
+    auto issue_w_stage = [&](int s_idx, int buf) {
         const int kb0   = s_idx * 8;
         const int k_off = kb0 * 32;
         #pragma unroll
@@ -1155,6 +1183,14 @@ void ntc_gemm_mxfp8_m16_n32_k256_sk2_kernel(
             ntc_cp_async_ef_16(&smB[buf][r][ld_c ^ (r & 7)],
                 pb ? (W_grp + static_cast<size_t>(gn) * K + k_off + ld_c * 16) : W_grp, ev_first, pb);
         }
+        if (tid < 8) {
+            const int sgn = w_row_base + n0;
+            smSFB[buf][tid] = __ldg(W_s + static_cast<size_t>(sgn >> 5) * kb_total + kb0 + tid);
+        }
+    };
+    auto issue_a_stage = [&](int s_idx, int buf) {
+        const int kb0   = s_idx * 8;
+        const int k_off = kb0 * 32;
         #pragma unroll
         for (int ri = 0; ri < 2; ++ri) {
             const int r  = ri * 8 + ld_r;
@@ -1167,18 +1203,19 @@ void ntc_gemm_mxfp8_m16_n32_k256_sk2_kernel(
         smSFA[buf][sr][sk_l] = (sr < M)
             ? __ldg(As_grp + static_cast<size_t>(sr) * asb + kb0 + sk_l)
             : 127u;
-        if (tid < 8) {
-            const int sgn = w_row_base + n0;
-            smSFB[buf][tid] = __ldg(W_s + static_cast<size_t>(sgn >> 5) * kb_total + kb0 + tid);
-        }
+    };
+    auto issue_stage = [&](int s_idx, int buf) {
+        issue_w_stage(s_idx, buf);
+        issue_a_stage(s_idx, buf);
     };
 
+    if (s_beg < s_end) issue_w_stage(s_beg, 0);
     nr_pdl_wait();
-    if (s_beg < s_end) issue_stage(s_beg, 0);
+    if (s_beg < s_end) issue_a_stage(s_beg, 0);
     for (int s = s_beg; s < s_end; ++s) {
         const int cur = (s - s_beg) & 1;
         if (s + 1 < s_end) { issue_stage(s + 1, cur ^ 1); ntc_cp_async_wait<1>(); }
-        else               { ntc_cp_async_wait<0>(); }
+        else               { ntc_cp_async_wait<0>(); nr_pdl_launch_dependents(); }
         __syncthreads();
         const int br = wn + g;
         const int r0 = g, r1 = g + 8;
@@ -1631,7 +1668,7 @@ void ntc_gemm_mxfp8_bm_n32_binv_kernel(
     for (int ms = 0; ms < M_SUB; ++ms) d0[ms] = d1[ms] = d2[ms] = d3[ms] = 0.0f;
 
     constexpr int SW_MASK = U4_PER_ROW - 1;
-    auto issue_stage = [&](int s_idx, int buf) {
+    auto issue_w_stage = [&](int s_idx, int buf) {
         const int kb0   = s_idx * KS_STG;
         const int k_off = kb0 * 32;
         constexpr int B_U4 = 32 * U4_PER_ROW;
@@ -1644,6 +1681,14 @@ void ntc_gemm_mxfp8_bm_n32_binv_kernel(
             ntc_cp_async_ef_16(&smB[buf][r][c ^ (r & SW_MASK)],
                 pb ? (W_grp + static_cast<size_t>(gn) * K + k_off + c * 16) : W_grp, ev_first, pb);
         }
+        if (tid < KS_STG) {
+            const int sgn = w_row_base + n0;
+            smSFB[buf][tid] = __ldg(W_s + static_cast<size_t>(sgn >> 5) * kb_total + kb0 + tid);
+        }
+    };
+    auto issue_a_stage = [&](int s_idx, int buf) {
+        const int kb0   = s_idx * KS_STG;
+        const int k_off = kb0 * 32;
         constexpr int A_U4 = BM * U4_PER_ROW;
         #pragma unroll
         for (int u = tid; u < A_U4; u += 128) {
@@ -1664,19 +1709,20 @@ void ntc_gemm_mxfp8_bm_n32_binv_kernel(
                 ? __ldg(As_grp + static_cast<size_t>(m0 + sr) * asb + kb0 + sk)
                 : 127u;
         }
-        if (tid < KS_STG) {
-            const int sgn = w_row_base + n0;
-            smSFB[buf][tid] = __ldg(W_s + static_cast<size_t>(sgn >> 5) * kb_total + kb0 + tid);
-        }
+    };
+    auto issue_stage = [&](int s_idx, int buf) {
+        issue_w_stage(s_idx, buf);
+        issue_a_stage(s_idx, buf);
     };
 
+    if (n_stages > 0) issue_w_stage(0, 0);
     nr_pdl_wait();
-    if (n_stages > 0) issue_stage(0, 0);
+    if (n_stages > 0) issue_a_stage(0, 0);
 
     for (int s = 0; s < n_stages; ++s) {
         const int cur = s & 1;
         if (s + 1 < n_stages) { issue_stage(s + 1, cur ^ 1); ntc_cp_async_wait<1>(); }
-        else                  { ntc_cp_async_wait<0>(); }
+        else                  { ntc_cp_async_wait<0>(); nr_pdl_launch_dependents(); }
         __syncthreads();
 
         const int br = wn + g;
@@ -1933,6 +1979,7 @@ void ntc_gemm_mxfp8_m16_dual_qkv_n16_kernel(
     }
     nr_pdl_launch_dependents();
 }
+
 // 2-Stage cp.async.cg, 12.6 KiB SMEM -> 4 CTAs/SM = 100% occupancy!
 // Each warp computes 2x (16x8) N-tiles reusing smA registers (halves A traffic!)
 // Grid: (cdiv(N, 64), 1, groups), Block: 128 threads, 0 spills!
@@ -3015,9 +3062,11 @@ __global__ void nr_pack12_bf16_block32_kernel(
 }
 
 __device__ __forceinline__ uint4 nr_unpack8_bf16_pack12(uint2 sm8, uint32_t e4, uint32_t emax) {
+    // Branchless 0-ULP bit-exact BF16 Pack12 decode (replaces 8 serial conditionals!)
     auto dec1 = [&](uint32_t sm_b, uint32_t d) -> uint32_t {
-        uint32_t sbit = (sm_b & 0x80u) << 8;
-        return (d == 15u) ? sbit : (sbit | ((emax - d) << 7) | (sm_b & 0x7Fu));
+        const uint32_t sbit = (sm_b & 0x80u) << 8;
+        const uint32_t nz_mask = 0u - static_cast<uint32_t>(d != 15u);
+        return sbit | ((((emax - d) << 7) | (sm_b & 0x7Fu)) & nz_mask);
     };
     uint32_t lo = sm8.x, hi = sm8.y;
     uint32_t b0 = dec1(lo & 0xFFu,        e4 & 0xFu);
@@ -3146,8 +3195,9 @@ void ntc_router_pack12_m16_sk4_tc_kernel(
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
-    nr_pdl_wait();
+    // Wave A PDL pre2: preload Stage-0 read-only W_p12/W_meta BEFORE nr_pdl_wait()!
     issue_4ci(0, 0);
+    nr_pdl_wait();
     for (int st = 0; st < 5; ++st) {
         const int cur = st & 1;
         if (st + 1 < 5) {
@@ -3155,6 +3205,7 @@ void ntc_router_pack12_m16_sk4_tc_kernel(
             ntc_cp_async_wait<1>();
         } else {
             ntc_cp_async_wait<0>();
+            nr_pdl_launch_dependents();
         }
         __syncwarp();
 
@@ -3212,7 +3263,7 @@ void ntc_router_pack12_m16_sk4_tc_kernel(
 
 // Multi-M (M_SUB=2->BM32, M_SUB=4->BM64) 0-ULP Bit-Exact BINV=1 Pack12 BF16 Router (2-Stage 4-ci cp.async!)
 template <int M_SUB>
-__global__ __launch_bounds__(256, 3)
+__global__ __launch_bounds__(256, (M_SUB <= 2 ? 3 : 1))
 void ntc_router_pack12_bm_tc_kernel(
     const __nv_bfloat16* __restrict__ X,       // [M, 5120]
     const uint8_t* __restrict__ W_p12,         // [N/8, 160, 8, 48]
@@ -3264,8 +3315,9 @@ void ntc_router_pack12_bm_tc_kernel(
     #pragma unroll
     for (int ms = 0; ms < M_SUB; ++ms) d0[ms] = d1[ms] = d2[ms] = d3[ms] = 0.0f;
 
-    nr_pdl_wait();
+    // Wave A PDL pre2: preload Stage-0 read-only W_p12/W_meta BEFORE nr_pdl_wait()!
     issue_4ci(0, 0);
+    nr_pdl_wait();
     for (int st = 0; st < 5; ++st) {
         const int cur = st & 1;
         if (st + 1 < 5) {
@@ -3273,6 +3325,7 @@ void ntc_router_pack12_bm_tc_kernel(
             ntc_cp_async_wait<1>();
         } else {
             ntc_cp_async_wait<0>();
+            nr_pdl_launch_dependents();
         }
         __syncwarp();
 
@@ -3864,7 +3917,9 @@ __global__ void ntc_moe_build_csr_kernel(
     int32_t* __restrict__ csr_active_eid, // [384] (nullable)
     int32_t* __restrict__ csr_num_active, // [1] (nullable)
     int M,
-    uint32_t* __restrict__ work_ctr = nullptr // [2] optional self-reset (deletes 40x cudaMemsetAsync!)
+    uint32_t* __restrict__ work_ctr = nullptr, // [2] optional self-reset (deletes 40x cudaMemsetAsync!)
+    const int32_t* __restrict__ d_slots = nullptr, // optional [M] slots: pad_slot rows masked to 0-expert!
+    int pad_slot = -1
 ) {
     // 1 CTA, 256 threads -> builds exact full Top-6 CSR in < 15 us, ZERO host sync!
     const int tid = static_cast<int>(threadIdx.x);
@@ -3875,6 +3930,10 @@ __global__ void ntc_moe_build_csr_kernel(
     nr_pdl_wait();
     const int total = M * 6;
     for (int p = tid; p < total; p += 256) {
+        if (d_slots && pad_slot >= 0 && d_slots[p / 6] == pad_slot) {
+            top6_ids[p] = -1;
+            continue;
+        }
         int eid = top6_ids[p];
         if (eid >= 0 && eid < 384) atomicAdd(&sm_cnt[eid], 1);
     }

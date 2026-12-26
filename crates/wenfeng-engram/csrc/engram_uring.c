@@ -232,8 +232,9 @@ static uint64_t engram_host_mem_avail_mib(void) {
     return avail_kb / 1024ULL;
 }
 
-static inline size_t engram_row_hash(uint64_t local_row, uint64_t mask) {
-    return (size_t)(((local_row * 2654435761ULL) >> 8) & mask);
+static inline size_t engram_set_hash(uint64_t local_row, uint64_t set_mask) {
+    uint64_t h = local_row * 11400714819323198485ULL;
+    return (size_t)((h ^ (h >> 29)) & set_mask);
 }
 
 static inline void engram_cpu_relax(void) {
@@ -256,6 +257,7 @@ typedef struct {
     UringCtx u;
     uint8_t* slab;        /* ENGRAM_Q_QD * 8192 (4 KiB aligned, IORING_REGISTER_BUFFERS) */
     int fixed_buf_ok;
+    int fixed_files_ok;   /* IORING_REGISTER_FILES for hf_w_fd[0..1] (0 kernel fget/fput!) */
 } EngramIoQueue;
 
 typedef struct WenfengEngramReader WenfengEngramReader;
@@ -322,10 +324,14 @@ struct WenfengEngramReader {
     size_t miss_cap;
     uint8_t* tmp_rows;
     size_t tmp_rows_cap;
-    /* Direct-mapped 264B row cache + 256-stripe atomic spinlock */
-    uint64_t  cache_mask;
-    uint32_t* cache_tags[2]; /* 0=L1, 1=L14; 0xFFFFFFFFu = empty */
-    uint8_t*  cache_data[2]; /* cache_slots * 264 */
+    /* 8-Way Set-Associative S3-FIFO Row Cache (2-way Small / 6-way Main / 8-entry Ghost Ring + 2-bit freq + hot-pin)
+     * + 256-stripe atomic spinlock. 1 cache line (32 B) tag probe, 100% scan-resistant on long prose/prefill! */
+    uint64_t  cache_set_mask;  /* (total_slots / 8) - 1 */
+    uint32_t* cache_tags[2];   /* [n_sets * 8]; 0xFFFFFFFFu = empty; ways 0..1=Small, 2..7=Main */
+    uint8_t*  cache_meta[2];   /* [n_sets * 8]; 2-bit saturating freq (0..3); way0/1=Small, way2..7=Main */
+    uint32_t* cache_ghost[2];  /* [n_sets * 8]; 8-entry FIFO ghost ring per set */
+    uint8_t*  cache_hands[2];  /* [n_sets * 3]; [small_hand(0..1), main_hand(0..5), ghost_hand(0..7)] */
+    uint8_t*  cache_data[2];   /* [n_sets * 8 * 264] */
     volatile uint8_t cache_locks[ENGRAM_CACHE_LOCK_STRIPES];
     /* Full RAM-resident bit-exact 3-bit differential UE8M0 scale table:
      * 1 uint32_t per 8-scale row (base_min:8 | 8x3-bit deltas:24) = 1.43 GiB x 2 = 2.86 GiB (2x smaller!)
@@ -394,32 +400,42 @@ static void engram_init_row_cache(WenfengEngramReader* r, int default_bits) {
     int try_bits[2] = { req_bits, (req_bits > 22) ? (req_bits - 1) : ((req_bits > 16) ? (req_bits - 1) : 16) };
     for (int bi = 0; bi < 2; ++bi) {
         const uint64_t slots = 1ULL << try_bits[bi];
+        const uint64_t n_sets = slots >> 3;
         const size_t data_bytes = (size_t)(slots * 264ULL);
         int ok = 1;
         for (int li = 0; li < 2; ++li) {
             void* dptr = NULL;
             uint32_t* tptr = (uint32_t*)malloc((size_t)(slots * sizeof(uint32_t)));
-            if (tptr && posix_memalign(&dptr, 4096, data_bytes) == 0) {
+            uint8_t*  mptr = (uint8_t*)calloc((size_t)slots, 1);
+            uint32_t* gptr = (uint32_t*)malloc((size_t)(slots * sizeof(uint32_t)));
+            uint8_t*  hptr = (uint8_t*)calloc((size_t)(n_sets * 3ULL), 1);
+            if (tptr && mptr && gptr && hptr && posix_memalign(&dptr, 4096, data_bytes) == 0) {
                 madvise(dptr, data_bytes, MADV_NOHUGEPAGE);
                 memset(tptr, 0xFF, (size_t)(slots * sizeof(uint32_t)));
-                /* Leave dptr untouched so Linux demand-faults pages lazily only on cache misses
-                 * (tags are all 0xFFFFFFFF = empty, so dptr is never read before being written;
-                 * saves >1–4 GiB of physical UMA RAM immediately after boot!). */
-                r->cache_tags[li] = tptr;
-                r->cache_data[li] = (uint8_t*)dptr;
+                memset(gptr, 0xFF, (size_t)(slots * sizeof(uint32_t)));
+                /* Leave dptr untouched so Linux demand-faults pages lazily only on cache misses. */
+                r->cache_tags[li]  = tptr;
+                r->cache_meta[li]  = mptr;
+                r->cache_ghost[li] = gptr;
+                r->cache_hands[li] = hptr;
+                r->cache_data[li]  = (uint8_t*)dptr;
             } else {
-                free(tptr);
+                free(tptr); free(mptr); free(gptr); free(hptr);
+                if (dptr) free(dptr);
                 ok = 0;
                 break;
             }
         }
         if (ok) {
-            r->cache_mask = slots - 1ULL;
+            r->cache_set_mask = n_sets - 1ULL;
             break;
         }
         for (int li = 0; li < 2; ++li) {
-            free(r->cache_tags[li]); r->cache_tags[li] = NULL;
-            free(r->cache_data[li]); r->cache_data[li] = NULL;
+            free(r->cache_tags[li]);  r->cache_tags[li] = NULL;
+            free(r->cache_meta[li]);  r->cache_meta[li] = NULL;
+            free(r->cache_ghost[li]); r->cache_ghost[li] = NULL;
+            free(r->cache_hands[li]); r->cache_hands[li] = NULL;
+            free(r->cache_data[li]);  r->cache_data[li] = NULL;
         }
     }
 }
@@ -427,11 +443,16 @@ static void engram_init_row_cache(WenfengEngramReader* r, int default_bits) {
 static void* engram_apst_keepalive_main(void* arg) {
     WenfengEngramReader* r = (WenfengEngramReader*)arg;
     while (!__atomic_load_n(&r->ka_stop, __ATOMIC_ACQUIRE)) {
-        usleep(15000); /* 15 ms << 100 ms Samsung NVMe APST ITPT cliff! */
-        if (__atomic_load_n(&r->ka_stop, __ATOMIC_ACQUIRE)) break;
         uint64_t now = now_ms_u64();
         uint64_t last = __atomic_load_n(&r->last_io_ms, __ATOMIC_RELAXED);
-        if (now >= last && (now - last) >= 15ULL && r->ka_buf && r->fd_l1 >= 0) {
+        uint64_t idle_ms = (now >= last) ? (now - last) : 0ULL;
+        /* Active: 5 ms keepalive defeats both PM9C1a (100 ms) and ESL01TBTLCZ (10 ms) APST cliffs;
+         * Deep idle (> 2 s without inference): relax to 50 ms polling. */
+        usleep(idle_ms > 2000ULL ? 50000 : 5000);
+        if (__atomic_load_n(&r->ka_stop, __ATOMIC_ACQUIRE)) break;
+        now = now_ms_u64();
+        last = __atomic_load_n(&r->last_io_ms, __ATOMIC_RELAXED);
+        if (now >= last && (now - last) >= 5ULL && r->ka_buf && r->fd_l1 >= 0) {
             ssize_t n = pread(r->fd_l1, r->ka_buf, 4096, 0);
             (void)n;
             __atomic_store_n(&r->last_io_ms, now_ms_u64(), __ATOMIC_RELAXED);
@@ -474,18 +495,118 @@ void wenfeng_engram_reader_close(void* handle);
 
 /* Forward declarations moved to top of file for bench_batch reuse. */
 
+static inline const uint8_t* engram_cache_lookup(
+    WenfengEngramReader* r, int li, uint64_t g
+) {
+    uint32_t* ctags = r->cache_tags[li];
+    if (!ctags) return NULL;
+    const size_t set = engram_set_hash(g, r->cache_set_mask);
+    const size_t base = set << 3;
+    const uint32_t key = (uint32_t)g;
+    const uint32_t* stags = ctags + base;
+    for (int w = 0; w < 8; ++w) {
+        if (stags[w] == key) {
+            uint8_t f = r->cache_meta[li][base + (size_t)w];
+            if (f < 3u) r->cache_meta[li][base + (size_t)w] = (uint8_t)(f + 1u);
+            return r->cache_data[li] + (base + (size_t)w) * 264ULL;
+        }
+    }
+    return NULL;
+}
+
+static inline void engram_s3fifo_evict_main(
+    uint32_t* stags, uint8_t* smeta, uint8_t* hands, int* out_way
+) {
+    /* Ways 2..7 = 6-way Main queue with 2-bit freq clock eviction (freq==3 stays pinned until second pass) */
+    uint8_t h = hands[1];
+    for (int step = 0; step < 24; ++step) {
+        int w = 2 + (int)h;
+        h = (uint8_t)((h + 1u) % 6u);
+        if (stags[w] == 0xFFFFFFFFu) {
+            hands[1] = h;
+            *out_way = w;
+            return;
+        }
+        if (smeta[w] == 0u) {
+            hands[1] = h;
+            *out_way = w;
+            return;
+        }
+        smeta[w] = (uint8_t)(smeta[w] - 1u);
+    }
+    int w = 2 + (int)h;
+    hands[1] = (uint8_t)((h + 1u) % 6u);
+    *out_way = w;
+}
+
 static inline void engram_cache_insert_locked(
     WenfengEngramReader* r, int li, uint64_t g, const uint8_t* row264
 ) {
     uint32_t* ctags = r->cache_tags[li];
     if (!ctags) return;
-    size_t hslot = engram_row_hash(g, r->cache_mask);
-    volatile uint8_t* lk = &r->cache_locks[(hslot >> 12) & (ENGRAM_CACHE_LOCK_STRIPES - 1)];
+    const size_t set = engram_set_hash(g, r->cache_set_mask);
+    const size_t base = set << 3;
+    const uint32_t key = (uint32_t)g;
+    volatile uint8_t* lk = &r->cache_locks[set & (ENGRAM_CACHE_LOCK_STRIPES - 1)];
     while (__atomic_test_and_set(lk, __ATOMIC_ACQUIRE)) {
         engram_cpu_relax();
     }
-    memcpy(r->cache_data[li] + hslot * 264ULL, row264, 264);
-    ctags[hslot] = (uint32_t)g;
+    uint32_t* stags = ctags + base;
+    uint8_t*  smeta = r->cache_meta[li] + base;
+    uint32_t* sghst = r->cache_ghost[li] + base;
+    uint8_t*  hands = r->cache_hands[li] + set * 3ULL;
+    uint8_t*  sdata = r->cache_data[li] + base * 264ULL;
+
+    /* Already present? Just refresh freq and data */
+    for (int w = 0; w < 8; ++w) {
+        if (stags[w] == key) {
+            if (smeta[w] < 3u) smeta[w]++;
+            memcpy(sdata + (size_t)w * 264ULL, row264, 264);
+            __atomic_clear(lk, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+
+    /* Check 8-entry Ghost ring (1 cache line!): Ghost hit -> admit directly to Main! */
+    int in_ghost = 0;
+    for (int gi = 0; gi < 8; ++gi) {
+        if (sghst[gi] == key) {
+            sghst[gi] = 0xFFFFFFFFu;
+            in_ghost = 1;
+            break;
+        }
+    }
+
+    if (in_ghost) {
+        int mw = 2;
+        engram_s3fifo_evict_main(stags, smeta, hands, &mw);
+        memcpy(sdata + (size_t)mw * 264ULL, row264, 264);
+        stags[mw] = key;
+        smeta[mw] = 1u; /* promoted from ghost with warm freq=1 */
+    } else {
+        /* Admit into 2-way Small FIFO (ways 0..1) */
+        int sw = (int)(hands[0] & 1u);
+        hands[0] = (uint8_t)(sw ^ 1);
+        uint32_t vtag = stags[sw];
+        if (vtag != 0xFFFFFFFFu) {
+            if (smeta[sw] > 0u) {
+                /* Small victim was accessed >= 1 time -> promote into Main! */
+                int mw = 2;
+                engram_s3fifo_evict_main(stags, smeta, hands, &mw);
+                memcpy(sdata + (size_t)mw * 264ULL, sdata + (size_t)sw * 264ULL, 264);
+                stags[mw] = vtag;
+                smeta[mw] = smeta[sw];
+            } else {
+                /* One-hit-wonder -> evict to Ghost ring (never pollutes Main!) */
+                uint8_t gh = hands[2] & 7u;
+                sghst[gh] = vtag;
+                hands[2] = (uint8_t)((gh + 1u) & 7u);
+            }
+        }
+        memcpy(sdata + (size_t)sw * 264ULL, row264, 264);
+        stags[sw] = key;
+        smeta[sw] = 0u;
+    }
     __atomic_clear(lk, __ATOMIC_RELEASE);
 }
 
@@ -547,7 +668,12 @@ static int engram_run_weight_slice(WenfengEngramReader* r, int qid) {
             struct io_uring_sqe* sqe = &u->sqes[idx];
             memset(sqe, 0, sizeof(*sqe));
             sqe->opcode = q->fixed_buf_ok ? IORING_OP_READ_FIXED : IORING_OP_READ;
-            sqe->fd = w_fd;
+            if (q->fixed_files_ok) {
+                sqe->flags |= IOSQE_FIXED_FILE;
+                sqe->fd = li;
+            } else {
+                sqe->fd = w_fd;
+            }
             sqe->off = pg0;
             sqe->addr = (uint64_t)(uintptr_t)(q->slab + n_sqes * 8192ULL);
             sqe->len = len;
@@ -557,11 +683,39 @@ static int engram_run_weight_slice(WenfengEngramReader* r, int qid) {
             tail++;
             n_sqes++;
         }
+        const size_t real_sqes = n_sqes;
+        /* PM9C1a NVMe interrupt-coalescing padding (read_batch=8): Samsung PM9C1a holds MSI-X
+         * interrupts until 8 completions or a 200 us timer (~200 us for 1-7 reads vs ~74 us for 8).
+         * Padding small decode batches up to 8 SQEs with discard reads cuts decode NVMe p50 by 2.7x! */
+        if (real_sqes > 0 && real_sqes < 8 && fs_rows >= 64ULL) {
+            const uint64_t pad_pg = w_base & ~4095ULL;
+            while (n_sqes < 8) {
+                w_min_res[n_sqes] = 1;
+                uint32_t idx = tail & mask;
+                struct io_uring_sqe* sqe = &u->sqes[idx];
+                memset(sqe, 0, sizeof(*sqe));
+                sqe->opcode = q->fixed_buf_ok ? IORING_OP_READ_FIXED : IORING_OP_READ;
+                if (q->fixed_files_ok) {
+                    sqe->flags |= IOSQE_FIXED_FILE;
+                    sqe->fd = li;
+                } else {
+                    sqe->fd = w_fd;
+                }
+                sqe->off = pad_pg;
+                sqe->addr = (uint64_t)(uintptr_t)(q->slab + n_sqes * 8192ULL);
+                sqe->len = 4096u;
+                sqe->buf_index = 0;
+                sqe->user_data = (bgen << 16) | (uint64_t)n_sqes;
+                u->sq_array[idx] = idx;
+                tail++;
+                n_sqes++;
+            }
+        }
         __atomic_store_n(u->sq_tail, tail, __ATOMIC_RELEASE);
         int rc = engram_uring_submit_reap(u, n_sqes, w_min_res);
         if (rc != 0) return rc;
 
-        for (size_t s = 0; s < n_sqes; ++s) {
+        for (size_t s = 0; s < real_sqes; ++s) {
             const uint8_t* win = q->slab + s * 8192ULL;
             uint64_t pg0 = w_win_pg[s];
             for (size_t ui = w_u_beg[s]; ui < w_u_end[s]; ++ui) {
@@ -840,6 +994,10 @@ void* wenfeng_engram_reader_open_hf_head(
         if (sys_io_uring_register(r->queues[q].u.fd, IORING_REGISTER_BUFFERS, &iov, 1) == 0) {
             r->queues[q].fixed_buf_ok = 1;
         }
+        int reg_fds[2] = { r->hf_w_fd[0], r->hf_w_fd[1] };
+        if (sys_io_uring_register(r->queues[q].u.fd, IORING_REGISTER_FILES, reg_fds, 2) == 0) {
+            r->queues[q].fixed_files_ok = 1;
+        }
         r->n_queues = q + 1;
     }
 
@@ -948,10 +1106,10 @@ void* wenfeng_engram_reader_open_hf_head(
         }
     }
     fprintf(stderr,
-            "[WenFeng Engram] Multi-Queue io_uring READY (queues=%d, QD=%d, full_scale=%s, row_cache_slots=%llu)\n",
+            "[WenFeng Engram] Multi-Queue io_uring READY (queues=%d, QD=%d, full_scale=%s, s3fifo_slots=%llu)\n",
             r->n_queues, r->n_queues * ENGRAM_Q_QD,
             r->full_scale_enabled ? "ON(async)" : "OFF(32MiB-pg)",
-            (unsigned long long)(r->cache_tags[0] ? (r->cache_mask + 1ULL) : 0ULL));
+            (unsigned long long)(r->cache_tags[0] ? ((r->cache_set_mask + 1ULL) << 3) : 0ULL));
     return r;
 }
 
@@ -1007,11 +1165,14 @@ void wenfeng_engram_reader_close(void* handle) {
     if (r->miss_idx) free(r->miss_idx);
     if (r->tmp_rows) free(r->tmp_rows);
     for (int li = 0; li < 2; ++li) {
-        if (r->cache_tags[li]) free(r->cache_tags[li]);
-        if (r->cache_data[li]) free(r->cache_data[li]);
-        if (r->full_scale[li]) free(r->full_scale[li]);
-        if (r->sc_pg_tags[li]) free(r->sc_pg_tags[li]);
-        if (r->sc_pg_data[li]) free(r->sc_pg_data[li]);
+        if (r->cache_tags[li])  free(r->cache_tags[li]);
+        if (r->cache_meta[li])  free(r->cache_meta[li]);
+        if (r->cache_ghost[li]) free(r->cache_ghost[li]);
+        if (r->cache_hands[li]) free(r->cache_hands[li]);
+        if (r->cache_data[li])  free(r->cache_data[li]);
+        if (r->full_scale[li])  free(r->full_scale[li]);
+        if (r->sc_pg_tags[li])  free(r->sc_pg_tags[li]);
+        if (r->sc_pg_data[li])  free(r->sc_pg_data[li]);
     }
     if (r->mode == 1) {
         for (int li = 0; li < 2; ++li) {
@@ -1374,8 +1535,6 @@ static int engram_hf_read_rows_uring(
     const uint64_t s_base = r->hf_s_off[li];
     const uint32_t s_elem = r->hf_s_elem[li];
     const uint64_t s_row_bytes = (uint64_t)s_elem * 8ULL;
-    uint32_t* ctags = r->cache_tags[li];
-    uint8_t*  cdata = r->cache_data[li];
     uint64_t* sptags = r->sc_pg_tags[li];
     uint8_t*  spdata = r->sc_pg_data[li];
     EngramIoQueue* q0 = &r->queues[0];
@@ -1405,11 +1564,7 @@ static int engram_hf_read_rows_uring(
                 if (sptags[ph] == pg0) {
                     uint8_t* row0 = out_rows + (size_t)sorted[beg0].dst_row * 264ULL;
                     engram_decode_scale_bytes(spdata + ph * 4096ULL + in0, s_elem, row0 + 256);
-                    if (ctags) {
-                        size_t hslot = engram_row_hash(g0, r->cache_mask);
-                        memcpy(cdata + hslot * 264ULL, row0, 264);
-                        ctags[hslot] = (uint32_t)g0;
-                    }
+                    engram_cache_insert_locked(r, li, g0, row0);
                     size_t end0 = (size_t)r->uniq_end[u_pos];
                     for (size_t j = beg0 + 1; j < end0; ++j) {
                         memcpy(out_rows + (size_t)sorted[j].dst_row * 264ULL, row0, 264);
@@ -1480,11 +1635,7 @@ static int engram_hf_read_rows_uring(
                 size_t in_off = (size_t)((s_base + g * s_row_bytes) - pg0);
                 uint8_t* row0 = out_rows + (size_t)sorted[beg].dst_row * 264ULL;
                 engram_decode_scale_bytes(win + in_off, s_elem, row0 + 256);
-                if (ctags) {
-                    size_t hslot = engram_row_hash(g, r->cache_mask);
-                    memcpy(cdata + hslot * 264ULL, row0, 264);
-                    ctags[hslot] = (uint32_t)g;
-                }
+                engram_cache_insert_locked(r, li, g, row0);
                 for (size_t j = beg + 1; j < end; ++j) {
                     memcpy(out_rows + (size_t)sorted[j].dst_row * 264ULL, row0, 264);
                 }
@@ -1545,27 +1696,22 @@ int wenfeng_engram_fetch_batch_f32(
     }
     if (r->mode == 1) {
         const int li = (layer_id == 1) ? 0 : 1;
-        uint32_t* ctags = r->cache_tags[li];
-        uint8_t*  cdata = r->cache_data[li];
         const float* fp8 = r->fp8_lut;
         const float* ue8 = r->ue8_lut;
         if (engram_ensure_scratch(r, total_rows) != 0) return -2;
         size_t n_miss = 0;
         for (size_t i = 0; i < total_rows; ++i) {
             uint64_t gid = row_ids[i];
-            if (ctags) {
-                size_t hslot = engram_row_hash(gid, r->cache_mask);
-                if (ctags[hslot] == (uint32_t)gid) {
-                    const uint8_t* row_buf = cdata + hslot * 264ULL;
-                    float* dst = out_f32 + i * 256ULL;
-                    for (int blk = 0; blk < 8; ++blk) {
-                        const float sc = ue8[row_buf[256 + blk]];
-                        const uint8_t* src32 = row_buf + blk * 32;
-                        float* dst32 = dst + blk * 32;
-                        for (int j = 0; j < 32; ++j) dst32[j] = fp8[src32[j]] * sc;
-                    }
-                    continue;
+            const uint8_t* row_buf = engram_cache_lookup(r, li, gid);
+            if (row_buf) {
+                float* dst = out_f32 + i * 256ULL;
+                for (int blk = 0; blk < 8; ++blk) {
+                    const float sc = ue8[row_buf[256 + blk]];
+                    const uint8_t* src32 = row_buf + blk * 32;
+                    float* dst32 = dst + blk * 32;
+                    for (int j = 0; j < 32; ++j) dst32[j] = fp8[src32[j]] * sc;
                 }
+                continue;
             }
             r->uniq_pages[n_miss] = gid;
             r->uniq_beg[n_miss]   = (uint32_t)i;
@@ -1623,27 +1769,22 @@ int wenfeng_engram_fetch_batch_bf16(
     }
     if (r->mode == 1) {
         const int li = (layer_id == 1) ? 0 : 1;
-        uint32_t* ctags = r->cache_tags[li];
-        uint8_t*  cdata = r->cache_data[li];
         const float* fp8 = r->fp8_lut;
         const float* ue8 = r->ue8_lut;
         if (engram_ensure_scratch(r, total_rows) != 0) return -2;
         size_t n_miss = 0;
         for (size_t i = 0; i < total_rows; ++i) {
             uint64_t gid = row_ids[i];
-            if (ctags) {
-                size_t hslot = engram_row_hash(gid, r->cache_mask);
-                if (ctags[hslot] == (uint32_t)gid) {
-                    const uint8_t* row_buf = cdata + hslot * 264ULL;
-                    uint16_t* dst = out_bf16 + i * 256ULL;
-                    for (int blk = 0; blk < 8; ++blk) {
-                        const float sc = ue8[row_buf[256 + blk]];
-                        const uint8_t* src32 = row_buf + blk * 32;
-                        uint16_t* dst32 = dst + blk * 32;
-                        for (int j = 0; j < 32; ++j) dst32[j] = engram_f32_to_bf16(fp8[src32[j]] * sc);
-                    }
-                    continue;
+            const uint8_t* row_buf = engram_cache_lookup(r, li, gid);
+            if (row_buf) {
+                uint16_t* dst = out_bf16 + i * 256ULL;
+                for (int blk = 0; blk < 8; ++blk) {
+                    const float sc = ue8[row_buf[256 + blk]];
+                    const uint8_t* src32 = row_buf + blk * 32;
+                    uint16_t* dst32 = dst + blk * 32;
+                    for (int j = 0; j < 32; ++j) dst32[j] = engram_f32_to_bf16(fp8[src32[j]] * sc);
                 }
+                continue;
             }
             r->uniq_pages[n_miss] = gid;
             r->uniq_beg[n_miss]   = (uint32_t)i;
@@ -1683,18 +1824,14 @@ int wenfeng_engram_fetch_batch_raw264(
     }
     if (r->mode == 1) {
         const int li = (layer_id == 1) ? 0 : 1;
-        uint32_t* ctags = r->cache_tags[li];
-        uint8_t*  cdata = r->cache_data[li];
         if (engram_ensure_scratch(r, total_rows) != 0) return -2;
         size_t n_miss = 0;
         for (size_t i = 0; i < total_rows; ++i) {
             uint64_t gid = row_ids[i];
-            if (ctags) {
-                size_t hslot = engram_row_hash(gid, r->cache_mask);
-                if (ctags[hslot] == (uint32_t)gid) {
-                    memcpy(out_raw264 + i * 264ULL, cdata + hslot * 264ULL, 264ULL);
-                    continue;
-                }
+            const uint8_t* row_buf = engram_cache_lookup(r, li, gid);
+            if (row_buf) {
+                memcpy(out_raw264 + i * 264ULL, row_buf, 264ULL);
+                continue;
             }
             r->uniq_pages[n_miss] = gid;
             r->uniq_beg[n_miss]   = (uint32_t)i;
@@ -1734,26 +1871,22 @@ int wenfeng_engram_fetch_sp4_packed(
     if (r->mode == 2) return 0; /* HF zero-disk Worker: 0 local rows, receives all from Rank 0 via A2A! */
     if (r->mode == 1) {
         if (engram_ensure_scratch(r, total_rows) != 0) return -2;
-        uint32_t* ctags = r->cache_tags[li];
-        uint8_t*  cdata = r->cache_data[li];
         const uint32_t rows_per_rank = (uint32_t)(M_sp * ENGRAM_ROWS_PER_TOK);
         size_t n_miss = 0;
         for (size_t i = 0; i < total_rows; ++i) {
             uint64_t gid = row_ids[i];
-            if (ctags) {
-                size_t hslot = engram_row_hash(gid, r->cache_mask);
-                if (ctags[hslot] == (uint32_t)gid) {
-                    uint32_t gr = (uint32_t)i;
-                    uint32_t d  = gr / rows_per_rank;
-                    uint32_t lr = gr - d * rows_per_rank;
-                    uint32_t pos = out_counts[d];
-                    if ((size_t)pos >= cap_per_bucket) return -7;
-                    out_counts[d] = pos + 1u;
-                    uint8_t* dst_p = out_buckets + (size_t)d * bucket_stride_bytes + 16ULL + (size_t)pos * 272ULL;
-                    memcpy(dst_p, &lr, 4);
-                    memcpy(dst_p + 4, cdata + hslot * 264ULL, 264);
-                    continue;
-                }
+            const uint8_t* row_buf = engram_cache_lookup(r, li, gid);
+            if (row_buf) {
+                uint32_t gr = (uint32_t)i;
+                uint32_t d  = gr / rows_per_rank;
+                uint32_t lr = gr - d * rows_per_rank;
+                uint32_t pos = out_counts[d];
+                if ((size_t)pos >= cap_per_bucket) return -7;
+                out_counts[d] = pos + 1u;
+                uint8_t* dst_p = out_buckets + (size_t)d * bucket_stride_bytes + 16ULL + (size_t)pos * 272ULL;
+                memcpy(dst_p, &lr, 4);
+                memcpy(dst_p + 4, row_buf, 264);
+                continue;
             }
             r->uniq_pages[n_miss] = gid;
             r->uniq_beg[n_miss]   = (uint32_t)i;

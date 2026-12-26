@@ -170,43 +170,54 @@ impl RequestThinkingGuard {
     ///   zero-false-positive loop breaker (`32-gram` repeated `>= 12` times = `>= 384` identical tokens)
     ///   so legitimate SVG/CSS/HTML planning boilerplate is NEVER force-cut mid-tag while genuine
     ///   runaway infinite thinking loops under `reasoning_effort="max"` are still caught cleanly.
-    /// - Outside `<think>` (answer phase): high-threshold zero-false-positive catastrophic loop breaker
-    ///   (requires an exact 24-token span repeated >= 5 times within the last 512 tokens -> emits `EOS`).
+    /// - Outside `<think>` (answer phase): strictly contiguous suffix-only catastrophic loop breaker
+    ///   (single token repeated `>= 64` consecutive times, OR any period `p in 24..=256` repeated `4`
+    ///   strictly back-to-back consecutive times -> emits `EOS`). Scattered boilerplate across code,
+    ///   tables, JSON, or DSML tool invocations NEVER false-triggers.
     pub fn filter_token(&mut self, tok: &mut i32) -> GuardTrigger {
         if !self.in_thinking {
             if *tok == TOKEN_EOS || self.loop_ngram == 0 {
                 return GuardTrigger::None;
             }
-            const ANS_NGRAM: usize = 24;
-            const ANS_MIN_PRIOR_HITS: usize = 4; // 4 prior + current tail = 5 exact repeats (>=120 repeated tokens)
-            if self.ans_hist.len() >= 1024 {
-                self.ans_hist.drain(0..512);
+            const ANS_IDENTICAL_RUN: usize = 64;
+            const ANS_MIN_PERIOD: usize = 24;
+            const ANS_MAX_PERIOD: usize = 256;
+            const ANS_PERIOD_REPS: usize = 4; // 4 back-to-back contiguous copies (>= 96..1024 tokens)
+            if self.ans_hist.len() >= 2048 {
+                self.ans_hist.drain(0..1024);
             }
             self.ans_hist.push(*tok);
             let sz = self.ans_hist.len();
-            if sz >= ANS_NGRAM * (ANS_MIN_PRIOR_HITS + 1) {
-                let tail = &self.ans_hist[sz - ANS_NGRAM..sz];
-                let t0 = tail[0];
-                let tlast = tail[ANS_NGRAM - 1];
-                let scan_start = sz.saturating_sub(512 + ANS_NGRAM);
-                let scan_end = sz - ANS_NGRAM;
-                let mut hits = 0usize;
-                let mut i = scan_start;
-                while i < scan_end {
-                    if self.ans_hist[i] == t0
-                        && self.ans_hist[i + ANS_NGRAM - 1] == tlast
-                        && &self.ans_hist[i..i + ANS_NGRAM] == tail
+            // 1. Single identical token repeated 64 consecutive times
+            if sz >= ANS_IDENTICAL_RUN {
+                let last = self.ans_hist[sz - 1];
+                if self.ans_hist[sz - ANS_IDENTICAL_RUN..sz].iter().all(|&t| t == last) {
+                    *tok = TOKEN_EOS;
+                    self.ans_hist.clear();
+                    return GuardTrigger::LoopDetected;
+                }
+            }
+            // 2. Strictly contiguous periodic suffix: 4 consecutive identical blocks of length p in 24..=256
+            let max_p = (sz / ANS_PERIOD_REPS).min(ANS_MAX_PERIOD);
+            if max_p >= ANS_MIN_PERIOD {
+                let last = self.ans_hist[sz - 1];
+                for p in ANS_MIN_PERIOD..=max_p {
+                    // O(1) quick filter before slice compare
+                    if self.ans_hist[sz - 1 - p] != last
+                        || self.ans_hist[sz - 1 - 2 * p] != last
+                        || self.ans_hist[sz - 1 - 3 * p] != last
                     {
-                        hits += 1;
-                        if hits >= ANS_MIN_PRIOR_HITS {
-                            *tok = TOKEN_EOS;
-                            self.ans_hist.clear();
-                            return GuardTrigger::LoopDetected;
-                        }
-                        i += ANS_NGRAM;
                         continue;
                     }
-                    i += 1;
+                    let b3 = &self.ans_hist[sz - p..sz];
+                    let b2 = &self.ans_hist[sz - 2 * p..sz - p];
+                    let b1 = &self.ans_hist[sz - 3 * p..sz - 2 * p];
+                    let b0 = &self.ans_hist[sz - 4 * p..sz - 3 * p];
+                    if b3 == b2 && b2 == b1 && b1 == b0 {
+                        *tok = TOKEN_EOS;
+                        self.ans_hist.clear();
+                        return GuardTrigger::LoopDetected;
+                    }
                 }
             }
             return GuardTrigger::None;
@@ -418,29 +429,49 @@ mod tests {
     fn test_answer_phase_loop_breaker_zero_false_positive() {
         let cfg = ThinkingGuardConfig::default();
         let mut g = RequestThinkingGuard::new(false, 1024, 50, None, &cfg);
-        // 3 repeats of a 24-token block must NOT trigger (normal code/table boilerplate safe!)
+        // Scattered code/table/DSML boilerplate (even 6 repeats separated by unique tokens) MUST NOT trigger!
         let block: Vec<i32> = (2000..2024).collect();
-        for _ in 0..3 {
+        for rep in 0..6i32 {
             for &t in &block {
                 let mut tok = t;
                 assert_eq!(g.filter_token(&mut tok), GuardTrigger::None);
             }
+            let mut sep = 9000 + rep;
+            assert_eq!(g.filter_token(&mut sep), GuardTrigger::None);
         }
-        // 5th repeat of a 24-token block MUST trigger EOS cleanly!
-        let mut triggered = GuardTrigger::None;
+        // 3 contiguous repeats of a 24-token block must NOT trigger
+        let block2: Vec<i32> = (3000..3024).collect();
         for _ in 0..3 {
-            for &t in &block {
+            for &t in &block2 {
                 let mut tok = t;
-                let r = g.filter_token(&mut tok);
-                if r != GuardTrigger::None {
-                    triggered = r;
-                    assert_eq!(tok, TOKEN_EOS);
-                    break;
-                }
+                assert_eq!(g.filter_token(&mut tok), GuardTrigger::None);
             }
-            if triggered != GuardTrigger::None { break; }
+        }
+        // 4th back-to-back contiguous repeat of a 24-token block MUST trigger EOS cleanly!
+        let mut triggered = GuardTrigger::None;
+        for &t in &block2 {
+            let mut tok = t;
+            let r = g.filter_token(&mut tok);
+            if r != GuardTrigger::None {
+                triggered = r;
+                assert_eq!(tok, TOKEN_EOS);
+                break;
+            }
         }
         assert_eq!(triggered, GuardTrigger::LoopDetected);
+
+        // Single-token 64-consecutive stall must trigger cleanly
+        let mut g_single = RequestThinkingGuard::new(false, 1024, 50, None, &cfg);
+        let mut single_hit = GuardTrigger::None;
+        for _ in 0..64 {
+            let mut tok = 4242;
+            single_hit = g_single.filter_token(&mut tok);
+            if single_hit != GuardTrigger::None {
+                assert_eq!(tok, TOKEN_EOS);
+                break;
+            }
+        }
+        assert_eq!(single_hit, GuardTrigger::LoopDetected);
     }
 
     #[test]

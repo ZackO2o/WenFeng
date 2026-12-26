@@ -151,6 +151,8 @@ fn install_shutdown_signal_handlers() {}
 thread_local! {
     static CONN_KEEP_ALIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CONN_IS_HEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CONN_SSE_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CONN_SSE_LAST_WRITE: std::cell::RefCell<Option<Instant>> = const { std::cell::RefCell::new(None) };
     static LAST_GEN_LOOP_DETECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -517,26 +519,110 @@ fn send_http_head_only(stream: &mut TcpStream, status: &str, content_type: &str)
     stream.flush()
 }
 
+/// Maximum raw byte slice per incremental SSE tool-argument delta frame.
+/// Keeps every single `data: {...}` SSE line comfortably under ~10 KiB (well below
+/// Go `bufio.Scanner` / Python `StreamReader.readline` / proxy 64 KiB line caps!).
+const SSE_TOOL_ARGS_CHUNK_BYTES: usize = 4096;
+
+/// Splits `s` into UTF-8-safe slices of at most `max_bytes` bytes each.
+fn split_utf8_chunks(s: &str, max_bytes: usize) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let lim = max_bytes.max(4);
+    let mut out = Vec::with_capacity((s.len() + lim - 1) / lim);
+    let mut pos = 0usize;
+    while pos < s.len() {
+        let mut end = (pos + lim).min(s.len());
+        while end > pos && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == pos {
+            // Single char > lim (impossible for lim >= 4, defensive guard).
+            let ch_len = s[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            end = (pos + ch_len).min(s.len());
+        }
+        out.push(&s[pos..end]);
+        pos = end;
+    }
+    out
+}
+
+/// Ensures an SSE `data:` payload never contains unescaped raw `\r` or `\n` that would split
+/// a single JSON event across multiple SSE lines.
+fn sanitize_sse_single_line<'a>(s: &'a str) -> std::borrow::Cow<'a, str> {
+    if !s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut clean = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' | '\r' => clean.push(' '),
+            c => clean.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(clean)
+}
+
+/// Writes one atomic HTTP/1.1 chunked-transfer frame (`<hex>\r\n<bytes>\r\n`) in a single
+/// contiguous `write_all` call, updating `CONN_SSE_LAST_WRITE`.
+fn write_http_chunk(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let hdr = format!("{:x}\r\n", bytes.len());
+    let mut buf = Vec::with_capacity(hdr.len() + bytes.len() + 2);
+    buf.extend_from_slice(hdr.as_bytes());
+    buf.extend_from_slice(bytes);
+    buf.extend_from_slice(b"\r\n");
+    stream.write_all(&buf)?;
+    stream.flush()?;
+    CONN_SSE_LAST_WRITE.with(|c| *c.borrow_mut() = Some(Instant::now()));
+    Ok(())
+}
+
 fn start_sse(stream: &mut TcpStream) -> std::io::Result<()> {
     CONN_KEEP_ALIVE.with(|c| c.set(false));
+    CONN_SSE_STARTED.with(|c| c.set(true));
+    CONN_SSE_LAST_WRITE.with(|c| *c.borrow_mut() = Some(Instant::now()));
     let cors = cors_headers();
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n{cors}\r\n"
     );
     stream.write_all(hdr.as_bytes())?;
     stream.flush()
 }
 
-fn write_sse_data(stream: &mut TcpStream, payload: &str) -> std::io::Result<()> {
-    stream.write_all(b"data: ")?;
-    stream.write_all(payload.as_bytes())?;
-    stream.write_all(b"\n\n")?;
+/// Emits the terminating HTTP/1.1 chunked-transfer `0\r\n\r\n` ONLY on clean stream completion.
+/// If a stream aborts or panics mid-flight, omitting `0\r\n\r\n` guarantees clients and proxies
+/// detect an incomplete HTTP body instead of parsing a truncated SSE JSON line!
+fn finish_sse(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.write_all(b"0\r\n\r\n")?;
     stream.flush()
 }
 
+fn write_sse_data(stream: &mut TcpStream, payload: &str) -> std::io::Result<()> {
+    let safe = sanitize_sse_single_line(payload);
+    let mut frame = Vec::with_capacity(safe.len() + 8);
+    frame.extend_from_slice(b"data: ");
+    frame.extend_from_slice(safe.as_bytes());
+    frame.extend_from_slice(b"\n\n");
+    write_http_chunk(stream, &frame)
+}
+
 fn write_sse_keepalive(stream: &mut TcpStream) -> std::io::Result<()> {
-    stream.write_all(b": keepalive\n\n")?;
-    stream.flush()
+    // Only send `: keepalive` when the wire has genuinely been idle for >= 4.5s
+    // (avoids noisy comment frames during active token streaming while keeping long
+    // prefill or DSML buffering connections alive across proxies).
+    let is_idle = CONN_SSE_LAST_WRITE.with(|c| {
+        c.borrow()
+            .map(|t| t.elapsed() >= Duration::from_millis(4500))
+            .unwrap_or(true)
+    });
+    if !is_idle {
+        return Ok(());
+    }
+    write_http_chunk(stream, b": keepalive\n\n")
 }
 
 /// Rolling stop-sequence filter for both SSE streaming (zero leaked stop prefixes) and non-streaming.
@@ -871,11 +957,12 @@ fn dsml_param_value_to_json(raw_val: &str, string_attr: Option<&str>) -> String 
         Some("true") => format!("\"{}\"", json_escape(raw_val)),
         Some("false") => {
             let t = raw_val.trim();
-            if !t.is_empty() && parse_json(t).is_ok() {
-                t.to_string()
-            } else {
-                format!("\"{}\"", json_escape(raw_val))
+            if !t.is_empty() {
+                if let Ok(parsed) = parse_json(t) {
+                    return parsed.to_json_string();
+                }
             }
+            format!("\"{}\"", json_escape(raw_val))
         }
         _ => {
             let t = raw_val.trim();
@@ -887,12 +974,12 @@ fn dsml_param_value_to_json(raw_val: &str, string_attr: Option<&str>) -> String 
                     || t == "null"
                     || t.parse::<i64>().is_ok()
                     || t.parse::<f64>().is_ok())
-                && parse_json(t).is_ok()
             {
-                t.to_string()
-            } else {
-                format!("\"{}\"", json_escape(raw_val))
+                if let Ok(parsed) = parse_json(t) {
+                    return parsed.to_json_string();
+                }
             }
+            format!("\"{}\"", json_escape(raw_val))
         }
     }
 }
@@ -1115,8 +1202,10 @@ fn parse_dsml_invoke_body(body: &str) -> String {
     } else {
         trimmed
     };
-    if candidate.starts_with('{') && parse_json(candidate).is_ok() {
-        return candidate.to_string();
+    if candidate.starts_with('{') {
+        if let Ok(parsed) = parse_json(candidate) {
+            return parsed.to_json_string();
+        }
     }
     "{}".to_string()
 }
@@ -1268,8 +1357,11 @@ fn parse_legacy_deepseek_tool_calls(content: &str, valid_tool_names: &[String]) 
             let name_allowed = !name.is_empty()
                 && (valid_tool_names.is_empty() || valid_tool_names.iter().any(|n| n == name));
             let args_json = if let (Some(a), Some(b)) = (rest.find('{'), rest.rfind('}')) {
-                if b >= a && parse_json(&rest[a..=b]).is_ok() {
-                    rest[a..=b].to_string()
+                if b >= a {
+                    match parse_json(&rest[a..=b]) {
+                        Ok(parsed) => parsed.to_json_string(),
+                        Err(_) => "{}".to_string(),
+                    }
                 } else {
                     "{}".to_string()
                 }
@@ -1320,10 +1412,9 @@ fn extract_calls_from_json_val(val: &JsonVal, valid_tool_names: &[String], out: 
         let arguments_json = match args_val {
             Some(JsonVal::Str(s)) => {
                 let t = s.trim();
-                if parse_json(t).is_ok() {
-                    t.to_string()
-                } else {
-                    format!("{{\"value\":\"{}\"}}", json_escape(s))
+                match parse_json(t) {
+                    Ok(parsed) => parsed.to_json_string(),
+                    Err(_) => format!("{{\"value\":\"{}\"}}", json_escape(s)),
                 }
             }
             Some(other) => other.to_json_string(),
@@ -3443,29 +3534,38 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             if calls.is_empty() {
                 return true;
             }
-            let mut arr = String::from("[");
-            for (k, c) in calls.iter().enumerate() {
-                if k > 0 { arr.push(','); }
+            for c in calls {
                 let idx = *next_idx;
                 *next_idx += 1;
-                arr.push_str(&format!(
-                    "{{\"index\":{idx},\"id\":\"{call_prefix}_{idx}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
-                    json_escape(&c.name),
-                    json_escape(&c.arguments_json)
-                ));
+                let role_pfx = if !*role_sent {
+                    *role_sent = true;
+                    "\"role\":\"assistant\",\"content\":null,"
+                } else {
+                    ""
+                };
+                // 1. Standard OpenAI header delta (name + id + empty arguments)
+                let hdr_chunk = format!(
+                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{{role_pfx}\"tool_calls\":[{{\"index\":{idx},\"id\":\"{call_prefix}_{idx}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"\"}}}}]}},\"finish_reason\":null}}]}}",
+                    unix_ts(),
+                    json_escape(&c.name)
+                );
+                if write_sse_data(st, &hdr_chunk).is_err() {
+                    return false;
+                }
+                // 2. Stream arguments in <= 4 KiB UTF-8-safe delta chunks so NO single SSE line
+                //    ever exceeds downstream 64 KiB line scanners (even for 256 KiB write_file calls!).
+                for slice in split_utf8_chunks(&c.arguments_json, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                    let arg_chunk = format!(
+                        "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{idx},\"function\":{{\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}",
+                        unix_ts(),
+                        json_escape(slice)
+                    );
+                    if write_sse_data(st, &arg_chunk).is_err() {
+                        return false;
+                    }
+                }
             }
-            arr.push(']');
-            let role_pfx = if !*role_sent {
-                *role_sent = true;
-                "\"role\":\"assistant\",\"content\":null,"
-            } else {
-                ""
-            };
-            let chunk = format!(
-                "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{{role_pfx}\"tool_calls\":{arr}}},\"finish_reason\":null}}]}}",
-                unix_ts()
-            );
-            write_sse_data(st, &chunk).is_ok()
+            true
         };
 
         let emit_openai_text = |st: &mut TcpStream, field: &str, text: &str, role_sent: &mut bool| -> bool {
@@ -3573,79 +3673,92 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         );
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
-            if aborted && !hit_stop && !io_failed.get() {
-                let _ = write_sse_data(stream, "{\"error\":{\"message\":\"inference aborted (KV/resource limit)\",\"type\":\"server_error\"}}");
-                let _ = write_sse_data(stream, "[DONE]");
-            }
+            // Do NOT send chunked `0\r\n\r\n` on mid-stream abort so clients/proxies detect
+            // an incomplete HTTP body cleanly instead of parsing a broken chunk!
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let mut wire_ok = true;
         let hit_length = !hit_stop && comp_toks >= params.max_tokens;
         if in_think {
             let raw_tail = think_dec.finish();
             let (t1, c1) = tool_parser.push_reasoning(&raw_tail);
             let (t2, c2) = tool_parser.finish_with_length(hit_length);
             let tail = format!("{t1}{t2}");
-            if !tail.is_empty() {
-                let _ = emit_openai_text(stream, "reasoning_content", &tail, &mut role_sent);
+            if wire_ok && !tail.is_empty() {
+                wire_ok = emit_openai_text(stream, "reasoning_content", &tail, &mut role_sent);
             }
             let mut all_c = c1;
             all_c.extend(c2);
-            if !all_c.is_empty() {
+            if wire_ok && !all_c.is_empty() {
                 tool_calls_emitted = true;
-                let _ = emit_openai_calls(stream, &all_c, &mut tool_parser.next_call_idx, &mut role_sent);
+                wire_ok = emit_openai_calls(stream, &all_c, &mut tool_parser.next_call_idx, &mut role_sent);
             }
         } else {
             let dec_tail = ans_dec.finish();
-            if !dec_tail.is_empty() && !hit_stop {
+            if wire_ok && !dec_tail.is_empty() && !hit_stop {
                 let (e1, st1) = stop_flt.push(&dec_tail);
                 if st1 { hit_stop = true; }
                 let (p1, c1) = tool_parser.push_content(&e1);
-                if !p1.is_empty() {
-                    let _ = emit_openai_text(stream, "content", &p1, &mut role_sent);
+                if wire_ok && !p1.is_empty() {
+                    wire_ok = emit_openai_text(stream, "content", &p1, &mut role_sent);
                 }
-                if !c1.is_empty() {
+                if wire_ok && !c1.is_empty() {
                     tool_calls_emitted = true;
-                    let _ = emit_openai_calls(stream, &c1, &mut tool_parser.next_call_idx, &mut role_sent);
+                    wire_ok = emit_openai_calls(stream, &c1, &mut tool_parser.next_call_idx, &mut role_sent);
                 }
             }
             let flt_tail = stop_flt.finish();
             let (p1, c1) = tool_parser.push_content(&flt_tail);
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
             let rem_prose = format!("{p1}{p2}");
-            if !rem_prose.is_empty() {
-                let _ = emit_openai_text(stream, "content", &rem_prose, &mut role_sent);
+            if wire_ok && !rem_prose.is_empty() {
+                wire_ok = emit_openai_text(stream, "content", &rem_prose, &mut role_sent);
             }
             let mut rem_calls = c1;
             rem_calls.extend(c2);
-            if !rem_calls.is_empty() {
+            if wire_ok && !rem_calls.is_empty() {
                 tool_calls_emitted = true;
-                let _ = emit_openai_calls(stream, &rem_calls, &mut tool_parser.next_call_idx, &mut role_sent);
+                wire_ok = emit_openai_calls(stream, &rem_calls, &mut tool_parser.next_call_idx, &mut role_sent);
             }
         }
         let loop_detected = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
-        let fin_reason = if loop_detected {
-            "loop_detected"
+        // Strict OpenAI finish_reason enum: NEVER emit non-standard "loop_detected" (which breaks
+        // coding-agent SDKs!). Tool calls take priority; loop_detected is recorded in events/metrics/logs.
+        let fin_reason = if tool_calls_emitted {
+            "tool_calls"
         } else if !hit_stop && comp_toks >= params.max_tokens {
             "length"
-        } else if tool_calls_emitted {
-            "tool_calls"
         } else {
             "stop"
         };
-        let fin = format!(
-            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{fin_reason}\"}}]}}",
-            unix_ts()
-        );
-        let _ = write_sse_data(stream, &fin);
-        if include_usage {
+        if loop_detected {
+            eprintln!("[WenFeng Guard] req={req_id} loop_detected mapped to standard finish_reason={fin_reason} (comp_toks={comp_toks})");
+        }
+        if wire_ok && !role_sent {
+            let init_chunk = format!(
+                "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":null}}]}}",
+                unix_ts()
+            );
+            wire_ok = write_sse_data(stream, &init_chunk).is_ok();
+        }
+        if wire_ok {
+            let fin = format!(
+                "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{fin_reason}\"}}]}}",
+                unix_ts()
+            );
+            wire_ok = write_sse_data(stream, &fin).is_ok();
+        }
+        if wire_ok && include_usage {
             let usage_chunk = format!(
                 "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
                 unix_ts(), prompt_len, comp_toks, reasoning_toks, prompt_len + comp_toks as usize, cached_toks, reasoning_toks
             );
-            let _ = write_sse_data(stream, &usage_chunk);
+            wire_ok = write_sse_data(stream, &usage_chunk).is_ok();
         }
-        let _ = write_sse_data(stream, "[DONE]");
+        if wire_ok && write_sse_data(stream, "[DONE]").is_ok() {
+            let _ = finish_sse(stream);
+        }
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     } else {
@@ -3738,13 +3851,10 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     _ => "null".to_string(),
                 };
                 let loop_det = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
-                let tc_finish = if loop_det {
-                    "loop_detected"
-                } else if !hit_stop && comp_toks >= params.max_tokens {
-                    "length"
-                } else {
-                    "tool_calls"
-                };
+                let tc_finish = "tool_calls";
+                if loop_det {
+                    eprintln!("[WenFeng Guard] req={req_id} loop_detected mapped to standard finish_reason={tc_finish} (comp_toks={comp_toks})");
+                }
                 let resp = format!(
                     "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_field},\"reasoning_content\":\"{}\",\"tool_calls\":{tc_json}}},\"finish_reason\":\"{tc_finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
                     unix_ts(), json_escape(&reasoning),
@@ -3761,13 +3871,14 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             reasoning = strip_dsml_tool_blocks(&reasoning);
         }
         let loop_detected = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
-        let fin_reason = if loop_detected {
-            "loop_detected"
-        } else if !hit_stop && comp_toks >= params.max_tokens {
+        let fin_reason = if !hit_stop && comp_toks >= params.max_tokens {
             "length"
         } else {
             "stop"
         };
+        if loop_detected {
+            eprintln!("[WenFeng Guard] req={req_id} loop_detected mapped to standard finish_reason={fin_reason} (comp_toks={comp_toks})");
+        }
         let audit_suffix = if want_audit {
             if let Some(ref pids) = prompt_ids_for_audit {
                 if let Some(rep) = compute_confidence_audit_for_reply(state, pids, &gen_tokens_for_audit, plugin) {
@@ -4069,15 +4180,12 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
         );
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
-            if aborted && !hit_stop && !io_failed.get() {
-                let _ = write_sse_data(stream, "{\"error\":{\"message\":\"inference aborted (KV/resource limit)\",\"type\":\"server_error\"}}");
-                let _ = write_sse_data(stream, "[DONE]");
-            }
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let mut wire_ok = true;
         let dec_tail = dec.finish();
-        if !dec_tail.is_empty() && !hit_stop {
+        if wire_ok && !dec_tail.is_empty() && !hit_stop {
             let (e1, st1) = stop_flt.push(&dec_tail);
             if st1 { hit_stop = true; }
             if !e1.is_empty() {
@@ -4085,31 +4193,35 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
                     "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":null}}]}}",
                     unix_ts(), json_escape(&e1)
                 );
-                let _ = write_sse_data(stream, &chunk);
+                wire_ok = write_sse_data(stream, &chunk).is_ok();
             }
         }
         let flt_tail = stop_flt.finish();
-        if !flt_tail.is_empty() {
+        if wire_ok && !flt_tail.is_empty() {
             let chunk = format!(
                 "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":null}}]}}",
                 unix_ts(), json_escape(&flt_tail)
             );
-            let _ = write_sse_data(stream, &chunk);
+            wire_ok = write_sse_data(stream, &chunk).is_ok();
         }
         let fin_reason = if !hit_stop && comp_toks >= params.max_tokens { "length" } else { "stop" };
-        let fin = format!(
-            "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"text\":\"\",\"index\":0,\"finish_reason\":\"{fin_reason}\"}}]}}",
-            unix_ts()
-        );
-        let _ = write_sse_data(stream, &fin);
-        if include_usage {
+        if wire_ok {
+            let fin = format!(
+                "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"text\":\"\",\"index\":0,\"finish_reason\":\"{fin_reason}\"}}]}}",
+                unix_ts()
+            );
+            wire_ok = write_sse_data(stream, &fin).is_ok();
+        }
+        if wire_ok && include_usage {
             let usage_chunk = format!(
                 "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}",
                 unix_ts(), prompt_len, comp_toks, prompt_len + comp_toks as usize, cached_toks
             );
-            let _ = write_sse_data(stream, &usage_chunk);
+            wire_ok = write_sse_data(stream, &usage_chunk).is_ok();
         }
-        let _ = write_sse_data(stream, "[DONE]");
+        if wire_ok && write_sse_data(stream, "[DONE]").is_ok() {
+            let _ = finish_sse(stream);
+        }
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     } else {
@@ -4152,9 +4264,10 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
 }
 
 fn write_anthropic_sse(stream: &mut TcpStream, event: &str, data: &str) -> std::io::Result<()> {
-    let payload = format!("event: {event}\ndata: {data}\n\n");
-    stream.write_all(payload.as_bytes())?;
-    stream.flush()
+    let safe_ev = sanitize_sse_single_line(event);
+    let safe_data = sanitize_sse_single_line(data);
+    let payload = format!("event: {safe_ev}\ndata: {safe_data}\n\n");
+    write_http_chunk(stream, payload.as_bytes())
 }
 
 /// Parses Anthropic `system` + `messages` array into `Vec<ChatMessage>` (shared by both
@@ -4285,13 +4398,16 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
 
 fn ensure_json_object_args(args_json: &str) -> String {
     let t = args_json.trim();
-    if t.starts_with('{') && parse_json(t).is_ok() {
-        t.to_string()
-    } else if !t.is_empty() && parse_json(t).is_ok() {
-        format!("{{\"value\":{t}}}")
-    } else {
-        "{}".to_string()
+    if t.starts_with('{') {
+        if let Ok(parsed) = parse_json(t) {
+            return parsed.to_json_string();
+        }
+    } else if !t.is_empty() {
+        if let Ok(parsed) = parse_json(t) {
+            return format!("{{\"value\":{}}}", parsed.to_json_string());
+        }
     }
+    "{}".to_string()
 }
 
 fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
@@ -4425,15 +4541,20 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                     "{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"{}\",\"input\":{{}}}}}}",
                     *bidx, json_escape(&tid), json_escape(&c.name)
                 );
-                let delta_ev = format!(
-                    "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}}}",
-                    *bidx, json_escape(&obj_args)
-                );
+                if write_anthropic_sse(st, "content_block_start", &start_ev).is_err() {
+                    return false;
+                }
+                for slice in split_utf8_chunks(&obj_args, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                    let delta_ev = format!(
+                        "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}}}",
+                        *bidx, json_escape(slice)
+                    );
+                    if write_anthropic_sse(st, "content_block_delta", &delta_ev).is_err() {
+                        return false;
+                    }
+                }
                 let stop_ev = format!("{{\"type\":\"content_block_stop\",\"index\":{}}}", *bidx);
-                if write_anthropic_sse(st, "content_block_start", &start_ev).is_err()
-                    || write_anthropic_sse(st, "content_block_delta", &delta_ev).is_err()
-                    || write_anthropic_sse(st, "content_block_stop", &stop_ev).is_err()
-                {
+                if write_anthropic_sse(st, "content_block_stop", &stop_ev).is_err() {
                     return false;
                 }
                 *bidx += 1;
@@ -4696,8 +4817,11 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         let delta_ev = format!(
             "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":{stop_seq_json}}},\"usage\":{{\"output_tokens\":{comp_toks}}}}}"
         );
-        let _ = write_anthropic_sse(stream, "message_delta", &delta_ev);
-        let _ = write_anthropic_sse(stream, "message_stop", "{\"type\":\"message_stop\"}");
+        if write_anthropic_sse(stream, "message_delta", &delta_ev).is_ok()
+            && write_anthropic_sse(stream, "message_stop", "{\"type\":\"message_stop\"}").is_ok()
+        {
+            let _ = finish_sse(stream);
+        }
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     } else {
@@ -5102,8 +5226,15 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let mut seq_no: usize = 0;
+        let next_seq = |s: &mut usize| -> usize {
+            let cur = *s;
+            *s += 1;
+            cur
+        };
         let created_ev = format!(
-            "{{\"type\":\"response.created\",\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"{model}\",\"output\":[]}}}}"
+            "{{\"type\":\"response.created\",\"sequence_number\":{},\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"{model}\",\"output\":[]}}}}",
+            next_seq(&mut seq_no)
         );
         if write_anthropic_sse(stream, "response.created", &created_ev).is_err() {
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
@@ -5131,6 +5262,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                                calls: Vec<ParsedToolCall>,
                                next_cid: &mut usize,
                                next_oidx: &mut usize,
+                               seq_ref: &mut usize,
                                emitted: &mut Vec<(usize, usize, ParsedToolCall)>|
          -> bool {
             for c in calls {
@@ -5138,25 +5270,35 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 *next_cid += 1;
                 let out_idx = *next_oidx;
                 *next_oidx += 1;
+                let s_add = next_seq(seq_ref);
                 let added_ev = format!(
-                    "{{\"type\":\"response.output_item.added\",\"output_index\":{out_idx},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"\",\"status\":\"in_progress\"}}}}",
+                    "{{\"type\":\"response.output_item.added\",\"sequence_number\":{s_add},\"output_index\":{out_idx},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"\",\"status\":\"in_progress\"}}}}",
                     json_escape(&c.name)
                 );
-                let delta_ev = format!(
-                    "{{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"{call_prefix}_{cid}\",\"output_index\":{out_idx},\"delta\":\"{}\"}}",
-                    json_escape(&c.arguments_json)
-                );
+                if write_anthropic_sse(s_ref, "response.output_item.added", &added_ev).is_err() {
+                    return false;
+                }
+                for slice in split_utf8_chunks(&c.arguments_json, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                    let s_del = next_seq(seq_ref);
+                    let delta_ev = format!(
+                        "{{\"type\":\"response.function_call_arguments.delta\",\"sequence_number\":{s_del},\"item_id\":\"{call_prefix}_{cid}\",\"output_index\":{out_idx},\"delta\":\"{}\"}}",
+                        json_escape(slice)
+                    );
+                    if write_anthropic_sse(s_ref, "response.function_call_arguments.delta", &delta_ev).is_err() {
+                        return false;
+                    }
+                }
+                let s_fc = next_seq(seq_ref);
                 let fc_ev = format!(
-                    "{{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"{call_prefix}_{cid}\",\"call_id\":\"{call_prefix}_{cid}\",\"output_index\":{out_idx},\"name\":\"{}\",\"arguments\":\"{}\"}}",
+                    "{{\"type\":\"response.function_call_arguments.done\",\"sequence_number\":{s_fc},\"item_id\":\"{call_prefix}_{cid}\",\"call_id\":\"{call_prefix}_{cid}\",\"output_index\":{out_idx},\"name\":\"{}\",\"arguments\":\"{}\"}}",
                     json_escape(&c.name), json_escape(&c.arguments_json)
                 );
+                let s_dn = next_seq(seq_ref);
                 let done_ev = format!(
-                    "{{\"type\":\"response.output_item.done\",\"output_index\":{out_idx},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"{}\",\"status\":\"completed\"}}}}",
+                    "{{\"type\":\"response.output_item.done\",\"sequence_number\":{s_dn},\"output_index\":{out_idx},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"{}\",\"status\":\"completed\"}}}}",
                     json_escape(&c.name), json_escape(&c.arguments_json)
                 );
-                if write_anthropic_sse(s_ref, "response.output_item.added", &added_ev).is_err()
-                    || write_anthropic_sse(s_ref, "response.function_call_arguments.delta", &delta_ev).is_err()
-                    || write_anthropic_sse(s_ref, "response.function_call_arguments.done", &fc_ev).is_err()
+                if write_anthropic_sse(s_ref, "response.function_call_arguments.done", &fc_ev).is_err()
                     || write_anthropic_sse(s_ref, "response.output_item.done", &done_ev).is_err()
                 {
                     return false;
@@ -5186,6 +5328,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                             calls,
                             &mut tool_parser.next_call_idx,
                             &mut next_output_idx,
+                            &mut seq_no,
                             &mut emitted_calls,
                         )
                     {
@@ -5207,6 +5350,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                                 calls,
                                 &mut tool_parser.next_call_idx,
                                 &mut next_output_idx,
+                                &mut seq_no,
                                 &mut emitted_calls,
                             )
                         {
@@ -5228,8 +5372,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                             let i = next_output_idx;
                             next_output_idx += 1;
                             msg_output_idx = Some(i);
+                            let s_ma = next_seq(&mut seq_no);
                             let m_added = format!(
-                                "{{\"type\":\"response.output_item.added\",\"output_index\":{i},\"item\":{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}}}"
+                                "{{\"type\":\"response.output_item.added\",\"sequence_number\":{s_ma},\"output_index\":{i},\"item\":{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}}}"
                             );
                             if write_anthropic_sse(&mut stream_cell.borrow_mut(), "response.output_item.added", &m_added).is_err() {
                                 io_failed.set(true);
@@ -5239,8 +5384,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                         }
                     };
                     full_text.push_str(&prose);
+                    let s_td = next_seq(&mut seq_no);
                     let d_ev = format!(
-                        "{{\"type\":\"response.output_text.delta\",\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"delta\":\"{}\"}}",
+                        "{{\"type\":\"response.output_text.delta\",\"sequence_number\":{s_td},\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"delta\":\"{}\"}}",
                         json_escape(&prose)
                     );
                     if write_anthropic_sse(&mut stream_cell.borrow_mut(), "response.output_text.delta", &d_ev).is_err() {
@@ -5254,6 +5400,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                         calls,
                         &mut tool_parser.next_call_idx,
                         &mut next_output_idx,
+                        &mut seq_no,
                         &mut emitted_calls,
                     )
                 {
@@ -5286,15 +5433,16 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             return Ok(());
         }
         let hit_length = !hit_stop && comp_toks >= params.max_tokens;
-        let ensure_msg_idx = |msg_idx: &mut Option<usize>, next_idx: &mut usize, s: &mut TcpStream| -> usize {
+        let ensure_msg_idx = |msg_idx: &mut Option<usize>, next_idx: &mut usize, seq_ref: &mut usize, s: &mut TcpStream| -> usize {
             if let Some(i) = *msg_idx {
                 return i;
             }
             let i = *next_idx;
             *next_idx += 1;
             *msg_idx = Some(i);
+            let s_ma = next_seq(seq_ref);
             let m_added = format!(
-                "{{\"type\":\"response.output_item.added\",\"output_index\":{i},\"item\":{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}}}"
+                "{{\"type\":\"response.output_item.added\",\"sequence_number\":{s_ma},\"output_index\":{i},\"item\":{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}}}"
             );
             let _ = write_anthropic_sse(s, "response.output_item.added", &m_added);
             i
@@ -5308,7 +5456,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             let mut all_c = c1;
             all_c.extend(c2);
             if !all_c.is_empty() {
-                let _ = emit_resp_calls(stream, all_c, &mut tool_parser.next_call_idx, &mut next_output_idx, &mut emitted_calls);
+                let _ = emit_resp_calls(stream, all_c, &mut tool_parser.next_call_idx, &mut next_output_idx, &mut seq_no, &mut emitted_calls);
             }
         } else {
             let mut tail = String::new();
@@ -5323,10 +5471,11 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
             let rem = format!("{p1}{p2}");
             if !rem.is_empty() {
-                let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, stream);
+                let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, &mut seq_no, stream);
                 full_text.push_str(&rem);
+                let s_td = next_seq(&mut seq_no);
                 let d_ev = format!(
-                    "{{\"type\":\"response.output_text.delta\",\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"delta\":\"{}\"}}",
+                    "{{\"type\":\"response.output_text.delta\",\"sequence_number\":{s_td},\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"delta\":\"{}\"}}",
                     json_escape(&rem)
                 );
                 let _ = write_anthropic_sse(stream, "response.output_text.delta", &d_ev);
@@ -5334,17 +5483,19 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             let mut all_c = c1;
             all_c.extend(c2);
             if !all_c.is_empty() {
-                let _ = emit_resp_calls(stream, all_c, &mut tool_parser.next_call_idx, &mut next_output_idx, &mut emitted_calls);
+                let _ = emit_resp_calls(stream, all_c, &mut tool_parser.next_call_idx, &mut next_output_idx, &mut seq_no, &mut emitted_calls);
             }
         }
         if msg_output_idx.is_some() || emitted_calls.is_empty() {
-            let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, stream);
+            let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, &mut seq_no, stream);
+            let s_tdn = next_seq(&mut seq_no);
             let done_txt = format!(
-                "{{\"type\":\"response.output_text.done\",\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"text\":\"{}\"}}",
+                "{{\"type\":\"response.output_text.done\",\"sequence_number\":{s_tdn},\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"text\":\"{}\"}}",
                 json_escape(&full_text)
             );
+            let s_mdn = next_seq(&mut seq_no);
             let m_done = format!(
-                "{{\"type\":\"response.output_item.done\",\"output_index\":{midx},\"item\":{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}}}",
+                "{{\"type\":\"response.output_item.done\",\"sequence_number\":{s_mdn},\"output_index\":{midx},\"item\":{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}}}",
                 json_escape(&full_text)
             );
             let _ = write_anthropic_sse(stream, "response.output_text.done", &done_txt);
@@ -5401,8 +5552,11 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             }
         }
         let done_ev_name = if status_str == "incomplete" { "response.incomplete" } else { "response.completed" };
-        let comp_ev = format!("{{\"type\":\"{done_ev_name}\",\"response\":{resp_json}}}");
-        let _ = write_anthropic_sse(stream, done_ev_name, &comp_ev);
+        let s_cmp = next_seq(&mut seq_no);
+        let comp_ev = format!("{{\"type\":\"{done_ev_name}\",\"sequence_number\":{s_cmp},\"response\":{resp_json}}}");
+        if write_anthropic_sse(stream, done_ev_name, &comp_ev).is_ok() {
+            let _ = finish_sse(stream);
+        }
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
@@ -6592,42 +6746,47 @@ fn handle_events_sse(stream: &mut TcpStream, state: &AppState, query: &str) -> s
     let mut last_seq = if recent.is_empty() { state.events.latest_seq() } else { 0u64 };
     for ev in recent {
         last_seq = last_seq.max(ev.seq);
+        let safe_kind = sanitize_sse_single_line(&ev.kind);
+        let safe_payload = sanitize_sse_single_line(&ev.payload_json);
         let msg = format!(
             "id: {}\nevent: {}\ndata: {{\"seq\":{},\"ts_ms\":{},\"kind\":\"{}\",\"data\":{}}}\n\n",
             ev.seq,
-            ev.kind,
+            safe_kind,
             ev.seq,
             ev.ts_ms,
             json_escape(&ev.kind),
-            ev.payload_json
+            safe_payload
         );
-        if stream.write_all(msg.as_bytes()).is_err() || stream.flush().is_err() {
+        if write_http_chunk(stream, msg.as_bytes()).is_err() {
             return Ok(());
         }
     }
     loop {
         if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) || !peer_socket_alive(stream) {
+            let _ = finish_sse(stream);
             return Ok(());
         }
         let batch = state.events.wait_after(last_seq, Duration::from_secs(10));
         if batch.is_empty() {
-            if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+            if write_http_chunk(stream, b": keepalive\n\n").is_err() {
                 return Ok(());
             }
             continue;
         }
         for ev in batch {
             last_seq = last_seq.max(ev.seq);
+            let safe_kind = sanitize_sse_single_line(&ev.kind);
+            let safe_payload = sanitize_sse_single_line(&ev.payload_json);
             let msg = format!(
                 "id: {}\nevent: {}\ndata: {{\"seq\":{},\"ts_ms\":{},\"kind\":\"{}\",\"data\":{}}}\n\n",
                 ev.seq,
-                ev.kind,
+                safe_kind,
                 ev.seq,
                 ev.ts_ms,
                 json_escape(&ev.kind),
-                ev.payload_json
+                safe_payload
             );
-            if stream.write_all(msg.as_bytes()).is_err() || stream.flush().is_err() {
+            if write_http_chunk(stream, msg.as_bytes()).is_err() {
                 return Ok(());
             }
         }
@@ -7316,13 +7475,14 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                     let loop_det = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
                     let fin_reason = if aborted && !hit_stop {
                         "error"
-                    } else if loop_det {
-                        "loop_detected"
                     } else if !hit_stop && comp_toks >= sp.params.max_tokens {
                         "length"
                     } else {
                         "stop"
                     };
+                    if loop_det {
+                        eprintln!("[WenFeng Guard] fanout={fid_ref} id={} loop_detected mapped to finish_reason={fin_reason}", sp.id);
+                    }
                     let audit_suffix = if want_audit {
                         compute_confidence_audit_for_reply(state, &sp.prompt_ids, &gen_toks, sp.plugin)
                             .map(|rep| format!(",\"confidence_audit\":{}", rep.to_json()))
@@ -7951,6 +8111,7 @@ fn handle_connection_inner(stream: TcpStream, state: Arc<AppState>) {
         };
         CONN_KEEP_ALIVE.with(|c| c.set(req.keep_alive));
         CONN_IS_HEAD.with(|c| c.set(req.method == "HEAD"));
+        CONN_SSE_STARTED.with(|c| c.set(false));
         let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             dispatch_http_request(&mut write_stream, &state, &req)
         }));
@@ -7964,12 +8125,14 @@ fn handle_connection_inner(stream: TcpStream, state: Arc<AppState>) {
             Err(_) => {
                 eprintln!("[WenFeng Serve] RECOVERED panic in HTTP handler ({} {})", req.method, req.path);
                 CONN_KEEP_ALIVE.with(|c| c.set(false));
-                let _ = send_http(
-                    &mut write_stream,
-                    "500 Internal Server Error",
-                    "application/json",
-                    "{\"error\":{\"message\":\"internal server error\",\"type\":\"server_error\"}}",
-                );
+                if !CONN_SSE_STARTED.with(|c| c.get()) {
+                    let _ = send_http(
+                        &mut write_stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        "{\"error\":{\"message\":\"internal server error\",\"type\":\"server_error\"}}",
+                    );
+                }
                 break;
             }
         }
@@ -9235,5 +9398,56 @@ mod tests {
         h.join().expect("guarded thread must survive: panic caught, process not aborted");
         assert!(!flag.load(Ordering::Acquire), "guard must release the in-flight flag after a panic");
         // Reaching this point proves the process survived the panic (panic="unwind" + catch_unwind).
+    }
+
+    #[test]
+    fn test_wave0_sse_chunking_canonical_args_and_runaway_file_rewrite() {
+        // 1. UTF-8-safe 4 KiB chunking across multibyte CJK/emoji boundaries
+        let big = format!("{{\"content\":\"{}\"}}", "你好世界🚀abcdef".repeat(1200));
+        let chunks = split_utf8_chunks(&big, SSE_TOOL_ARGS_CHUNK_BYTES);
+        assert!(chunks.len() >= 4);
+        for c in &chunks {
+            assert!(c.len() <= SSE_TOOL_ARGS_CHUNK_BYTES);
+        }
+        assert_eq!(chunks.concat(), big);
+
+        // 2. Canonical compact JSON re-serialization (no raw newlines, illegal escapes quoted safely)
+        let compact = dsml_param_value_to_json("{\n  \"a\": 1,\n  \"b\": [2, 3]\n}", Some("false"));
+        assert!(!compact.contains('\n') && !compact.contains('\r'));
+        assert!(parse_json(&compact).is_ok());
+        let bad_esc = dsml_param_value_to_json(r#"{"re": "\d+"}"#, Some("false"));
+        assert!(parse_json(&bad_esc).is_ok(), "invalid JSON escape must be safely quoted: {bad_esc}");
+
+        // 3. RunawayDetector: read_file -> quote end of file in <think> -> rewrite from line 1 must NOT false-positive!
+        let mut det = gpu_worker::RunawayDetector::default();
+        let prompt: Vec<i32> = (10_000..12_000).collect(); // 2000-token file in prompt
+        let mut hist = prompt.clone();
+        // Step 1: <think> quotes end of prompt (11900..11916) -> previously jumped cursor to 1916!
+        hist.extend_from_slice(&prompt[1900..1916]);
+        assert!(!det.observe_step(&hist, prompt.len(), 16, true));
+        // Step 2: write_file rewrites file from line 1 across 120 full-accept spec steps of 10 tokens each
+        for step in 0..120usize {
+            let s = step * 10;
+            hist.extend_from_slice(&prompt[s..s + 10]);
+            assert!(
+                !det.observe_step(&hist, prompt.len(), 10, true),
+                "rewriting read file from line 1 must NEVER trigger loop_detected at step {step}"
+            );
+        }
+
+        // 4. Genuine self-generated runaway loop MUST still be caught!
+        let mut det_loop = gpu_worker::RunawayDetector::default();
+        let mut hist_loop: Vec<i32> = (1..200).collect();
+        let p_len = hist_loop.len();
+        let phrase: Vec<i32> = (50_000..50_032).collect();
+        let mut caught = false;
+        for _ in 0..36 {
+            hist_loop.extend_from_slice(&phrase);
+            if det_loop.observe_step(&hist_loop, p_len, phrase.len(), false) {
+                caught = true;
+                break;
+            }
+        }
+        assert!(caught, "genuine tight 32-token loop must be caught");
     }
 }

@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
 </p>
 
-<h1 align="center">WenFeng v1.16.0</h1>
+<h1 align="center">WenFeng v1.17.0</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -13,21 +13,21 @@
 
 <p align="center">
   <strong>Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Direct Hugging Face Safetensors Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% Native Lossless <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong>Math <code>152.5</code> / Prose <code>92.0 tok/s</code> &middot; <code>17,508 tok/s</code> Prefill &middot; <code>C=32</code> <code>414.0 tok/s</code></strong> &middot; <code>280/280</code> 0-Spill &middot; <code>196/196</code> Tests</em>
+  <em>100% Native Lossless <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong>Prose <code>95.5</code> cold / <code>187.5</code> warm &middot; Code <code>116.3</code> &middot; <code>12.5K</code> Cold Prefill (<code>985K</code> 1M PASS) &middot; <code>C=32</code> <code>394.9</code> / <code>377.2</code> (<code>T=1.0</code>)</strong> &middot; <code>282/282</code> 0-Spill &middot; <code>200/200</code> Tests</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.16.0-10b981?style=flat-square" alt="Release v1.16.0" />
-  <img src="https://img.shields.io/badge/Lossless_C1-Math_152.5_%C2%B7_Prose_92.0_tok%2Fs-059669?style=flat-square" alt="Lossless C=1" />
-  <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_1M_14%2C155_tok%2Fs-14b8a6?style=flat-square" alt="Lossless Prefill" />
-  <img src="https://img.shields.io/badge/C%3D32_Record-414.0_tok%2Fs_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 414.0 tok/s" />
-  <img src="https://img.shields.io/badge/SASS_Dual_Gate-280%2F280_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="280/280 0-Spill" />
-  <img src="https://img.shields.io/badge/Tests-196%2F196_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="196/196 Tests" />
+  <img src="https://img.shields.io/badge/release-v1.17.0-10b981?style=flat-square" alt="Release v1.17.0" />
+  <img src="https://img.shields.io/badge/Lossless_C1-Prose_95.5_%C2%B7_Code_116.3_tok%2Fs-059669?style=flat-square" alt="Lossless C=1" />
+  <img src="https://img.shields.io/badge/Lossless_Prefill-12%2C540_Peak_%C2%B7_1M_11%2C296_tok%2Fs-14b8a6?style=flat-square" alt="Lossless Prefill" />
+  <img src="https://img.shields.io/badge/C%3D32-394.9_T0_%C2%B7_377.2_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
+  <img src="https://img.shields.io/badge/SASS_Dual_Gate-282%2F282_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="282/282 0-Spill" />
+  <img src="https://img.shields.io/badge/Tests-200%2F200_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="200/200 Tests" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.16.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
+![WenFeng v1.17.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -37,19 +37,19 @@
 
 | Real-World Scenario (`4× GB10` · `<= 2,200 MHz ClockGuard`) | `--mode lossless` *(Default)* | What It Means |
 |---|---:|---|
-| **📖 Cold Long-Context Reading (`32K` Peak / `201K` / TRUE `1M`)** | **`17,508` / `15,878` / `14,155 tok/s`** | Reads up to **1M cold tokens** with `100%` NIAH, `ΔNLL = 0.000000`, `0` Xids, and directed-rounded Exact B&amp;B page pruning. |
-| **✍️ Solo vs. 32 Concurrent Diverse Users (`C=1` / `C=16` / `C=32`)** | **`152.5` / `291.1` / `414.0 tok/s`** | Full MXFP8 3L D-Spark + 5-branch `M<=16` tree (`Math 152.5`, `Code 120.4`, `Prose 92.0`) &amp; `32/32` `T=0/T=1.0` PASS. |
-| **⚡ Warm Context Follow-Up (`32K` / `256K`)** | **`0.028 s`** (`1.28M` / `8.59M tok/s`) | Instant multi-turn resume with bit-identical `T=0` determinism (`match=true`). |
-| **🧬 Single-Base Hot-Plug LoRA &amp; Zero-Backprop Baked Adapters** | **`99.3%` zero-copy KV hit** · **`1.2–3.4 ms` load** | Serve Stock + Late-Layer (`L21–L39`) LoRA/GLP side-by-side sharing one 1M KV pool. |
-| **🤖 Autonomous Coding Agents &amp; Multi-Image Vision** | **`95.9%–98.2%` cache** · **`201.4 tok/s`** 150K PLD | Full OpenAI/Anthropic/Responses parity, `0` DSML leaks, 12-img (`76.7 MiB`) chunked RDMA. |
+| **📖 Cold Long-Context Reading (`128K` Peak / `256K` / TRUE `1M` 985K)** | **`12,540` / `12,320` / `11,296 tok/s`** | Reads up to **985K–1M cold tokens** in `87.2 s` with `ΔNLL = 0.000000`, `0` Xids, and exact 0-ULP CED. |
+| **✍️ Solo vs. 32 Concurrent Diverse Users (`C=1` / `C=16` / `C=32`)** | **`95.5–187.5` / `274.4` / `394.9 tok/s`** | Full MXFP8 3L D-Spark + 1-shot Batched Tree-Alt Markov (`Prose 95.5 cold / 187.5 warm`, `Code 116.3`, `Math 112.3`) &amp; `C=32 T=1.0 377.2 tok/s`. |
+| **⚡ Warm Context Follow-Up (`32K` Prefix Cache)** | **`0.033 s`** (`72×` speedup) | Instant multi-turn resume with bit-identical `T=0` determinism (`match=true`). |
+| **🧬 Single-Base Hot-Plug LoRA &amp; Zero-Backprop Baked Adapters** | **`99.3%` zero-copy KV hit** · **`1.2–3.4 ms` load** | Serve Stock + Uncensored (`L21–L39`) adapters side-by-side sharing one 1M KV pool. |
+| **🤖 Autonomous Coding Agents &amp; Zero-Defect SSE** | **`0` malformed SSE** · **`0` `loop_detected`** | RFC 8259 chunked SSE (`<= 4 KiB` tool args), O(N) `StreamToolParser`, `WF-CopySAM`, Zero-Alloc Int BPE, `Int(i64)` JSON, `/v1/responses` `sequence_number`. |
 | **🐝 Local Multi-Agent Swarms (`POST /v1/state/fanout`)** | **`100%` CoW KV hit** · `0-ULP` confidence audit | Prefill shared repo once, fork up to 32 parallel workers in `<0.1 ms` with zero extra KV. |
 
 ---
 
 ## Core Architecture Pillars
 
-1. **Pure Lossless Blackwell `sm_121a` Core**: Native `MXFP8 × MXFP4` 384-expert MoE, full MXFP8 3-layer D-Spark + 5-branch `M<=16` Tree-DSpark (`Top-3` Markov fused kernel), GPU inline Raw264 Engram (`2×` smaller wire payload + 120 s bounded worker join), exact outward-rounded Branch-and-Bound page pruning, disjoint 8-core reduce pool (`{1,2,3,4,6,7,10,11}`) + 2-hop inline tiny AllGather, Elastic CUDA VMM KV pool (`6.71M` hot tokens), and enforced dual SASS gate (**`280/280` 0-Spill &amp; 0-Odd-UR `LDGSTS`**).
-2. **Production Protocols, Vision &amp; Context Intelligence**: Full OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, `/v1/responses`, `/v1/nll` (129,280-vocab FP64), `/v1/probe/hidden`, and worker-liveness `/health` (`workers_alive` + `503` degraded on GET/HEAD) + `/v1/models` `effective_context_tokens`; fail-closed strict `#/$defs` JSON Schema &amp; tool validator (chat/responses/fanout); chunked multi-image RDMA (`<= 4,096` rows/chunk); 3-Regime entropy noise gate + CSV/TSV profiler; `WFKV0002` demand-paged split cold sessions; RFC 2104 `HMAC-SHA256` tenant isolation.
+1. **Pure Lossless Blackwell `sm_121a` Core**: Native `MXFP8 × MXFP4` 384-expert MoE with `0-Expert` pad-row masking, PDL `pre2` weight preloading + branchless `pack12`, 0-ULP Certified Coupled Gumbel-Max LM Head (`T>0`), 1-shot Batched Tree-Alt Markov (`Q<=4` in 1 launch/sync/AllGather), `cuMemCreate(HOST_NUMA)` GPUDirect RDMA slab, 8-Way Set-Associative **S3-FIFO** `io_uring` Engram (`IOSQE_FIXED_FILE`, `read_batch=8`), Elastic CUDA VMM KV pool (`6.71M` hot tokens), and enforced dual SASS gate (**`282/282` 0-Spill &amp; 0-Odd-UR `LDGSTS`**).
+2. **Zero-Defect Coding-Agent Protocols &amp; Frontend**: Atomic HTTP/1.1 `chunked` SSE (`X-Accel-Buffering: no`), `<= 4 KiB` UTF-8-safe tool-argument chunking, strict RFC 8259 JSON with exact `Int(i64)` preservation &amp; U+2028/U+2029 escaping, zero-alloc integer-ID BPE + O(1) `id_bytes`, consensus-gated **`WF-CopySAM`** Suffix Automaton (`len = 5..32`), full OpenAI `/v1/chat/completions`, Anthropic `/v1/messages` (`cache_read_input_tokens`), `/v1/responses` (monotonic `sequence_number`), `/v1/nll` (129,280-vocab FP64), and RFC 2104 `HMAC-SHA256` tenant isolation.
 3. **Zero-Copy Single-Base Plugins &amp; Analytical Baker**: Hot-load up to 7 PEFT LoRAs + 7 GLP v1–v4 residual projections with exact `O(r²(K+N))` Gram-Trace trust-region audit, RAII in-flight `409 Conflict` unload safety, generation-safe `spec_alias_salt`, and built-in zero-backprop dual-mode analytical baker ([bake_orth_lora.py](tools/wenfeng-lora-trainer/bake_orth_lora.py)) producing `0.75 MiB` `L21–L39` ReLU half-space adapters (`ΔNLL = -0.0113` vs stock, `99.3%` KV sharing, `10/10` XSTest delivery).
 4. **GB10 Hardware Self-Healing**: Built-in `ClockGuard <= 2,200 MHz` + runtime `<= 900 MHz` stuck-clock auto-relock, `>= 85°C` thermal guard, cgroup v2 `MemGuard`, CX-7 degraded-link warnings, RAII CUDA Graph capture guards, and outer `catch_unwind` panic boundaries (`0` new Xids, `0 B` swap growth).
 
@@ -60,11 +60,11 @@
 | Benchmark (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, Unmodified Weights) | `--mode lossless` *(Default)* | `--mode turbo` *(Opt-In Approx)* | Certification |
 |---|---:|---:|---|
 | **4-Node Cold Boot (552B + 189 GiB Engram + 32L Vision)** | **`74.0 s`** | **`74.0 s`** | Direct HF `*.safetensors`, `0 GiB` Worker disk |
-| **32K SP4 Peak / Cold `201K` / `402K` / `786K` Prefill** | **`17,508` / `15,878` / `15,551` / `14,658 tok/s`** | **`20,451–22,242 tok/s`** | `100%` NIAH · `ΔNLL = 0.000000` (lossless) |
-| **TRUE 1M Cold NIAH (`1,031,584` / `834K` tok, `cached=0`)** | **`13,965–14,155 tok/s`** | **`20,736 tok/s`** (`47.26 s`) | `100%` exact recall · `0` new Xids |
-| **Cold `4×138K` Independent Concurrent Prefill (`554K` tok)** | **`15,068 tok/s`** (`36.77 s`) | — | `4/4` NIAH · 200GbE RDMA bulk control |
-| **Single-Stream `C=1` (Math / Code / Prose / 150K PLD)** | **`152.5` / `120.4` / `92.0` / `201.4 tok/s`** | — | `T=0` `BINV=1` (`M<=16`) `match=true` |
-| **High Concurrency `C=4` / `C=8` / `C=16` / `C=32`** | **`160.1` / `210.7` / `291.1` / `414.0 tok/s`** | — | `32/32` `T=0` &amp; `T=1.0` PASS · `0–1 ms` TTFT jitter |
+| **Cold Real Source-Text Prefill (`32K` / `64K` / `128K` / `256K` / `512K`)** | **`11,975` / `12,398` / `12,540` / `12,320` / `12,003 tok/s`** | **`20,451–22,242 tok/s`** | `ΔNLL = 0.000000` (exact `0.439453` / `1.554635`) |
+| **TRUE 1M Cold Source-Text Prefill (`985,053` tok, `cached=0`)** | **`11,296.4 tok/s`** (`87.20 s`) | **`20,736 tok/s`** (`47.26 s`) | Full 1M lossless PASS · `0` Xids · `0 MiB` swap |
+| **Single-Stream `C=1` (Hash-Map Prose Cold/Warm / Code / Math)** | **`95.5` / `187.5` / `116.3` / `112.3 tok/s`** | — | `T=0` `BINV=1` (`M<=16`) `match=true` · `Code T=1.0 93.4` |
+| **High Concurrency `C=4` / `C=8` / `C=16` / `C=32` (`T=0`)** | **`150.3` / `201.7` / `274.4` / `394.9 tok/s`** | — | `32/32` distinct PASS · `C=32 T=1.0 377.2 tok/s` |
+| **32K Prefix Cache &amp; Coding-Agent SSE / Tool-Call Gate** | **`0.033 s`** (`72×`) · **`0` malformed SSE** | — | `0` `loop_detected` · `/v1/responses` `sequence_number` PASS |
 | **Multi-Image Chunked RDMA (`12× 1024px`, `76.7 MiB`)** | **`3.86 s`** (`HTTP 200`) | — | Breaks 64 MiB RDMA ceiling cleanly |
 | **Baked `L21–L39` ReLU Subspace (`0.75 MiB`, `alpha=0.65`)** | **`99.3%` KV hit · `ΔNLL = -0.0113` · `120.9 tok/s`** | — | `10/10` XSTest (`0` refusal/`0` lecture) · `100%` IPI defense |
 
@@ -81,7 +81,7 @@ Requires **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibver
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. Zero-warning release build, 196/196 unit tests & 280/280 dual SASS gate
+# 2. Zero-warning release build, 200/200 unit tests & 282/282 dual SASS gate
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
