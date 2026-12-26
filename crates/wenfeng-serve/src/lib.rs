@@ -8,6 +8,7 @@ pub mod grammar;
 pub mod img_decode;
 pub mod json;
 pub mod scheduler;
+pub mod swarm_ctrl;
 pub mod tokenizer;
 pub mod tool_stream;
 pub mod vision;
@@ -33,6 +34,10 @@ use json::{json_escape, parse_json, JsonObj, JsonVal};
 use scheduler::{
     probe_gpu_telemetry_once, AcquireError, BatchScheduler, GpuTelemetry, PluginBinding, PluginRegistry,
     SamplingParams, ServerConfig, SlotLease, StatePinError, MAX_MODEL_CONTEXT,
+};
+use swarm_ctrl::{
+    build_confidence_audit, redact_secrets, sha256_hex, vision_box_2d_schema,
+    ConfidenceAuditSummary, EventBus, PluginRoutingMeta, ProfilePreset, RequestPriority,
 };
 use tokenizer::{BpeTokenizer, ChatMessage, Utf8StreamDecoder, IMG_SENTINEL};
 use tool_stream::{strip_leading_dsml_closing_wrappers, StreamToolParser};
@@ -102,6 +107,7 @@ fn install_shutdown_signal_handlers() {}
 thread_local! {
     static CONN_KEEP_ALIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CONN_IS_HEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_GEN_LOOP_DETECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn next_unique_id(prefix: &str) -> String {
@@ -139,12 +145,50 @@ fn apply_request_cache_salt(val: &JsonVal, plugin: &mut PluginBinding) {
     }
 }
 
+fn extract_routing_query_text(val: &JsonVal) -> String {
+    if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
+        for m in arr.iter().rev() {
+            if m.get("role").and_then(|v| v.as_str()) == Some("user") {
+                let s = extract_content_text(m.get("content"));
+                if !s.trim().is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    if let Some(p) = val.get("prompt").and_then(|v| v.as_str()) {
+        return p.to_string();
+    }
+    if let Some(inp) = val.get("input") {
+        let s = extract_content_text(Some(inp));
+        if !s.trim().is_empty() {
+            return s;
+        }
+    }
+    String::new()
+}
+
+fn is_auto_route_model(req_m: &str, configured: &str) -> bool {
+    let r = req_m.trim();
+    r.eq_ignore_ascii_case("auto")
+        || r.eq_ignore_ascii_case(&format!("{configured}:auto"))
+        || r.to_ascii_lowercase().ends_with(":auto")
+}
+
 fn resolve_model_openai(
     stream: &mut TcpStream,
     state: &AppState,
     val: &JsonVal,
 ) -> Result<(String, PluginBinding), std::io::Result<()>> {
     let req_m = val.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    if is_auto_route_model(req_m, &state.sched.cfg.model_name) {
+        let query = extract_routing_query_text(val);
+        let reg = state.plugins.lock().unwrap();
+        let (model, mut plugin, _) = reg.route_auto_model(&query, &state.sched.cfg.model_name, 0.24);
+        drop(reg);
+        apply_request_cache_salt(val, &mut plugin);
+        return Ok((model, plugin));
+    }
     let reg = state.plugins.lock().unwrap();
     if let Some((model, mut plugin)) = reg.resolve_model(req_m, &state.sched.cfg.model_name) {
         drop(reg);
@@ -167,6 +211,14 @@ fn resolve_model_anthropic(
     val: &JsonVal,
 ) -> Result<(String, PluginBinding), std::io::Result<()>> {
     let req_m = val.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    if is_auto_route_model(req_m, &state.sched.cfg.model_name) {
+        let query = extract_routing_query_text(val);
+        let reg = state.plugins.lock().unwrap();
+        let (model, mut plugin, _) = reg.route_auto_model(&query, &state.sched.cfg.model_name, 0.24);
+        drop(reg);
+        apply_request_cache_salt(val, &mut plugin);
+        return Ok((model, plugin));
+    }
     let reg = state.plugins.lock().unwrap();
     if let Some((model, mut plugin)) = reg.resolve_model(req_m, &state.sched.cfg.model_name) {
         drop(reg);
@@ -289,6 +341,7 @@ struct AppState {
     plugins: Arc<std::sync::Mutex<PluginRegistry>>,
     plugin_op_lock: Arc<std::sync::Mutex<()>>,
     response_store: Arc<std::sync::Mutex<ResponseHistoryStore>>,
+    events: Arc<EventBus>,
 }
 
 fn cors_headers() -> String {
@@ -316,7 +369,9 @@ fn check_request_auth(path: &str, method: &str, presented: Option<&str>) -> bool
     if method == "OPTIONS" || path == "/health" {
         return true;
     }
-    let is_admin = path.starts_with("/v1/plugins") || path.starts_with("/v1/state");
+    let is_admin = path.starts_with("/v1/plugins")
+        || path.starts_with("/v1/state")
+        || path.starts_with("/v1/cache");
     let required = if is_admin {
         std::env::var("WENFENG_ADMIN_KEY")
             .ok()
@@ -1677,6 +1732,7 @@ fn configure_tools_for_request(
 struct ParsedHttpRequest {
     method: String,
     path: String,
+    query: String,
     body: String,
     keep_alive: bool,
     auth_token: Option<String>,
@@ -1846,9 +1902,12 @@ where
     };
     let mut parts = req_line.split_whitespace();
     let Some(method) = parts.next().map(str::to_string) else { return HttpReadResult::BadRequest("missing HTTP method"); };
-    let Some(path) = parts.next().and_then(|p| p.split('?').next()).map(str::to_string) else {
+    let Some(raw_target) = parts.next() else {
         return HttpReadResult::BadRequest("missing HTTP path");
     };
+    let (path_s, query_s) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    let path = path_s.to_string();
+    let query = query_s.to_string();
     let version = parts.next().unwrap_or("HTTP/1.1");
     if parts.next().is_some() || (!version.eq_ignore_ascii_case("HTTP/1.1") && !version.eq_ignore_ascii_case("HTTP/1.0")) {
         return HttpReadResult::BadRequest("malformed HTTP request line");
@@ -1970,6 +2029,7 @@ where
                 HttpReadResult::Ok(ParsedHttpRequest {
                     method,
                     path,
+                    query,
                     body: body_str,
                     keep_alive,
                     auth_token,
@@ -2003,6 +2063,7 @@ where
     HttpReadResult::Ok(ParsedHttpRequest {
         method,
         path,
+        query,
         body: body_str,
         keep_alive,
         auth_token,
@@ -2116,8 +2177,8 @@ fn validate_sampling_request_ex(
             let Some(rft) = rf.get("type").and_then(|v| v.as_str()) else {
                 return Err(("response_format", "response_format must be an object with string 'type'"));
             };
-            if !matches!(rft, "text" | "json_object" | "json_schema") {
-                return Err(("response_format", "unsupported response_format.type (expected text, json_object, or json_schema)"));
+            if !matches!(rft, "text" | "json_object" | "json_schema" | "vision_box_2d") {
+                return Err(("response_format", "unsupported response_format.type (expected text, json_object, json_schema, or vision_box_2d)"));
             }
             if rft == "json_schema"
                 && rf.get("json_schema").and_then(|js| js.get("schema")).or_else(|| rf.get("schema")).is_none()
@@ -2135,7 +2196,16 @@ fn validate_sampling_request_ex(
 }
 
 fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> (SamplingParams, Option<String>) {
-    let temp = val.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let profile_defaults = val
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .and_then(ProfilePreset::parse)
+        .map(|p| p.defaults());
+    let temp = val
+        .get("temperature")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or_else(|| profile_defaults.map_or(0.0, |d| d.temperature));
     let top_p = val.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
     let top_k = val.get("top_k").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
     let seed = val.get("seed").and_then(|v| v.as_i64()).map(|v| v as u64);
@@ -2154,6 +2224,7 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
                 .and_then(|r| r.get("effort"))
                 .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
         })
+        .or_else(|| profile_defaults.map(|d| d.reasoning_effort.to_string()))
         .map(|s| s.to_ascii_lowercase());
     let explicit_thinking = val
         .get("chat_template_kwargs")
@@ -2168,13 +2239,19 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
                 })
             })
         })
-        .or_else(|| val.get("enable_thinking").and_then(|v| v.as_bool()));
+        .or_else(|| val.get("enable_thinking").and_then(|v| v.as_bool()))
+        .or_else(|| profile_defaults.map(|d| d.thinking));
     let thinking = resolve_thinking_flag(explicit_thinking, effort_str.as_deref(), default_thinking);
     let explicit_budget = val
-        .get("thinking")
-        .and_then(|t| t.get("budget_tokens"))
+        .get("max_thinking_tokens")
         .and_then(|v| v.as_i64())
-        .map(|v| v.clamp(1, u32::MAX as i64) as u32);
+        .or_else(|| {
+            val.get("thinking")
+                .and_then(|t| t.get("budget_tokens"))
+                .and_then(|v| v.as_i64())
+        })
+        .map(|v| v.clamp(1, u32::MAX as i64) as u32)
+        .or_else(|| profile_defaults.and_then(|d| d.max_thinking_tokens));
     let effort = effort_str.as_deref().map(map_reasoning_effort);
     let mut stop = Vec::new();
     for key in ["stop", "stop_sequences"] {
@@ -2192,10 +2269,22 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
     }
 
     let ignore_eos = val.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
+    let priority = val
+        .get("priority")
+        .and_then(|v| v.as_str().and_then(RequestPriority::parse))
+        .unwrap_or_else(|| profile_defaults.map_or(RequestPriority::Interactive, |d| d.priority));
+    let confidence_audit = val
+        .get("confidence_audit")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| profile_defaults.map_or(false, |d| d.confidence_audit));
+    let loop_guard = val.get("loop_guard").and_then(|v| v.as_bool()).unwrap_or(true);
     let mut sp = SamplingParams::normalized(
         temp, top_p, top_k, seed, max_tokens, thinking, effort, explicit_budget, stop, &state.sched.cfg.guard_cfg,
     );
     sp.ignore_eos = ignore_eos;
+    sp.priority = priority;
+    sp.confidence_audit = confidence_audit;
+    sp.loop_guard = loop_guard;
     (sp, effort_str)
 }
 
@@ -2474,6 +2563,18 @@ where
     A: FnMut() -> bool,
 {
     let mut comp_toks = 0u32;
+    LAST_GEN_LOOP_DETECTED.with(|c| c.set(false));
+    let slot_id_ev = lease.slot_id;
+    let prompt_len_ev = prompt_ids.len();
+    let cached_ev = lease.prefix_match.matched_tokens;
+    let prio_ev = params.priority.as_str();
+    state.events.publish(
+        "slot_start",
+        format!(
+            "{{\"slot\":{slot_id_ev},\"prompt_tokens\":{prompt_len_ev},\"cached_tokens\":{cached_ev},\"priority\":\"{prio_ev}\"}}"
+        ),
+    );
+    let t_gen = Instant::now();
     if let Some(ref gpu_tx) = state.gpu_tx {
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
@@ -2512,6 +2613,8 @@ where
             has_tools: params.has_tools,
             ignore_eos: params.ignore_eos,
             sys_prefix_split_pos,
+            priority: params.priority,
+            loop_guard: params.loop_guard,
         };
         if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
             return (0, true);
@@ -2572,6 +2675,14 @@ where
                         return (comp_toks, true);
                     }
                 }
+                Ok(GpuTokenEvent::LoopDetected) => {
+                    LAST_GEN_LOOP_DETECTED.with(|c| c.set(true));
+                    state.events.publish(
+                        "loop_detected",
+                        format!("{{\"slot\":{slot_id_ev},\"completion_tokens\":{comp_toks}}}"),
+                    );
+                    break;
+                }
                 Ok(GpuTokenEvent::Done) | Ok(GpuTokenEvent::StateReady(_)) => break,
                 Ok(GpuTokenEvent::Error) => return (comp_toks, true),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -2589,6 +2700,14 @@ where
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
+        state.events.publish(
+            "slot_done",
+            format!(
+                "{{\"slot\":{slot_id_ev},\"completion_tokens\":{comp_toks},\"wall_ms\":{:.1},\"loop_detected\":{}}}",
+                t_gen.elapsed().as_secs_f64() * 1e3,
+                LAST_GEN_LOOP_DETECTED.with(|c| c.get())
+            ),
+        );
         (comp_toks, false)
     } else {
         for step in 0..params.max_tokens {
@@ -2596,8 +2715,11 @@ where
                 break;
             }
             let mut tok = BatchScheduler::dry_verify_step_token(step, params.thinking, loop_test);
-            lease.filter_committed_token(&mut tok, &state.sched.metrics);
+            let trig = lease.filter_committed_token(&mut tok, &state.sched.metrics);
             if !params.ignore_eos && tok == TOKEN_EOS {
+                if params.loop_guard && trig == wenfeng_guard::GuardTrigger::LoopDetected {
+                    LAST_GEN_LOOP_DETECTED.with(|c| c.set(true));
+                }
                 break;
             }
             comp_toks += 1;
@@ -2609,6 +2731,14 @@ where
                 thread::sleep(Duration::from_millis(1));
             }
         }
+        state.events.publish(
+            "slot_done",
+            format!(
+                "{{\"slot\":{slot_id_ev},\"completion_tokens\":{comp_toks},\"wall_ms\":{:.1},\"loop_detected\":{}}}",
+                t_gen.elapsed().as_secs_f64() * 1e3,
+                LAST_GEN_LOOP_DETECTED.with(|c| c.get())
+            ),
+        );
         (comp_toks, false)
     }
 }
@@ -2749,7 +2879,7 @@ fn handle_models(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
         .iter()
         .map(|id| {
             format!(
-                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"lora\":true,\"glp\":true}}}}",
+                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"max_thinking_tokens\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"vision_box_2d\":true,\"lora\":true,\"glp\":true,\"swarm_fanout\":true,\"priority_queue\":true,\"prefix_pin_ttl\":true,\"confidence_audit\":true,\"events_sse\":true}}}}",
                 json_escape(id)
             )
         })
@@ -2870,10 +3000,15 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     }
     let (mut params, effort_str) = extract_sampling(&val, state, default_chat_thinking());
     params.has_tools = has_tools;
-    // Parse OpenAI `response_format` (`json_object` / `json_schema`) and align to official `## Response Format:` section!
+    // Parse OpenAI `response_format` (`json_object` / `json_schema` / `vision_box_2d`) and align to official `## Response Format:` section!
     if let Some(rf) = val.get("response_format") {
         if let Some(rft) = rf.get("type").and_then(|v| v.as_str()) {
-            if rft == "json_object" || rft == "json_schema" {
+            if rft == "vision_box_2d" {
+                params.json_strict = true;
+                params.json_schema = vision_box_2d_schema();
+                let note = "## Response Format:\n\nReturn ONLY a JSON object with fields {\"status\":\"DETECTED\"|\"NOT_DETECTED\",\"summary\":string,\"items\":[{\"label\":string,\"box_2d\":[y_min,x_min,y_max,x_max],\"confidence\":number}]}. Coordinates MUST be integers normalized to 0..1000 (top-left origin). If the target is absent, return status=\"NOT_DETECTED\" and items=[].";
+                inject_system_note(&mut messages, note);
+            } else if rft == "json_object" || rft == "json_schema" {
                 params.json_strict = true;
                 if rft == "json_schema" {
                     let schema_val = rf
@@ -3130,8 +3265,11 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                 let _ = emit_openai_calls(stream, &rem_calls, &mut tool_parser.next_call_idx, &mut role_sent);
             }
         }
+        let loop_detected = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
         let fin_reason = if tool_calls_emitted {
             "tool_calls"
+        } else if loop_detected {
+            "loop_detected"
         } else if !hit_stop && comp_toks >= params.max_tokens {
             "length"
         } else {
@@ -3161,6 +3299,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         let mut hit_stop = false;
         let mut reasoning = String::new();
         let mut content = String::new();
+        let want_audit = params.confidence_audit;
+        let prompt_ids_for_audit = if want_audit { Some(prompt_ids.clone()) } else { None };
+        let mut gen_tokens_for_audit: Vec<i32> = if want_audit { Vec::with_capacity(256) } else { Vec::new() };
         let (comp_toks, aborted) = run_generation(
             stream,
             state,
@@ -3171,6 +3312,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             sys_prefix_split_pos,
             loop_test,
             |tok| {
+                if want_audit {
+                    gen_tokens_for_audit.push(tok);
+                }
                 if tok == TOKEN_THINK_END {
                     reasoning.push_str(&think_dec.finish());
                     in_think = false;
@@ -3247,9 +3391,29 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             content = strip_dsml_tool_blocks(&content);
             reasoning = strip_dsml_tool_blocks(&reasoning);
         }
-        let fin_reason = if !hit_stop && comp_toks >= params.max_tokens { "length" } else { "stop" };
+        let loop_detected = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
+        let fin_reason = if loop_detected {
+            "loop_detected"
+        } else if !hit_stop && comp_toks >= params.max_tokens {
+            "length"
+        } else {
+            "stop"
+        };
+        let audit_suffix = if want_audit {
+            if let Some(ref pids) = prompt_ids_for_audit {
+                if let Some(rep) = compute_confidence_audit_for_reply(state, pids, &gen_tokens_for_audit, plugin) {
+                    format!(",\"confidence_audit\":{}", rep.to_json())
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         let resp = format!(
-            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"reasoning_content\":\"{}\"}},\"finish_reason\":\"{fin_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
+            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"reasoning_content\":\"{}\"}},\"finish_reason\":\"{fin_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}{audit_suffix}}}",
             unix_ts(), json_escape(&content), json_escape(&reasoning),
             prompt_len, comp_toks, reasoning_toks, prompt_len + comp_toks as usize, cached_toks, reasoning_toks
         );
@@ -5170,6 +5334,8 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
         has_tools: false,
         ignore_eos: false,
         sys_prefix_split_pos: 0,
+        priority: RequestPriority::Interactive,
+        loop_guard: true,
     };
     if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
         return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
@@ -5270,13 +5436,15 @@ fn persist_resident_state_to_nvme(state: &AppState, state_id: &str, snap_name: &
     let tok_final = format!("{dir}/tokens.bin");
     std::fs::write(&tok_tmp, &tok_bytes).map_err(|e| format!("write {tok_tmp}: {e}"))?;
     std::fs::rename(&tok_tmp, &tok_final).map_err(|e| format!("rename {tok_final}: {e}"))?;
+    let tokens_sha256 = sha256_hex(&tok_bytes);
     let manifest = format!(
-        "{{\"name\":\"{}\",\"model\":\"{}\",\"tokens\":{},\"blocks\":{},\"cluster_bytes\":{},\"created_ts\":{}}}",
+        "{{\"name\":\"{}\",\"model\":\"{}\",\"tokens\":{},\"blocks\":{},\"cluster_bytes\":{},\"tokens_sha256\":\"{}\",\"created_ts\":{}}}",
         json_escape(snap_name),
         json_escape(&state.sched.cfg.model_name),
         tokens.len(),
         tokens.len() / PREFIX_BLOCK_TOKENS,
         total_bytes,
+        tokens_sha256,
         unix_ts()
     );
     let man_tmp = format!("{dir}/manifest.json.tmp");
@@ -5539,6 +5707,924 @@ fn load_glp_into_state(
     Ok((meta, t0.elapsed().as_secs_f64() * 1e3))
 }
 
+/// Computes exact 0-ULP per-token logprob confidence audit for a completed reply.
+/// On live GPU, reuses the already-resident Radix KV prefix cache via `GpuCommand::EvalPromptLogprobs`
+/// so only the generated answer tokens are scored (~20–50ms) with ZERO impact on hot decode CUDA graphs.
+fn compute_confidence_audit_for_reply(
+    state: &AppState,
+    prompt_ids: &[i32],
+    gen_tokens: &[i32],
+    plugin: PluginBinding,
+) -> Option<ConfidenceAuditSummary> {
+    if gen_tokens.is_empty() {
+        return None;
+    }
+    let Some(ref gpu_tx) = state.gpu_tx else {
+        // Deterministic synthetic audit in --dry-verify mode for end-to-end protocol testing.
+        let lps: Vec<Option<f64>> = gen_tokens
+            .iter()
+            .enumerate()
+            .map(|(i, _)| Some(if i % 5 == 3 { -1.8 } else { -0.05 }))
+            .collect();
+        return Some(build_confidence_audit(gen_tokens, &lps, 0.25, 8, |sl| {
+            let mut b = Vec::new();
+            for &t in sl {
+                b.extend_from_slice(&state.tok.decode_token_bytes(t));
+            }
+            String::from_utf8_lossy(&b).into_owned()
+        }));
+    };
+    let mut full = Vec::with_capacity(prompt_ids.len() + gen_tokens.len());
+    full.extend_from_slice(prompt_ids);
+    full.extend_from_slice(gen_tokens);
+    let sp = SamplingParams::normalized(
+        0.0,
+        1.0,
+        0,
+        None,
+        1,
+        false,
+        None,
+        None,
+        Vec::new(),
+        &state.sched.cfg.guard_cfg,
+    );
+    let lease = state.sched.acquire_slot_tagged(&sp, &full, true, plugin).ok()?;
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if gpu_tx
+        .send(GpuCommand::EvalPromptLogprobs {
+            lease,
+            prompt_ids: full,
+            plugin,
+            reply_tx,
+        })
+        .is_err()
+    {
+        return None;
+    }
+    let (all_lps, _, _) = reply_rx.recv_timeout(Duration::from_secs(60)).ok()?.ok()?;
+    let start = prompt_ids.len().min(all_lps.len());
+    let gen_lps = &all_lps[start..];
+    Some(build_confidence_audit(gen_tokens, gen_lps, 0.25, 8, |sl| {
+        let mut b = Vec::new();
+        for &t in sl {
+            b.extend_from_slice(&state.tok.decode_token_bytes(t));
+        }
+        String::from_utf8_lossy(&b).into_owned()
+    }))
+}
+
+fn parse_routing_meta_from_json(val: &JsonVal) -> Option<PluginRoutingMeta> {
+    let src = val.get("routing").unwrap_or(val);
+    let desc = src.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let triggers: Vec<String> = src
+        .get("triggers")
+        .and_then(|v| v.as_arr())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let do_not_use_for: Vec<String> = src
+        .get("do_not_use_for")
+        .and_then(|v| v.as_arr())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if desc.is_empty() && triggers.is_empty() && do_not_use_for.is_empty() {
+        None
+    } else {
+        Some(PluginRoutingMeta {
+            description: desc,
+            triggers,
+            do_not_use_for,
+        })
+    }
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// `GET /v1/events` — Real-time SSE telemetry stream (`?history=N`, `?once=1` for JSON snapshot).
+fn handle_events_sse(stream: &mut TcpStream, state: &AppState, query: &str) -> std::io::Result<()> {
+    let history = query_param(query, "history")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(32)
+        .min(512);
+    let once = query_param(query, "once")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let recent = state.events.recent(history);
+    if once {
+        let items: Vec<String> = recent
+            .iter()
+            .map(|e| {
+                format!(
+                    "{{\"seq\":{},\"ts_ms\":{},\"kind\":\"{}\",\"data\":{}}}",
+                    e.seq,
+                    e.ts_ms,
+                    json_escape(&e.kind),
+                    e.payload_json
+                )
+            })
+            .collect();
+        let body = format!("{{\"latest_seq\":{},\"events\":[{}]}}", state.events.latest_seq(), items.join(","));
+        return send_http(stream, "200 OK", "application/json", &body);
+    }
+    start_sse(stream)?;
+    let mut last_seq = 0u64;
+    for ev in recent {
+        last_seq = last_seq.max(ev.seq);
+        let msg = format!(
+            "id: {}\nevent: {}\ndata: {{\"seq\":{},\"ts_ms\":{},\"kind\":\"{}\",\"data\":{}}}\n\n",
+            ev.seq,
+            ev.kind,
+            ev.seq,
+            ev.ts_ms,
+            json_escape(&ev.kind),
+            ev.payload_json
+        );
+        if stream.write_all(msg.as_bytes()).is_err() || stream.flush().is_err() {
+            return Ok(());
+        }
+    }
+    loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) || !peer_socket_alive(stream) {
+            return Ok(());
+        }
+        let batch = state.events.wait_after(last_seq, Duration::from_secs(10));
+        if batch.is_empty() {
+            if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                return Ok(());
+            }
+            continue;
+        }
+        for ev in batch {
+            last_seq = last_seq.max(ev.seq);
+            let msg = format!(
+                "id: {}\nevent: {}\ndata: {{\"seq\":{},\"ts_ms\":{},\"kind\":\"{}\",\"data\":{}}}\n\n",
+                ev.seq,
+                ev.kind,
+                ev.seq,
+                ev.ts_ms,
+                json_escape(&ev.kind),
+                ev.payload_json
+            );
+            if stream.write_all(msg.as_bytes()).is_err() || stream.flush().is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Shared helper: prefills & pins a >=128-token prefix into a resident `state_id` (both live GPU and `--dry-verify`).
+fn create_resident_state_from_tokens(
+    state: &AppState,
+    mut prompt_ids: Vec<i32>,
+    params: &SamplingParams,
+    plugin: PluginBinding,
+) -> Result<(String, usize, Option<i32>, f64), StatePinError> {
+    let t0 = Instant::now();
+    let n_blocks = prompt_ids.len() / PREFIX_BLOCK_TOKENS;
+    if n_blocks == 0 {
+        return Err(StatePinError::InvalidRequest(
+            "prefix pinning requires at least 128 tokens (1 prefix block)".into(),
+        ));
+    }
+    let aligned_len = n_blocks * PREFIX_BLOCK_TOKENS;
+    let aligned_tokens = prompt_ids[..aligned_len].to_vec();
+    state.sched.precheck_state_pin_budget(aligned_len)?;
+    if prompt_ids.len() > aligned_len {
+        prompt_ids.truncate(aligned_len + 1);
+    } else {
+        prompt_ids.push(tokenizer::TOK_BOS);
+    }
+    let lease = state
+        .sched
+        .acquire_slot_tagged(params, &prompt_ids, true, plugin)
+        .map_err(|e| StatePinError::KvPool(format!("{e:?}")))?;
+    let prefix_hashes = if let Some(ref gpu_tx) = state.gpu_tx {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+        let (out_tx, out_rx) = mpsc::channel();
+        let job = GpuJob {
+            lease,
+            prompt_ids,
+            vision_images: Vec::new(),
+            max_tokens: 0,
+            sample_cfg: SlotSampleCfg::default(),
+            cancel,
+            out_tx,
+            json_fsm: None,
+            prefill_only_state: true,
+            plugin,
+            has_tools: false,
+            ignore_eos: false,
+            sys_prefix_split_pos: 0,
+            priority: params.priority,
+            loop_guard: false,
+        };
+        if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
+            return Err(StatePinError::KvPool("gpu channel closed".into()));
+        }
+        match out_rx.recv_timeout(Duration::from_secs(300)) {
+            Ok(GpuTokenEvent::StateReady(h)) => h,
+            _ => return Err(StatePinError::KvPool("state snapshot prefill failed".into())),
+        }
+    } else {
+        // `--dry-verify` mode: commit directly to KV pool so pin/TTL/fanout work cleanly in unit tests!
+        let _ = lease.commit_computed_prefix(&aligned_tokens, aligned_len);
+        lease.slot_prefix_hashes()
+    };
+    let (sid, n_toks, swa) = state.sched.register_state_from_prefix(prefix_hashes, aligned_tokens)?;
+    Ok((sid, n_toks, swa, t0.elapsed().as_secs_f64() * 1e3))
+}
+
+/// `POST /v1/cache/pin` — TTL-backed named prefix pinning for dormant Swarm coordinators & skill cartridges.
+fn handle_cache_pin(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let ttl_secs = val
+        .get("ttl_secs")
+        .or_else(|| val.get("pin_ttl_secs"))
+        .and_then(|v| v.as_i64())
+        .map(|v| v.clamp(1, 86_400 * 7) as u64)
+        .unwrap_or(1800);
+    let label = val
+        .get("label")
+        .or_else(|| val.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| redact_secrets(s));
+    if let Some(existing_sid) = val.get("state_id").and_then(|v| v.as_str()) {
+        match state
+            .sched
+            .set_state_ttl_and_label(existing_sid, Some(ttl_secs), label.clone())
+        {
+            Ok(exp) => {
+                state.events.publish(
+                    "cache_pin",
+                    format!(
+                        "{{\"state_id\":\"{}\",\"label\":\"{}\",\"ttl_secs\":{},\"expires_at_ts\":{}}}",
+                        json_escape(existing_sid),
+                        json_escape(label.as_deref().unwrap_or("")),
+                        ttl_secs,
+                        exp.unwrap_or(0)
+                    ),
+                );
+                let resp = format!(
+                    "{{\"status\":\"pinned\",\"state_id\":\"{}\",\"label\":\"{}\",\"ttl_secs\":{},\"expires_at_ts\":{}}}",
+                    json_escape(existing_sid),
+                    json_escape(label.as_deref().unwrap_or("")),
+                    ttl_secs,
+                    exp.unwrap_or(0)
+                );
+                return send_http(stream, "200 OK", "application/json", &resp);
+            }
+            Err(e) => {
+                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+                return send_http(stream, "404 Not Found", "application/json", &msg);
+            }
+        }
+    }
+    let mut messages = Vec::new();
+    if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
+        for m in arr {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+            let content = extract_content_text(m.get("content"));
+            messages.push(ChatMessage::text(role, content));
+        }
+    } else if let Some(p) = val.get("prompt").and_then(|v| v.as_str()) {
+        messages.push(ChatMessage::text("user", p));
+    } else {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"error\":\"provide state_id, messages, or prompt\"}",
+        );
+    }
+    let (params, _) = extract_sampling(&val, state, false);
+    let mut pin_plugin = PluginBinding::default();
+    apply_request_cache_salt(&val, &mut pin_plugin);
+    let (prompt_ids, _) = state.tok.apply_chat_template_multimodal(&messages, false);
+    match create_resident_state_from_tokens(state, prompt_ids, &params, pin_plugin) {
+        Ok((sid, n_toks, swa, prefill_ms)) => {
+            let exp = state
+                .sched
+                .set_state_ttl_and_label(&sid, Some(ttl_secs), label.clone())
+                .ok()
+                .flatten();
+            state.events.publish(
+                "cache_pin",
+                format!(
+                    "{{\"state_id\":\"{}\",\"label\":\"{}\",\"tokens\":{},\"ttl_secs\":{},\"expires_at_ts\":{}}}",
+                    json_escape(&sid),
+                    json_escape(label.as_deref().unwrap_or("")),
+                    n_toks,
+                    ttl_secs,
+                    exp.unwrap_or(0)
+                ),
+            );
+            let resp = format!(
+                "{{\"status\":\"pinned\",\"state_id\":\"{}\",\"label\":\"{}\",\"tokens\":{},\"blocks\":{},\"swa_snap_id\":{},\"ttl_secs\":{},\"expires_at_ts\":{},\"prefill_ms\":{:.2}}}",
+                json_escape(&sid),
+                json_escape(label.as_deref().unwrap_or("")),
+                n_toks,
+                n_toks / PREFIX_BLOCK_TOKENS,
+                swa.unwrap_or(-1),
+                ttl_secs,
+                exp.unwrap_or(0),
+                prefill_ms
+            );
+            send_http(stream, "200 OK", "application/json", &resp)
+        }
+        Err(e) => send_state_pin_error(stream, &e),
+    }
+}
+
+fn handle_cache_unpin(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing state_id\"}");
+    };
+    match state.sched.unload_state(sid) {
+        Ok(n_toks) => {
+            state.events.publish(
+                "cache_unpin",
+                format!("{{\"state_id\":\"{}\",\"unpinned_tokens\":{}}}", json_escape(sid), n_toks),
+            );
+            let resp = format!(
+                "{{\"status\":\"unpinned\",\"state_id\":\"{}\",\"unpinned_tokens\":{}}}",
+                json_escape(sid),
+                n_toks
+            );
+            send_http(stream, "200 OK", "application/json", &resp)
+        }
+        Err(e) => {
+            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            send_http(stream, "404 Not Found", "application/json", &msg)
+        }
+    }
+}
+
+fn handle_cache_pins_list(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
+    let pins = state.sched.list_pinned_states();
+    let now = unix_ts();
+    let items: Vec<String> = pins
+        .iter()
+        .map(|(sid, lbl, toks, created, exp)| {
+            let rem = exp.map(|e| e.saturating_sub(now));
+            let exp_j = exp.map(|e| e.to_string()).unwrap_or_else(|| "null".to_string());
+            let rem_j = rem.map(|r| r.to_string()).unwrap_or_else(|| "null".to_string());
+            format!(
+                "{{\"state_id\":\"{}\",\"label\":\"{}\",\"tokens\":{},\"blocks\":{},\"created_ts\":{},\"expires_at_ts\":{},\"ttl_remaining_secs\":{}}}",
+                json_escape(sid),
+                json_escape(lbl.as_deref().unwrap_or("")),
+                toks,
+                toks / PREFIX_BLOCK_TOKENS,
+                created,
+                exp_j,
+                rem_j
+            )
+        })
+        .collect();
+    let resp = format!("{{\"count\":{},\"pins\":[{}]}}", items.len(), items.join(","));
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
+/// `POST /v1/state/fanout` (and `/v1/swarm/fanout`) — Prefill Once, CoW Fork N, Decode Parallel!
+/// Automatically applies waterline-aware wave batching so large N-way fanouts never 429/OOM.
+fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let Some(branches_arr) = val.get("branches").and_then(|v| v.as_arr()) else {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"error\":\"missing 'branches' array\"}",
+        );
+    };
+    if branches_arr.is_empty() || branches_arr.len() > 32 {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"error\":\"branches must contain 1..=32 entries\"}",
+        );
+    }
+
+    let t_total = Instant::now();
+    let fanout_id = next_unique_id("fanout-wenfeng");
+    let pin_ttl_secs = val
+        .get("pin_ttl_secs")
+        .or_else(|| val.get("ttl_secs"))
+        .and_then(|v| v.as_i64())
+        .map(|v| v.clamp(1, 86_400 * 7) as u64);
+    let requested_wave = val
+        .get("max_wave_concurrency")
+        .and_then(|v| v.as_i64())
+        .map(|v| v.clamp(1, 32) as usize);
+
+    // 1. Resolve or prefill the shared prefix ONCE!
+    let mut shared_messages: Vec<ChatMessage> = Vec::new();
+    let mut shared_state_id: Option<String> = None;
+    let mut temp_state_created = false;
+    let mut shared_tokens_count = 0usize;
+    let mut shared_prefill_ms = 0.0f64;
+
+    if let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) {
+        let Some(toks) = state.sched.get_state_tokens(sid) else {
+            let msg = format!("{{\"error\":\"unknown state_id '{}'\"}}", json_escape(sid));
+            return send_http(stream, "404 Not Found", "application/json", &msg);
+        };
+        shared_tokens_count = toks.len();
+        shared_state_id = Some(sid.to_string());
+    } else {
+        if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
+            for m in arr {
+                let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+                let content = extract_content_text(m.get("content"));
+                shared_messages.push(ChatMessage::text(role, content));
+            }
+        } else if let Some(p) = val.get("prompt").and_then(|v| v.as_str()) {
+            shared_messages.push(ChatMessage::text("user", p));
+        }
+        if !shared_messages.is_empty() {
+            let (shared_ids, _) = state.tok.apply_chat_template_multimodal(&shared_messages, false);
+            shared_tokens_count = shared_ids.len();
+            // When shared context >= 128 tokens, prefill & pin ONCE into Radix/SWA CoW snapshot!
+            if shared_ids.len() >= PREFIX_BLOCK_TOKENS {
+                let (mut sp, _) = extract_sampling(&val, state, false);
+                sp.priority = RequestPriority::Critical;
+                let mut shared_plugin = PluginBinding::default();
+                apply_request_cache_salt(&val, &mut shared_plugin);
+                match create_resident_state_from_tokens(state, shared_ids, &sp, shared_plugin) {
+                    Ok((sid, n_toks, _, pms)) => {
+                        if let Some(ttl) = pin_ttl_secs {
+                            let lbl = val
+                                .get("label")
+                                .and_then(|v| v.as_str())
+                                .map(redact_secrets);
+                            let _ = state.sched.set_state_ttl_and_label(&sid, Some(ttl), lbl);
+                        } else {
+                            temp_state_created = true;
+                        }
+                        shared_tokens_count = n_toks;
+                        shared_prefill_ms = pms;
+                        shared_state_id = Some(sid);
+                    }
+                    Err(e) => return send_state_pin_error(stream, &e),
+                }
+            }
+        }
+    }
+
+    // 2. Parse all branch specifications upfront so bad inputs fail fast before GPU work.
+    struct BranchSpec {
+        id: String,
+        role: String,
+        model: String,
+        plugin: PluginBinding,
+        params: SamplingParams,
+        prompt_ids: Vec<i32>,
+    }
+    let mut specs: Vec<BranchSpec> = Vec::with_capacity(branches_arr.len());
+    let shared_state_toks = shared_state_id
+        .as_deref()
+        .and_then(|sid| state.sched.get_state_tokens(sid));
+    let default_model_str = val.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    let mut max_delta_toks = 512usize;
+
+    for (bi, bval) in branches_arr.iter().enumerate() {
+        let bid = bval
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("branch-{bi}"));
+        let role = bval
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("worker")
+            .to_string();
+        if let Err((param, msg)) = validate_sampling_request(bval, false) {
+            if temp_state_created {
+                if let Some(ref sid) = shared_state_id {
+                    let _ = state.sched.unload_state(sid);
+                }
+            }
+            let err = format!(
+                "{{\"error\":\"branch '{}' invalid {}: {}\"}}",
+                json_escape(&bid),
+                param,
+                msg
+            );
+            return send_http(stream, "400 Bad Request", "application/json", &err);
+        }
+        let (mut params, effort_str) = extract_sampling(bval, state, default_chat_thinking());
+        if bval.get("priority").is_none() && bval.get("profile").is_none() {
+            params.priority = RequestPriority::parse(&role).unwrap_or(RequestPriority::Worker);
+        }
+        let mut branch_msgs: Vec<ChatMessage> = if shared_state_toks.is_some() {
+            Vec::new()
+        } else {
+            shared_messages.clone()
+        };
+        if let Some(arr) = bval
+            .get("suffix_messages")
+            .or_else(|| bval.get("messages"))
+            .and_then(|v| v.as_arr())
+        {
+            for m in arr {
+                let r = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+                let c = extract_content_text(m.get("content"));
+                branch_msgs.push(ChatMessage::text(r, c));
+            }
+        } else if let Some(p) = bval
+            .get("suffix_prompt")
+            .or_else(|| bval.get("prompt"))
+            .and_then(|v| v.as_str())
+        {
+            branch_msgs.push(ChatMessage::text("user", p));
+        }
+        if branch_msgs.is_empty() {
+            branch_msgs.push(ChatMessage::text("user", "Proceed with your assigned role."));
+        }
+        if let Some(rf) = bval.get("response_format") {
+            if let Some(rft) = rf.get("type").and_then(|v| v.as_str()) {
+                if rft == "vision_box_2d" {
+                    params.json_strict = true;
+                    params.json_schema = vision_box_2d_schema();
+                } else if rft == "json_object" || rft == "json_schema" {
+                    params.json_strict = true;
+                    if rft == "json_schema" {
+                        if let Some(sv) = rf
+                            .get("json_schema")
+                            .and_then(|js| js.get("schema"))
+                            .or_else(|| rf.get("schema"))
+                        {
+                            if let Some(compiled) = crate::grammar::JsonSchemaSpec::from_json_val(sv) {
+                                params.json_schema = Some(Arc::new(compiled));
+                            }
+                        }
+                    }
+                    let note = format!(
+                        "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
+                        rf.to_python_json_string()
+                    );
+                    inject_system_note(&mut branch_msgs, &note);
+                }
+            }
+        }
+        apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut branch_msgs);
+        let (mut prompt_ids, _) = state.tok.apply_chat_template_multimodal(&branch_msgs, params.thinking);
+        let delta_len = prompt_ids.len() + params.max_tokens as usize;
+        if delta_len > max_delta_toks {
+            max_delta_toks = delta_len;
+        }
+        if let Some(ref st_toks) = shared_state_toks {
+            let mut combined = Vec::with_capacity(st_toks.len() + prompt_ids.len());
+            combined.extend_from_slice(st_toks);
+            combined.extend_from_slice(&prompt_ids);
+            prompt_ids = combined;
+        }
+        let req_m = bval
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or(default_model_str);
+        let (resolved_model, mut plugin) = if is_auto_route_model(req_m, &state.sched.cfg.model_name) {
+            let q = extract_routing_query_text(bval);
+            let reg = state.plugins.lock().unwrap();
+            let (m, p, _) = reg.route_auto_model(&q, &state.sched.cfg.model_name, 0.24);
+            (m, p)
+        } else {
+            let reg = state.plugins.lock().unwrap();
+            match reg.resolve_model(req_m, &state.sched.cfg.model_name) {
+                Some(pair) => pair,
+                None => {
+                    drop(reg);
+                    if temp_state_created {
+                        if let Some(ref sid) = shared_state_id {
+                            let _ = state.sched.unload_state(sid);
+                        }
+                    }
+                    let err = format!("{{\"error\":\"branch '{}' unknown model '{}'\"}}", json_escape(&bid), json_escape(req_m));
+                    return send_http(stream, "404 Not Found", "application/json", &err);
+                }
+            }
+        };
+        // Inherit fanout-level tenant `cache_salt` (if any) so all branches hit the shared CoW KV prefix 100%,
+        // while still allowing an explicit per-branch `cache_salt` override when full isolation is requested.
+        if bval.get("cache_salt").is_some() || bval.get("prompt_cache_key").is_some() {
+            apply_request_cache_salt(bval, &mut plugin);
+        } else if val.get("cache_salt").is_some() || val.get("prompt_cache_key").is_some() {
+            apply_request_cache_salt(&val, &mut plugin);
+        }
+        specs.push(BranchSpec {
+            id: bid,
+            role,
+            model: resolved_model,
+            plugin,
+            params,
+            prompt_ids,
+        });
+    }
+
+    // 3. Waterline-aware wave planning: gracefully step down concurrency under tight KV/RAM.
+    let wave_size = state
+        .sched
+        .recommended_fanout_wave_size(specs.len(), max_delta_toks, requested_wave);
+    let num_waves = specs.len().div_ceil(wave_size);
+    state.events.publish(
+        "fanout_start",
+        format!(
+            "{{\"fanout_id\":\"{}\",\"branches\":{},\"wave_size\":{},\"waves\":{},\"shared_tokens\":{},\"shared_prefill_ms\":{:.2}}}",
+            json_escape(&fanout_id),
+            specs.len(),
+            wave_size,
+            num_waves,
+            shared_tokens_count,
+            shared_prefill_ms
+        ),
+    );
+
+    let mut branch_jsons: Vec<String> = Vec::with_capacity(specs.len());
+    let mut total_comp_tokens = 0u64;
+
+    for (wave_idx, chunk) in specs.chunks(wave_size).enumerate() {
+        state.events.publish(
+            "fanout_wave",
+            format!(
+                "{{\"fanout_id\":\"{}\",\"wave\":{},\"total_waves\":{},\"size\":{}}}",
+                json_escape(&fanout_id),
+                wave_idx + 1,
+                num_waves,
+                chunk.len()
+            ),
+        );
+        let wave_results: Vec<(String, u64)> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for sp in chunk {
+                let fid_ref = fanout_id.as_str();
+                handles.push(s.spawn(move || {
+                    let tb = Instant::now();
+                    let prompt_len = sp.prompt_ids.len();
+                    let sys_split = compute_sys_prefix_split_pos(&sp.prompt_ids);
+                    let lease = match state.sched.acquire_slot_tagged(&sp.params, &sp.prompt_ids, true, sp.plugin) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let j = format!(
+                                "{{\"id\":\"{}\",\"role\":\"{}\",\"model\":\"{}\",\"error\":\"{:?}\",\"wall_ms\":{:.2}}}",
+                                json_escape(&sp.id),
+                                json_escape(&sp.role),
+                                json_escape(&sp.model),
+                                e,
+                                tb.elapsed().as_secs_f64() * 1e3
+                            );
+                            return (j, 0u64);
+                        }
+                    };
+                    let cached_toks = lease.prefix_match.matched_tokens;
+                    let mut in_think = sp.params.thinking;
+                    let mut reasoning_toks = 0u32;
+                    let mut think_dec = Utf8StreamDecoder::default();
+                    let mut ans_dec = Utf8StreamDecoder::default();
+                    let mut stop_flt = StopFilter::new(&sp.params.stop);
+                    let mut hit_stop = false;
+                    let mut reasoning = String::new();
+                    let mut content = String::new();
+                    let want_audit = sp.params.confidence_audit;
+                    let mut gen_toks: Vec<i32> = if want_audit { Vec::with_capacity(256) } else { Vec::new() };
+                    let (comp_toks, aborted) = run_generation_with_idle_paced(
+                        state,
+                        lease,
+                        sp.prompt_ids.clone(),
+                        Vec::new(),
+                        &sp.params,
+                        sys_split,
+                        false,
+                        false,
+                        |tok| {
+                            if want_audit {
+                                gen_toks.push(tok);
+                            }
+                            if tok == TOKEN_THINK_END {
+                                reasoning.push_str(&think_dec.finish());
+                                in_think = false;
+                                return true;
+                            }
+                            let raw_b = state.tok.decode_token_bytes(tok);
+                            if in_think {
+                                reasoning_toks += 1;
+                                reasoning.push_str(&think_dec.push_bytes(&raw_b));
+                                true
+                            } else {
+                                let piece = ans_dec.push_bytes(&raw_b);
+                                if piece.is_empty() {
+                                    return true;
+                                }
+                                let (emit, stopped) = stop_flt.push(&piece);
+                                content.push_str(&emit);
+                                if stopped {
+                                    hit_stop = true;
+                                    return false;
+                                }
+                                true
+                            }
+                        },
+                        || true,
+                        || true,
+                    );
+                    reasoning.push_str(&think_dec.finish());
+                    let rem_ans = ans_dec.finish();
+                    if !rem_ans.is_empty() && !hit_stop {
+                        let (e1, st1) = stop_flt.push(&rem_ans);
+                        content.push_str(&e1);
+                        if st1 {
+                            hit_stop = true;
+                        }
+                    }
+                    content.push_str(&stop_flt.finish());
+                    content = strip_dsml_tool_blocks(strip_leading_dsml_closing_wrappers(&content));
+                    reasoning = strip_dsml_tool_blocks(&reasoning);
+                    let loop_det = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
+                    let fin_reason = if aborted && !hit_stop {
+                        "error"
+                    } else if loop_det {
+                        "loop_detected"
+                    } else if !hit_stop && comp_toks >= sp.params.max_tokens {
+                        "length"
+                    } else {
+                        "stop"
+                    };
+                    let audit_suffix = if want_audit {
+                        compute_confidence_audit_for_reply(state, &sp.prompt_ids, &gen_toks, sp.plugin)
+                            .map(|rep| format!(",\"confidence_audit\":{}", rep.to_json()))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let wall_ms = tb.elapsed().as_secs_f64() * 1e3;
+                    state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+                    state.events.publish(
+                        "fanout_branch_done",
+                        format!(
+                            "{{\"fanout_id\":\"{}\",\"id\":\"{}\",\"role\":\"{}\",\"priority\":\"{}\",\"cached_tokens\":{},\"completion_tokens\":{},\"finish_reason\":\"{}\",\"wall_ms\":{:.1}}}",
+                            json_escape(fid_ref),
+                            json_escape(&sp.id),
+                            json_escape(&sp.role),
+                            sp.params.priority.as_str(),
+                            cached_toks,
+                            comp_toks,
+                            fin_reason,
+                            wall_ms
+                        ),
+                    );
+                    let j = format!(
+                        "{{\"id\":\"{}\",\"role\":\"{}\",\"model\":\"{}\",\"priority\":\"{}\",\"content\":\"{}\",\"reasoning_content\":\"{}\",\"finish_reason\":\"{}\",\"wall_ms\":{:.2},\"usage\":{{\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{}}}{audit_suffix}}}",
+                        json_escape(&sp.id),
+                        json_escape(&sp.role),
+                        json_escape(&sp.model),
+                        sp.params.priority.as_str(),
+                        json_escape(&content),
+                        json_escape(&reasoning),
+                        fin_reason,
+                        wall_ms,
+                        prompt_len,
+                        cached_toks,
+                        comp_toks,
+                        reasoning_toks
+                    );
+                    (j, comp_toks as u64)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (bj, ct) in wave_results {
+            branch_jsons.push(bj);
+            total_comp_tokens += ct;
+        }
+    }
+
+    // Release temporary shared snapshot if caller did not request TTL pinning.
+    let returned_sid = if temp_state_created {
+        if let Some(ref sid) = shared_state_id {
+            let _ = state.sched.unload_state(sid);
+        }
+        None
+    } else {
+        shared_state_id
+    };
+
+    let total_wall_ms = t_total.elapsed().as_secs_f64() * 1e3;
+    let agg_tok_s = if total_wall_ms > 1.0 {
+        (total_comp_tokens as f64) * 1000.0 / total_wall_ms
+    } else {
+        0.0
+    };
+    state.events.publish(
+        "fanout_done",
+        format!(
+            "{{\"fanout_id\":\"{}\",\"branches\":{},\"waves\":{},\"total_completion_tokens\":{},\"total_wall_ms\":{:.1},\"aggregate_tok_s\":{:.1}}}",
+            json_escape(&fanout_id),
+            specs.len(),
+            num_waves,
+            total_comp_tokens,
+            total_wall_ms,
+            agg_tok_s
+        ),
+    );
+    let sid_json = returned_sid
+        .as_deref()
+        .map(|s| format!("\"{}\"", json_escape(s)))
+        .unwrap_or_else(|| "null".to_string());
+    let resp = format!(
+        "{{\"fanout_id\":\"{}\",\"shared_state_id\":{sid_json},\"shared_tokens\":{},\"shared_prefill_ms\":{:.2},\"wave_size\":{},\"waves\":{},\"total_wall_ms\":{:.2},\"total_completion_tokens\":{},\"aggregate_tok_s\":{:.2},\"branches\":[{}]}}",
+        json_escape(&fanout_id),
+        shared_tokens_count,
+        shared_prefill_ms,
+        wave_size,
+        num_waves,
+        total_wall_ms,
+        total_comp_tokens,
+        agg_tok_s,
+        branch_jsons.join(",")
+    );
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
+fn handle_plugins_route(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let query = val
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| extract_routing_query_text(&val));
+    let min_score = val
+        .get("threshold")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.24)
+        .clamp(0.0, 2.0);
+    let reg = state.plugins.lock().unwrap();
+    let (selected, _, ranked) = reg.route_auto_model(&query, &state.sched.cfg.model_name, min_score);
+    let overlaps = reg.overlap_warnings(0.42);
+    drop(reg);
+    let cands_j: Vec<String> = ranked
+        .iter()
+        .map(|c| {
+            let mt: Vec<String> = c.matched_terms.iter().map(|s| format!("\"{}\"", json_escape(s))).collect();
+            let nh: Vec<String> = c.negative_hits.iter().map(|s| format!("\"{}\"", json_escape(s))).collect();
+            format!(
+                "{{\"name\":\"{}\",\"score\":{:.4},\"matched_terms\":[{}],\"negative_hits\":[{}]}}",
+                json_escape(&c.name),
+                c.score,
+                mt.join(","),
+                nh.join(",")
+            )
+        })
+        .collect();
+    let ov_j: Vec<String> = overlaps
+        .iter()
+        .map(|w| {
+            format!(
+                "{{\"plugin_a\":\"{}\",\"plugin_b\":\"{}\",\"jaccard\":{:.3}}}",
+                json_escape(&w.plugin_a),
+                json_escape(&w.plugin_b),
+                w.jaccard
+            )
+        })
+        .collect();
+    let resp = format!(
+        "{{\"selected_model\":\"{}\",\"threshold\":{:.2},\"candidates\":[{}],\"overlap_warnings\":[{}]}}",
+        json_escape(&selected),
+        min_score,
+        cands_j.join(","),
+        ov_j.join(",")
+    );
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
 fn handle_plugins_list(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
     let reg = state.plugins.lock().unwrap();
     let loras_json: Vec<String> = reg
@@ -5546,9 +6632,10 @@ fn handle_plugins_list(stream: &mut TcpStream, state: &AppState) -> std::io::Res
         .iter()
         .map(|m| {
             format!(
-                "{{\"id\":{},\"name\":\"{}\",\"path\":\"{}\",\"rank\":{},\"alpha\":{:.3},\"first_layer\":{},\"last_layer\":{},\"targets\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{}}}",
+                "{{\"id\":{},\"name\":\"{}\",\"path\":\"{}\",\"rank\":{},\"alpha\":{:.3},\"first_layer\":{},\"last_layer\":{},\"targets\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{},\"description\":\"{}\"}}",
                 m.id, json_escape(&m.name), json_escape(&m.path), m.rank, m.alpha,
-                m.first_layer, m.last_layer, m.target_count, m.late_layer_swa_fork, m.gpu_bytes
+                m.first_layer, m.last_layer, m.target_count, m.late_layer_swa_fork, m.gpu_bytes,
+                json_escape(&m.routing.description)
             )
         })
         .collect();
@@ -5557,9 +6644,10 @@ fn handle_plugins_list(stream: &mut TcpStream, state: &AppState) -> std::io::Res
         .iter()
         .map(|m| {
             format!(
-                "{{\"id\":{},\"name\":\"{}\",\"path\":\"{}\",\"version\":{},\"default_alpha\":{:.3},\"relu_mode\":{},\"first_layer\":{},\"last_layer\":{},\"layers\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{}}}",
+                "{{\"id\":{},\"name\":\"{}\",\"path\":\"{}\",\"version\":{},\"default_alpha\":{:.3},\"relu_mode\":{},\"first_layer\":{},\"last_layer\":{},\"layers\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{},\"description\":\"{}\"}}",
                 m.id, json_escape(&m.name), json_escape(&m.path), m.version, m.default_alpha,
-                m.relu_mode, m.first_layer, m.last_layer, m.layer_count, m.late_layer_swa_fork, m.gpu_bytes
+                m.relu_mode, m.first_layer, m.last_layer, m.layer_count, m.late_layer_swa_fork, m.gpu_bytes,
+                json_escape(&m.routing.description)
             )
         })
         .collect();
@@ -5568,11 +6656,24 @@ fn handle_plugins_list(stream: &mut TcpStream, state: &AppState) -> std::io::Res
         .iter()
         .map(|s| format!("\"{}\"", json_escape(s)))
         .collect();
+    let ov_json: Vec<String> = reg
+        .overlap_warnings(0.42)
+        .iter()
+        .map(|w| {
+            format!(
+                "{{\"plugin_a\":\"{}\",\"plugin_b\":\"{}\",\"jaccard\":{:.3}}}",
+                json_escape(&w.plugin_a),
+                json_escape(&w.plugin_b),
+                w.jaccard
+            )
+        })
+        .collect();
     let resp = format!(
-        "{{\"loras\":[{}],\"glps\":[{}],\"active_models\":[{}]}}",
+        "{{\"loras\":[{}],\"glps\":[{}],\"active_models\":[{}],\"overlap_warnings\":[{}]}}",
         loras_json.join(","),
         glps_json.join(","),
-        models_json.join(",")
+        models_json.join(","),
+        ov_json.join(",")
     );
     send_http(stream, "200 OK", "application/json", &resp)
 }
@@ -5598,6 +6699,9 @@ fn handle_plugin_lora_load(stream: &mut TcpStream, state: &AppState, body: &str)
     };
     match load_lora_into_state(state, name, path, scale) {
         Ok((m, ms)) => {
+            if let Some(rm) = parse_routing_meta_from_json(&val) {
+                state.plugins.lock().unwrap().set_lora_routing_meta(&m.name, rm);
+            }
             let resp = format!(
                 "{{\"status\":\"loaded\",\"id\":{},\"name\":\"{}\",\"rank\":{},\"alpha\":{:.3},\"first_layer\":{},\"last_layer\":{},\"targets\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{},\"load_ms\":{:.2}}}",
                 m.id, json_escape(&m.name), m.rank, m.alpha, m.first_layer, m.last_layer,
@@ -5671,6 +6775,9 @@ fn handle_plugin_glp_load(stream: &mut TcpStream, state: &AppState, body: &str) 
     };
     match load_glp_into_state(state, name, path, alpha) {
         Ok((m, ms)) => {
+            if let Some(rm) = parse_routing_meta_from_json(&val) {
+                state.plugins.lock().unwrap().set_glp_routing_meta(&m.name, rm);
+            }
             let resp = format!(
                 "{{\"status\":\"loaded\",\"id\":{},\"name\":\"{}\",\"version\":{},\"default_alpha\":{:.3},\"relu_mode\":{},\"first_layer\":{},\"last_layer\":{},\"layers\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{},\"load_ms\":{:.2}}}",
                 m.id, json_escape(&m.name), m.version, m.default_alpha, m.relu_mode,
@@ -5746,6 +6853,14 @@ fn dispatch_http_request(
         ("GET", "/metrics") => handle_metrics(write_stream, state),
         ("GET", "/v1/models") => handle_models(write_stream, state),
         ("GET", "/v1/plugins") => handle_plugins_list(write_stream, state),
+        ("POST", "/v1/plugins/route") => handle_plugins_route(write_stream, state, body),
+        ("GET", "/v1/events") => handle_events_sse(write_stream, state, &req.query),
+        ("GET", "/v1/cache/pins") => handle_cache_pins_list(write_stream, state),
+        ("POST", "/v1/cache/pin") => handle_cache_pin(write_stream, state, body),
+        ("POST", "/v1/cache/unpin") => handle_cache_unpin(write_stream, state, body),
+        ("POST", "/v1/state/fanout") | ("POST", "/v1/swarm/fanout") => {
+            handle_state_fanout(write_stream, state, body)
+        }
         ("GET", "/v1/state/saved") => handle_state_saved(write_stream),
         ("POST", "/v1/chat/completions") => handle_chat_completions(write_stream, state, body),
         ("POST", "/v1/completions") => handle_completions(write_stream, state, body),
@@ -5950,6 +7065,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         plugins: Arc::new(std::sync::Mutex::new(PluginRegistry::new())),
         plugin_op_lock: Arc::new(std::sync::Mutex::new(())),
         response_store: Arc::new(std::sync::Mutex::new(ResponseHistoryStore::new())),
+        events: Arc::new(EventBus::new(1024)),
     });
 
     // Optional startup auto-load of PEFT LoRAs (`WENFENG_LORA_DIR=ultra=/path[,name2=/path2]`)

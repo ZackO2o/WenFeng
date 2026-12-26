@@ -15,6 +15,11 @@ use wenfeng_model::resident::{
 };
 use wenfeng_model::resident_engine::ClusterNodeConfig;
 
+use crate::swarm_ctrl::{
+    audit_plugin_overlaps, route_plugins_bm25, PluginOverlapWarning, PluginRouteCandidate,
+    PluginRoutingMeta, RequestPriority,
+};
+
 /// Per-request hot-plug LoRA + GLP binding & 1M Late-Layer SWA-Fork KV routing tag.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PluginBinding {
@@ -59,6 +64,7 @@ pub struct LoraMeta {
     pub late_layer_swa_fork: bool,
     pub gpu_bytes: usize,
     pub target_count: usize,
+    pub routing: PluginRoutingMeta,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +81,7 @@ pub struct GlpMeta {
     pub late_layer_swa_fork: bool,
     pub gpu_bytes: usize,
     pub layer_count: usize,
+    pub routing: PluginRoutingMeta,
 }
 
 /// Thread-safe registry of hot-loaded PEFT LoRA adapters (slots `1..7`) and GLP v1-v4 profiles (`1..7`),
@@ -122,6 +129,7 @@ impl PluginRegistry {
             late_layer_swa_fork: bundle.supports_late_layer_swa_fork(),
             gpu_bytes: bundle.total_bytes(),
             target_count: bundle.targets.len(),
+            routing: PluginRoutingMeta::default(),
         };
         if id > 0 && (id as usize) < MAX_LORA_ADAPTERS {
             self.loras[id as usize] = Some(meta.clone());
@@ -192,6 +200,7 @@ impl PluginRegistry {
             late_layer_swa_fork: bundle.first_layer > 20,
             gpu_bytes: bundle.total_bytes(),
             layer_count: bundle.layers.len(),
+            routing: PluginRoutingMeta::default(),
         };
         if id > 0 && (id as usize) < MAX_GLP_PROFILES {
             self.glps[id as usize] = Some(meta.clone());
@@ -237,6 +246,92 @@ impl PluginRegistry {
 
     pub fn list_glps(&self) -> Vec<GlpMeta> {
         self.glps.iter().flatten().cloned().collect()
+    }
+
+    pub fn set_lora_routing_meta(&mut self, name_or_id: &str, routing: PluginRoutingMeta) -> bool {
+        if let Ok(id) = name_or_id.parse::<usize>() {
+            if id > 0 && id < MAX_LORA_ADAPTERS {
+                if let Some(ref mut m) = self.loras[id] {
+                    m.routing = routing;
+                    return true;
+                }
+            }
+        }
+        for slot in 1..MAX_LORA_ADAPTERS {
+            if let Some(ref mut m) = self.loras[slot] {
+                if m.name.eq_ignore_ascii_case(name_or_id) {
+                    m.routing = routing;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn set_glp_routing_meta(&mut self, name_or_id: &str, routing: PluginRoutingMeta) -> bool {
+        if let Ok(id) = name_or_id.parse::<usize>() {
+            if id > 0 && id < MAX_GLP_PROFILES {
+                if let Some(ref mut m) = self.glps[id] {
+                    m.routing = routing;
+                    return true;
+                }
+            }
+        }
+        for slot in 1..MAX_GLP_PROFILES {
+            if let Some(ref mut m) = self.glps[slot] {
+                if m.name.eq_ignore_ascii_case(name_or_id) {
+                    m.routing = routing;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn routing_entries(&self) -> Vec<(String, PluginRoutingMeta)> {
+        let mut entries = Vec::new();
+        for l in self.loras.iter().flatten() {
+            entries.push((l.name.clone(), l.routing.clone()));
+        }
+        for g in self.glps.iter().flatten() {
+            entries.push((g.name.clone(), g.routing.clone()));
+        }
+        entries
+    }
+
+    pub fn overlap_warnings(&self, threshold: f64) -> Vec<PluginOverlapWarning> {
+        audit_plugin_overlaps(&self.routing_entries(), threshold)
+    }
+
+    /// Zero-GPU BM25 + negative-boundary plugin router (`model: "<base>:auto"` or `/v1/plugins/route`).
+    /// Falls back cleanly to stock lossless base when no plugin clears `min_score` (default `0.24`).
+    pub fn route_auto_model(
+        &self,
+        query: &str,
+        configured: &str,
+        min_score: f64,
+    ) -> (String, PluginBinding, Vec<PluginRouteCandidate>) {
+        let entries = self.routing_entries();
+        let ranked = route_plugins_bm25(query, &entries);
+        if let Some(top) = ranked.first() {
+            if top.score >= min_score {
+                if let Some(l) = self.find_lora(&top.name) {
+                    return (
+                        format!("{configured}-{}", l.name),
+                        self.make_binding(Some((l, l.default_scale)), None),
+                        ranked,
+                    );
+                }
+                if let Some(g) = self.find_glp(&top.name) {
+                    return (
+                        format!("{configured}-{}", g.name),
+                        self.make_binding(None, Some((g, g.default_alpha))),
+                        ranked,
+                    );
+                }
+            }
+        }
+        (configured.to_string(), PluginBinding::default(), ranked)
     }
 
     fn find_lora(&self, name: &str) -> Option<&LoraMeta> {
@@ -479,6 +574,12 @@ pub struct SamplingParams {
     pub has_tools: bool,
     /// Standard `ignore_eos`: continue generating until `max_tokens` even on EOS.
     pub ignore_eos: bool,
+    /// Swarm-native request scheduling priority (`Critical | Interactive | Worker | Background`).
+    pub priority: RequestPriority,
+    /// Optional 0-ULP post-decode logprob confidence audit for adversarial verifiers.
+    pub confidence_audit: bool,
+    /// Enable runaway / n-gram loop circuit breaker (`finish_reason: "loop_detected"`).
+    pub loop_guard: bool,
 }
 
 impl SamplingParams {
@@ -514,6 +615,9 @@ impl SamplingParams {
             json_schema: None,
             has_tools: false,
             ignore_eos: false,
+            priority: RequestPriority::Interactive,
+            confidence_audit: false,
+            loop_guard: true,
         }
     }
 }
@@ -801,6 +905,10 @@ pub struct ResidentStateRecord {
     pub prefix_hashes: Vec<u64>,
     pub swa_snap_id: Option<i32>,
     pub created_ts: u64,
+    /// Optional unix-epoch expiration timestamp for TTL-backed prefix pinning (`POST /v1/cache/pin`).
+    pub expires_at_ts: Option<u64>,
+    /// Optional human-readable pin label (e.g. `"swarm-coordinator"`, `"repo-contract"`).
+    pub label: Option<String>,
 }
 
 /// Hard cap on resident state handles, enforced on every pin-creating path.
@@ -1147,6 +1255,56 @@ impl StateExportLease {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WaitTicket {
+    id: u64,
+    priority: RequestPriority,
+    enqueued_at: Instant,
+}
+
+struct PriorityWaitGuard<'a> {
+    queue: &'a Mutex<Vec<WaitTicket>>,
+    id: u64,
+}
+
+impl<'a> PriorityWaitGuard<'a> {
+    fn enter(queue: &'a Mutex<Vec<WaitTicket>>, id: u64, priority: RequestPriority) -> Self {
+        if let Ok(mut q) = queue.lock() {
+            q.push(WaitTicket {
+                id,
+                priority,
+                enqueued_at: Instant::now(),
+            });
+        }
+        Self { queue, id }
+    }
+
+    /// Returns true if this ticket is currently at the head of the priority queue
+    /// (lowest `(effective_rank, id)` after anti-starvation aging every `aging_secs`).
+    fn is_front(&self, now: Instant, aging_secs: u64) -> bool {
+        let Ok(q) = self.queue.lock() else {
+            return true;
+        };
+        let Some(best) = q.iter().min_by_key(|t| {
+            (
+                t.priority.effective_rank(now.saturating_duration_since(t.enqueued_at), aging_secs),
+                t.id,
+            )
+        }) else {
+            return true;
+        };
+        best.id == self.id
+    }
+}
+
+impl Drop for PriorityWaitGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.retain(|t| t.id != self.id);
+        }
+    }
+}
+
 pub struct BatchScheduler {
     pub cfg: ServerConfig,
     pub kv_pool: Arc<Mutex<PagedKvPool>>,
@@ -1158,6 +1316,8 @@ pub struct BatchScheduler {
     /// Maximum unique pinned prefix tokens across resident states; `0` disables the token budget.
     state_pin_budget_tokens: usize,
     state_seq: AtomicU64,
+    wait_seq: AtomicU64,
+    wait_queue: Mutex<Vec<WaitTicket>>,
     baseline_swap_mib: AtomicU64,
     mem_guard_last_log_s: AtomicU64,
     /// Optional waker invoked when MemGuard triggers VMM reclamation so an idle GPU coordinator
@@ -1235,6 +1395,8 @@ impl BatchScheduler {
             state_export_leases: Arc::new(Mutex::new(HashMap::new())),
             state_pin_budget_tokens,
             state_seq: AtomicU64::new(1),
+            wait_seq: AtomicU64::new(1),
+            wait_queue: Mutex::new(Vec::new()),
             baseline_swap_mib: AtomicU64::new(init_swap),
             mem_guard_last_log_s: AtomicU64::new(0),
             reclaim_waker: Mutex::new(None),
@@ -1495,9 +1657,129 @@ impl BatchScheduler {
                 prefix_hashes,
                 swa_snap_id,
                 created_ts,
+                expires_at_ts: None,
+                label: None,
             },
         );
         Ok((id, n_toks, swa_snap_id))
+    }
+
+    /// Reaps any resident state handles whose optional TTL (`expires_at_ts`) has elapsed
+    /// (skipping handles currently protected by an active `StateExportLease`).
+    fn reap_expired_states_locked(&self, st: &mut HashMap<String, ResidentStateRecord>) -> usize {
+        let now = unix_secs();
+        let protected = self.protected_state_ids(None);
+        let expired: Vec<String> = st
+            .values()
+            .filter(|r| {
+                r.expires_at_ts.is_some_and(|exp| now >= exp) && !protected.contains(&r.state_id)
+            })
+            .map(|r| r.state_id.clone())
+            .collect();
+        if expired.is_empty() {
+            return 0;
+        }
+        let mut p = self.kv_pool.lock().unwrap();
+        let mut n = 0usize;
+        for id in expired {
+            if let Some(old) = st.remove(&id) {
+                p.unpin_prefix_chain(&old.prefix_hashes);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn reap_expired_states(&self) -> usize {
+        let mut st = self.states.lock().unwrap();
+        self.reap_expired_states_locked(&mut st)
+    }
+
+    /// Attaches or updates TTL expiration and optional human label on a resident pinned state.
+    pub fn set_state_ttl_and_label(
+        &self,
+        state_id: &str,
+        ttl_secs: Option<u64>,
+        label: Option<String>,
+    ) -> Result<Option<u64>, String> {
+        let mut st = self.states.lock().unwrap();
+        self.reap_expired_states_locked(&mut st);
+        let rec = st
+            .get_mut(state_id)
+            .ok_or_else(|| format!("unknown state_id '{state_id}'"))?;
+        let exp = ttl_secs.map(|s| unix_secs().saturating_add(s.max(1)));
+        rec.expires_at_ts = exp;
+        if let Some(lbl) = label {
+            if !lbl.trim().is_empty() {
+                rec.label = Some(lbl.trim().chars().take(96).collect());
+            }
+        }
+        Ok(exp)
+    }
+
+    /// Lists all active pinned states after reaping expired TTL entries.
+    pub fn list_pinned_states(&self) -> Vec<(String, Option<String>, usize, u64, Option<u64>)> {
+        let mut st = self.states.lock().unwrap();
+        self.reap_expired_states_locked(&mut st);
+        let mut out: Vec<_> = st
+            .values()
+            .map(|r| {
+                (
+                    r.state_id.clone(),
+                    r.label.clone(),
+                    r.tokens.len(),
+                    r.created_ts,
+                    r.expires_at_ts,
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// Waterline-aware graceful wave sizing for `POST /v1/state/fanout`:
+    /// steps down parallel branch concurrency automatically when free KV pages or host RAM are
+    /// tight so large N-way fanouts complete in clean waves over the same CoW snapshot with 0 429/OOM.
+    pub fn recommended_fanout_wave_size(
+        &self,
+        total_branches: usize,
+        est_branch_delta_tokens: usize,
+        requested_max_wave: Option<usize>,
+    ) -> usize {
+        if total_branches <= 1 {
+            return total_branches;
+        }
+        let (free_pages, free_slots) = {
+            let p = self.kv_pool.lock().unwrap();
+            let free_s = self.cfg.max_concurrency.saturating_sub(p.active_slots());
+            (p.free_pages(), free_s)
+        };
+        let slot_cap = free_slots.max(1).min(self.cfg.max_concurrency.max(1));
+        // Reserve 15% KV headroom for concurrent interactive requests.
+        let usable_pages = (free_pages.saturating_mul(85)) / 100;
+        let pages_per_branch = state_pin_pages_for_tokens(est_branch_delta_tokens.max(512));
+        let kv_cap = if pages_per_branch > 0 {
+            (usable_pages / pages_per_branch).max(1)
+        } else {
+            slot_cap
+        };
+        let (avail_mib, _) = Self::host_mem_mib();
+        let mem_cap = if avail_mib == 0 {
+            slot_cap
+        } else if avail_mib < 2048 {
+            2
+        } else if avail_mib < 4096 {
+            4
+        } else {
+            slot_cap
+        };
+        let mut wave = total_branches.min(slot_cap).min(kv_cap).min(mem_cap).max(1);
+        if let Some(req) = requested_max_wave {
+            if req >= 1 {
+                wave = wave.min(req);
+            }
+        }
+        wave
     }
 
     /// Pins an already-computed aligned prefix chain from `tokens` as a named resident state handle.
@@ -1515,6 +1797,7 @@ impl BatchScheduler {
         aligned_tokens: Vec<i32>,
     ) -> Result<(String, usize, Option<i32>), StatePinError> {
         let mut st = self.states.lock().unwrap();
+        self.reap_expired_states_locked(&mut st);
         self.register_state_chain_locked(&mut st, prefix_hashes, aligned_tokens, None)
     }
 
@@ -1527,6 +1810,7 @@ impl BatchScheduler {
     pub fn fork_state(&self, src_state_id: &str) -> Result<(String, usize, f64), StatePinError> {
         let t0 = Instant::now();
         let mut st = self.states.lock().unwrap();
+        self.reap_expired_states_locked(&mut st);
         let (prefix_hashes, tokens) = match st.get(src_state_id) {
             Some(rec) => (rec.prefix_hashes.clone(), rec.tokens.clone()),
             None => return Err(StatePinError::NotFound(src_state_id.to_string())),
@@ -1541,7 +1825,8 @@ impl BatchScheduler {
     }
 
     pub fn get_state_tokens(&self, state_id: &str) -> Option<Vec<i32>> {
-        let st = self.states.lock().unwrap();
+        let mut st = self.states.lock().unwrap();
+        self.reap_expired_states_locked(&mut st);
         st.get(state_id).map(|r| r.tokens.clone())
     }
 
@@ -1698,6 +1983,8 @@ impl BatchScheduler {
                 prefix_hashes: hashes,
                 swa_snap_id: Some(snap_id),
                 created_ts,
+                expires_at_ts: None,
+                label: None,
             },
         );
         Ok((id, n_toks))
@@ -1825,55 +2112,97 @@ impl BatchScheduler {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(180);
+        let aging_secs: u64 = std::env::var("WENFENG_PRIORITY_AGING_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(15);
+        // Lazily reap any expired TTL prefix pins before slot allocation so freed KV pages are available.
+        let _ = self.reap_expired_states();
         let deadline = Instant::now() + Duration::from_secs(q_secs);
         let (slot_id, prefix_match) = {
             let mut p = self.kv_pool.lock().unwrap();
             let mut wait_guard: Option<WaitingGuard<'_>> = None;
+            let mut prio_guard: Option<PriorityWaitGuard<'_>> = None;
             loop {
-                if let Some(sid) = p.alloc_slot() {
-                    let res = if allow_prefix_cache {
-                        p.attach_prefix_and_reserve_tagged_mm(
-                            sid,
-                            prompt_tokens,
-                            plugin.kv_salt,
-                            plugin.swa_tag,
-                            &image_spans,
-                        )
-                    } else {
-                        p.reserve_uncached_slot(sid, prompt_tokens.len())
-                    };
-                    match res {
-                        Ok(pm) => break (sid, pm),
-                        Err(e) => {
-                            // Release slot and wait on `slot_cv` if KV pages are temporarily full
-                            // (e.g., 7x1M cold sessions filling 6.71M pages while < max_concurrency slots active!)
-                            p.free_slot(sid);
-                            let now = Instant::now();
-                            // If no other slots are active, waiting cannot free any more pages -> fail fast!
-                            if p.active_slots() == 0 || now >= deadline {
+                let now = Instant::now();
+                let my_turn = match prio_guard {
+                    Some(ref pg) => pg.is_front(now, aging_secs),
+                    None => {
+                        // Fast path: if no waiters are queued, proceed immediately; otherwise join priority queue.
+                        let has_waiters = self.wait_queue.lock().map(|q| !q.is_empty()).unwrap_or(false);
+                        if !has_waiters {
+                            true
+                        } else {
+                            let tid = self.wait_seq.fetch_add(1, Ordering::Relaxed);
+                            let pg = PriorityWaitGuard::enter(&self.wait_queue, tid, params.priority);
+                            let front = pg.is_front(now, aging_secs);
+                            prio_guard = Some(pg);
+                            front
+                        }
+                    }
+                };
+                if my_turn {
+                    if let Some(sid) = p.alloc_slot() {
+                        let res = if allow_prefix_cache {
+                            p.attach_prefix_and_reserve_tagged_mm(
+                                sid,
+                                prompt_tokens,
+                                plugin.kv_salt,
+                                plugin.swa_tag,
+                                &image_spans,
+                            )
+                        } else {
+                            p.reserve_uncached_slot(sid, prompt_tokens.len())
+                        };
+                        match res {
+                            Ok(pm) => {
+                                drop(prio_guard);
                                 self.slot_cv.notify_all();
-                                self.metrics.requests_backpressured.fetch_add(1, Ordering::Relaxed);
-                                return Err(AcquireError::Overloaded(e));
+                                break (sid, pm);
                             }
-                            if wait_guard.is_none() {
-                                wait_guard = Some(WaitingGuard::enter(&self.metrics.waiting_requests));
+                            Err(e) => {
+                                // Release slot and wait on `slot_cv` if KV pages are temporarily full
+                                // (e.g., 7x1M cold sessions filling 6.71M pages while < max_concurrency slots active!)
+                                p.free_slot(sid);
+                                let now = Instant::now();
+                                // If no other slots are active, waiting cannot free any more pages -> fail fast!
+                                if p.active_slots() == 0 || now >= deadline {
+                                    drop(prio_guard);
+                                    self.slot_cv.notify_all();
+                                    self.metrics.requests_backpressured.fetch_add(1, Ordering::Relaxed);
+                                    return Err(AcquireError::Overloaded(e));
+                                }
+                                if wait_guard.is_none() {
+                                    wait_guard = Some(WaitingGuard::enter(&self.metrics.waiting_requests));
+                                }
+                                if prio_guard.is_none() {
+                                    let tid = self.wait_seq.fetch_add(1, Ordering::Relaxed);
+                                    prio_guard = Some(PriorityWaitGuard::enter(&self.wait_queue, tid, params.priority));
+                                }
+                                let wait_for = (deadline - now).min(Duration::from_millis(250));
+                                let (guard_p, _) = self.slot_cv.wait_timeout(p, wait_for).unwrap();
+                                p = guard_p;
+                                continue;
                             }
-                            let wait_for = (deadline - now).min(Duration::from_millis(250));
-                            let (guard_p, _) = self.slot_cv.wait_timeout(p, wait_for).unwrap();
-                            p = guard_p;
-                            continue;
                         }
                     }
                 }
                 let now = Instant::now();
                 if now >= deadline {
+                    drop(prio_guard);
+                    self.slot_cv.notify_all();
                     self.metrics.requests_backpressured.fetch_add(1, Ordering::Relaxed);
                     return Err(AcquireError::Overloaded("max_concurrency queue wait timeout"));
                 }
                 if wait_guard.is_none() {
                     wait_guard = Some(WaitingGuard::enter(&self.metrics.waiting_requests));
                 }
-                let (guard_p, _) = self.slot_cv.wait_timeout(p, deadline - now).unwrap();
+                if prio_guard.is_none() {
+                    let tid = self.wait_seq.fetch_add(1, Ordering::Relaxed);
+                    prio_guard = Some(PriorityWaitGuard::enter(&self.wait_queue, tid, params.priority));
+                }
+                let wait_for = (deadline - now).min(Duration::from_millis(100));
+                let (guard_p, _) = self.slot_cv.wait_timeout(p, wait_for).unwrap();
                 p = guard_p;
             }
         };
@@ -2604,5 +2933,72 @@ mod tests {
             }
             assert!(sched.get_state_tokens(&ids[round as usize]).is_some());
         }
+    }
+
+    #[test]
+    fn test_priority_wait_queue_critical_preempts_worker_and_ttl_pins_reap() {
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 1;
+        cfg.max_kv_pages = 512;
+        let sched = Arc::new(BatchScheduler::new(cfg));
+
+        let mut p_worker = SamplingParams::normalized(
+            0.0, 1.0, 0, None, 32, false, None, None, Vec::new(), &ThinkingGuardConfig::default(),
+        );
+        p_worker.priority = RequestPriority::Worker;
+        let mut p_crit = p_worker.clone();
+        p_crit.priority = RequestPriority::Critical;
+
+        let prompt: Vec<i32> = (10..300).collect();
+        // Occupy the single slot
+        let lease0 = sched.acquire_slot(&p_worker, &prompt).unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let s1 = Arc::clone(&sched);
+        let o1 = Arc::clone(&order);
+        let pr1 = prompt.clone();
+        let pw = p_worker.clone();
+        let t_worker = std::thread::spawn(move || {
+            let l = s1.acquire_slot(&pw, &pr1).unwrap();
+            o1.lock().unwrap().push("worker");
+            drop(l);
+        });
+        std::thread::sleep(Duration::from_millis(30));
+
+        let s2 = Arc::clone(&sched);
+        let o2 = Arc::clone(&order);
+        let pr2 = prompt.clone();
+        let pc = p_crit.clone();
+        let t_crit = std::thread::spawn(move || {
+            let l = s2.acquire_slot(&pc, &pr2).unwrap();
+            o2.lock().unwrap().push("critical");
+            drop(l);
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        drop(lease0);
+
+        t_crit.join().unwrap();
+        t_worker.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["critical", "worker"]);
+
+        // Test TTL prefix pin + waterline wave sizing
+        let wave = sched.recommended_fanout_wave_size(8, 1024, None);
+        assert_eq!(wave, 1, "max_concurrency=1 must step down 8-branch fanout to wave_size=1");
+        let lease_pin = sched.acquire_slot(&p_crit, &prompt).unwrap();
+        let _ = lease_pin.commit_computed_prefix(&prompt, 256);
+        let hashes = lease_pin.slot_prefix_hashes();
+        drop(lease_pin);
+        let (sid, ntoks, _) = sched
+            .register_state_from_prefix(hashes, prompt[..256].to_vec())
+            .unwrap();
+        assert_eq!(ntoks, 256);
+        sched
+            .set_state_ttl_and_label(&sid, Some(1), Some("swarm-coord".into()))
+            .unwrap();
+        assert_eq!(sched.list_pinned_states().len(), 1);
+        // Backdate expires_at_ts to verify lazy reaping unpins cleanly
+        sched.states.lock().unwrap().get_mut(&sid).unwrap().expires_at_ts = Some(1);
+        assert_eq!(sched.reap_expired_states(), 1);
+        assert!(sched.list_pinned_states().is_empty());
     }
 }

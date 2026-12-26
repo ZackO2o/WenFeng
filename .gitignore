@@ -15,3 +15,5 @@ Thumbs.db
 *.bin
 *.gguf
 /kv_l3_pool/
+__pycache__/
+*.pyc

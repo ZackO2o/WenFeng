@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use wenfeng_guard::TOKEN_EOS;
+use wenfeng_guard::{GuardTrigger, TOKEN_EOS};
 use wenfeng_model::plugins::{LoadedGlpBundle, LoadedLoraBundle};
 use wenfeng_model::resident::{PagedKvPool, PrefixMatch, INLINE_SWA_SNAP_SLOT, NUM_KV_SOURCES, PREFIX_BLOCK_TOKENS};
 use wenfeng_model::resident_engine::{
@@ -23,6 +23,7 @@ use wenfeng_model::HIDDEN_SIZE;
 
 use crate::grammar::{JsonGrammarFsm, JsonVocabTable};
 use crate::scheduler::{PluginBinding, ServerMetrics, SlotLease};
+use crate::swarm_ctrl::RequestPriority;
 use crate::tokenizer::BpeTokenizer;
 use crate::vision::PreparedImage;
 
@@ -793,6 +794,7 @@ pub(crate) struct PrefillSchedCand {
     pub last_progress: Instant,
     pub srtf_wait_turns: u32,
     pub donor_waiters: usize,
+    pub priority: u8,
 }
 
 /// Decides whether a deferred MemGuard VMM physical-slab `cuMemUnmap` should execute immediately.
@@ -1002,10 +1004,11 @@ pub(crate) fn plan_short_pack_and_starvation(
     (packed_jobs, packed_total_m, starved_pidx)
 }
 
-/// Selects the next single-slot prefill candidate under Starvation-Bounded SRTF with Live-Donor boost:
+/// Selects the next single-slot prefill candidate under Priority + Starvation-Bounded SRTF with Live-Donor boost:
 /// 1) Rescued starved job first (`starved_pidx`)
 /// 2) Active live-donor leaders (`donor_waiters > 0`) ahead of non-donor long prefills
-/// 3) Exact Shortest-Remaining-Tokens-First (`rem`), tie-broken by arrival index `idx`.
+/// 3) Higher request priority (`Critical=0 < Interactive=1 < Worker=2 < Background=3`)
+/// 4) Exact Shortest-Remaining-Tokens-First (`rem`), tie-broken by arrival index `idx`.
 pub(crate) fn select_srtf_prefill_idx(
     cands: &[PrefillSchedCand],
     starved_pidx: Option<usize>,
@@ -1013,7 +1016,7 @@ pub(crate) fn select_srtf_prefill_idx(
     starved_pidx.or_else(|| {
         cands
             .iter()
-            .min_by_key(|c| (c.donor_waiters == 0, c.rem, c.idx))
+            .min_by_key(|c| (c.donor_waiters == 0, c.priority, c.rem, c.idx))
             .map(|c| c.idx)
     })
 }
@@ -1383,6 +1386,8 @@ pub struct GpuJob {
     /// Optional 128-token-aligned leading system+tools prefix boundary to split & SWA-128 snapshot
     /// on first cold pass so subsequent Agent turns / concurrent peers hit ~95–100% prefix cache.
     pub sys_prefix_split_pos: usize,
+    pub priority: RequestPriority,
+    pub loop_guard: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1390,6 +1395,7 @@ pub enum GpuTokenEvent {
     Token(i32),
     StateReady(Vec<u64>),
     Done,
+    LoopDetected,
     Error,
 }
 
@@ -1428,6 +1434,8 @@ struct ActiveJob {
     has_tools: bool,
     ignore_eos: bool,
     sys_prefix_split_pos: usize,
+    priority: RequestPriority,
+    loop_guard: bool,
     glp_shield_in_tag: bool,
     glp_json_depth: u16,
     runaway: RunawayDetector,
@@ -1966,6 +1974,7 @@ pub fn spawn_gpu_coordinator(
                         last_progress: j.last_prefill_progress,
                         srtf_wait_turns: j.srtf_wait_turns,
                         donor_waiters: waiters,
+                        priority: j.priority as u8,
                     }
                 })
                 .collect();
@@ -3186,10 +3195,10 @@ pub fn spawn_gpu_coordinator(
                                                         j.observe_shield_token(t, &shield_vocab);
                                                         j.history.push(t);
                                                     }
-                                                    if j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > len_a) {
+                                                    if j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > len_a) {
                                                         metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
                                                         eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping tree-spec generation", j.slot_id, j.history.len());
-                                                        let _ = j.out_tx.send(GpuTokenEvent::Done);
+                                                        let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                                                         j.log_spec_stats(spec_stats_on);
                                                         active.remove(idx);
                                                     } else {
@@ -3396,10 +3405,10 @@ pub fn spawn_gpu_coordinator(
                                                     j.observe_shield_token(t, &shield_vocab);
                                                     j.history.push(t);
                                                 }
-                                                if j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
+                                                if j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
                                                     metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
                                                     eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping spec generation", j.slot_id, j.history.len());
-                                                    let _ = j.out_tx.send(GpuTokenEvent::Done);
+                                                    let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                                                     j.log_spec_stats(spec_stats_on);
                                                     active.remove(idx);
                                                 } else {
@@ -3923,10 +3932,10 @@ pub fn spawn_gpu_coordinator(
                                                     j.observe_shield_token(t, &shield_vocab);
                                                     j.history.push(t);
                                                 }
-                                                if j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
+                                                if j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
                                                     metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
                                                     eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping multi-spec generation", j.slot_id, j.history.len());
-                                                    let _ = j.out_tx.send(GpuTokenEvent::Done);
+                                                    let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                                                     j.log_spec_stats(spec_stats_on);
                                                     finished_indices.push(idx);
                                                 } else {
@@ -4002,10 +4011,15 @@ pub fn spawn_gpu_coordinator(
                                 finished.push(idx);
                                 continue;
                             }
-                            j.lease.filter_committed_token(&mut tok, &metrics);
+                            let trig = j.lease.filter_committed_token(&mut tok, &metrics);
                             j.observe_shield_token(tok, &shield_vocab);
                             if !j.ignore_eos && tok == TOKEN_EOS {
-                                let _ = j.out_tx.send(GpuTokenEvent::Done);
+                                let ev = if j.loop_guard && trig == GuardTrigger::LoopDetected {
+                                    GpuTokenEvent::LoopDetected
+                                } else {
+                                    GpuTokenEvent::Done
+                                };
+                                let _ = j.out_tx.send(ev);
                                 finished.push(idx);
                             } else {
                                 if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
@@ -4014,13 +4028,14 @@ pub fn spawn_gpu_coordinator(
                                 }
                                 j.decoded += 1;
                                 j.history.push(tok);
-                                if j.decoded >= j.max_tokens
-                                    || j.runaway.observe_step(&j.history, j.prompt_len, 1, false)
-                                {
-                                    if j.decoded < j.max_tokens {
+                                let hit_loop = j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, 1, false);
+                                if j.decoded >= j.max_tokens || hit_loop {
+                                    if hit_loop {
                                         metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                                        let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
+                                    } else {
+                                        let _ = j.out_tx.send(GpuTokenEvent::Done);
                                     }
-                                    let _ = j.out_tx.send(GpuTokenEvent::Done);
                                     finished.push(idx);
                                 } else {
                                     let asalt = j.alias_salt();
@@ -4181,26 +4196,32 @@ fn run_batched_masked_decode_step(
                     finished.push(idx);
                     continue;
                 }
-                j.lease.filter_committed_token(&mut tok, metrics);
+                let trig = j.lease.filter_committed_token(&mut tok, metrics);
                 j.observe_shield_token(tok, shield_vocab);
                 if let Some(ref mut fsm) = j.json_fsm {
                     fsm.advance_committed(tok, json_vocab);
                 }
                 if !j.ignore_eos && tok == TOKEN_EOS {
-                    let _ = j.out_tx.send(GpuTokenEvent::Done);
+                    let ev = if j.loop_guard && trig == GuardTrigger::LoopDetected {
+                        GpuTokenEvent::LoopDetected
+                    } else {
+                        GpuTokenEvent::Done
+                    };
+                    let _ = j.out_tx.send(ev);
                     finished.push(idx);
                 } else if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
                     finished.push(idx);
                 } else {
                     j.decoded += 1;
                     j.history.push(tok);
-                    if j.decoded >= j.max_tokens
-                        || j.runaway.observe_step(&j.history, j.prompt_len, 1, false)
-                    {
-                        if j.decoded < j.max_tokens {
+                    let hit_loop = j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, 1, false);
+                    if j.decoded >= j.max_tokens || hit_loop {
+                        if hit_loop {
                             metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                            let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
+                        } else {
+                            let _ = j.out_tx.send(GpuTokenEvent::Done);
                         }
-                        let _ = j.out_tx.send(GpuTokenEvent::Done);
                         finished.push(idx);
                     } else {
                         let asalt = j.alias_salt();
@@ -4985,6 +5006,8 @@ fn accept_job(
         has_tools: job.has_tools,
         ignore_eos: job.ignore_eos,
         sys_prefix_split_pos: job.sys_prefix_split_pos,
+        priority: job.priority,
+        loop_guard: job.loop_guard,
         glp_shield_in_tag: false,
         glp_json_depth: 0,
         runaway: RunawayDetector::default(),
@@ -5117,6 +5140,7 @@ mod pld_tests {
                 last_progress: now,
                 srtf_wait_turns: 0,
                 donor_waiters: 0,
+                priority: 1,
             },
             PrefillSchedCand {
                 idx: 1,
@@ -5129,6 +5153,7 @@ mod pld_tests {
                 last_progress: old,
                 srtf_wait_turns: 0,
                 donor_waiters: 0,
+                priority: 1,
             },
             PrefillSchedCand {
                 idx: 2,
@@ -5141,6 +5166,7 @@ mod pld_tests {
                 last_progress: now,
                 srtf_wait_turns: 0,
                 donor_waiters: 0,
+                priority: 1,
             },
         ];
 
@@ -5183,6 +5209,7 @@ mod pld_tests {
                 last_progress: now,
                 srtf_wait_turns: 1,
                 donor_waiters: 0,
+                priority: 1,
             },
             PrefillSchedCand {
                 idx: 1,
@@ -5195,6 +5222,7 @@ mod pld_tests {
                 last_progress: now,
                 srtf_wait_turns: 24,
                 donor_waiters: 0,
+                priority: 1,
             },
         ];
         let (_, _, starved) = plan_short_pack_and_starvation(&cands, 512, now, 24);
@@ -5213,6 +5241,7 @@ mod pld_tests {
                 last_progress: now,
                 srtf_wait_turns: 0,
                 donor_waiters: 0,
+                priority: 1,
             },
             PrefillSchedCand {
                 idx: 1,
@@ -5225,6 +5254,7 @@ mod pld_tests {
                 last_progress: now,
                 srtf_wait_turns: 0,
                 donor_waiters: 3,
+                priority: 1,
             },
         ];
         assert_eq!(select_srtf_prefill_idx(&cands_donor, None), Some(1));
@@ -5335,6 +5365,8 @@ mod pld_tests {
             has_tools: false,
             ignore_eos: false,
             sys_prefix_split_pos: 0,
+            priority: crate::swarm_ctrl::RequestPriority::Interactive,
+            loop_guard: true,
             glp_shield_in_tag: false,
             glp_json_depth: 0,
             runaway: RunawayDetector::default(),
@@ -5540,6 +5572,8 @@ mod pld_tests {
                 has_tools: false,
                 ignore_eos: false,
                 sys_prefix_split_pos: 0,
+                priority: crate::swarm_ctrl::RequestPriority::Interactive,
+                loop_guard: true,
                 glp_shield_in_tag: false,
                 glp_json_depth: 0,
                 runaway: RunawayDetector::default(),

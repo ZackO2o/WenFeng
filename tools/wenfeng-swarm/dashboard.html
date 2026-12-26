@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>WenFeng Swarm — Live Telemetry &amp; Topology Monitor</title>
+<style>
+  :root {
+    --bg: #0b1020; --panel: #121a30; --panel2: #182341; --border: #25345d;
+    --text: #e6eefc; --muted: #8ea4d2; --cyan: #38bdf8; --green: #34d399;
+    --amber: #fbbf24; --rose: #fb7185; --violet: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+  header h1 span { color: var(--cyan); }
+  .ctrl { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input, button { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 11px; font-size: 13px; }
+  button { cursor: pointer; font-weight: 600; }
+  button.primary { background: #1d4ed8; border-color: #3b82f6; }
+  button:hover { filter: brightness(1.12); }
+  .pill { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #1e293b; color: var(--muted); }
+  .pill.live { background: rgba(52,211,153,0.18); color: var(--green); }
+  main { display: grid; grid-template-columns: 1.1fr 1.3fr; gap: 14px; padding: 16px 20px; max-width: 1520px; margin: 0 auto; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .card h2 { margin: 0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--cyan); display: flex; justify-content: space-between; align-items: center; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .stat { background: var(--panel2); border-radius: 10px; padding: 10px; }
+  .stat .k { font-size: 11px; color: var(--muted); }
+  .stat .v { font-size: 20px; font-weight: 700; margin-top: 2px; }
+  .members { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 10px; }
+  .member { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 10px; position: relative; }
+  .member.working { border-color: var(--green); box-shadow: 0 0 12px rgba(52,211,153,0.18); }
+  .member .badge { position: absolute; top: 8px; right: 8px; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; }
+  .member.working .badge { background: rgba(52,211,153,0.2); color: var(--green); }
+  .member.idle .badge { background: rgba(142,164,210,0.16); color: var(--muted); }
+  .member.done .badge { background: rgba(56,189,248,0.2); color: var(--cyan); }
+  .member .name { font-weight: 700; font-size: 14px; }
+  .member .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .board { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  .ev { background: var(--panel2); border-left: 3px solid var(--cyan); padding: 7px 10px; border-radius: 6px; }
+  .ev.loop { border-left-color: var(--rose); }
+  .ev.pin { border-left-color: var(--violet); }
+  .ev.done { border-left-color: var(--green); }
+  .ev .meta { color: var(--muted); font-size: 11px; margin-bottom: 2px; }
+  .tabs { display: flex; gap: 6px; }
+  .tabs button.active { background: var(--cyan); color: #081020; border-color: var(--cyan); }
+  svg { width: 100%; height: 340px; background: #0c1326; border-radius: 10px; border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>WenFeng</span> Swarm Monitor · 4-Panel Live Telemetry</h1>
+  <div class="ctrl">
+    <input id="endpoint" value="http://127.0.0.1:8199" size="26" placeholder="http://127.0.0.1:8199" />
+    <button class="primary" id="connectBtn">Connect SSE</button>
+    <button id="importBtn">Import Trace JSON</button>
+    <button id="exportSvgBtn">Export Graph SVG</button>
+    <input type="file" id="fileInput" accept=".json" style="display:none" />
+    <span class="pill" id="connStatus">DISCONNECTED</span>
+  </div>
+</header>
+
+<main>
+  <!-- Panel 1: Overview -->
+  <section class="card">
+    <h2>1. Overview <span id="fanoutTag" class="pill">No active fanout</span></h2>
+    <div class="stats">
+      <div class="stat"><div class="k">Total Events</div><div class="v" id="stEvents">0</div></div>
+      <div class="stat"><div class="k">Branches Done</div><div class="v" id="stDone">0 / 0</div></div>
+      <div class="stat"><div class="k">Aggregate Tok/s</div><div class="v" id="stTps">—</div></div>
+      <div class="stat"><div class="k">Loop Breakers</div><div class="v" id="stLoops">0</div></div>
+    </div>
+    <h2 style="margin-top:6px;">3. Members (Working vs Zzz Idle)</h2>
+    <div class="members" id="membersGrid"></div>
+  </section>
+
+  <!-- Panel 4: Graph (Honeycomb + Directed Communication Graph) -->
+  <section class="card">
+    <h2>
+      4. Topology Graph
+      <span class="tabs">
+        <button class="active" id="tabHoney">Honeycomb View</button>
+        <button id="tabDir">Directed Graph</button>
+      </span>
+    </h2>
+    <svg id="graphSvg" viewBox="0 0 720 340"></svg>
+  </section>
+
+  <!-- Panel 2: Shared Board (Full Sequential Log) -->
+  <section class="card" style="grid-column: 1 / -1;">
+    <h2>2. Shared Event Board <span id="boardCount" class="pill">0 entries</span></h2>
+    <div class="board" id="boardLog"></div>
+  </section>
+</main>
+
+<script>
+const state = {
+  events: [],
+  members: new Map(), // id -> {id, role, status, tokens, cached, wall_ms, priority, msgs}
+  edges: new Map(),   // "src->dst" -> count
+  broadcasts: 0,
+  totalBranches: 0,
+  doneBranches: 0,
+  aggTps: null,
+  loops: 0,
+  view: 'honeycomb',
+  es: null,
+};
+
+function ensureMember(id, role) {
+  if (!state.members.has(id)) {
+    state.members.set(id, { id, role: role || 'worker', status: 'idle', tokens: 0, cached: 0, wall_ms: 0, priority: 'worker', msgs: 0 });
+  }
+  return state.members.get(id);
+}
+
+function bumpEdge(src, dst) {
+  const k = `${src}->${dst}`;
+  state.edges.set(k, (state.edges.get(k) || 0) + 1);
+}
+
+function ingestEvent(ev) {
+  state.events.push(ev);
+  const d = ev.data || {};
+  ensureMember('coordinator', 'coordinator');
+  if (ev.kind === 'fanout_start') {
+    state.totalBranches = d.branches || 0;
+    state.doneBranches = 0;
+    state.broadcasts += 1;
+    document.getElementById('fanoutTag').textContent = `${d.fanout_id || 'fanout'} · ${d.waves || 1} wave(s)`;
+    const c = ensureMember('coordinator', 'coordinator');
+    c.status = 'working';
+  } else if (ev.kind === 'fanout_branch_done') {
+    state.doneBranches += 1;
+    const m = ensureMember(d.id || 'worker', d.role || 'worker');
+    m.status = 'done';
+    m.tokens = d.completion_tokens || 0;
+    m.cached = d.cached_tokens || 0;
+    m.wall_ms = d.wall_ms || 0;
+    m.priority = d.priority || 'worker';
+    m.msgs += 1;
+    bumpEdge('coordinator', m.id);
+    bumpEdge(m.id, 'verifier');
+  } else if (ev.kind === 'fanout_done') {
+    state.aggTps = d.aggregate_tok_s || null;
+    ensureMember('coordinator', 'coordinator').status = 'done';
+    ensureMember('verifier', 'verifier').status = 'done';
+  } else if (ev.kind === 'slot_start') {
+    const id = `slot-${d.slot}`;
+    const m = ensureMember(id, d.priority === 'critical' ? 'verifier' : 'worker');
+    m.status = 'working';
+    m.cached = d.cached_tokens || 0;
+    m.priority = d.priority || 'interactive';
+    bumpEdge('coordinator', id);
+  } else if (ev.kind === 'slot_done') {
+    const id = `slot-${d.slot}`;
+    const m = ensureMember(id, 'worker');
+    m.status = 'idle';
+    m.tokens += d.completion_tokens || 0;
+    m.wall_ms = d.wall_ms || 0;
+  } else if (ev.kind === 'loop_detected') {
+    state.loops += 1;
+  }
+  render();
+}
+
+function render() {
+  document.getElementById('stEvents').textContent = state.events.length;
+  document.getElementById('stDone').textContent = `${state.doneBranches} / ${state.totalBranches}`;
+  document.getElementById('stTps').textContent = state.aggTps ? `${state.aggTps.toFixed(1)}` : '—';
+  document.getElementById('stLoops').textContent = state.loops;
+  document.getElementById('boardCount').textContent = `${state.events.length} entries`;
+
+  // Members
+  const mg = document.getElementById('membersGrid');
+  mg.innerHTML = '';
+  for (const m of state.members.values()) {
+    const div = document.createElement('div');
+    div.className = `member ${m.status}`;
+    const badge = m.status === 'working' ? '● WORKING' : (m.status === 'done' ? '✓ DONE' : 'Zzz IDLE');
+    div.innerHTML = `<span class="badge">${badge}</span><div class="name">@${m.id}</div><div class="sub">${m.role} · prio=${m.priority}<br/>tok=${m.tokens} · cached=${m.cached}</div>`;
+    mg.appendChild(div);
+  }
+
+  // Board
+  const bl = document.getElementById('boardLog');
+  bl.innerHTML = '';
+  for (const ev of state.events.slice(-80).reverse()) {
+    const div = document.createElement('div');
+    const cls = ev.kind === 'loop_detected' ? 'loop' : (ev.kind.startsWith('cache_') ? 'pin' : (ev.kind.endsWith('_done') ? 'done' : ''));
+    div.className = `ev ${cls}`;
+    const ts = ev.ts_ms ? new Date(ev.ts_ms).toLocaleTimeString() : '';
+    div.innerHTML = `<div class="meta">#${ev.seq || '-'} · ${ts} · <b>${ev.kind}</b></div><div>${JSON.stringify(ev.data || {})}</div>`;
+    bl.appendChild(div);
+  }
+
+  renderGraph();
+}
+
+function hexPoints(cx, cy, r) {
+  const pts = [];
+  for (let i = 0; i < 6; i++) {
+    const a = (Math.PI / 3) * i - Math.PI / 6;
+    pts.push(`${(cx + r * Math.cos(a)).toFixed(1)},${(cy + r * Math.sin(a)).toFixed(1)}`);
+  }
+  return pts.join(' ');
+}
+
+function renderGraph() {
+  const svg = document.getElementById('graphSvg');
+  const members = Array.from(state.members.values());
+  const cx = 360, cy = 170;
+  let out = `<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#38bdf8"/></marker></defs>`;
+  const pos = new Map();
+  pos.set('coordinator', { x: cx, y: cy });
+  const others = members.filter(m => m.id !== 'coordinator');
+  const rad = 120;
+  others.forEach((m, i) => {
+    const angle = (2 * Math.PI * i) / Math.max(1, others.length) - Math.PI / 2;
+    pos.set(m.id, { x: cx + rad * 1.45 * Math.cos(angle), y: cy + rad * Math.sin(angle) });
+  });
+
+  if (state.view === 'directed') {
+    for (const [k, cnt] of state.edges.entries()) {
+      const [s, t] = k.split('->');
+      const p1 = pos.get(s), p2 = pos.get(t);
+      if (!p1 || !p2) continue;
+      const w = Math.min(6, 1.5 + cnt * 0.9);
+      const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2;
+      out += `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="${w}" marker-end="url(#arr)"/>`;
+      out += `<circle cx="${mx}" cy="${my}" r="10" fill="#121a30" stroke="#38bdf8"/><text x="${mx}" y="${my + 4}" text-anchor="middle" fill="#e6eefc" font-size="10" font-weight="700">${cnt}</text>`;
+    }
+  }
+
+  for (const m of members) {
+    const p = pos.get(m.id);
+    if (!p) continue;
+    const fill = m.status === 'working' ? '#064e3b' : (m.status === 'done' ? '#0c4a6e' : '#1e293b');
+    const stroke = m.status === 'working' ? '#34d399' : (m.id === 'coordinator' ? '#fbbf24' : '#38bdf8');
+    if (state.view === 'honeycomb') {
+      out += `<polygon points="${hexPoints(p.x, p.y, m.id === 'coordinator' ? 42 : 34)}" fill="${fill}" stroke="${stroke}" stroke-width="2.2"/>`;
+    } else {
+      out += `<circle cx="${p.x}" cy="${p.y}" r="${m.id === 'coordinator' ? 36 : 28}" fill="${fill}" stroke="${stroke}" stroke-width="2.2"/>`;
+    }
+    out += `<text x="${p.x}" y="${p.y - 2}" text-anchor="middle" fill="#e6eefc" font-size="11" font-weight="700">@${m.id.slice(0, 12)}</text>`;
+    const sub = m.id === 'coordinator' ? `@all ${state.broadcasts}` : (m.status === 'idle' ? 'Zzz' : `${m.tokens}t`);
+    out += `<text x="${p.x}" y="${p.y + 13}" text-anchor="middle" fill="#8ea4d2" font-size="10">${sub}</text>`;
+  }
+  svg.innerHTML = out;
+}
+
+document.getElementById('tabHoney').onclick = () => { state.view = 'honeycomb'; document.getElementById('tabHoney').classList.add('active'); document.getElementById('tabDir').classList.remove('active'); renderGraph(); };
+document.getElementById('tabDir').onclick = () => { state.view = 'directed'; document.getElementById('tabDir').classList.add('active'); document.getElementById('tabHoney').classList.remove('active'); renderGraph(); };
+
+document.getElementById('connectBtn').onclick = () => {
+  if (state.es) { state.es.close(); state.es = null; }
+  const base = document.getElementById('endpoint').value.replace(/\/+$/, '');
+  const es = new EventSource(`${base}/v1/events?history=50`);
+  state.es = es;
+  const st = document.getElementById('connStatus');
+  es.onopen = () => { st.textContent = 'LIVE SSE'; st.classList.add('live'); };
+  es.onerror = () => { st.textContent = 'RECONNECTING'; st.classList.remove('live'); };
+  for (const kind of ['slot_start', 'slot_done', 'fanout_start', 'fanout_wave', 'fanout_branch_done', 'fanout_done', 'cache_pin', 'cache_unpin', 'loop_detected']) {
+    es.addEventListener(kind, (e) => { try { ingestEvent(JSON.parse(e.data)); } catch (_) {} });
+  }
+};
+
+document.getElementById('importBtn').onclick = () => document.getElementById('fileInput').click();
+document.getElementById('fileInput').onchange = async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const trace = JSON.parse(await f.text());
+  const fo = trace.fanout || {};
+  ingestEvent({ seq: 1, ts_ms: Date.now(), kind: 'fanout_start', data: { fanout_id: fo.fanout_id, branches: (fo.branches || []).length, waves: fo.waves } });
+  (fo.branches || []).forEach((b, i) => {
+    ingestEvent({ seq: i + 2, ts_ms: Date.now(), kind: 'fanout_branch_done', data: { id: b.id, role: b.role, priority: b.priority, completion_tokens: (b.usage || {}).completion_tokens, cached_tokens: (b.usage || {}).cached_tokens, wall_ms: b.wall_ms } });
+  });
+  ingestEvent({ seq: 99, ts_ms: Date.now(), kind: 'fanout_done', data: { fanout_id: fo.fanout_id, aggregate_tok_s: fo.aggregate_tok_s } });
+};
+
+document.getElementById('exportSvgBtn').onclick = () => {
+  const blob = new Blob([document.getElementById('graphSvg').outerHTML], { type: 'image/svg+xml' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'wenfeng-swarm-topology.svg';
+  a.click();
+};
+
+ensureMember('coordinator', 'coordinator');
+render();
+</script>
+</body>
+</html>

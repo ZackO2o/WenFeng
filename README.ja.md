@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.12.0</h1>
+<h1 align="center">WenFeng v1.13.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,18 +17,18 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.12.0-10b981?style=flat-square" alt="Release v1.12.0" />
-  <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-06b6d4?style=flat-square" alt="271/271 0-Spill" />
+  <img src="https://img.shields.io/badge/release-v1.13.0-10b981?style=flat-square" alt="Release v1.13.0" />
+  <img src="https://img.shields.io/badge/Swarm--Native-CoW_Fanout_%C2%B7_Priority_%C2%B7_TTL_Pin_%C2%B7_SSE-06b6d4?style=flat-square" alt="Swarm-Native" />
+  <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="271/271 0-Spill" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold" />
   <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse" />
-  <img src="https://img.shields.io/badge/3--Bit_Engram-2.86_GiB_(2x)_%C2%B7_%2B3.78_GiB_Free_UMA-8b5cf6?style=flat-square" alt="3-Bit Engram" />
-  <img src="https://img.shields.io/badge/Tests-150%2F150_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="150/150 PASS" />
-  <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python-6366f1?style=flat-square" alt="Zero Deps" />
+  <img src="https://img.shields.io/badge/Tests-156%2F156_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="156/156 PASS" />
+  <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.12.0 実機ベンチマーク](assets/wenfeng_benchmarks.png)
+![WenFeng v1.13.0 実機ベンチマーク](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -44,6 +44,17 @@
 | **⚡ キャッシュ済み文脈への追質問（`32K` / `256K`）** | **`0.028 秒`**（`128万 tok/s`） / **`0.028 秒`**（`859万 tok/s`） | 28 ミリ秒で即座に再開、`T=0` では冷/温ともにビット完全一致（`match=true`）。 |
 | **✍️ 単流 vs 32 並列多様な対話（`C=32` 過去最高記録）** | 単流 **`121.0`**（数式）・**`117.3`**（コード）・**`393.5 tok/s`**（`C=32`, `372.3 @ T=1.0`） | 2-Barrier Ring4 A2A と 3-bit Engram により `C=32` を **`393.5 tok/s`** へ更新（`32/32`・TTFT ばらつき `1 ms`）。 |
 | **🛡️ 空き UMA 拡大 &amp; 8 テナント同時ストーム（`14/14` 全合格）** | **`+3.78 GiB`** UMA 解放（Rank 0 空き **`22.82 GiB`**）· **`14.22 秒`** 全合格 · 新規 Xid **`0`** | 3-bit 差分 Engram スケールで RAM を半減（`5.72 → 2.86 GiB`）、NVMe スケール IOPS `0`・Swap 増加 `0 B`。 |
+
+---
+
+## v1.13.0 の主な進化（Swarm-Native 完全無劣化推論エンジン + 独立サイドカー）
+
+**100% オリジナル Pure Rust（ゼロ外部 crate）** でマルチエージェント並列実行の基盤プリミティブをネイティブ実装（`ΔNLL = 0.00000000`・`271/271` 0-Spill 維持、`156/156` 単体テスト合格・`8/8` 実機 E2E 全合格・新規 Xid `0`）：
+
+1. **🐝 ネイティブ `POST /v1/state/fanout` + 水位連動 Wave-Batching**：共有文脈を 1 回だけ SP4 プリフィルし `<0.1 ms` CoW フォークで最大 32 並列ワーカー（個別 LoRA/`profile`/`priority`/`response_format`/`confidence_audit`）を同時デコード（4 並列実測 **`100%` CoW KV 命中**・KV/UMA 逼迫時は自動で波分割し 429/OOM を回避）。
+2. **⚡ 4 段階優先度キュー（飢餓防止エイジング）&amp; TTL プレフィックス固定 (`/v1/cache/pin|unpin|pins`)**：Coordinator / Verifier / Monitor がワーカーに優先してスケジューリングされ、休眠 (`Zzz`) メンバーの KV プレフィックスを TTL 付きで安全保持。
+3. **🔬 0-ULP FP32 `confidence_audit`・`max_thinking_tokens`・`loop_detected`・`vision_box_2d`**：投機デコード CUDA Graph に一切影響せず低確信度スパンを抽出し、思考上限平滑終了・ループ遮断・0–1000 正規化バウンディングボックス JSON Schema をネイティブ対応。
+4. **🧭 ゼロ GPU BM25 負境界プラグインルータ (`:auto` / `/v1/plugins/route`)・シークレット自動マスク・リアルタイム `GET /v1/events` SSE** + 独立サイドカー [`tools/wenfeng-swarm/`](tools/wenfeng-swarm/)（`wenfeng_swarm.py`・4 パネル可視化 `dashboard.html`・`$0` ゼロ認証 MCP プリセット）。
 
 ---
 

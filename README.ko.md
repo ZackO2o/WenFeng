@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.12.0</h1>
+<h1 align="center">WenFeng v1.13.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,18 +17,18 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.12.0-10b981?style=flat-square" alt="Release v1.12.0" />
-  <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-06b6d4?style=flat-square" alt="271/271 0-Spill" />
+  <img src="https://img.shields.io/badge/release-v1.13.0-10b981?style=flat-square" alt="Release v1.13.0" />
+  <img src="https://img.shields.io/badge/Swarm--Native-CoW_Fanout_%C2%B7_Priority_%C2%B7_TTL_Pin_%C2%B7_SSE-06b6d4?style=flat-square" alt="Swarm-Native" />
+  <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="271/271 0-Spill" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold" />
   <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse" />
-  <img src="https://img.shields.io/badge/3--Bit_Engram-2.86_GiB_(2x)_%C2%B7_%2B3.78_GiB_Free_UMA-8b5cf6?style=flat-square" alt="3-Bit Engram" />
-  <img src="https://img.shields.io/badge/Tests-150%2F150_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="150/150 PASS" />
-  <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python-6366f1?style=flat-square" alt="Zero Deps" />
+  <img src="https://img.shields.io/badge/Tests-156%2F156_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="156/156 PASS" />
+  <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.12.0 실측 벤치마크](assets/wenfeng_benchmarks.png)
+![WenFeng v1.13.0 실측 벤치마크](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -44,6 +44,17 @@ CUDA 전문가가 아니어도 **4대의 NVIDIA DGX Spark (GB10)** 에서 **순�
 | **⚡ 캐시된 문맥에 이어서 질문 (`32K` / `256K`)** | **`0.028초`** (`128만 tok/s`) / **`0.028초`** (`859만 tok/s`) | 28 ms 만에 즉시 재개되며 `T=0` 콜드/웜 출력이 비트 단위로 동일합니다 (`match=true`). |
 | **✍️ 단일 vs 32명 동시 다양한 대화 (`C=32` 역대 최고 기록)** | 단일 **`121.0`** (수학) · **`117.3`** (코드) · **`393.5 tok/s`** (`C=32`, `372.3 @ T=1.0`) | 2-Barrier Ring4 A2A 와 3-bit Engram 으로 `C=32` **`393.5 tok/s`** 신기록 달성 (`32/32`, TTFT 편차 `1 ms`). |
 | **🛡️ UMA 메모리 여유 &amp; 8테넌트 프로덕션 폭주 (`14/14` 통과)** | **`+3.78 GiB`** UMA 확보 (Rank 0 여유 **`22.82 GiB`**) · **`14.22초`** 전 통과 · 신규 Xid **`0`** | 3-bit 차분 Engram 스케일로 RAM 절반 절감 (`5.72 → 2.86 GiB`), 스케일 NVMe IOPS `0` · Swap 증가 `0 B`. |
+
+---
+
+## WenFeng v1.13.0 주요 혁신 (Swarm-Native 무손실 추론 엔진 + 분리형 사이드카)
+
+**100% 오리지널 순수 Rust (외부 crate 제로)** 로 멀티에이전트 병렬 스웜의 핵심 프리미티브를 네이티브 구현했습니다 (`ΔNLL = 0.00000000`, `271/271` 0-Spill 유지, **`156/156` 단위 테스트** · **`8/8` 실측 E2E 전 통과** · 신규 Xid `0`):
+
+1. **🐝 네이티브 `POST /v1/state/fanout` + 수위 기반 Wave-Batching**: 공유 문맥을 SP4 로 1회만 프리필한 뒤 `<0.1 ms` CoW 포크로 최대 32개 이기종 워커(독립 LoRA/`profile`/`priority`/`response_format`/`confidence_audit`)를 병렬 디코딩(4-way 실측 **`100%` CoW KV 적중**, KV/UMA 부족 시 자동 웨이브 분할로 429/OOM 제로).
+2. **⚡ 4단계 우선순위 큐(기아 방지 에이징) &amp; TTL 프리픽스 고정 (`/v1/cache/pin|unpin|pins`)**: Coordinator/Verifier/Monitor 가 워커보다 우선 스케줄링되며 휴면(`Zzz`) 멤버의 KV 를 TTL 만료까지 안전 유지.
+3. **🔬 0-ULP FP32 `confidence_audit` · `max_thinking_tokens` · `loop_detected` · `vision_box_2d`**: 투기 디코드 CUDA Graph 에 영향 없이 저신뢰 스팬을 추출하고, 사고 예산 종료 · 루프 차단 · 0–1000 정규화 바운딩박스 JSON Schema 를 네이티브 지원.
+4. **🧭 제로-GPU BM25 음의 경계 플러그인 라우터 (`:auto` / `/v1/plugins/route`) · 시크릿 마스킹 · 실시간 `GET /v1/events` SSE** + 분리형 사이드카 [`tools/wenfeng-swarm/`](tools/wenfeng-swarm/) (`wenfeng_swarm.py`, 4패널 실시간 `dashboard.html`, `$0` 무인증 MCP 프리셋).
 
 ---
 

@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.12.0</h1>
+<h1 align="center">WenFeng v1.13.0</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -13,32 +13,33 @@
 
 <p align="center">
   <strong>Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Direct Hugging Face Safetensors Inference Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% True Native <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>17,508 tok/s</code> 32K SP4 Peak &middot; <code>15,878 tok/s</code> 201K Cold &middot; TRUE <code>1M</code> (<code>1.03M</code> tok) in <code>73.87 s</code> &middot; <code>393.5 tok/s</code> <code>C=32</code></strong> &middot; <code>271/271</code> 0-Spill &amp; 0-Odd-UR <code>LDGSTS</code> &middot; <code>+3.78 GiB</code> Free UMA &middot; <code>150/150</code> Tests</em>
+  <em>100% True Native <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong>Swarm-Native <code>/v1/state/fanout</code> (100% CoW Hit) &middot; <code>17,508 tok/s</code> 32K SP4 Peak &middot; TRUE <code>1M</code> in <code>73.87 s</code> &middot; <code>393.5 tok/s</code> <code>C=32</code></strong> &middot; <code>271/271</code> 0-Spill &amp; 0-Odd-UR <code>LDGSTS</code> &middot; <code>156/156</code> Tests</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.12.0-10b981?style=flat-square" alt="Release v1.12.0" />
-  <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR_LDGSTS-06b6d4?style=flat-square" alt="271/271 0-Spill 0-Odd-UR LDGSTS" />
+  <img src="https://img.shields.io/badge/release-v1.13.0-10b981?style=flat-square" alt="Release v1.13.0" />
+  <img src="https://img.shields.io/badge/Swarm--Native-CoW_Fanout_%C2%B7_Priority_%C2%B7_TTL_Pin_%C2%B7_SSE-06b6d4?style=flat-square" alt="Swarm-Native Engine" />
+  <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR_LDGSTS-0ea5e9?style=flat-square" alt="271/271 0-Spill 0-Odd-UR LDGSTS" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill 17,508 tok/s" />
   <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_in_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold 73.87s" />
   <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse 393.5 tok/s" />
-  <img src="https://img.shields.io/badge/3--Bit_Engram-2.86_GiB_RAM_(2x)_%C2%B7_%2B3.78_GiB_Free_UMA-8b5cf6?style=flat-square" alt="3-Bit Engram 2.86 GiB" />
-  <img src="https://img.shields.io/badge/Tests-150%2F150_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="150/150 Tests PASS" />
-  <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python-6366f1?style=flat-square" alt="0 Crates 0 Python" />
-  <img src="https://img.shields.io/badge/ClockGuard-%3C%3D2200_MHz_Safe-0ea5e9?style=flat-square" alt="ClockGuard 2200 MHz" />
+  <img src="https://img.shields.io/badge/Tests-156%2F156_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="156/156 Tests PASS" />
+  <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="0 Crates" />
+  <img src="https://img.shields.io/badge/ClockGuard-%3C%3D2200_MHz_Safe-8b5cf6?style=flat-square" alt="ClockGuard 2200 MHz" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0 License" />
 </p>
 
-![WenFeng v1.12.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
+![WenFeng v1.13.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
 
 ---
 
 ## At a Glance — What These Numbers Mean in Plain English
 
-You don't need to be a CUDA engineer to understand what WenFeng v1.12.0 delivers on **4&times; NVIDIA DGX Spark (GB10)** running the unmodified **552B `DeepSeek-V4.1-Flash-1214`** model:
+You don't need to be a CUDA engineer to understand what WenFeng v1.13.0 delivers on **4&times; NVIDIA DGX Spark (GB10)** running the unmodified **552B `DeepSeek-V4.1-Flash-1214`** model:
 
 | Everyday Scenario | Real-Silicon Result (`--mode lossless`) | What It Feels Like |
 |---|---:|---|
+| **🐝 Local Multi-Agent Swarms (`POST /v1/state/fanout` + `wenfeng-swarm`)** | **`100%` CoW KV hit** across N parallel workers · **`0`** cloud quota caps · **`0-ULP`** `confidence_audit` | Prefill a shared repo/dossier **once** (`17.5K tok/s` SP4), fork N specialist agents in `<0.1 ms` with zero duplicate KV, and let a Critical-priority Adversarial Verifier inspect engine-flagged low-confidence spans + live 4-panel Honeycomb/Directed-Graph dashboard (`GET /v1/events`). |
 | **📖 Reading huge codebases cold (`201K` / `402K` / `786K` / TRUE `1M`)** | **`15,878`** / **`15,551`** / **`14,658`** / **`13,965 tok/s`** (`1,031,584` tok in **`73.87 s`**, **`17,508 tok/s`** 32K peak) | Swallows an entire 1.03-million-token repository cold in 73.9 seconds with 100% NIAH accuracy, **`ΔNLL = 0.000000`**, and **`0` new Xids**. |
 | **🧬 Long-context live LoRA serving (`311K` cold `NearCyber` `wq_b` LoRA)** | **`15,065 tok/s`** (`20.63 s`, `100%` NIAH) + **`7/7`** concurrent model aliases | Serves 6 hot-loaded LoRA/GLP models alongside base 552B simultaneously at >15K tok/s cold prefill with zero accuracy loss. |
 | **🤖 Autonomous coding agents (`3.5K` system+tools prefix + tool calls)** | **`98.2%` cache hit** + **`174.6 tok/s`** file edits + **`0/7`** DSML leaks | Every new Agent turn skips ~96–98% of system+tools prefill, emits clean parallel tool calls, and cancels mid-`<think>` disconnects in `0.225 s`. |
@@ -47,6 +48,28 @@ You don't need to be a CUDA engineer to understand what WenFeng v1.12.0 delivers
 | **🛡️ Memory headroom &amp; 8-tenant production storm (`14/14` PASS)** | **`+3.78 GiB`** reclaimed UMA (`22.82 GiB` Rank 0 free) · **`14.22 s`** storm · **`0` new Xids** | 3-bit differential UE8M0 Engram scales halve scale RAM (`5.72 → 2.86 GiB`) with `0` scale NVMe IOPS and `0 B` swap growth under full multi-tenant load. |
 
 ---
+
+## What's New in WenFeng v1.13.0 (Swarm-Native Lossless Engine + Decoupled Sidecar Suite)
+
+**100% original zero-crate pure-Rust engine primitives** (`crates/wenfeng-serve/src/swarm_ctrl.rs`, `scheduler.rs`, `gpu_worker.rs`, `lib.rs`) with **zero CUDA math changes (`ΔNLL = 0.00000000`, `271/271` 0-Spill SASS)** + a completely decoupled zero-dependency sidecar toolkit (`tools/wenfeng-swarm/`), certified live on `0912` (`4× GB10`, `<= 2,200 MHz` ClockGuard, **`156/156` unit tests PASS**, **`8/8` real-silicon E2E tests PASS**, **`0` new Xids**, **`0 B` swap growth**):
+
+1. **🐝 Native `POST /v1/state/fanout` (`/v1/swarm/fanout`) + Waterline Wave-Batching (`lib.rs`, `scheduler.rs`)**:
+   - **Prefill Once → CoW Fork N → Decode Parallel**: Prefills a shared context (or attaches an existing `state_id`) **1 time** at full SP4 speed, forks up to 32 heterogeneous workers (independent `model`/LoRA, `profile`, `priority`, `temperature`, `max_thinking_tokens`, `response_format`, `confidence_audit`) with **`100%` shared CoW KV prefix hit** (`1,280/1,280` verified live across all 4 parallel workers, `80.1 tok/s` aggregate), and automatically steps down wave concurrency (`recommended_fanout_wave_size()`) when free KV pages or host UMA tighten — zero 429/OOM!
+2. **⚡ 4-Tier Swarm Priority Queue + Anti-Starvation Aging &amp; TTL Prefix Pinning (`swarm_ctrl.rs`, `scheduler.rs`, `gpu_worker.rs`)**:
+   - Adds `priority: "critical" | "interactive" | "worker" | "background"` across both the slot wait queue (with 15 s anti-starvation aging) and SRTF prefill scheduling so Coordinators, Verifiers, and Monitors always preempt bulk workers on the critical path.
+   - Adds **`POST /v1/cache/pin`**, **`POST /v1/cache/unpin`**, **`GET /v1/cache/pins`** with automatic lazy TTL expiration (`pin_ttl_secs`) and labels so dormant (`Zzz`) swarm coordinators and frozen contracts stay hot in KV without leaking pages.
+3. **🔬 0-ULP FP32 `confidence_audit`, `max_thinking_tokens`, `loop_detected` &amp; `vision_box_2d` (`swarm_ctrl.rs`, `gpu_worker.rs`, `lib.rs`)**:
+   - Opt-in `confidence_audit: true` scores generated tokens over the already-resident prefix cache via 0-ULP FP32 logprobs (zero impact on hot speculative CUDA Graphs!) and returns `mean_prob`, `min_logprob`, and exact `low_confidence_spans[]` so Adversarial Verifiers know exactly where to double-check.
+   - Adds flat `max_thinking_tokens`, opt-in `profile` presets (`fast | deep | code | verify | chill`), explicit `finish_reason: "loop_detected"` circuit-breaker reporting, and built-in `response_format: {"type": "vision_box_2d"}` normalized `0..1000` bounding-box JSON Schema enforcement for WenFeng's native 32L BF16 Vision Encoder.
+4. **🧭 Zero-GPU BM25 + Negative-Boundary Plugin Router, Secret Redaction &amp; Live `GET /v1/events` SSE (`swarm_ctrl.rs`, `lib.rs`)**:
+   - Supports `model: "DeepSeek-V4.1-Flash:auto"` and `POST /v1/plugins/route` using zero-GPU BM25 (`k1=1.2, b=0.75`) + bigram + `do_not_use_for` negative-boundary routing plus Jaccard `> 0.42` overlap warnings in `GET /v1/plugins`.
+   - Adds real-time **`GET /v1/events`** SSE telemetry (`?history=N`, `?once=1`) with built-in 10-class credential redaction (`SecretRedactor`) and pure-Rust FIPS 180-4 `tokens_sha256` integrity digests in `/v1/state/*/save` manifests.
+5. **🧰 Decoupled Zero-Dependency Sidecar Suite (`tools/wenfeng-swarm/`)**:
+   - [`wenfeng_swarm.py`](tools/wenfeng-swarm/wenfeng_swarm.py) (pure Python 3 stdlib): pre-flight topology triage (`single | boost | swarm`), one-shot file/dir/`.zip` context bundler with secret redaction, immutable SHA-256 test-suite anti-cheat lock, destructive shell gate, local BM25 skill router, `!Bang` shortcuts, Adversarial Verifier loop, and `<80`-line `STATE_HANDOFF.md` exporter.
+   - [`dashboard.html`](tools/wenfeng-swarm/dashboard.html): single-file zero-dependency 4-panel live Swarm Monitor (**Overview**, **Shared Event Board**, **Members Working/`Zzz`**, **Honeycomb + Directed Graph** with SVG export) + tiered `$0` zero-auth [`mcp-presets/`](tools/wenfeng-swarm/mcp-presets/).
+
+<details>
+<summary>Previous Release Highlights (WenFeng v1.12.0 — 8 Original Zero-Loss Prefill, Fabric &amp; Engram Breakthroughs)</summary>
 
 ## What's New in WenFeng v1.12.0 (8 Original Zero-Loss Prefill, Fabric &amp; Engram Breakthroughs)
 
@@ -67,6 +90,8 @@ All 8 optimizations below are **100% original WenFeng architecture**, strictly v
 5. **🧬 `WF-Tile32-All5-LoRA` &amp; `WF-3BitEngram` Differential UE8M0 Packing (`wenfeng_lora_glp.cuh`, `engram_uring.c`)**:
    - Adds `BM=32` token-tiled Stage A/B LoRA kernels (`__launch_bounds__(256, 2)`, `__ldg` fix on small-M paths), boosting `311K` cold `NearCyber` (`wq_b` LoRA) prefill to **`15,064.8 tok/s`** (`20.63 s`, `100%` NIAH).
    - Packs 8-byte Engram UE8M0 scale rows into 1 aligned `uint32_t` (`base_min:8 | 8×3-bit deltas:24`, fail-closed if row span > 7), **halving RAM-resident scale memory from `5.72 GiB → 2.86 GiB`** (`0` scale NVMe IOPS) and raising Rank 0 fresh-boot free UMA from **`19.04 GiB → 22.82 GiB` (`+3.78 GiB` reclaimed!)**.
+
+</details>
 
 <details>
 <summary>Previous Release Highlights (WenFeng v1.11.1 — Community PRs #21–#23 Hardening + Real-Silicon Certification)</summary>
