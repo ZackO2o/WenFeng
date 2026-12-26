@@ -147,14 +147,20 @@ impl PrefixTokCache {
                 return Some((toks, lcp));
             }
             // Only reuse partial prefixes when `mode == 0` (literal BPE) so added-token spans
-            // cannot cross the cut boundary. Require incoming byte at `b_off` to be `0x21..0x7F`
+            // cannot cross the cut boundary. Require the cut to be `\n`-preceded
+            // (`tbytes[b_off - 1] == b'\n'`) AND the incoming byte at `b_off` to be `0x21..0x7F`
             // so nothing after `b_off` can merge backward across the `\n` at `b_off - 1`.
+            // Non-newline parallel split points (single-line prose / minified JSON) are NOT
+            // BPE-invariant once the incoming text diverges at `b_off`, so they must never match.
             if mode == 0 && lcp >= 1024 && !ent.safe_cuts.is_empty() {
                 let pos = ent.safe_cuts.partition_point(|&(b_off, _)| b_off <= lcp);
                 for cand in (0..pos).rev() {
                     let (b_off, t_off) = ent.safe_cuts[cand];
                     if b_off < best_byte_off {
                         break;
+                    }
+                    if b_off == 0 || tbytes[b_off - 1] != b'\n' {
+                        continue;
                     }
                     if b_off < tbytes.len() {
                         let nxt = tbytes[b_off];
@@ -1026,8 +1032,15 @@ impl BpeTokenizer {
         for (idx, (p, lc)) in parts.into_iter().enumerate() {
             let tok_base = out.len();
             if idx > 0 {
-                // Every parallel split cut is itself a verified `\n` + `0x21..0x7F` boundary!
-                all_cuts.push((cuts[idx], tok_base));
+                // Only a parallel split cut that sits right after a `\n` is a reusable
+                // pre-token boundary. `find_bpe_invariant_cut` also returns `[A-Za-z] [A-Za-z]`
+                // and `[A-Za-z]"[,:}\]]` cuts for single-line prose / minified JSON; those are
+                // safe for this parallel encode only, NOT for partial-prefix reuse after a
+                // divergent byte at the cut, so they must never enter `PrefixTokCache::safe_cuts`.
+                let cut = cuts[idx];
+                if cut > 0 && bytes[cut - 1] == b'\n' {
+                    all_cuts.push((cut, tok_base));
+                }
             }
             for (b_off, t_rel) in lc {
                 all_cuts.push((b_off, tok_base + t_rel));
@@ -1840,5 +1853,140 @@ mod tests {
         let think_starts = ids.iter().filter(|&&t| t == TOK_THINK_START).count();
         let think_ends = ids.iter().filter(|&&t| t == TOK_THINK_END).count();
         assert_eq!(think_starts, think_ends, "orphan </think> emitted on consecutive assistant turns");
+    }
+
+    fn build_byte_level_tokenizer() -> BpeTokenizer {
+        let (b2c, c2b) = build_byte_unicode_maps();
+        let mut vocab = HashMap::new();
+        for b in 0u8..=127u8 {
+            vocab.insert(b2c[b as usize].to_string(), b as i32);
+        }
+        let mut id_to_piece = vec![String::new(); 128];
+        for (k, &id) in &vocab {
+            id_to_piece[id as usize] = k.clone();
+        }
+        BpeTokenizer {
+            vocab,
+            id_to_piece,
+            merges: HashMap::new(),
+            added_tokens: Vec::new(),
+            added_trie: SpecialTokenTrie::from_pairs(std::iter::empty()),
+            grounding_tokens: Vec::new(),
+            byte_to_char: b2c,
+            char_to_byte: c2b,
+            global_chunk_cache: RwLock::new(HashMap::new()),
+            prefix_cache: Mutex::new(PrefixTokCache::default()),
+        }
+    }
+
+    #[test]
+    fn test_prefix_tok_cache_safe_cuts_newline_only_and_lookup_rejects_others() {
+        let tok = build_byte_level_tokenizer();
+
+        // 1. 40 KiB single-line prose (zero newlines): the parallel BPE splitter still picks a
+        //    `[A-Za-z] [A-Za-z]` cut, but that cut must NEVER be published as a reusable
+        //    `PrefixTokCache::safe_cuts` entry.
+        let mut line = String::with_capacity(42_000);
+        for i in 0..1200 {
+            line.push_str("alpha beta gamma delta ");
+            if i % 10 == 0 {
+                line.push_str("epsilon123 ");
+            }
+        }
+        assert!(!line.contains('\n'));
+        assert_eq!(tok.encode_literal(&line), tok.encode_slice_literal_seq(&line));
+        {
+            let pc = tok.prefix_cache.lock().unwrap();
+            let ent = pc
+                .entries
+                .iter()
+                .find(|e| e.mode == 0 && e.text.as_ref() == line.as_str())
+                .expect("encode_literal must cache the literal entry");
+            for &(b_off, _) in &ent.safe_cuts {
+                assert!(
+                    b_off > 0 && line.as_bytes()[b_off - 1] == b'\n',
+                    "single-line prose published a non-newline safe cut at byte {b_off}"
+                );
+            }
+        }
+
+        // 2. A prefix that diverges exactly at the parallel split point must not be stitched
+        //    from the cached prefix entry (that is what silently diverges from scalar BPE).
+        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
+        if n_threads > 1 {
+            let target = line.len() / n_threads;
+            let cut = BpeTokenizer::find_bpe_invariant_cut(line.as_bytes(), target, target + 4096)
+                .expect("single-line prose must still yield a parallel split cut");
+            assert_ne!(line.as_bytes()[cut - 1], b'\n');
+            let mut probe = String::with_capacity(line.len());
+            probe.push_str(&line[..cut]);
+            probe.push('X');
+            probe.push_str(&line[cut + 1..]);
+            let mut pc = tok.prefix_cache.lock().unwrap();
+            if let Some((_, off)) = pc.lookup(0, &probe) {
+                assert!(
+                    off > 0 && probe.as_bytes()[off - 1] == b'\n',
+                    "lookup reused a non-newline prefix cut at byte {off}"
+                );
+            }
+            drop(pc);
+            assert_eq!(tok.encode_literal(&probe), tok.encode_slice_literal_seq(&probe));
+        }
+
+        // 3. 40 KiB minified JSON (zero newlines, zero spaces): same `"`-preceded split family.
+        let mut json = String::with_capacity(42_000);
+        json.push('[');
+        for i in 0..900 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("{{\"key\":\"valuealpha\",\"num\":{i},\"tag\":\"beta\"}}"));
+        }
+        json.push(']');
+        assert!(!json.contains('\n') && !json.contains(' '));
+        assert_eq!(tok.encode_literal(&json), tok.encode_slice_literal_seq(&json));
+        {
+            let pc = tok.prefix_cache.lock().unwrap();
+            let ent = pc
+                .entries
+                .iter()
+                .find(|e| e.mode == 0 && e.text.as_ref() == json.as_str())
+                .expect("encode_literal must cache the minified-JSON entry");
+            for &(b_off, _) in &ent.safe_cuts {
+                assert!(
+                    b_off > 0 && json.as_bytes()[b_off - 1] == b'\n',
+                    "minified JSON published a non-newline safe cut at byte {b_off}"
+                );
+            }
+        }
+
+        // 4. Multi-line document: verified `\n` + visible-ASCII safe cuts must still be recorded
+        //    (the newline-only restriction must not silently disable prefix reuse altogether).
+        let mut doc = String::new();
+        for i in 0..400 {
+            doc.push_str(&format!(
+                "line {i} alpha beta gamma delta epsilon\nzeta eta theta iota kappa lambda\n"
+            ));
+        }
+        assert!(doc.len() >= 16_384);
+        assert_eq!(tok.encode_literal(&doc), tok.encode_slice_literal_seq(&doc));
+        {
+            let pc = tok.prefix_cache.lock().unwrap();
+            let ent = pc
+                .entries
+                .iter()
+                .find(|e| e.mode == 0 && e.text.as_ref() == doc.as_str())
+                .expect("encode_literal must cache the multi-line entry");
+            assert!(
+                !ent.safe_cuts.is_empty(),
+                "multi-line document must keep verified newline safe cuts"
+            );
+            for &(b_off, _) in &ent.safe_cuts {
+                assert!(b_off > 0 && doc.as_bytes()[b_off - 1] == b'\n');
+                if b_off < doc.len() {
+                    assert!((0x21..0x7F).contains(&doc.as_bytes()[b_off]));
+                }
+            }
+        }
     }
 }
