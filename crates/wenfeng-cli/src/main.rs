@@ -623,10 +623,15 @@ fn main() -> ExitCode {
             };
             cmd_bench_engram(p)
         }
-        _ => {
+        None | Some("--help") | Some("-h") | Some("help") => {
             println!("WenFeng v{} — Pure Hugging Face Safetensors Zero-Dependency Rust + CUDA (sm_121a) 4x GB10 Engine", env!("CARGO_PKG_VERSION"));
             println!("Commands: serve | worker | inspect | plan-memory | probe | bench | audit-sass | bench-ring4 | bench-engram");
             ExitCode::SUCCESS
+        }
+        Some(unknown) => {
+            eprintln!("Unknown subcommand: {unknown}");
+            eprintln!("Commands: serve | worker | inspect | plan-memory | probe | bench | audit-sass | bench-ring4 | bench-engram");
+            ExitCode::FAILURE
         }
     }
 }

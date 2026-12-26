@@ -1310,121 +1310,13 @@ static int ring4_allgather_chunk_bidir_4hca(
     return 0;
 }
 
-/* 4-HCA Bidirectional In-Place Contiguous Reduce-Scatter (BF16 or F32):
- * Splits each rank's chunk [q*chunk .. (q+1)*chunk) into c_h0 (CW) + c_h1 (CCW).
- * After 3 steps, Rank r holds its EXACT contiguous reduced chunk [r*chunk .. (r+1)*chunk)!
- */
-static int ring4_reducescatter_bidir_4hca(
-    int rank, RailLink next_r[2], RailLink prev_r[2],
-    uint8_t* slab, size_t chunk_bytes,
-    size_t data_off, size_t rx_off, size_t flag_base, uint64_t* epoch_io, int is_bf16
-) {
-    /* chunk_bytes MUST be a multiple of 256 bytes.
-     * For chunk_bytes >= 512 KiB, pipeline each step in 2 slices (p=0,1) so 12-thread BFCVT CPU reduce
-     * of slice 0 overlaps 100% behind 4-HCA CX-7 RDMA wire transfer of slice 1! */
-    const size_t h0  = (chunk_bytes / 2) & ~127ULL;
-    const size_t h1  = chunk_bytes - h0;
-    volatile uint64_t* rx_f = (volatile uint64_t*)(slab + flag_base + 128);
-    uint64_t* tx_f = (uint64_t*)(slab + flag_base + 384);
-
-    if (chunk_bytes >= 524288ULL) {
-        const size_t s0[2] = { (h0 / 2) & ~127ULL, h0 - ((h0 / 2) & ~127ULL) };
-        const size_t s1[2] = { (h1 / 2) & ~127ULL, h1 - ((h1 / 2) & ~127ULL) };
-        const size_t o0[2] = { 0ULL, s0[0] };
-        const size_t o1[2] = { 0ULL, s1[0] };
-        for (int s = 0; s < 3; ++s) {
-            int cw_sq  = (rank + 3 - s) & 3;
-            int cw_rq  = (rank + 2 - s) & 3;
-            int ccw_sq = (rank + 1 + s) & 3;
-            int ccw_rq = (rank + 2 + s) & 3;
-
-            size_t cw_sb  = data_off + (size_t)cw_sq * chunk_bytes;
-            size_t cw_rb  = rx_off   + (size_t)cw_sq * chunk_bytes;
-            size_t ccw_sb = data_off + (size_t)ccw_sq * chunk_bytes + h0;
-            size_t ccw_rb = rx_off   + (size_t)ccw_sq * chunk_bytes + h0;
-
-            /* Post slice 0 on all 4 HCAs */
-            uint64_t ep0 = ++(*epoch_io);
-            size_t a0 = (s0[0] / 2) & ~63ULL, b0 = s0[0] - a0;
-            size_t c0 = (s1[0] / 2) & ~63ULL, d0 = s1[0] - c0;
-            if (post_write_and_flag(&next_r[0], slab, cw_sb,      cw_rb,      a0, flag_base + 128, &tx_f[0], ep0) != 0) return -1;
-            if (post_write_and_flag(&next_r[1], slab, cw_sb + a0, cw_rb + a0, b0, flag_base + 136, &tx_f[1], ep0) != 0) return -2;
-            if (post_write_and_flag(&prev_r[0], slab, ccw_sb,      ccw_rb,      c0, flag_base + 144, &tx_f[2], ep0) != 0) return -3;
-            if (post_write_and_flag(&prev_r[1], slab, ccw_sb + c0, ccw_rb + c0, d0, flag_base + 152, &tx_f[3], ep0) != 0) return -4;
-
-            if (wait_flag(&rx_f[0], ep0) != 0 || wait_flag(&rx_f[1], ep0) != 0 ||
-                wait_flag(&rx_f[2], ep0) != 0 || wait_flag(&rx_f[3], ep0) != 0) return -5;
-            if (drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0 ||
-                drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0) return -6;
-
-            /* Immediately post slice 1 on all 4 HCAs BEFORE reducing slice 0 (100% wire/CPU overlap!) */
-            uint64_t ep1 = ++(*epoch_io);
-            size_t a1 = (s0[1] / 2) & ~63ULL, b1 = s0[1] - a1;
-            size_t c1 = (s1[1] / 2) & ~63ULL, d1 = s1[1] - c1;
-            if (post_write_and_flag(&next_r[0], slab, cw_sb + o0[1],      cw_rb + o0[1],      a1, flag_base + 128, &tx_f[0], ep1) != 0) return -7;
-            if (post_write_and_flag(&next_r[1], slab, cw_sb + o0[1] + a1, cw_rb + o0[1] + a1, b1, flag_base + 136, &tx_f[1], ep1) != 0) return -8;
-            if (post_write_and_flag(&prev_r[0], slab, ccw_sb + o1[1],      ccw_rb + o1[1],      c1, flag_base + 144, &tx_f[2], ep1) != 0) return -9;
-            if (post_write_and_flag(&prev_r[1], slab, ccw_sb + o1[1] + c1, ccw_rb + o1[1] + c1, d1, flag_base + 152, &tx_f[3], ep1) != 0) return -10;
-
-            /* Reduce slice 0 while slice 1 flies on wire! */
-            size_t dst0 = data_off + (size_t)cw_rq * chunk_bytes;
-            size_t src0 = rx_off   + (size_t)cw_rq * chunk_bytes;
-            size_t dst1 = data_off + (size_t)ccw_rq * chunk_bytes + h0;
-            size_t src1 = rx_off   + (size_t)ccw_rq * chunk_bytes + h0;
-            reduce_dual_parallel(slab + dst0, slab + src0, s0[0], slab + dst1, slab + src1, s1[0], is_bf16);
-
-            if (wait_flag(&rx_f[0], ep1) != 0 || wait_flag(&rx_f[1], ep1) != 0 ||
-                wait_flag(&rx_f[2], ep1) != 0 || wait_flag(&rx_f[3], ep1) != 0) return -11;
-            if (drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0 ||
-                drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0) return -12;
-
-            reduce_dual_parallel(slab + dst0 + o0[1], slab + src0 + o0[1], s0[1],
-                                 slab + dst1 + o1[1], slab + src1 + o1[1], s1[1], is_bf16);
-        }
-        return 0;
-    }
-
-    const size_t h0a = (h0 / 2) & ~63ULL, h0b = h0 - h0a;
-    const size_t h1a = (h1 / 2) & ~63ULL, h1b = h1 - h1a;
-    for (int s = 0; s < 3; ++s) {
-        uint64_t ep = ++(*epoch_io);
-        int cw_sq  = (rank + 3 - s) & 3;
-        int cw_rq  = (rank + 2 - s) & 3;
-        int ccw_sq = (rank + 1 + s) & 3;
-        int ccw_rq = (rank + 2 + s) & 3;
-
-        size_t cw_s  = data_off + (size_t)cw_sq * chunk_bytes;
-        size_t cw_r  = rx_off   + (size_t)cw_sq * chunk_bytes;
-        size_t ccw_s = data_off + (size_t)ccw_sq * chunk_bytes + h0;
-        size_t ccw_r = rx_off   + (size_t)ccw_sq * chunk_bytes + h0;
-
-        if (post_write_and_flag(&next_r[0], slab, cw_s,       cw_r,       h0a, flag_base + 128, &tx_f[0], ep) != 0) return -1;
-        if (post_write_and_flag(&next_r[1], slab, cw_s + h0a, cw_r + h0a, h0b, flag_base + 136, &tx_f[1], ep) != 0) return -2;
-        if (post_write_and_flag(&prev_r[0], slab, ccw_s,       ccw_r,       h1a, flag_base + 144, &tx_f[2], ep) != 0) return -3;
-        if (post_write_and_flag(&prev_r[1], slab, ccw_s + h1a, ccw_r + h1a, h1b, flag_base + 152, &tx_f[3], ep) != 0) return -4;
-
-        if (wait_flag(&rx_f[0], ep) != 0 || wait_flag(&rx_f[1], ep) != 0 ||
-            wait_flag(&rx_f[2], ep) != 0 || wait_flag(&rx_f[3], ep) != 0) return -5;
-        if (drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0 ||
-            drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0) return -6;
-
-        size_t dst0_off = data_off + (size_t)cw_rq * chunk_bytes;
-        size_t src0_off = rx_off   + (size_t)cw_rq * chunk_bytes;
-        size_t dst1_off = data_off + (size_t)ccw_rq * chunk_bytes + h0;
-        size_t src1_off = rx_off   + (size_t)ccw_rq * chunk_bytes + h0;
-        reduce_dual_parallel(slab + dst0_off, slab + src0_off, h0,
-                             slab + dst1_off, slab + src1_off, h1, is_bf16);
-    }
-    return 0;
-}
-
-/* 4-HCA Full-Duplex In-Place All-to-All (3x wire savings vs ReduceScatter for sparse/sharded payloads!):
+/* 4-HCA Full-Duplex Zero-Copy All-to-All (3x wire savings vs ReduceScatter for sparse/sharded payloads!):
  * Before: data[d * chunk_bytes] holds payload destined for rank d (d=0..3).
- * After : data[s * chunk_bytes] holds payload received from rank s (s=0..3). */
+ * After : rx[s * chunk_bytes] holds payload received from rank s (s!=rank); rank reads self directly from data_off! */
 static int ring4_alltoall_4hca(
     int rank, RailLink next_r[2], RailLink prev_r[2],
     uint8_t* slab, size_t chunk_bytes,
-    size_t data_off, size_t rx_off, size_t flag_base, uint64_t* epoch_io, int skip_memcpy, int need_rtr
+    size_t data_off, size_t rx_off, size_t flag_base, uint64_t* epoch_io, int need_rtr
 ) {
     /* chunk_bytes MUST be a multiple of 256 bytes; uses rx[0..4] (5 * chunk_bytes <= LIVE_DATA_BYTES)! */
     if (need_rtr && ring4_rtr_sync_2way(next_r, prev_r, slab, flag_base, epoch_io) != 0) return -90;
@@ -1435,12 +1327,6 @@ static int ring4_alltoall_4hca(
     const size_t full_a = (chunk_bytes / 2) & ~63ULL, full_b = chunk_bytes - full_a;
     volatile uint64_t* rx_f = (volatile uint64_t*)(slab + flag_base + 128);
     uint64_t* tx_f = (uint64_t*)(slab + flag_base + 384);
-
-    /* Step 0: local self copy (skipped in zero-copy mode where GPU reads self from data_off!) */
-    if (!skip_memcpy) {
-        memcpy(slab + rx_off + (size_t)rank * chunk_bytes,
-               slab + data_off + (size_t)rank * chunk_bytes, chunk_bytes);
-    }
 
     /* Step 1+2A Pipelined (Single-Doorbell 2-Barrier A2A!) + Decoupled CW/CCW Step 2B Early Relay!
      * Fires CW Step 2B the instant CW Step 1+2A flags land (without waiting for CCW), and vice versa! */
@@ -1497,10 +1383,6 @@ static int ring4_alltoall_4hca(
             drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0 ||
             drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0) return -18;
     }
-
-    if (!skip_memcpy) {
-        memcpy(slab + data_off, slab + rx_off, 4ULL * chunk_bytes);
-    }
     return 0;
 }
 
@@ -1544,46 +1426,13 @@ static int ring4_bcast_2hop_from(
     return 0;
 }
 
-/* 2-Hop Bidirectional Ring4 Broadcast from rank 0:
- *   Hop 1: rank 0 sends CW -> rank 1 AND CCW -> rank 3 simultaneously (dual-rail!)
- *   Hop 2: rank 1 forwards CW -> rank 2 (rank 2 receives in only 2 hops!)
- */
+/* 2-Hop Bidirectional Ring4 Broadcast from rank 0 (delegates to ring4_bcast_2hop_from) */
 static int ring4_bcast_2hop(
     int rank, RailLink next_r[2], RailLink prev_r[2],
     uint8_t* slab, size_t nbytes,
     size_t data_off, size_t flag_base, uint64_t* epoch_io
 ) {
-    uint64_t ep = ++(*epoch_io);
-    const size_t half0 = (nbytes / 2) & ~63ULL;
-    const size_t half1 = nbytes - half0;
-    volatile uint64_t* cw_flags  = (volatile uint64_t*)(slab + flag_base + 16);
-    volatile uint64_t* ccw_flags = (volatile uint64_t*)(slab + flag_base + 32);
-    uint64_t* tx_flags = (uint64_t*)(slab + flag_base + 288);
-
-    if (rank == 0) {
-        if (post_write_and_flag(&next_r[0], slab, data_off, data_off, half0,
-                                flag_base + 16, &tx_flags[0], ep) != 0) return -1;
-        if (post_write_and_flag(&next_r[1], slab, data_off + half0, data_off + half0, half1,
-                                flag_base + 24, &tx_flags[1], ep) != 0) return -2;
-        if (post_write_and_flag(&prev_r[0], slab, data_off, data_off, half0,
-                                flag_base + 32, &tx_flags[2], ep) != 0) return -3;
-        if (post_write_and_flag(&prev_r[1], slab, data_off + half0, data_off + half0, half1,
-                                flag_base + 40, &tx_flags[3], ep) != 0) return -4;
-        if (drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0 ||
-            drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0) return -5;
-    } else if (rank == 1) {
-        if (wait_flag(&cw_flags[0], ep) != 0 || wait_flag(&cw_flags[1], ep) != 0) return -6;
-        if (post_write_and_flag(&next_r[0], slab, data_off, data_off, half0,
-                                flag_base + 16, &tx_flags[0], ep) != 0) return -7;
-        if (post_write_and_flag(&next_r[1], slab, data_off + half0, data_off + half0, half1,
-                                flag_base + 24, &tx_flags[1], ep) != 0) return -8;
-        if (drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0) return -9;
-    } else if (rank == 2) {
-        if (wait_flag(&cw_flags[0], ep) != 0 || wait_flag(&cw_flags[1], ep) != 0) return -10;
-    } else if (rank == 3) {
-        if (wait_flag(&ccw_flags[0], ep) != 0 || wait_flag(&ccw_flags[1], ep) != 0) return -11;
-    }
-    return 0;
+    return ring4_bcast_2hop_from(rank, 0, next_r, prev_r, slab, nbytes, data_off, flag_base, epoch_io);
 }
 
 /* Dual-Rail AllGather 16 MiB (4 MiB per rank -> 16 MiB on all 4 ranks, 3 steps CW over 2x200G rails) */
@@ -1658,8 +1507,16 @@ static int ring4_allreduce_bidir_2hop_f32(
 
     const float* src_ptr = src_opt ? src_opt : (const float*)(slab + data_off);
     float* dst_ptr = dst_opt ? dst_opt : (float*)(slab + data_off);
+    /* P0 Fix: Only skip copying to read-only tx_off when ALL 4 rails actually execute inline sends!
+     * If any rail falls back to SGE DMA (max_inline < 512 or half > 8192), in-place dst[i] writes
+     * below would race with asynchronous Hop-1 NIC DMA reads of data_off. */
+    const int can_skip_tx_copy =
+        inline_chunks && src_opt == NULL
+        && half0 <= 8192ULL && half1 <= 8192ULL
+        && next_r[0].max_inline >= 512u && next_r[1].max_inline >= 512u
+        && prev_r[0].max_inline >= 512u && prev_r[1].max_inline >= 512u;
     size_t send_src_off = data_off;
-    if (!inline_chunks || src_opt != NULL) {
+    if (!can_skip_tx_copy) {
         memcpy(slab + tx_off, src_ptr, nbytes);
         send_src_off = tx_off;
     }
@@ -2381,11 +2238,7 @@ static void* ring4_async_worker(void* arg) {
         pthread_mutex_unlock(&h->async_mu);
 
         int rc = -99;
-        if (op == 1) {
-            rc = ring4_allgather_inplace_bytes_impl(h, off, a);
-        } else if (op == 2) {
-            rc = ring4_reducescatter_inplace_bf16_impl(h, off, a);
-        } else if (op == 3) {
+        if (op == 3) {
             rc = ring4_alltoall_zerocopy_impl(h, off, a);
         }
         if (rc != 0) ring4_latch_fault(h, rc);
@@ -2747,8 +2600,8 @@ int wenfeng_ring4_allreduce_inplace_f32(void* handle, size_t n_floats) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
     int gate = ring4_sync_gate(h);
     if (gate != 0) return gate;
-    if (n_floats == 0 || n_floats * 4 > LIVE_DATA_BYTES) return -1;
-    const size_t nbytes = n_floats * 4;
+    if (n_floats == 0 || n_floats > LIVE_MAILBOX_OFF / 4ULL) return -1;
+    const size_t nbytes = n_floats * 4ULL;
     int rc;
     if (nbytes <= RING4_2HOP_F32_MAX_BYTES && (nbytes & 15ULL) == 0) {
         rc = ring4_allreduce_bidir_2hop_f32(
@@ -2756,6 +2609,7 @@ int wenfeng_ring4_allreduce_inplace_f32(void* handle, size_t n_floats) {
             NULL, NULL, LIVE_DATA_OFF, LIVE_RX_F32_OFF, LIVE_FLAG_OFF, &h->epoch, &h->bidir_seq_f32, 0);
     } else {
         const size_t pad_bytes = (nbytes + 1023ULL) & ~1023ULL;
+        if (pad_bytes > LIVE_MAILBOX_OFF) return -2;
         if (pad_bytes > nbytes) memset(h->slab + LIVE_DATA_OFF + nbytes, 0, pad_bytes - nbytes);
         rc = ring4_allreduce_bidir_4hca(
             h->rank, h->next_r, h->prev_r, h->slab, pad_bytes,
@@ -2928,30 +2782,6 @@ int wenfeng_ring4_mailbox_serve_ag4(void* handle, int n_ops) {
         }
         __atomic_store_n(&mb->cpu_ack_seq, want, __ATOMIC_RELEASE);
     }
-    return 0;
-}
-
-int wenfeng_ring4_allreduce_f32(void* handle, float* buf, size_t n_floats) {
-    WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    int gate = ring4_sync_gate(h);
-    if (gate != 0) return gate;
-    if (!buf || n_floats == 0 || n_floats * 4 > LIVE_DATA_BYTES) return -1;
-    const size_t nbytes = n_floats * 4;
-    if (nbytes <= RING4_2HOP_F32_MAX_BYTES && (nbytes & 15ULL) == 0) {
-        int rc = ring4_allreduce_bidir_2hop_f32(
-            h->rank, h->next_r, h->prev_r, h->slab, nbytes,
-            buf, buf, LIVE_DATA_OFF, LIVE_RX_F32_OFF, LIVE_FLAG_OFF, &h->epoch, &h->bidir_seq_f32, 0);
-        if (rc != 0) ring4_latch_fault(h, rc);
-        return rc;
-    }
-    const size_t pad_bytes = (nbytes + 1023ULL) & ~1023ULL;
-    memcpy(h->slab + LIVE_DATA_OFF, buf, nbytes);
-    if (pad_bytes > nbytes) memset(h->slab + LIVE_DATA_OFF + nbytes, 0, pad_bytes - nbytes);
-    int rc = ring4_allreduce_bidir_4hca(
-        h->rank, h->next_r, h->prev_r, h->slab, pad_bytes,
-        LIVE_DATA_OFF, LIVE_RX_OFF, LIVE_FLAG_OFF, &h->epoch, 0);
-    if (rc != 0) { ring4_latch_fault(h, rc); return rc; }
-    memcpy(buf, h->slab + LIVE_DATA_OFF, nbytes);
     return 0;
 }
 
@@ -3149,11 +2979,12 @@ int wenfeng_ring4_bcast_cmd(void* handle, void* buf, size_t nbytes) {
 }
 
 /* 3-us RDMA Ring-Credit ACK (1 -> 2 -> 3 -> 0) guaranteeing every worker has copied out of slab
- * before rank 0 reuses LIVE_DATA_OFF (eliminates 150-us TCP barriers during pure-HF weight streaming!). */
+ * before rank 0 reuses LIVE_DATA_OFF (eliminates 150-us TCP barriers during pure-HF weight streaming!).
+ * Dedicated offset LIVE_FLAG_OFF + 224 avoids aliasing bf16 2-hop TX flags at LIVE_FLAG_OFF + 512. */
 static int ring4_rdma_credit_ack(WenfengRing4Handle* h, uint64_t ep) {
-    const size_t ACK_OFF = LIVE_FLAG_OFF + 512ULL;
+    const size_t ACK_OFF = LIVE_FLAG_OFF + 224ULL;
     volatile uint64_t* f_ack = (volatile uint64_t*)(h->slab + ACK_OFF);
-    uint64_t* tx_ack = (uint64_t*)(h->slab + LIVE_FLAG_OFF + 520ULL);
+    uint64_t* tx_ack = (uint64_t*)(h->slab + LIVE_FLAG_OFF + 232ULL);
     if (h->rank == 0) {
         if (wait_flag(f_ack, ep) != 0) return -20;
     } else if (h->rank == 1) {
@@ -3277,47 +3108,14 @@ int wenfeng_ring4_allgather_inplace_bytes(void* handle, size_t byte_off, size_t 
     return ring4_allgather_inplace_bytes_impl(h, byte_off, chunk_bytes);
 }
 
-static int ring4_reducescatter_inplace_bf16_impl(WenfengRing4Handle* h, size_t byte_off, size_t total_elems) {
-    if (!h) return -1;
-    if (ring4_is_faulted(h)) return -21;
-    if (total_elems == 0 || (total_elems & 3ULL) != 0) return -1;
-    const size_t chunk_bytes = (total_elems / 4ULL) * 2ULL;
-    if ((chunk_bytes & 255ULL) != 0 || byte_off + chunk_bytes * 4ULL > LIVE_MAILBOX_OFF) return -2;
-    int rc = ring4_reducescatter_bidir_4hca(
-        h->rank, h->next_r, h->prev_r, h->slab, chunk_bytes,
-        LIVE_DATA_OFF + byte_off, LIVE_RX_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch, 1);
-    if (rc != 0) ring4_latch_fault(h, rc);
-    return rc;
-}
-
-int wenfeng_ring4_reducescatter_inplace_bf16(void* handle, size_t byte_off, size_t total_elems) {
-    WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    int gate = ring4_sync_gate(h);
-    if (gate != 0) return gate;
-    return ring4_reducescatter_inplace_bf16_impl(h, byte_off, total_elems);
-}
-
-int wenfeng_ring4_alltoall_inplace(void* handle, size_t byte_off, size_t chunk_bytes) {
-    WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
-    int gate = ring4_sync_gate(h);
-    if (gate != 0) return gate;
-    if (chunk_bytes == 0 || (chunk_bytes & 255ULL) != 0) return -1;
-    if (byte_off + chunk_bytes * 5ULL > LIVE_MAILBOX_OFF) return -2;
-    int rc = ring4_alltoall_4hca(
-        h->rank, h->next_r, h->prev_r, h->slab, chunk_bytes,
-        LIVE_DATA_OFF + byte_off, LIVE_RX_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch, 0, 1);
-    if (rc != 0) ring4_latch_fault(h, rc);
-    return rc;
-}
-
 static int ring4_alltoall_zerocopy_impl(WenfengRing4Handle* h, size_t byte_off, size_t chunk_bytes) {
     if (!h) return -1;
     if (ring4_is_faulted(h)) return -21;
     if (chunk_bytes == 0 || (chunk_bytes & 255ULL) != 0) return -1;
-    if (byte_off + chunk_bytes * 5ULL > LIVE_MAILBOX_OFF) return -2;
+    if (chunk_bytes > LIVE_MAILBOX_OFF / 5ULL || byte_off > LIVE_MAILBOX_OFF - chunk_bytes * 5ULL) return -2;
     int rc = ring4_alltoall_4hca(
         h->rank, h->next_r, h->prev_r, h->slab, chunk_bytes,
-        LIVE_DATA_OFF + byte_off, LIVE_RX_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch, 1, (byte_off == 0) ? 1 : 0);
+        LIVE_DATA_OFF + byte_off, LIVE_RX_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch, (byte_off == 0) ? 1 : 0);
     if (rc != 0) ring4_latch_fault(h, rc);
     return rc;
 }
@@ -3448,14 +3246,6 @@ static int ring4_async_submit(WenfengRing4Handle* h, int op, size_t off, size_t 
     pthread_cond_signal(&h->async_cv_go);
     pthread_mutex_unlock(&h->async_mu);
     return 0;
-}
-
-int wenfeng_ring4_async_allgather_inplace(void* handle, size_t byte_off, size_t chunk_bytes) {
-    return ring4_async_submit((WenfengRing4Handle*)handle, 1, byte_off, chunk_bytes);
-}
-
-int wenfeng_ring4_async_reducescatter_inplace_bf16(void* handle, size_t byte_off, size_t total_elems) {
-    return ring4_async_submit((WenfengRing4Handle*)handle, 2, byte_off, total_elems);
 }
 
 int wenfeng_ring4_async_alltoall_zerocopy(void* handle, size_t byte_off, size_t chunk_bytes) {

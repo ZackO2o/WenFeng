@@ -588,11 +588,15 @@ struct SamState {
     link: i32,
     endpos: u32, // 1-based end position inside `history` (token right after match is `history[endpos]`)
     next: Vec<(i32, u32)>,
+    next_map: Option<std::collections::HashMap<i32, u32>>,
 }
 
 impl SamState {
     #[inline]
     fn get_edge(&self, tok: i32) -> Option<u32> {
+        if let Some(ref m) = self.next_map {
+            return m.get(&tok).copied();
+        }
         for &(k, v) in &self.next {
             if k == tok {
                 return Some(v);
@@ -602,13 +606,28 @@ impl SamState {
     }
     #[inline]
     fn set_edge(&mut self, tok: i32, to: u32) {
+        if let Some(ref mut m) = self.next_map {
+            m.insert(tok, to);
+            return;
+        }
         for pair in &mut self.next {
             if pair.0 == tok {
                 pair.1 = to;
                 return;
             }
         }
-        self.next.push((tok, to));
+        if self.next.len() >= 16 {
+            let mut m = std::collections::HashMap::with_capacity(self.next.len() * 2 + 1);
+            for &(k, v) in &self.next {
+                m.insert(k, v);
+            }
+            m.insert(tok, to);
+            self.next.clear();
+            self.next.shrink_to_fit();
+            self.next_map = Some(m);
+        } else {
+            self.next.push((tok, to));
+        }
     }
 }
 
@@ -631,7 +650,13 @@ impl WfCopySam {
 
     fn reset(&mut self, base_pos: usize) {
         self.states.clear();
-        self.states.push(SamState { len: 0, link: -1, endpos: base_pos as u32, next: Vec::new() });
+        self.states.push(SamState {
+            len: 0,
+            link: -1,
+            endpos: base_pos as u32,
+            next: Vec::new(),
+            next_map: Some(std::collections::HashMap::with_capacity(256)),
+        });
         self.last = 0;
         self.base_pos = base_pos;
         self.fed_end = base_pos;
@@ -640,7 +665,7 @@ impl WfCopySam {
     fn extend(&mut self, tok: i32, endpos_after: u32) {
         let cur = self.states.len();
         let cur_len = self.states[self.last].len + 1;
-        self.states.push(SamState { len: cur_len, link: 0, endpos: endpos_after, next: Vec::new() });
+        self.states.push(SamState { len: cur_len, link: 0, endpos: endpos_after, next: Vec::new(), next_map: None });
         let mut p = self.last as i32;
         while p >= 0 && self.states[p as usize].get_edge(tok).is_none() {
             self.states[p as usize].set_edge(tok, cur as u32);
@@ -3276,7 +3301,7 @@ pub fn spawn_gpu_coordinator(
                             } else {
                                 DSPARK_BLOCK_SIZE
                             };
-                            let draft_inv_temp = if active[idx].sample_cfg.temperature > 0.0 {
+                            let draft_inv_temp = if active[idx].sample_cfg.temperature > 0.0 && active[idx].sample_cfg.top_k != 1 {
                                 1.0f32 / active[idx].sample_cfg.temperature.clamp(1e-4, 4.0)
                             } else {
                                 0.0f32
@@ -4167,7 +4192,7 @@ pub fn spawn_gpu_coordinator(
                             let mut n_base_seeds = Vec::with_capacity(neural_bi.len());
                             for &bi in &neural_bi {
                                 let cfg = active[dec_indices[bi]].sample_cfg;
-                                n_inv_temps.push(if cfg.temperature > 0.0 {
+                                n_inv_temps.push(if cfg.temperature > 0.0 && cfg.top_k != 1 {
                                     1.0f32 / cfg.temperature.clamp(1e-4, 4.0)
                                 } else {
                                     0.0f32
@@ -4261,13 +4286,20 @@ pub fn spawn_gpu_coordinator(
                                     if let Some(&prev_bkt) = SEG_BUCKETS.iter().rev().find(|&&bk| bk < total_m) {
                                         let overshoot = total_m - prev_bkt;
                                         if overshoot <= 3 {
-                                            let trimmable: usize = all_drafts.iter().map(|d| d.len().saturating_sub(1)).sum();
+                                            let trimmable: usize = all_drafts
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|&(bi, _)| !used_pre[bi])
+                                                .map(|(_, d)| d.len().saturating_sub(1))
+                                                .sum();
                                             if trimmable >= overshoot {
                                                 for _ in 0..overshoot {
-                                                    // Drop 1 tail draft from the lowest-acceptance slot with len >= 2
+                                                    // Drop 1 tail draft from the lowest-acceptance neural slot with len >= 2
+                                                    // (skip `used_pre` SpecMem/PLD slots so feedback/cooldown stays accurate!)
                                                     let mut worst_bi = None;
                                                     let mut worst_score = u64::MAX;
                                                     for bi in 0..b_dec {
+                                                        if used_pre[bi] { continue; }
                                                         let dl = all_drafts[bi].len();
                                                         if dl >= 2 {
                                                             let jr = &active[dec_indices[bi]];
@@ -4856,6 +4888,7 @@ fn run_interleave_boundary_step(
         let Some(pidx) = active.iter().enumerate()
             .filter(|(_, j)| j.slot_id != suspended_slot_id && !j.ready_to_decode
                 && !j.prefill_only_state
+                && j.donor_leader_slot.is_none()
                 && j.fork_snap_pos == 0 && j.vision_spans.is_empty()
                 && j.prompt_len.saturating_sub(j.prefill_cursor) <= cap_rem)
             .min_by_key(|(_, j)| j.prompt_len.saturating_sub(j.prefill_cursor))
@@ -5031,7 +5064,7 @@ fn run_interleave_boundary_step(
             b_anchor_toks.push(j.pending_next_tok);
             b_anchor_pos.push((bp as i32) - 1);
             b_base_pos.push(bp as i32);
-            b_inv_temps.push(if j.sample_cfg.temperature > 0.0 {
+            b_inv_temps.push(if j.sample_cfg.temperature > 0.0 && j.sample_cfg.top_k != 1 {
                 1.0f32 / j.sample_cfg.temperature.clamp(1e-4, 4.0)
             } else {
                 0.0f32

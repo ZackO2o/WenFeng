@@ -198,7 +198,6 @@ extern "C" {
     fn wenfeng_ring4_allgather4_bf16(handle: *mut std::ffi::c_void, n_elems: usize, buf_idx: i32) -> i32;
     fn wenfeng_ring4_mailbox_serve_ag4(handle: *mut std::ffi::c_void, n_ops: i32) -> i32;
     fn wenfeng_pin_fast_cpu(core_id: i32) -> i32;
-    fn wenfeng_ring4_allreduce_f32(handle: *mut std::ffi::c_void, buf: *mut f32, n_floats: usize) -> i32;
     fn wenfeng_ring4_bcast_cmd(handle: *mut std::ffi::c_void, buf: *mut u8, nbytes: usize) -> i32;
     fn wenfeng_ring4_peer_alive(handle: *mut std::ffi::c_void, rank: i32) -> i32;
     fn wenfeng_ring4_bcast_bytes(handle: *mut std::ffi::c_void, buf: *mut u8, nbytes: usize) -> i32;
@@ -219,16 +218,6 @@ extern "C" {
         byte_off: usize,
         chunk_bytes: usize,
     ) -> i32;
-    fn wenfeng_ring4_reducescatter_inplace_bf16(
-        handle: *mut std::ffi::c_void,
-        byte_off: usize,
-        total_elems: usize,
-    ) -> i32;
-    fn wenfeng_ring4_alltoall_inplace(
-        handle: *mut std::ffi::c_void,
-        byte_off: usize,
-        chunk_bytes: usize,
-    ) -> i32;
     fn wenfeng_ring4_alltoall_zerocopy(
         handle: *mut std::ffi::c_void,
         byte_off: usize,
@@ -239,16 +228,6 @@ extern "C" {
         src_rank: i32,
         byte_off: usize,
         nbytes: usize,
-    ) -> i32;
-    fn wenfeng_ring4_async_allgather_inplace(
-        handle: *mut std::ffi::c_void,
-        byte_off: usize,
-        chunk_bytes: usize,
-    ) -> i32;
-    fn wenfeng_ring4_async_reducescatter_inplace_bf16(
-        handle: *mut std::ffi::c_void,
-        byte_off: usize,
-        total_elems: usize,
     ) -> i32;
     fn wenfeng_ring4_async_alltoall_zerocopy(
         handle: *mut std::ffi::c_void,
@@ -449,19 +428,6 @@ impl Ring4Session {
         }
     }
 
-    pub fn allreduce_f32(&mut self, buf: &mut [f32]) -> Result<(), i32> {
-        #[cfg(target_os = "linux")]
-        {
-            let rc = unsafe { wenfeng_ring4_allreduce_f32(self.handle, buf.as_mut_ptr(), buf.len()) };
-            if rc == 0 { Ok(()) } else { Err(rc) }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = buf;
-            Err(-99)
-        }
-    }
-
     /// Zero-CPU blocking command broadcast over TCP_NODELAY control plane (never times out when idle!).
     pub fn bcast_cmd(&mut self, buf: &mut [u8]) -> Result<(), i32> {
         #[cfg(target_os = "linux")]
@@ -538,32 +504,6 @@ impl Ring4Session {
         }
     }
 
-    pub fn reducescatter_inplace_bf16(&mut self, byte_off: usize, total_elems: usize) -> Result<(), i32> {
-        #[cfg(target_os = "linux")]
-        {
-            let rc = unsafe { wenfeng_ring4_reducescatter_inplace_bf16(self.handle, byte_off, total_elems) };
-            if rc == 0 { Ok(()) } else { Err(rc) }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (byte_off, total_elems);
-            Err(-99)
-        }
-    }
-
-    pub fn alltoall_inplace(&mut self, byte_off: usize, chunk_bytes: usize) -> Result<(), i32> {
-        #[cfg(target_os = "linux")]
-        {
-            let rc = unsafe { wenfeng_ring4_alltoall_inplace(self.handle, byte_off, chunk_bytes) };
-            if rc == 0 { Ok(()) } else { Err(rc) }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (byte_off, chunk_bytes);
-            Err(-99)
-        }
-    }
-
     pub fn alltoall_zerocopy(&mut self, byte_off: usize, chunk_bytes: usize) -> Result<(), i32> {
         #[cfg(target_os = "linux")]
         {
@@ -586,32 +526,6 @@ impl Ring4Session {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (src_rank, byte_off, nbytes);
-            Err(-99)
-        }
-    }
-
-    pub fn async_allgather_inplace(&mut self, byte_off: usize, chunk_bytes: usize) -> Result<(), i32> {
-        #[cfg(target_os = "linux")]
-        {
-            let rc = unsafe { wenfeng_ring4_async_allgather_inplace(self.handle, byte_off, chunk_bytes) };
-            if rc == 0 { Ok(()) } else { Err(rc) }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (byte_off, chunk_bytes);
-            Err(-99)
-        }
-    }
-
-    pub fn async_reducescatter_inplace_bf16(&mut self, byte_off: usize, total_elems: usize) -> Result<(), i32> {
-        #[cfg(target_os = "linux")]
-        {
-            let rc = unsafe { wenfeng_ring4_async_reducescatter_inplace_bf16(self.handle, byte_off, total_elems) };
-            if rc == 0 { Ok(()) } else { Err(rc) }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (byte_off, total_elems);
             Err(-99)
         }
     }

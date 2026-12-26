@@ -707,7 +707,6 @@ pub fn load_glp_safetensors(
             || k.ends_with(".probe")
             || k.ends_with(".direction")
             || k.ends_with("_U")
-            || ent.w.is_none()
         {
             ent.w = Some(k);
         }
@@ -753,7 +752,7 @@ pub fn load_glp_safetensors(
             has_oblique_or_relu = true;
             let (raw_v, mv) = idx.read_raw(&vk)?;
             let (v_rank, v_dim, v_col_major) = match mv.shape.as_slice() {
-                [d] if *d as usize == HIDDEN_DIM => (1usize, *d as usize, false),
+                [d] if *d as usize == HIDDEN_DIM && rank == 1 => (1usize, *d as usize, false),
                 [r, d] if *d as usize == HIDDEN_DIM && *r as usize == rank => (*r as usize, *d as usize, false),
                 [d, r] if *d as usize == HIDDEN_DIM && *r as usize == rank => (*r as usize, *d as usize, true),
                 _ => return Err(format!("invalid GLP V shape {:?} for {vk} (expected [{rank}, {HIDDEN_DIM}] or [{HIDDEN_DIM}, {rank}])", mv.shape)),
@@ -829,6 +828,9 @@ pub fn load_glp_safetensors(
             bias,
             tau,
         });
+    }
+    if layers.is_empty() {
+        return Err(format!("no valid GLP layer steering vectors found in '{path}'"));
     }
     let any_relu = layers.iter().any(|l| l.relu_mode);
     Ok(LoadedGlpBundle {

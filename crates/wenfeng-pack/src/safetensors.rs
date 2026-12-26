@@ -167,11 +167,18 @@ impl<'a> MiniParser<'a> {
         {
             self.i += 1;
         }
-        let s = std::str::from_utf8(&self.b[start..self.i]).unwrap_or("0");
+        let s = std::str::from_utf8(&self.b[start..self.i])
+            .map_err(|_| "invalid UTF-8 in JSON number".to_string())?;
+        if s.is_empty() {
+            return Err("empty JSON number".into());
+        }
         if let Ok(v) = s.parse::<i64>() {
             Ok(MiniJson::Num(v))
         } else {
-            let f = s.parse::<f64>().unwrap_or(0.0);
+            let f = s.parse::<f64>().map_err(|_| format!("invalid JSON number: {s}"))?;
+            if !f.is_finite() {
+                return Err(format!("non-finite JSON number: {s}"));
+            }
             Ok(MiniJson::Num(f as i64))
         }
     }
@@ -676,10 +683,16 @@ pub fn build_cert_int8_head_from_bf16(
     vocab_local: usize,
     hidden_size: usize,
 ) -> Result<CertInt8Head, String> {
-    if head_bf16.len() < vocab_local * hidden_size * 2 {
+    let total_elems = vocab_local
+        .checked_mul(hidden_size)
+        .ok_or_else(|| "vocab_local * hidden_size overflow".to_string())?;
+    let need_bytes = total_elems
+        .checked_mul(2)
+        .ok_or_else(|| "head_bf16 byte size overflow".to_string())?;
+    if head_bf16.len() < need_bytes {
         return Err("head_bf16 buffer smaller than vocab_local * hidden_size * 2".into());
     }
-    let mut w_int8 = vec![0i8; vocab_local * hidden_size];
+    let mut w_int8 = vec![0i8; total_elems];
     let mut row_scale = vec![0.0f32; vocab_local];
     let mut row_wnorm = vec![0.0f32; vocab_local];
     let mut row_bound = vec![0.0f32; vocab_local];
@@ -690,10 +703,17 @@ pub fn build_cert_int8_head_from_bf16(
         let mut w_sq = 0.0f64;
         for c in 0..hidden_size {
             let v = bf16_to_f32(u16::from_le_bytes([row_b[c * 2], row_b[c * 2 + 1]]));
-            amax = amax.max(v.abs());
+            if !v.is_finite() {
+                return Err(format!("non-finite BF16 weight in lm_head row={r} col={c}"));
+            }
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
             w_sq += (v as f64) * (v as f64);
         }
-        let sc = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+        // Guard subnormal amax so sc > 0 and inv = 1/sc stays strictly finite!
+        let sc = if amax > 0.0 { (amax / 127.0).max(f32::MIN_POSITIVE) } else { 1.0 };
         let inv = 1.0 / sc;
         let mut err_sq = 0.0f64;
         let dst = &mut w_int8[r * hidden_size..(r + 1) * hidden_size];

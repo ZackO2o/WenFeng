@@ -688,7 +688,7 @@ impl PagedKvPool {
             if leaf_hi < tail_floor && short_hi < tail_floor {
                 break;
             }
-            if short_hi >= leaf_hi {
+            if best_short.is_some() && short_hi >= leaf_hi {
                 let Some((_, sidx)) = best_short else { break };
                 let e = self.short_prefixes.swap_remove(sidx);
                 for &pg in &e.pages {
@@ -887,6 +887,18 @@ impl PagedKvPool {
         swa_tag: i32,
         image_spans: &[ImageSpanHash],
     ) -> Result<PrefixMatch, &'static str> {
+        self.attach_prefix_and_reserve_inner(slot, prompt_tokens, kv_salt, swa_tag, image_spans, true)
+    }
+
+    fn attach_prefix_and_reserve_inner(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[i32],
+        kv_salt: u64,
+        swa_tag: i32,
+        image_spans: &[ImageSpanHash],
+        allow_bridge: bool,
+    ) -> Result<PrefixMatch, &'static str> {
         if slot >= self.slot_active.len() || !self.slot_active[slot] {
             return Err("invalid or inactive slot");
         }
@@ -954,7 +966,8 @@ impl PagedKvPool {
                 });
             }
         }
-        let use_bridge = exact_blocks >= SWA_BRIDGE_BLOCKS + 4
+        let use_bridge = allow_bridge
+            && exact_blocks >= SWA_BRIDGE_BLOCKS + 4
             && exact_blocks > best_snap_blocks + SWA_BRIDGE_BLOCKS;
 
         let (pin_blocks, swa_snap_id, prefill_start_tokens, readonly_kv_end, fork_snap_pos) = if use_bridge {
@@ -1241,7 +1254,7 @@ impl PagedKvPool {
         if saw_tainted {
             self.reclaim_tainted_unpinned_leaves();
         }
-        let attach_res = self.attach_prefix_and_reserve_tagged_mm(slot, prompt_tokens, kv_salt, swa_tag, image_spans);
+        let attach_res = self.attach_prefix_and_reserve_inner(slot, prompt_tokens, kv_salt, swa_tag, image_spans, allow_bridge);
         for h in temp_pinned {
             if let Some(entry) = self.prefix_cache.get_mut(&h) {
                 entry.refcount = entry.refcount.saturating_sub(1);
@@ -2055,7 +2068,11 @@ impl PagedKvPool {
 
     /// O(blocks) zero-copy CoW pin of an existing prefix chain (powers `<0.1 ms` `/v1/state/fork`!).
     pub fn pin_prefix_chain(&mut self, hashes: &[u64]) -> bool {
-        if hashes.is_empty() || !hashes.iter().all(|h| self.prefix_cache.contains_key(h)) {
+        if hashes.is_empty()
+            || !hashes
+                .iter()
+                .all(|h| self.prefix_cache.get(h).map_or(false, |b| !b.tainted))
+        {
             return false;
         }
         self.lru_tick += 1;
@@ -2072,10 +2089,17 @@ impl PagedKvPool {
 
     /// Releases a pin acquired by `pin_prefix_chain` or `install_imported_prefix_chain`.
     pub fn unpin_prefix_chain(&mut self, hashes: &[u64]) {
+        let mut saw_tainted = false;
         for &h in hashes {
             if let Some(b) = self.prefix_cache.get_mut(&h) {
                 b.refcount = b.refcount.saturating_sub(1);
+                if b.tainted && b.refcount == 0 {
+                    saw_tainted = true;
+                }
             }
+        }
+        if saw_tainted {
+            self.reclaim_tainted_unpinned_leaves();
         }
     }
 
@@ -2158,14 +2182,22 @@ impl PagedKvPool {
             let p3b = page_tables[3][k * 2 + 1] as u32;
             let is_last = k + 1 == n_blocks;
 
-            if let Some(matches) = self.prefix_cache.get(&h).map(|e| e.tokens == chunk && e.mm_hash == 0) {
+            if let Some(matches) = self
+                .prefix_cache
+                .get(&h)
+                .map(|e| !e.tainted && e.tokens == chunk && e.mm_hash == 0)
+            {
                 if matches {
                     for pg in [p0, p1, p2, p3a, p3b] {
                         self.free_page(pg);
                     }
                     let attach_snap = is_last
                         && swa_snap_id >= 0
-                        && self.prefix_cache.get(&h).map(|e| e.swa_snap_id.is_none()).unwrap_or(false);
+                        && self
+                            .prefix_cache
+                            .get(&h)
+                            .map(|e| Self::block_snap_for_tag(e, 0).is_none() && e.swa_snap_id.is_none())
+                            .unwrap_or(false);
                     if let Some(entry) = self.prefix_cache.get_mut(&h) {
                         if pin_state {
                             entry.refcount += 1;
@@ -2173,6 +2205,7 @@ impl PagedKvPool {
                         entry.last_used_tick = tick;
                         Self::lfu_touch(&mut entry.lfu_counter, &mut entry.lfu_decay_tick, tick, h);
                         if attach_snap {
+                            entry.swa_tag = 0;
                             entry.swa_snap_id = Some(swa_snap_id);
                             snap_used = true;
                         }

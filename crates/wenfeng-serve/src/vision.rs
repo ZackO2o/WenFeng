@@ -17,8 +17,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub const MAX_IMAGE_RAW_BYTES: usize = 25 * 1024 * 1024;
-pub const MAX_IMAGE_DIM: usize = 16_384;
-pub const MAX_IMAGE_PIXELS: usize = 100_000_000;
 
 #[derive(Debug, Clone, Copy)]
 pub struct VisionConfig {

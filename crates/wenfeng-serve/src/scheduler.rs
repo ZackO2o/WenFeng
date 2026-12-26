@@ -1894,24 +1894,6 @@ impl BatchScheduler {
         st.get(state_id).map(|r| r.tokens.clone())
     }
 
-    pub fn get_state_export_info(
-        &self,
-        state_id: &str,
-    ) -> Result<(Vec<i32>, [Vec<i32>; NUM_KV_SOURCES], i32), String> {
-        let rec = {
-            let st = self.states.lock().unwrap();
-            st.get(state_id)
-                .cloned()
-                .ok_or_else(|| format!("unknown state_id '{state_id}'"))?
-        };
-        let p = self.kv_pool.lock().unwrap();
-        let (pts, snap_opt) = p
-            .collect_prefix_chain_pages(&rec.prefix_hashes)
-            .ok_or_else(|| "state prefix blocks no longer resident in KV pool".to_string())?;
-        let snap_id = snap_opt.ok_or_else(|| "state does not own an SWA-128 snapshot".to_string())?;
-        Ok((rec.tokens, pts, snap_id))
-    }
-
     /// Atomically reads export page tables and acquires a physical KV pin lease for async `StateSave`.
     ///
     /// Also registers an in-flight export lease count for `state_id` while holding the `states`
@@ -2068,20 +2050,19 @@ impl BatchScheduler {
     /// Emergency Linux host RAM / Swap safety check before admitting a new concurrent agent.
     /// Uses configurable `WENFENG_MIN_AVAIL_MIB` (default 768 MiB; <=512 MiB when idle) and
     /// relative swap growth `WENFENG_MAX_SWAP_GROWTH_MIB` (default +1024 MiB over post-boot baseline).
-    /// Performs 2-stage progressive reclamation (vision cache + `malloc_trim(0)` + high-tail & LRU
-    /// unpinned KV eviction + immediate GPU VMM reclaim wake) and only rejects the specific request
-    /// with selective HTTP 503 if its estimated UMA footprint still cannot safely fit.
-    pub fn check_host_mem_safe(&self) -> Result<(), &'static str> {
-        self.check_host_mem_safe_for_prompt(0)
-    }
-
+    /// Distinguishes `None` (non-Linux / unreadable `/proc/meminfo`) from `Some((0, swap))` (imminent
+    /// cgroup OOM with <1 MiB left -> rejects instead of disabling MemGuard!).
     pub fn check_host_mem_safe_for_prompt(&self, prompt_tokens: usize) -> Result<(), &'static str> {
+        let Some((raw_avail, swap_mib)) = Self::host_mem_mib_opt() else {
+            return Ok(());
+        };
+        // Map Some(0) (exact imminent cgroup/host OOM) to 1 MiB so mem_*_exceeded never treats it as "unavailable".
+        let avail_mib = raw_avail.max(1);
         let min_avail = Self::mem_min_avail_mib();
         let max_swap_growth = Self::mem_max_swap_growth_mib();
         let base_swap = self.baseline_swap_mib.load(Ordering::Relaxed);
         let est_needed = Self::estimate_incremental_kv_mib(prompt_tokens);
         let active = self.kv_pool.lock().map(|p| p.active_slots()).unwrap_or(0);
-        let (avail_mib, swap_mib) = Self::host_mem_mib();
         let need_reclaim = Self::mem_pressure_exceeded(avail_mib, swap_mib, base_swap, active, min_avail, max_swap_growth)
             || Self::mem_admission_exceeded(avail_mib, swap_mib, base_swap, active, min_avail, max_swap_growth, est_needed);
         if !need_reclaim {
@@ -2097,8 +2078,8 @@ impl BatchScheduler {
         self.wake_gpu_reclaim();
         std::thread::sleep(Duration::from_millis(120));
         let active1 = self.kv_pool.lock().map(|p| p.active_slots()).unwrap_or(0);
-        let (avail1, swap1) = Self::host_mem_mib();
-        if !Self::mem_admission_exceeded(avail1, swap1, base_swap, active1, min_avail, max_swap_growth, est_needed) {
+        let (raw1, swap1) = Self::host_mem_mib_opt().unwrap_or((raw_avail, swap_mib));
+        if !Self::mem_admission_exceeded(raw1.max(1), swap1, base_swap, active1, min_avail, max_swap_growth, est_needed) {
             return Ok(());
         }
         // Attempt 2: deeper unpinned KV eviction + second VMM reclaim wake before selective HTTP 503 rejection.
@@ -2111,8 +2092,8 @@ impl BatchScheduler {
         self.wake_gpu_reclaim();
         std::thread::sleep(Duration::from_millis(200));
         let active2 = self.kv_pool.lock().map(|p| p.active_slots()).unwrap_or(0);
-        let (avail2, swap2) = Self::host_mem_mib();
-        if Self::mem_admission_exceeded(avail2, swap2, base_swap, active2, min_avail, max_swap_growth, est_needed) {
+        let (avail2, swap2) = Self::host_mem_mib_opt().unwrap_or((raw1, swap1));
+        if Self::mem_admission_exceeded(avail2.max(1), swap2, base_swap, active2, min_avail, max_swap_growth, est_needed) {
             let now_s = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -2303,10 +2284,10 @@ impl BatchScheduler {
     }
 
     /// Reads live Linux `/proc/meminfo` (`MemAvailable` MiB & `SwapUsed` MiB) for health/metrics.
-    pub fn host_mem_mib() -> (u64, u64) {
-        let Ok(txt) = std::fs::read_to_string("/proc/meminfo") else {
-            return (0, 0);
-        };
+    /// Returns `None` on non-Linux or if `/proc/meminfo` is unreadable; returns `Some((0, swap))`
+    /// when actual available host/cgroup memory has dropped below 1 MiB.
+    pub fn host_mem_mib_opt() -> Option<(u64, u64)> {
+        let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
         let mut avail_kb = 0u64;
         let mut swap_tot_kb = 0u64;
         let mut swap_free_kb = 0u64;
@@ -2334,7 +2315,11 @@ impl BatchScheduler {
         } else {
             host_avail_mib
         };
-        (eff_avail_mib, swap_tot_kb.saturating_sub(swap_free_kb) / 1024)
+        Some((eff_avail_mib, swap_tot_kb.saturating_sub(swap_free_kb) / 1024))
+    }
+
+    pub fn host_mem_mib() -> (u64, u64) {
+        Self::host_mem_mib_opt().unwrap_or((0, 0))
     }
 
     /// Generates a deterministic token stream in `dry_verify` mode to exercise every protocol,

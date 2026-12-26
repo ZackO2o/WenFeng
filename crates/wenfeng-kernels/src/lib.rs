@@ -109,12 +109,6 @@ extern "C" {
         h_pos: *const i32,
         m: i32,
     ) -> i32;
-    pub fn nr_engine_engram_batch(
-        handle: *mut std::ffi::c_void,
-        layer_id: i32,
-        h_eng_bf16_batch: *const u16,
-        m: i32,
-    ) -> i32;
     pub fn nr_engine_engram_batch_raw264(
         handle: *mut std::ffi::c_void,
         layer_id: i32,
@@ -125,12 +119,6 @@ extern "C" {
         handle: *mut std::ffi::c_void,
         layer_id: i32,
         h_eng_raw264: *const u8,
-        m: i32,
-    ) -> i32;
-    pub fn nr_engine_engram_sharded_proj(
-        handle: *mut std::ffi::c_void,
-        layer_id: i32,
-        h_eng_bf16_batch: *const u16,
         m: i32,
     ) -> i32;
     pub fn nr_engine_engram_gate_add_4slot(

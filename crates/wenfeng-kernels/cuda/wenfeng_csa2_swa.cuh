@@ -112,7 +112,7 @@ __global__ void nr_engram_gate_add_4slot_batch_kernel(
         const int rk  = u / 800;
         const int loc = u - rk * 800;
         const uint4* ptr = (rk == 0) ? sp0 : ((rk == 1) ? sp1 : ((rk == 2) ? sp2 : sp3));
-        return __ldcv(ptr + loc);
+        return np4_ld_sys_u4(ptr + loc);
     };
 
     uint4 h_reg[10];

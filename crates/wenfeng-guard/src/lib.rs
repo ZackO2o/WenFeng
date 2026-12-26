@@ -1,7 +1,6 @@
 //! `wenfeng-guard`: Production anti-overthinking guard and n-gram thinking/answer loop breaker.
 
 pub const TOKEN_EOS: i32 = 1;
-pub const TOKEN_THINK_START: i32 = 128_821;
 pub const TOKEN_THINK_END: i32 = 128_822;
 
 #[derive(Debug, Clone, Copy)]

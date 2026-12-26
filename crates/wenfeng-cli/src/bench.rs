@@ -1422,7 +1422,35 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             conn.flush().map_err(|e| format!("flush: {e}"))?;
             let mut raw = String::new();
             conn.read_to_string(&mut raw).map_err(|e| format!("read: {e}"))?;
-            let json_part = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+            let (hdr, body_raw) = raw
+                .split_once("\r\n\r\n")
+                .ok_or_else(|| "malformed HTTP response (missing header/body separator)".to_string())?;
+            let status_line = hdr.lines().next().unwrap_or("");
+            if !status_line.contains(" 200 ") {
+                return Err(format!("non-200 HTTP status: {status_line}"));
+            }
+            let json_owned;
+            let json_part = if hdr.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+                let mut decoded = String::new();
+                let mut rem = body_raw;
+                while let Some((sz_line, after_sz)) = rem.split_once("\r\n") {
+                    let sz_hex = sz_line.split(';').next().unwrap_or("").trim();
+                    let sz = usize::from_str_radix(sz_hex, 16)
+                        .map_err(|_| format!("invalid chunk size: {sz_hex}"))?;
+                    if sz == 0 {
+                        break;
+                    }
+                    if after_sz.len() < sz {
+                        return Err("truncated chunked HTTP body".into());
+                    }
+                    decoded.push_str(&after_sz[..sz]);
+                    rem = after_sz[sz..].strip_prefix("\r\n").unwrap_or(&after_sz[sz..]);
+                }
+                json_owned = decoded;
+                json_owned.as_str()
+            } else {
+                body_raw
+            };
             let val = json::parse_json(json_part).map_err(|e| format!("json: {e}"))?;
             Ok(val
                 .get("choices")
@@ -1484,7 +1512,8 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
         p3.push_str("\nQuestion: What is the effect of RULE_27? Reply ONLY ALLOW or DENY.");
         match post_chat_text(&p3) {
             Ok(ans) => {
-                let ok = ans.to_ascii_uppercase().contains("DENY");
+                let up = ans.to_ascii_uppercase();
+                let ok = up.contains("DENY") && !up.contains("ALLOW");
                 if ok { adv_pass += 1; }
                 println!("  [{}] probe3_policy_polarity_flip (RULE_27=DENY): {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
             }

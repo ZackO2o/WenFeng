@@ -1,12 +1,12 @@
 // WenFeng Production 40-Layer GPU-Resident Batched Inference Engine (CUDA 13.5 · sm_121a)
-// Strict Zero-Spill Gate: 0 LOCAL / 0 STACK spills across every kernel!
-// Full Exact DeepSeek-V4.1-Flash-1214 Math (pos = 0 .. 131,072+):
-// - GPU-Resident 40 Layers (TP4-sliced Attention, BF16-cached mHC, L1/L14 Engram,
-// L2/L8/L14/L20 CSA2 2:1 & 1:1 Compressor, 8-Layer Sparse Indexer, 384 NVFP4 Experts/Layer,
-// Shared Experts, Global Embed, Final Norm, BF16 Head + __dp4a 0-ULP Cert-INT8 Head!)
-// - Unified Multi-Token Batched Execution (M = 1..256):
-// * M=1..64 concurrent multi-agent decode (with 1-Kernel 8-Warp SWA-128 & MXFP8xMXFP4 MoE)
-// * M=1..256 chunked prefill with 4-token weight-reuse tiles + exact Prefix-Cache GPU page tables!
+// Strict Zero-Spill Gate: 0 LOCAL / 0 STACK spills & 0 odd-UR LDGSTS across every active kernel!
+// Full Exact DeepSeek-V4.1-Flash-1214 Math (TRUE 1M Context: pos = 0 .. 1,048,575):
+// - GPU-Resident 40 Layers (TP4/SP4 Attention, BF16-cached mHC, L1/L14 Engram,
+//   L2/L8/L14/L20 CSA2 2:1 & 1:1 Compressor, 8-Layer Sparse Indexer, 384 MXFP4 Experts/Layer,
+//   Shared Experts, Global Embed, Final Norm, BF16 Head + __dp4a/MXFP6 0-ULP Certified Head!)
+// - Unified Multi-Token Batched Execution:
+//   * M=1..1024 concurrent multi-agent decode & packed prefill (C=1..64)
+//   * M=512..32768 SP4 chunked prefill (kNMaxSpBatch=8192/rank) with Prefix-Cache GPU page tables!
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -2460,56 +2460,6 @@ extern "C" int nr_engine_engram_sharded_proj_raw264(void* handle, int layer_id, 
     return 0;
 }
 
-extern "C" int nr_engine_engram_batch(void* handle, int layer_id, const uint16_t* h_eng_bf16_batch, int M) {
-    auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || layer_id < 0 || layer_id >= kNLayers || M <= 0 || M > kNMaxSpBatch) return -1;
-    const auto& L = c->layers[layer_id];
-    if (!L.eng_wkv_w) return -2;
-    WENFENG_CHECK(cudaMemcpyAsync(c->d_eng_in, h_eng_bf16_batch, static_cast<size_t>(M) * 6144 * 2, cudaMemcpyHostToDevice, c->stream));
-    nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 192), 256, 0, c->stream>>>(c->d_eng_in, c->d_eng_q, c->d_eng_s, nullptr, M, 6144);
-    if (M >= c->lt_min_m && np4_cublaslt_mxfp8_bf16(
-            c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
-            L.eng_wkv_w, L.eng_wkv_swz, reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, c->d_lt_a_swz,
-            c->d_eng_kv, M, 25600, 6144, 6144, 25600, 0, 0.0f)) {
-        // Done at 180+ TF via cuBLASLt 13.11 VEC32_UE8M0!
-    } else if (M >= 1 && M <= 256 && c->smallm_tc) {
-        // Unified Zero-Penalty Multi-M BINV=1 TC across M=1..256 (0-ULP cold/cached/concurrent parity!)
-        nr_launch_mxfp8_binv(c->stream, false,
-            reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, L.eng_wkv_w, L.eng_wkv_s,
-            c->d_eng_kv, nullptr, M, 25600, 6144, 0, 6144, 25600, 0, 0, 0, 1);
-    } else if (M > 1) {
-        ntc_gemm_mxfp8_sm121_kernel<<<dim3((25600 + 127) / 128, (M + 63) / 64, 1), 256, 0, c->stream>>>(
-            reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, L.eng_wkv_w, L.eng_wkv_s,
-            c->d_eng_kv, nullptr, M, 25600, 6144, 0, 6144, 25600, 0, 0, 0);
-    } else {
-        nr_linear_mxfp8_m1_fast_kernel<<<(25600 + 15) / 16, 256, 0, c->stream>>>(
-            c->d_eng_q, c->d_eng_s, reinterpret_cast<const __nv_fp8_e4m3*>(L.eng_wkv_w), L.eng_wkv_s, c->d_eng_kv, nullptr, 25600, 6144, 0);
-    }
-    nr_engram_gate_add_batch_kernel<<<M, 256, 0, c->stream>>>(c->d_h4, c->d_eng_kv, L.eng_qw, L.eng_kw, M);
-    return 0;
-}
-
-// 0-ULP Bit-Exact TP4-Sharded Engram Proj (4x less DRAM: 39.3 MB vs 157.3 MB -> -1.00 ms/step on C1 & C4!)
-// Writes rank r's [M, 6400] directly into ag4 slot 0; caller runs ring.allgather4_bf16(M*6400, 0) + gate_add_4slot.
-extern "C" int nr_engine_engram_sharded_proj(void* handle, int layer_id, const uint16_t* h_eng_bf16_batch, int M) {
-    auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || layer_id < 0 || layer_id >= kNLayers || M <= 0 || M > 512 || !c->d_rdma_mapped) return -1;
-    const auto& L = c->layers[layer_id];
-    if (!L.eng_wkv_w) return -2;
-    WENFENG_CHECK(cudaMemcpyAsync(c->d_eng_in, h_eng_bf16_batch, static_cast<size_t>(M) * 6144 * 2, cudaMemcpyHostToDevice, c->stream));
-    nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 192), 256, 0, c->stream>>>(
-        c->d_eng_in, c->d_eng_q, c->d_eng_s, nullptr, M, 6144);
-    const size_t row_off = static_cast<size_t>(c->rank) * 6400ULL;
-    const uint8_t* w_loc = L.eng_wkv_w + row_off * 6144ULL;
-    const uint8_t* s_loc = L.eng_wkv_s + (row_off >> 5) * 192ULL;
-    __nv_bfloat16* dst   = nr_ag4_slot(c->d_rdma_mapped, 0, c->rank, M);
-    nr_launch_mxfp8_binv(c->stream, false,
-        reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, w_loc, s_loc,
-        dst, nullptr, M, 6400, 6144, 0, 6144, 6400, 0, 0, 0, 1);
-    WENFENG_CHECK(cudaStreamSynchronize(c->stream));
-    return 0;
-}
-
 extern "C" int nr_engine_engram_gate_add_4slot(void* handle, int layer_id, int M) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || layer_id < 0 || layer_id >= kNLayers || M <= 0 || M > 512 || !c->d_rdma_mapped) return -1;
@@ -3651,9 +3601,8 @@ extern "C" int nr_engine_layer_ffn_batch(
                     c->d_sub_f32, c->d_sh_out_bf16, ffn_bf16_dst, n_el);
                 ffn_wrote_bf16 = true;
             } else {
-                // Rare: M>=17 with !use_bf16 -> accumulate BF16 into F32
-                nr_bf16_to_f32_batch_kernel<<<(n_el + 255) / 256, 256, 0, c->stream>>>(c->d_sh_out_bf16, c->d_sh_out_f32, n_el);
-                ntc_f32_add_inplace_kernel<<<(n_el + 255) / 256, 256, 0, c->stream>>>(c->d_sub_f32, c->d_sh_out_f32, n_el);
+                // Rare: M>=17 with !use_bf16 -> fuse BF16 directly into F32 (avoids 32-row d_sh_out_f32 overflow!)
+                ntc_f32_add_bf16_inplace_kernel<<<(n_el + 255) / 256, 256, 0, c->stream>>>(c->d_sub_f32, c->d_sh_out_bf16, n_el);
             }
         } else {
             if (use_bf16) {
@@ -4792,9 +4741,10 @@ extern "C" int nr_engine_lm_head_batch(
     void* handle, int M, int last_only, int32_t* h_out_top1_ids, float* h_out_top1_logits
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || M <= 0 || M > kNMaxBatch) return -1;
+    if (!c || M <= 0 || M > kNMaxSpBatch) return -1;
 
     const int out_m = last_only ? 1 : M;
+    if (out_m <= 0 || out_m > kNMaxSpBatch) return -1;
     const __nv_bfloat16* h4_src = last_only ? (c->d_h4 + static_cast<size_t>(M - 1) * kNH4) : c->d_h4;
     const float* pm_src         = last_only ? (c->d_pre_mix + static_cast<size_t>(M - 1) * 4) : c->d_pre_mix;
 
@@ -4878,8 +4828,9 @@ extern "C" int nr_engine_lm_head_top64_batch(
     void* handle, int M, int last_only, int32_t* h_out_ids_64, float* h_out_logits_64
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || M <= 0 || M > kNMaxBatch) return -1;
+    if (!c || M <= 0 || M > kNMaxSpBatch) return -1;
     const int out_m = last_only ? 1 : M;
+    if (out_m <= 0 || out_m > kNMaxSmallBatch) return -1;
     const __nv_bfloat16* h4_src = last_only ? (c->d_h4 + static_cast<size_t>(M - 1) * kNH4) : c->d_h4;
     const float* pm_src         = last_only ? (c->d_pre_mix + static_cast<size_t>(M - 1) * 4) : c->d_pre_mix;
     nr_mhc_pre_rmsnorm_quant_batch_kernel<<<out_m, 256, 0, c->stream>>>(
@@ -5001,8 +4952,9 @@ extern "C" int nr_engine_lm_head_gumbel_batch(
     int32_t* h_out_top1_ids, float* h_out_top1_scores
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || M <= 0 || M > kNMaxBatch) return -1;
+    if (!c || M <= 0 || M > kNMaxSpBatch) return -1;
     const int out_m = last_only ? 1 : M;
+    if (out_m <= 0 || out_m > kNMaxSmallBatch) return -1;
     const __nv_bfloat16* h4_src = last_only ? (c->d_h4 + static_cast<size_t>(M - 1) * kNH4) : c->d_h4;
     const float* pm_src         = last_only ? (c->d_pre_mix + static_cast<size_t>(M - 1) * 4) : c->d_pre_mix;
     nr_mhc_pre_rmsnorm_quant_batch_kernel<<<out_m, 256, 0, c->stream>>>(
@@ -9181,6 +9133,7 @@ extern "C" int nr_engine_sp4_layer_w2_mxfp8_band(
                 dev_band_f32, dst_rdma, M_sp, band_cols, chunk_bytes, 4, 0, w2_det_i32);
         }
     } else {
+        if (band_nt <= 0) return -3;
         nr_launch_maybe_pdl(use_sp4_pdl && sb > 0, dim3(max_w2_chunks * band_nt), dim3(512), sizeof(Np4ResW2Dbuf32Smem), c->stream,
             np4_moe_resw2_dbuf32_kernel,
             c->d_moe_act_fp4, c->d_moe_act_sc4, L.exp_w2, L.exp_s2,
@@ -9303,6 +9256,10 @@ extern "C" int nr_engine_sp4_suspend_state(void* handle, int M_full) {
     }
     c->saved_ced_swa_min_pos = c->ced_swa_min_pos;
     c->saved_inline_snap_id  = c->inline_snap_id;
+    // P0 Fix: Clear SP4-only CED SWA lower bound & inline snap id while suspended so interleaved
+    // decode / bypass-prefill steps NEVER inherit the suspended prefill's ced_swa_min_pos!
+    c->ced_swa_min_pos = 0;
+    c->inline_snap_id  = -1;
     WENFENG_CHECK(cudaMemcpyAsync(c->d_h4_sp_save, c->d_h4, static_cast<size_t>(M_sp) * kNH4 * 2ULL, cudaMemcpyDeviceToDevice, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(c->d_pre_mix_sp_save, c->d_pre_mix, static_cast<size_t>(M_sp) * 16ULL, cudaMemcpyDeviceToDevice, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(c->d_slots_sp_save, c->d_slots, static_cast<size_t>(M_full) * 4ULL, cudaMemcpyDeviceToDevice, c->stream));

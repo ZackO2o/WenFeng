@@ -793,7 +793,18 @@ impl TieredKvStore {
                 Some((KvTier::L2RamSlab, seq_len, out))
             }
             KvTier::L3NvmeDirect => {
-                let data = self.l3.as_mut()?.read_pages(&pages, byte_len).ok()?;
+                let data_opt = self.l3.as_mut().and_then(|l3| l3.read_pages(&pages, byte_len).ok());
+                let Some(data) = data_opt else {
+                    // Fail-closed on I/O or truncated L3 slab: drop entry and persist clean index.
+                    if let Some(bad) = self.entries.remove(&key) {
+                        if let Some(l3) = self.l3.as_mut() {
+                            l3.free_pages_back(&bad.pages);
+                        }
+                        self.stats.l3_entries = self.stats.l3_entries.saturating_sub(1);
+                        self.persist_l3_index();
+                    }
+                    return None;
+                };
                 if fast_csum_64(&data) != want_csum {
                     // Fail-closed on corrupt/torn L3 slab: drop entry and persist clean index.
                     if let Some(bad) = self.entries.remove(&key) {

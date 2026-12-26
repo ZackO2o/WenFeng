@@ -6151,6 +6151,15 @@ __global__ void ntc_f32_add_inplace_kernel(
     if (i < n_elems) dst_f32[i] += src_f32[i];
 }
 
+__global__ void ntc_f32_add_bf16_inplace_kernel(
+    float* __restrict__ dst_f32,
+    const __nv_bfloat16* __restrict__ src_bf16,
+    int n_elems
+) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i < n_elems) dst_f32[i] += __bfloat162float(src_bf16[i]);
+}
+
 // ============================================================================
 // 3d. Ultra-Fast Symmetric INT8 __dp4a Router GEMV (1.97 MB vs 3.93 MB BF16 -> 0.02 ms/L!)
 // Zero-SMEM High-Occupancy INT8 __dp4a Router (0 SMEM, 0 barriers, evict_first on W_i8!)

@@ -743,6 +743,7 @@ pub struct ResidentClusterEngine {
     #[cfg(target_os = "linux")]
     pending_engram_pair: Option<(
         usize,
+        u64,
         std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
         std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
     )>,
@@ -754,6 +755,7 @@ pub struct ResidentClusterEngine {
     tiered_kv: TieredKvStore,
     tree_active: bool,
     active_batch_has_plugins: bool,
+    last_uniform_plugins: Option<(i32, u32, i32, u32, usize)>,
     hidden_probe_active: bool,
     vocab_mask_set: bool,
     last_lm_head_m: i32,
@@ -1355,6 +1357,7 @@ impl ResidentClusterEngine {
                 },
                 tree_active: false,
                 active_batch_has_plugins: false,
+                last_uniform_plugins: None,
                 hidden_probe_active: false,
                 vocab_mask_set: false,
                 last_lm_head_m: 1,
@@ -2471,6 +2474,20 @@ impl ResidentClusterEngine {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn fnv1a_engram_toks4(engram_toks4: &[[i32; 4]]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for t4 in engram_toks4 {
+            for &t in t4 {
+                for b in t.to_le_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        h
+    }
+
     /// Pre-fires Rank 0's `io_uring` L1/L14 Engram reads for the upcoming verify batch BEFORE
     /// `set_tree_meta_head` / `set_batch_plugins_head` / `CMD_OP_STEP` RDMA broadcast + `embed` + `L0`!
     pub fn prefire_engram_decode_pair_head(&mut self, engram_toks4: &[[i32; 4]]) {
@@ -2479,11 +2496,12 @@ impl ResidentClusterEngine {
             if self.rank != 0 || self.engram_worker.is_none() || engram_toks4.is_empty() {
                 return;
             }
-            if let Some((_, old_rx1, old_rx14)) = self.pending_engram_pair.take() {
+            if let Some((_, _, old_rx1, old_rx14)) = self.pending_engram_pair.take() {
                 if let Ok(Ok(b)) = old_rx1.recv() { self.eng_raw_buf = b; }
                 if let Ok(Ok(b)) = old_rx14.recv() { self.eng_raw_buf_l14 = b; }
             }
             let m = engram_toks4.len();
+            let toks_sig = Self::fnv1a_engram_toks4(engram_toks4);
             let n_eng_raw = m * ENGRAM_ROWS_PER_LAYER * 264;
             let mut rids_l1_vec = vec![0u64; m * ENGRAM_ROWS_PER_LAYER];
             let mut rids_l14_vec = vec![0u64; m * ENGRAM_ROWS_PER_LAYER];
@@ -2512,7 +2530,7 @@ impl ResidentClusterEngine {
                 tx_l1,
                 tx_l14,
             });
-            self.pending_engram_pair = Some((m, rx_l1, rx_l14));
+            self.pending_engram_pair = Some((m, toks_sig, rx_l1, rx_l14));
         }
         #[cfg(not(target_os = "linux"))]
         let _ = engram_toks4;
@@ -2559,6 +2577,9 @@ impl ResidentClusterEngine {
         a_end: i32,
         won_alt_branch: bool,
     ) -> Result<(), String> {
+        if win_rows.is_empty() {
+            return Err("tree_commit_head called with empty win_rows".into());
+        }
         let n_keep = win_rows.len().clamp(1, 16) as i32;
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&CMD_OP_TREE_COMMIT.to_le_bytes());
@@ -2826,6 +2847,11 @@ impl ResidentClusterEngine {
             let r = gl.rank as usize;
             let w_bytes = r * HIDDEN_SIZE * 2;
             let f_bytes = r * 4;
+            if gl.w_bf16.len() != r * HIDDEN_SIZE || gl.v_bf16.len() != r * HIDDEN_SIZE
+                || gl.bias.len() != r || gl.tau.len() != r
+            {
+                return Err(format!("GLP L{} shape/buffer mismatch (rank={r})", gl.layer_id));
+            }
             let mut body = vec![0u8; w_bytes * 2 + f_bytes * 2];
             unsafe {
                 std::ptr::copy_nonoverlapping(gl.w_bf16.as_ptr() as *const u8, body.as_mut_ptr(), w_bytes);
@@ -2928,6 +2954,11 @@ impl ResidentClusterEngine {
             }
         }
         self.active_batch_has_plugins = now_active;
+        self.last_uniform_plugins = if now_active && is_uniform {
+            Some((lora_ids[0], lora_scales[0].to_bits(), glp_ids[0], glp_alphas[0].to_bits(), m_upload))
+        } else {
+            None
+        };
         Ok(())
     }
 
@@ -4181,7 +4212,7 @@ impl ResidentClusterEngine {
                                     &mut loc_id, &mut loc_lg, &mut conf_p,
                                 )
                             };
-                            if rc != 0 { break; }
+                            if rc != 0 { return Err(format!("dspark_markov_c2 j={j} rc={rc}")); }
                             let global_id = self.dspark_local_to_global(loc_id);
                             send_b[0..4].copy_from_slice(&global_id.to_le_bytes());
                             send_b[4..8].copy_from_slice(&loc_lg.to_le_bytes());
@@ -4487,7 +4518,7 @@ impl ResidentClusterEngine {
                                     &mut loc_id, &mut loc_lg, &mut conf_p,
                                 )
                             };
-                            if rc != 0 { break; }
+                            if rc != 0 { return Err(format!("dspark_markov_c2 j={j} rc={rc}")); }
                             let gid = self.dspark_local_to_global(loc_id);
                             send12[0..4].copy_from_slice(&gid.to_le_bytes());
                             send12[4..8].copy_from_slice(&loc_lg.to_le_bytes());
@@ -4839,7 +4870,6 @@ impl ResidentClusterEngine {
             } else {
                 rcfg.surv_tau_c2.unwrap_or(if is_sampled { 0.20 } else { 0.14 })
             };
-            let use_marginal_conf = false;
             let mut drafts: Vec<Vec<i32>> = vec![Vec::with_capacity(steps_eff); b];
             let mut slot_pruned = vec![false; b];
             let mut cum_surv = vec![1.0f32; b];
@@ -4878,7 +4908,7 @@ impl ResidentClusterEngine {
                     send_b[bi * 8 + 4..bi * 8 + 8].copy_from_slice(&loc_lgs[bi].to_le_bytes());
                     if !slot_pruned[bi] {
                         let cp = conf_probs[bi].clamp(0.0, 1.0);
-                        let eff_p = if use_marginal_conf { cp } else { cum_surv[bi] * cp };
+                        let eff_p = cum_surv[bi] * cp;
                         if !(j >= surv_min_j && surv_tau > 0.0 && eff_p < surv_tau) {
                             all_pruned_next = false;
                         }
@@ -4901,7 +4931,7 @@ impl ResidentClusterEngine {
                     }
                     if !slot_pruned[bi] {
                         let cp = conf_probs[bi].clamp(0.0, 1.0);
-                        cum_surv[bi] = if use_marginal_conf { cp } else { cum_surv[bi] * cp };
+                        cum_surv[bi] *= cp;
                         if j >= surv_min_j && surv_tau > 0.0 && cum_surv[bi] < surv_tau {
                             slot_pruned[bi] = true;
                         } else {
@@ -5001,11 +5031,17 @@ impl ResidentClusterEngine {
             let is_same_slot = m >= 512
                 && (m & 3) == 0
                 && !spec_verify
+                && !self.hidden_probe_active
                 && lm_head_mode != LM_HEAD_ALL
                 && lm_head_mode != LM_HEAD_SLOT_ENDS
                 && slots.iter().all(|&s| s == slots[0])
                 && positions.windows(2).all(|w| w[1] == w[0] + 1);
             if self.sp4_enabled && is_same_slot {
+                // Drain any unused decode prefire before entering SP4 so it cannot leak to a later decode step!
+                if let Some((_, _, old_rx1, old_rx14)) = self.pending_engram_pair.take() {
+                    if let Ok(Ok(b)) = old_rx1.recv() { self.eng_raw_buf = b; }
+                    if let Ok(Ok(b)) = old_rx14.recv() { self.eng_raw_buf_l14 = b; }
+                }
                 return self.execute_step_sp4_local(
                     slots, tokens, positions, engram_toks4, lm_head_mode, ced_target_pos, use_top64, sample_cfgs,
                     interleave_sp4, ilv_plan_code, on_boundary,
@@ -5020,9 +5056,10 @@ impl ResidentClusterEngine {
             let n_eng_raw = m * ENGRAM_ROWS_PER_LAYER * 264;
             let use_rank0_worker = self.rank == 0 && self.engram_worker.is_some();
             let prefired_pair = if use_rank0_worker {
+                let want_sig = Self::fnv1a_engram_toks4(engram_toks4);
                 match self.pending_engram_pair.take() {
-                    Some((pm, rx1, rx14)) if pm == m => Some((rx1, rx14)),
-                    Some((_, rx1, rx14)) => {
+                    Some((pm, psig, rx1, rx14)) if pm == m && psig == want_sig => Some((rx1, rx14)),
+                    Some((_, _, rx1, rx14)) => {
                         if let Ok(Ok(b)) = rx1.recv() { self.eng_raw_buf = b; }
                         if let Ok(Ok(b)) = rx14.recv() { self.eng_raw_buf_l14 = b; }
                         None
@@ -5344,6 +5381,10 @@ impl ResidentClusterEngine {
 
             self.last_lm_head_m = m as i32;
             if lm_head_mode == LM_HEAD_SKIP {
+                // P0 Fix: Always sync c->stream before returning on LM_HEAD_SKIP (covers non-graph fallback
+                // where L39 ffn_post reads d_rdma_mapped asynchronously and dspark_seed_taps reads stack H2D!).
+                let sc = unsafe { wenfeng_kernels::nr_engine_stream_sync(self.gpu) };
+                if sc != 0 { return Err(format!("lm_head_skip sync rc={sc}")); }
                 return Ok(Vec::new());
             }
             // Skip trailing dummy SEG_BUCKETS pad rows (up to 31 rows) in Verify LM Head & AllGather!
@@ -5765,10 +5806,11 @@ impl ResidentClusterEngine {
         let sp_vis_bf16_ref = &sp_vis_bf16;
 
         let loop_res: Result<(), String> = if interleave_sp4 {
-            // On-Demand 8-Segment Layer-Boundary Interleaved SP4 Prefill (`[2, 5, 8, 11, 14, 17, 20]`).
+            // Adaptive layer-boundary interleaved SP4 Prefill (`ilv_plan_code` cadence).
             // Reuses already-prefetched L1 Engram when available (avoiding wasted NVMe I/O), and runs
             // synchronous L1/L14 Engram only on misses so `self.engram_reader` stays free for decode!
-            let _ = (tx_l1, rx_l1, tx_l14, rx_l14, tx_rids14, rx_rids14, tx_next_l1, rx_next_l1, b_next, next_l1_job);
+            let _ = (tx_l1, rx_l1, tx_l14, rx_l14, tx_rids14, rx_rids14, tx_next_l1, rx_next_l1, next_l1_job);
+            ret_b_next = Some(b_next);
             let mut ilv_pre_l1 = pre_l1_opt;
             unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(self.gpu, 0, 0, 0, 0, w2_nb); }
             let rc = unsafe {
@@ -5956,6 +5998,8 @@ impl ResidentClusterEngine {
                         self.ilv_layer_us_ewma_16k =
                             (self.ilv_layer_us_ewma_16k.saturating_mul(7) + per_layer_16k.saturating_mul(3)) / 10;
                     }
+                    let saved_sp4_has_plugins = self.active_batch_has_plugins;
+                    let saved_sp4_uniform = self.last_uniform_plugins;
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_suspend_state(self.gpu, m as i32) };
                     if rc != 0 { return Err(format!("sp4_suspend_state L{lid} rc={rc}")); }
                     let aborted = execute_sp4_boundary_with_resume(
@@ -5964,6 +6008,22 @@ impl ResidentClusterEngine {
                             if eng.rank == 0 {
                                 if let Some(ref mut cb) = on_boundary {
                                     cb(eng)?;
+                                }
+                                // P0 Fix: Restore suspended SP4 prefill's plugin bindings across all 4 ranks
+                                // BEFORE broadcasting SP4_RESUME so interleaved decode never clobbers SP4 LoRA/GLP!
+                                if eng.active_batch_has_plugins != saved_sp4_has_plugins
+                                    || eng.last_uniform_plugins != saved_sp4_uniform
+                                {
+                                    if let Some((lid0, lsc_bits, gid0, gal_bits, m_up)) = saved_sp4_uniform {
+                                        let n_r = m_up.max(1);
+                                        let lids = vec![lid0; n_r];
+                                        let lscs = vec![f32::from_bits(lsc_bits); n_r];
+                                        let gids = vec![gid0; n_r];
+                                        let gals = vec![f32::from_bits(gal_bits); n_r];
+                                        eng.set_batch_plugins_head(&lids, &lscs, &gids, &gals)?;
+                                    } else {
+                                        eng.set_batch_plugins_head(&[], &[], &[], &[])?;
+                                    }
                                 }
                             }
                             Ok(())

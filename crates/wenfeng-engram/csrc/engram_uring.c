@@ -1258,7 +1258,7 @@ static void engram_uring_cancel_and_drain(UringCtx* u, uint32_t* chead_io, size_
  *  - Per-queue max in-flight payload is ENGRAM_Q_QD (128) * 8 KiB = 1 MiB (8 MiB aggregate << 96 MiB blk-mq cap).
  *  - Tracks exact `kernel_inflight = submitted - done`; NEVER calls poll() when kernel_inflight == 0.
  *  - Enforces a 15s NVMe deadline and cancels+drains remaining CQEs on timeout so the ring stays clean. */
-static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_res) {
+static int engram_uring_submit_reap_ex(UringCtx* u, size_t n_sqes, const int* min_res, int* out_res) {
     if (n_sqes == 0) return 0;
     const uint64_t deadline_ms = now_ms_u64() + 15000ULL;
     const uint64_t expect_gen = u->batch_gen;
@@ -1267,6 +1267,9 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
     int err = 0;
     uint32_t chead = *u->cq_head;
     uint32_t cmask = *u->cq_mask;
+    if (out_res) {
+        for (size_t i = 0; i < n_sqes; ++i) out_res[i] = 0;
+    }
 
     while (submitted < n_sqes) {
         unsigned rem_sub = (unsigned)(n_sqes - submitted);
@@ -1295,6 +1298,7 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
             size_t tag = (size_t)(ud & 0xFFFFULL);
             done++;
             reaped++;
+            if (tag < n_sqes && out_res) out_res[tag] = res;
             if (tag >= n_sqes || res < min_res[tag]) {
                 err = -5;
             }
@@ -1360,6 +1364,7 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
             if (ud == UINT64_MAX || (ud >> 16) != expect_gen) continue;
             size_t tag = (size_t)(ud & 0xFFFFULL);
             done++;
+            if (tag < n_sqes && out_res) out_res[tag] = res;
             if (tag >= n_sqes || res < min_res[tag]) {
                 err = -5;
             }
@@ -1367,6 +1372,10 @@ static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_r
     }
     __atomic_store_n(u->cq_head, chead, __ATOMIC_RELEASE);
     return err;
+}
+
+static int engram_uring_submit_reap(UringCtx* u, size_t n_sqes, const int* min_res) {
+    return engram_uring_submit_reap_ex(u, n_sqes, min_res, NULL);
 }
 
 /* Batch 4-Queue Multi-Thread LBA-sorted + deduplicated + physical-page-coalesced O_DIRECT io_uring
@@ -1415,7 +1424,10 @@ static int engram_hf_read_rows_uring(
             i = j;
         }
     } else {
+        /* Validate gids fit 30-bit radix sort + valid scale table bounds before sorting. */
+        const uint64_t max_gid = (r->hf_s_rows[li] > 0 && r->hf_s_rows[li] < (1ULL << 30)) ? r->hf_s_rows[li] : (1ULL << 30);
         for (size_t i = 0; i < n_rows; ++i) {
+            if (gids[i] >= max_gid) return -8;
             r->reqs[i].page = gids[i];
             r->reqs[i].slot = 0u;
             r->reqs[i].dst_row = (uint32_t)i;
@@ -1610,18 +1622,20 @@ static int engram_hf_read_rows_uring(
         }
         if (n_sqes == 0) continue;
 
+        int s_act_res[ENGRAM_Q_QD];
         __atomic_store_n(u->sq_tail, tail, __ATOMIC_RELEASE);
-        int rc_s = engram_uring_submit_reap(u, n_sqes, s_min_res);
+        int rc_s = engram_uring_submit_reap_ex(u, n_sqes, s_min_res, s_act_res);
         if (rc_s != 0) return -6;
 
         for (size_t s = 0; s < n_sqes; ++s) {
             const uint8_t* win = q0->slab + s * 8192ULL;
             uint64_t pg0 = s_win_pg[s];
-            if (sptags && (s_win_len[s] == 4096u || s_win_len[s] == 8192u)) {
+            /* P0 Fix: Only cache 4 KiB pages actually filled by CQE res (prevents poisoning cache with stale slab bytes on EOF/short read!). */
+            if (sptags && s_act_res[s] >= 4096 && (s_win_len[s] == 4096u || s_win_len[s] == 8192u)) {
                 size_t ph0 = engram_sc_pg_hash(pg0);
                 memcpy(spdata + ph0 * 4096ULL, win, 4096);
                 sptags[ph0] = pg0;
-                if (s_win_len[s] == 8192u) {
+                if (s_win_len[s] == 8192u && s_act_res[s] >= 8192) {
                     uint64_t pg1 = pg0 + 4096ULL;
                     size_t ph1 = engram_sc_pg_hash(pg1);
                     memcpy(spdata + ph1 * 4096ULL, win + 4096, 4096);
@@ -1859,11 +1873,12 @@ int wenfeng_engram_fetch_sp4_packed(
     uint8_t* out_buckets, size_t bucket_stride_bytes, uint32_t out_counts[4]
 ) {
     WenfengEngramReader* r = (WenfengEngramReader*)handle;
-    if (!r || !row_ids || !out_buckets || !out_counts || M_full <= 0 || (M_full & 3) != 0) return -1;
+    if (!r || !row_ids || !out_buckets || !out_counts || M_full <= 0 || (M_full & 3) != 0
+        || (layer_id != 1 && layer_id != 14) || bucket_stride_bytes < 16ULL) return -1;
     const int li = (layer_id == 1) ? 0 : 1;
     const int M_sp = M_full >> 2;
     const size_t total_rows = (size_t)M_full * ENGRAM_ROWS_PER_TOK;
-    const size_t cap_per_bucket = (bucket_stride_bytes > 16ULL) ? ((bucket_stride_bytes - 16ULL) / 272ULL) : 0ULL;
+    const size_t cap_per_bucket = (bucket_stride_bytes - 16ULL) / 272ULL;
     for (int d = 0; d < 4; ++d) {
         out_counts[d] = 0u;
         memset(out_buckets + (size_t)d * bucket_stride_bytes, 0, 16);
@@ -1886,6 +1901,7 @@ int wenfeng_engram_fetch_sp4_packed(
                 uint8_t* dst_p = out_buckets + (size_t)d * bucket_stride_bytes + 16ULL + (size_t)pos * 272ULL;
                 memcpy(dst_p, &lr, 4);
                 memcpy(dst_p + 4, row_buf, 264);
+                memset(dst_p + 268, 0, 4);
                 continue;
             }
             r->uniq_pages[n_miss] = gid;
@@ -1906,6 +1922,7 @@ int wenfeng_engram_fetch_sp4_packed(
                 uint8_t* dst_p = out_buckets + (size_t)d * bucket_stride_bytes + 16ULL + (size_t)pos * 272ULL;
                 memcpy(dst_p, &lr, 4);
                 memcpy(dst_p + 4, tmp_rows + k * 264ULL, 264);
+                memset(dst_p + 268, 0, 4);
             }
         }
         for (int d = 0; d < 4; ++d) {

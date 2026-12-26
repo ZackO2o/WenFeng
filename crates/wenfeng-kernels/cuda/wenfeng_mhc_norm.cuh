@@ -381,7 +381,7 @@ __global__ void nr_mhc_post_update_bf16_batch_kernel(
     uint4* h2 = reinterpret_cast<uint4*>(h4 + static_cast<size_t>(m) * kNH4 + 2 * kNH);
     uint4* h3 = reinterpret_cast<uint4*>(h4 + static_cast<size_t>(m) * kNH4 + 3 * kNH);
     const uint4 u0 = h0[d8], u1 = h1[d8], u2 = h2[d8], u3 = h3[d8];
-    const uint4 us = __ldg(reinterpret_cast<const uint4*>(sub_bf16 + static_cast<size_t>(m) * kNH) + d8);
+    const uint4 us = np4_ld_sys_u4(reinterpret_cast<const uint4*>(sub_bf16 + static_cast<size_t>(m) * kNH) + d8);
     const float* hp = hc_post + m * 4;
     const float* hc = hc_comb + m * 16;
     const float hp0 = hp[0], hp1 = hp[1], hp2 = hp[2], hp3 = hp[3];
@@ -442,10 +442,10 @@ __global__ void nr_mhc_post_update_bf16_4way_batch_kernel(
     uint4* h3 = reinterpret_cast<uint4*>(h4 + static_cast<size_t>(m) * kNH4 + 3 * kNH);
     const uint4 u0 = h0[d8], u1 = h1[d8], u2 = h2[d8], u3 = h3[d8];
     const size_t row_off = static_cast<size_t>(m) * kNH;
-    const uint4 v0 = __ldcv(reinterpret_cast<const uint4*>(r0 + row_off) + d8);
-    const uint4 v1 = __ldcv(reinterpret_cast<const uint4*>(r1 + row_off) + d8);
-    const uint4 v2 = __ldcv(reinterpret_cast<const uint4*>(r2 + row_off) + d8);
-    const uint4 v3 = __ldcv(reinterpret_cast<const uint4*>(r3 + row_off) + d8);
+    const uint4 v0 = np4_ld_sys_u4(reinterpret_cast<const uint4*>(r0 + row_off) + d8);
+    const uint4 v1 = np4_ld_sys_u4(reinterpret_cast<const uint4*>(r1 + row_off) + d8);
+    const uint4 v2 = np4_ld_sys_u4(reinterpret_cast<const uint4*>(r2 + row_off) + d8);
+    const uint4 v3 = np4_ld_sys_u4(reinterpret_cast<const uint4*>(r3 + row_off) + d8);
 
     const float* hp = hc_post + m * 4;
     const float* hc = hc_comb + m * 16;
@@ -548,12 +548,12 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
     {
         const int d8 = tid; // 0..639 exact 1-shot!
         const uint4 u0 = h0[d8], u1 = h1[d8], u2 = h2[d8], u3 = h3[d8];
-        const uint4 v0 = __ldcv(pr0 + d8);
+        const uint4 v0 = np4_ld_sys_u4(pr0 + d8);
         uint4 v1 = make_uint4(0u, 0u, 0u, 0u), v2 = v1, v3 = v1;
         if constexpr (WAYS == 4) {
-            v1 = __ldcv(pr1 + d8);
-            v2 = __ldcv(pr2 + d8);
-            v3 = __ldcv(pr3 + d8);
+            v1 = np4_ld_sys_u4(pr1 + d8);
+            v2 = np4_ld_sys_u4(pr2 + d8);
+            v3 = np4_ld_sys_u4(pr3 + d8);
         }
         const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&u0);
         const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&u1);
@@ -740,7 +740,8 @@ __global__ void nr_mhc_post_update_batch_kernel(
     float s1 = __bfloat162float(hm[1 * kNH + d]);
     float s2 = __bfloat162float(hm[2 * kNH + d]);
     float s3 = __bfloat162float(hm[3 * kNH + d]);
-    float sub = __bfloat162float(__float2bfloat16(sub_out_f32[static_cast<size_t>(m) * kNH + d]));
+    const float raw_sub = __uint_as_float(np4_ld_sys_u32(reinterpret_cast<const uint32_t*>(sub_out_f32 + static_cast<size_t>(m) * kNH + d)));
+    float sub = __bfloat162float(__float2bfloat16(raw_sub));
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
         // Exact DeepSeek-V4.1-Flash-1214: H_out = H_in @ M_comb (column r = hc[c*4 + r]!) + hc_post[r] * sub

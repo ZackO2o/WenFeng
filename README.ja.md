@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
 </p>
 
-<h1 align="center">WenFeng v1.18.0</h1>
+<h1 align="center">WenFeng v1.18.1</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,15 +13,15 @@
 
 <p align="center">
   <strong>ゼロ依存 Pure Rust + Blackwell <code>sm_121a</code> Hugging Face Safetensors 直接推論エンジン（4&times; NVIDIA DGX Spark / GB10 向け）</strong><br/>
-  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>15.5K</code> 冷態 Prefill（TRUE <code>1M</code> <code>13.7K</code> / <code>71.3s</code>）&middot; <code>C=32</code> <code>396.3</code> / <code>381.0</code>（<code>T=1.0</code>）&middot; Prose <code>92.8</code> 冷 / <code>231.0</code> 温 · Code <code>112.0</code> / <code>99.9</code>（<code>T=1.0</code>）</strong> &middot; <code>286/286</code> 0-Spill &middot; <code>200/200</code> テスト</em>
+  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>15.5K</code> 冷態 Prefill（TRUE <code>1M</code> <code>13.7K</code> / <code>71.3s</code>）&middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code>（<code>T=1.0</code>）&middot; Prose <code>92.8</code> 冷 / <code>231.0</code> 温 · Code <code>112.0</code> / <code>105.5</code>（<code>T=1.0</code>）</strong> &middot; <code>285/285</code> 0-Spill &middot; <code>200/200</code> テスト</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.18.0-10b981?style=flat-square" alt="Release v1.18.0" />
+  <img src="https://img.shields.io/badge/release-v1.18.1-10b981?style=flat-square" alt="Release v1.18.1" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-15%2C475_Peak_%C2%B7_1M_13%2C698-14b8a6?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/Lossless_C1-Prose_92.8_%C2%B7_Code_112.0_%C2%B7_Math_115.1-059669?style=flat-square" alt="Lossless C=1" />
-  <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_381.0_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
-  <img src="https://img.shields.io/badge/SASS_Dual_Gate-286%2F286_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="286/286 0-Spill" />
+  <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
+  <img src="https://img.shields.io/badge/SASS_Dual_Gate-285%2F285_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="285/285 0-Spill" />
   <img src="https://img.shields.io/badge/Tests-200%2F200_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="200/200 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
@@ -47,7 +47,7 @@
 
 ## 4 つの技術柱
 
-1. **完全無劣化 Blackwell `sm_121a` コア**：ネイティブ `MXFP8 × MXFP4` 384 エキスパート MoE（精密 3-Tile `64×192 K=128` W1W3・512B 結合 `.sys` W2 集約 `27×`・常駐 192-CTA Engram 展開 `283×`・融合 `QKVNorm+RoPE`）、2-Barrier 200GbE RoCEv2 Ring4（`TINY_BASE=2048`）、8-Way S3-FIFO `io_uring` Engram、弾性 CUDA VMM 1M KV プール、`286/286` 0-Spill &amp; 0-Odd-UR `LDGSTS` SASS デュアルゲート（全 `wf_*` 網羅）。
+1. **完全無劣化 Blackwell `sm_121a` コア**：ネイティブ `MXFP8 × MXFP4` 384 エキスパート MoE（精密 3-Tile `64×192 K=128` W1W3・512B 結合 `.sys` W2 集約 `27×`・常駐 192-CTA Engram 展開 `283×`・融合 `QKVNorm+RoPE`）、2-Barrier 200GbE RoCEv2 Ring4（`TINY_BASE=2048`）、8-Way S3-FIFO `io_uring` Engram、弾性 CUDA VMM 1M KV プール、`285/285` 0-Spill &amp; 0-Odd-UR `LDGSTS` SASS デュアルゲート（全 `wf_*` 網羅）。
 2. **本番プロトコル &amp; 情報理論コンテキストガード**：OpenAI / Anthropic / `/v1/responses` / `/v1/nll` / `/v1/probe/hidden`、マルチ画像 `<= 4,096` 行分割 RDMA、`#/$defs` JSON Schema FSM、3 領域ノイズゲート（`-99.0%` ノイズ削減）、`128 B` `EvictionBloom`、RFC 2104 `HMAC-SHA256` テナント隔離。
 3. **ゼロコピー熱着脱プラグイン &amp; ゼロ逆伝播ベーカー**：最大 7 本の PEFT LoRA + 7 本の GLP v1–v4 を無停止ロード、Gram-Trace 信頼領域監査、実行中 `409 Conflict` 安全アンロード保護、世代隔離 `spec_alias_salt`、[bake_orth_lora.py](tools/wenfeng-lora-trainer/bake_orth_lora.py) 付属。
 4. **GB10 ハードウェア自己修復**：`ClockGuard <= 2,200 MHz` + `<= 900 MHz` 自動再ロック、`>= 85°C` 監視、cgroup v2 `MemGuard`、RAII Graph キャプチャ保護、`catch_unwind` 境界（新規 Xid `0`・Swap 増加 `0 B`）。
@@ -60,7 +60,7 @@
 # 1. 公式重みを Rank 0 のみにダウンロード（Worker は 0 GiB）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. ゼロ警告ビルド・200/200 単体テスト・286/286 SASS 監査
+# 2. ゼロ警告ビルド・200/200 単体テスト・285/285 SASS 監査
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

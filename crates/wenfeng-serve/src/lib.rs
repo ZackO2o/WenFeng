@@ -2011,8 +2011,8 @@ fn read_chunked_body_bounded<R: BufRead, F: FnMut(Duration)>(
         if out.len().saturating_add(chunk_len) > max_body {
             return Err(Err(true));
         }
-        let start = out.len();
-        out.resize(start + chunk_len, 0);
+        // Incremental bounded chunk read (<= 64 KiB scratch) prevents pre-allocating 256 MiB before reading 1 byte.
+        let mut scratch = [0u8; 65_536];
         let mut got = 0usize;
         while got < chunk_len {
             if let Some(dl) = body_deadline {
@@ -2022,9 +2022,13 @@ fn read_chunked_body_bounded<R: BufRead, F: FnMut(Duration)>(
                 }
                 set_timeout(dl.saturating_duration_since(now).max(Duration::from_millis(1)));
             }
-            match reader.read(&mut out[start + got..start + chunk_len]) {
+            let want = (chunk_len - got).min(scratch.len());
+            match reader.read(&mut scratch[..want]) {
                 Ok(0) => return Err(Err(false)),
-                Ok(n) => got += n,
+                Ok(n) => {
+                    out.extend_from_slice(&scratch[..n]);
+                    got += n;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return Err(Err(false)),
             }
@@ -2209,7 +2213,9 @@ where
         };
     }
     let cl = content_len.unwrap_or(0);
-    let mut body = vec![0u8; cl];
+    // Incremental bounded read (<= 64 KiB initial cap) prevents slow-loris Content-Length memory amplification.
+    let mut body = Vec::with_capacity(cl.min(65_536));
+    let mut scratch = [0u8; 65_536];
     let mut got = 0usize;
     while got < cl {
         if let Some(dl) = body_deadline {
@@ -2219,9 +2225,13 @@ where
             }
             set_timeout(dl.saturating_duration_since(now).max(Duration::from_millis(1)));
         }
-        match reader.read(&mut body[got..cl]) {
+        let want = (cl - got).min(scratch.len());
+        match reader.read(&mut scratch[..want]) {
             Ok(0) => return HttpReadResult::Closed,
-            Ok(n) => got += n,
+            Ok(n) => {
+                body.extend_from_slice(&scratch[..n]);
+                got += n;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return HttpReadResult::Closed,
         }
@@ -3445,19 +3455,21 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         }
         FormatDirective::JsonSchema { rf, schema } => {
             params.json_strict = true;
-            if let Some(sv) = schema {
-                // Fail-closed (issue #19): schemas the byte-level constraint
-                // FSM cannot faithfully enforce are rejected with 400 instead of
-                // silently degrading to the generic JSON grammar.
-                match crate::grammar::JsonSchemaSpec::validate_strict(sv) {
-                    Ok(compiled) => params.json_schema = Some(Arc::new(compiled)),
-                    Err(reason) => {
-                        let err_body = format!(
-                            "{{\"error\":{{\"message\":\"Unsupported json_schema: {}. The strict constraint engine supports flat object schemas with 1-64 properties, per-property type and all-string enum; nested constraints, $ref and non-string enums are rejected rather than silently ignored.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"invalid_json_schema\"}}}}",
-                            json_escape(&reason)
-                        );
-                        return send_http(stream, "400 Bad Request", "application/json", &err_body);
-                    }
+            let Some(sv) = schema else {
+                let err_body = "{\"error\":{\"message\":\"response_format.type='json_schema' requires a non-empty 'json_schema.schema' object.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"invalid_json_schema\"}}";
+                return send_http(stream, "400 Bad Request", "application/json", err_body);
+            };
+            // Fail-closed (issue #19): schemas the byte-level constraint
+            // FSM cannot faithfully enforce are rejected with 400 instead of
+            // silently degrading to the generic JSON grammar.
+            match crate::grammar::JsonSchemaSpec::validate_strict(sv) {
+                Ok(compiled) => params.json_schema = Some(Arc::new(compiled)),
+                Err(reason) => {
+                    let err_body = format!(
+                        "{{\"error\":{{\"message\":\"Unsupported json_schema: {}. The strict constraint engine supports flat object schemas with 1-64 properties, per-property type and all-string enum; nested constraints, $ref and non-string enums are rejected rather than silently ignored.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"invalid_json_schema\"}}}}",
+                        json_escape(&reason)
+                    );
+                    return send_http(stream, "400 Bad Request", "application/json", &err_body);
                 }
             }
             let note = format!(
@@ -4803,10 +4815,10 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         }
         let stop_reason = if hit_stop {
             "stop_sequence"
-        } else if comp_toks >= params.max_tokens {
-            "max_tokens"
         } else if emitted_tool_use {
             "tool_use"
+        } else if comp_toks >= params.max_tokens {
+            "max_tokens"
         } else {
             "end_turn"
         };
@@ -4934,10 +4946,10 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         }
         let stop_reason = if hit_stop {
             "stop_sequence"
-        } else if comp_toks >= params.max_tokens {
-            "max_tokens"
         } else if !all_calls.is_empty() {
             "tool_use"
+        } else if comp_toks >= params.max_tokens {
+            "max_tokens"
         } else {
             "end_turn"
         };
@@ -5578,7 +5590,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         sys_prefix_split_pos,
         false,
         |tok| {
-            if tok == TOKEN_THINK_END {
+            if tok == TOKEN_THINK_END && in_think {
                 think_text.push_str(&think_dec.finish());
                 in_think = false;
                 return true;
