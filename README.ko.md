@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.13.0</h1>
+<h1 align="center">WenFeng v1.14.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,18 +17,18 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.13.0-10b981?style=flat-square" alt="Release v1.13.0" />
-  <img src="https://img.shields.io/badge/Swarm--Native-CoW_Fanout_%C2%B7_Priority_%C2%B7_TTL_Pin_%C2%B7_SSE-06b6d4?style=flat-square" alt="Swarm-Native" />
+  <img src="https://img.shields.io/badge/release-v1.14.0-10b981?style=flat-square" alt="Release v1.14.0" />
+  <img src="https://img.shields.io/badge/Context_Intel-3--Regime_%C2%B7_128B_Bloom_%C2%B7_HMAC--SHA256-06b6d4?style=flat-square" alt="Context Intel" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="271/271 0-Spill" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold" />
   <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse" />
-  <img src="https://img.shields.io/badge/Tests-156%2F156_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="156/156 PASS" />
+  <img src="https://img.shields.io/badge/Tests-164%2F164_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="164/164 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.13.0 실측 벤치마크](assets/wenfeng_benchmarks.png)
+![WenFeng v1.14.0 실측 벤치마크](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -44,6 +44,17 @@ CUDA 전문가가 아니어도 **4대의 NVIDIA DGX Spark (GB10)** 에서 **순�
 | **⚡ 캐시된 문맥에 이어서 질문 (`32K` / `256K`)** | **`0.028초`** (`128만 tok/s`) / **`0.028초`** (`859만 tok/s`) | 28 ms 만에 즉시 재개되며 `T=0` 콜드/웜 출력이 비트 단위로 동일합니다 (`match=true`). |
 | **✍️ 단일 vs 32명 동시 다양한 대화 (`C=32` 역대 최고 기록)** | 단일 **`121.0`** (수학) · **`117.3`** (코드) · **`393.5 tok/s`** (`C=32`, `372.3 @ T=1.0`) | 2-Barrier Ring4 A2A 와 3-bit Engram 으로 `C=32` **`393.5 tok/s`** 신기록 달성 (`32/32`, TTFT 편차 `1 ms`). |
 | **🛡️ UMA 메모리 여유 &amp; 8테넌트 프로덕션 폭주 (`14/14` 통과)** | **`+3.78 GiB`** UMA 확보 (Rank 0 여유 **`22.82 GiB`**) · **`14.22초`** 전 통과 · 신규 Xid **`0`** | 3-bit 차분 Engram 스케일로 RAM 절반 절감 (`5.72 → 2.86 GiB`), 스케일 NVMe IOPS `0` · Swap 증가 `0 B`. |
+
+---
+
+## WenFeng v1.14.0 주요 혁신 (정보이론 컨텍스트 가드 · LoRA 신뢰영역 감사 · 전 1M 투기 색인 · HMAC 멀티테넌트 격리)
+
+**100% 오리지널 순수 Rust (외부 crate 제로)** 로 `ΔNLL = 0.00000000` · `271/271` 0-Spill SASS 를 유지하면서 **`164/164` 단위 테스트** · **`9/9` 실측 E2E** · **`3/3` 적대적 장문 프로브** 전 통과 (신규 Xid `0` · Swap 증가 `0 B`):
+
+1. **🧠 3-Regime 노이즈 게이트 + 제로 정규식 3축 현저성 + `128 B` Fail-Closed Bloom (`POST /v1/context/analyze|distill`)**: 클린 코드 오탐 `0.00%`, 노이즈 홍수 프롬프트를 **`8,707 → 86` tok (`-99.0%`)** 절감하면서도 매립 시크릿 100% 복원.
+2. **🔬 외부 PEFT LoRA `O(r²(K+N))` Gram-Trace 신뢰영역 감사 (`plugins.rs`)**: 로드 시 `< 1 ms` 로 전 레이어 Frobenius 노름 진단 (기본 가중치 무변조 · 옵션 `max_fro_norm` 대칭 클램프).
+3. **⚡ 전 1M 노이즈 스킵 투기 색인 (`PldIndex` / `SpecMem`) + 2-bit 의미 가중 Radix LFU (`resident.rs`)**: 64K 윈도우를 넘어 전 1M 구간 0-ULP 무손실 드래프팅 및 고동시성 노이즈 리프 우선 축출.
+4. **🔐 RFC 2104 `HMAC-SHA256` 테넌트 격리 (`/v1/state/save|load`, 불일치 HTTP `403` · 일치 `4.12 ms` HTTP `200`)** + 독립 [`tools/wenfeng-lora-trainer/`](tools/wenfeng-lora-trainer/) · `wenfeng_swarm.py --strip-noise --diff-patch` · `wenfeng bench --suite adversarial` (`3/3 PASS`).
 
 ---
 

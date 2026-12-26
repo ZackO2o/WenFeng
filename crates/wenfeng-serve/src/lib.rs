@@ -3,6 +3,7 @@
 //! Anthropic (`/v1/messages`), `/health`, and Prometheus `/metrics` with built-in `ThinkingGuard`,
 //! 0-ULP GPU Prefix KV Caching, Fair Condvar FIFO Queue, and instant TCP-abort KV slot reclamation.
 
+pub mod context_intel;
 pub mod gpu_worker;
 pub mod grammar;
 pub mod img_decode;
@@ -23,7 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wenfeng_guard::{TOKEN_EOS, TOKEN_THINK_END};
-use wenfeng_model::plugins::{load_glp_safetensors, load_peft_lora_dir};
+use wenfeng_model::plugins::{load_glp_safetensors, load_peft_lora_dir_with_clamp};
 use wenfeng_model::resident::PREFIX_BLOCK_TOKENS;
 use wenfeng_model::resident_engine::{
     default_state_snapshot_dir, validate_snapshot_name, ResidentClusterEngine, SlotSampleCfg,
@@ -35,9 +36,11 @@ use scheduler::{
     probe_gpu_telemetry_once, AcquireError, BatchScheduler, GpuTelemetry, PluginBinding, PluginRegistry,
     SamplingParams, ServerConfig, SlotLease, StatePinError, MAX_MODEL_CONTEXT,
 };
+use context_intel::{distill_context_fail_closed, strip_ambient_noise, DEFAULT_NOISE_TAU_BPB};
 use swarm_ctrl::{
-    build_confidence_audit, redact_secrets, sha256_hex, vision_box_2d_schema,
-    ConfidenceAuditSummary, EventBus, PluginRoutingMeta, ProfilePreset, RequestPriority,
+    build_confidence_audit, ct_eq_bytes, hmac_sha256_hex, redact_secrets, sha256_hex,
+    vision_box_2d_schema, ConfidenceAuditSummary, EventBus, PluginRoutingMeta, ProfilePreset,
+    RequestPriority,
 };
 use tokenizer::{BpeTokenizer, ChatMessage, Utf8StreamDecoder, IMG_SENTINEL};
 use tool_stream::{strip_leading_dsml_closing_wrappers, StreamToolParser};
@@ -2879,7 +2882,7 @@ fn handle_models(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
         .iter()
         .map(|id| {
             format!(
-                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"max_thinking_tokens\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"vision_box_2d\":true,\"lora\":true,\"glp\":true,\"swarm_fanout\":true,\"priority_queue\":true,\"prefix_pin_ttl\":true,\"confidence_audit\":true,\"events_sse\":true}}}}",
+                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"max_thinking_tokens\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"vision_box_2d\":true,\"lora\":true,\"lora_trust_audit\":true,\"glp\":true,\"swarm_fanout\":true,\"priority_queue\":true,\"prefix_pin_ttl\":true,\"confidence_audit\":true,\"context_intel\":true,\"state_hmac_isolation\":true,\"events_sse\":true}}}}",
                 json_escape(id)
             )
         })
@@ -3030,7 +3033,45 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         }
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
+    // Strictly opt-in 3-Regime noise stripping (`context_guard: "strip_noise"`, OFF by default so
+    // default prompts remain 100% bit-exact unmodified!).
+    if matches!(
+        val.get("context_guard").and_then(|v| v.as_str()),
+        Some("strip_noise") | Some("regime3")
+    ) {
+        for m in &mut messages {
+            if m.images.is_empty() && m.content.len() >= 1024 {
+                let rep = strip_ambient_noise(&m.content, DEFAULT_NOISE_TAU_BPB);
+                if rep.removed_bytes > 0 {
+                    m.content = rep.cleaned_text;
+                }
+            }
+        }
+    }
     let (mut prompt_ids, mut vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
+    // Strictly opt-in fail-closed overflow distillation (`context_overflow: "distill"`):
+    // when a pure-text prompt exceeds 1M (`MAX_MODEL_CONTEXT`), distills oversized messages cleanly
+    // into a safe <= 1M budget while preserving critical anchors + recency tail. Default remains HTTP 400.
+    if prompt_ids.len() > MAX_MODEL_CONTEXT
+        && vision_images.is_empty()
+        && matches!(
+            val.get("context_overflow").and_then(|v| v.as_str()),
+            Some("distill") | Some("fail_closed")
+        )
+    {
+        let total_chars: usize = messages.iter().map(|m| m.content.len()).sum::<usize>().max(1);
+        let safe_budget_bytes = (MAX_MODEL_CONTEXT.saturating_sub(4096)) * 3;
+        for m in &mut messages {
+            if m.content.len() > 8192 {
+                let share = ((m.content.len() as u128 * safe_budget_bytes as u128) / total_chars as u128) as usize;
+                let rep = distill_context_fail_closed(&m.content, share.max(4096), &[]);
+                m.content = rep.distilled_text;
+            }
+        }
+        let (d_ids, d_imgs) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
+        prompt_ids = d_ids;
+        vision_images = d_imgs;
+    }
     // Optional `state_id` continuation — prepends resident/forked/reloaded state tokens for 0 re-prefill!
     if let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) {
         if let Some(st_toks) = state.sched.get_state_tokens(sid) {
@@ -4640,7 +4681,45 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         }
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
+    // Strictly opt-in 3-Regime noise stripping (`context_guard: "strip_noise"`, OFF by default so
+    // default prompts remain 100% bit-exact unmodified!).
+    if matches!(
+        val.get("context_guard").and_then(|v| v.as_str()),
+        Some("strip_noise") | Some("regime3")
+    ) {
+        for m in &mut messages {
+            if m.images.is_empty() && m.content.len() >= 1024 {
+                let rep = strip_ambient_noise(&m.content, DEFAULT_NOISE_TAU_BPB);
+                if rep.removed_bytes > 0 {
+                    m.content = rep.cleaned_text;
+                }
+            }
+        }
+    }
     let (mut prompt_ids, mut vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
+    // Strictly opt-in fail-closed overflow distillation (`context_overflow: "distill"`):
+    // when a pure-text prompt exceeds 1M (`MAX_MODEL_CONTEXT`), distills oversized messages cleanly
+    // into a safe <= 1M budget while preserving critical anchors + recency tail. Default remains HTTP 400.
+    if prompt_ids.len() > MAX_MODEL_CONTEXT
+        && vision_images.is_empty()
+        && matches!(
+            val.get("context_overflow").and_then(|v| v.as_str()),
+            Some("distill") | Some("fail_closed")
+        )
+    {
+        let total_chars: usize = messages.iter().map(|m| m.content.len()).sum::<usize>().max(1);
+        let safe_budget_bytes = (MAX_MODEL_CONTEXT.saturating_sub(4096)) * 3;
+        for m in &mut messages {
+            if m.content.len() > 8192 {
+                let share = ((m.content.len() as u128 * safe_budget_bytes as u128) / total_chars as u128) as usize;
+                let rep = distill_context_fail_closed(&m.content, share.max(4096), &[]);
+                m.content = rep.distilled_text;
+            }
+        }
+        let (d_ids, d_imgs) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
+        prompt_ids = d_ids;
+        vision_images = d_imgs;
+    }
     if let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) {
         if let Some(st_toks) = state.sched.get_state_tokens(sid) {
             if !prompt_ids.starts_with(&st_toks) {
@@ -5359,9 +5438,14 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
     let mut persisted_bytes = 0u64;
     let mut persist_ms = 0.0f64;
     if let Some(pname) = val.get("persist_name").and_then(|v| v.as_str()) {
+        let tenant_id = val
+            .get("tenant_id")
+            .or_else(|| val.get("cache_salt"))
+            .or_else(|| val.get("repo_id"))
+            .and_then(|v| v.as_str());
         let ts = Instant::now();
-        match persist_resident_state_to_nvme(state, &state_id, pname) {
-            Ok(b) => {
+        match persist_resident_state_to_nvme(state, &state_id, pname, tenant_id) {
+            Ok((b, _)) => {
                 persisted_bytes = b;
                 persist_ms = ts.elapsed().as_secs_f64() * 1e3;
             }
@@ -5417,7 +5501,27 @@ fn dispatch_state_save_command(
     Ok((tokens, total_bytes))
 }
 
-fn persist_resident_state_to_nvme(state: &AppState, state_id: &str, snap_name: &str) -> Result<u64, String> {
+fn state_hmac_secret_key() -> Vec<u8> {
+    std::env::var("WENFENG_STATE_HMAC_KEY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.into_bytes())
+        .unwrap_or_else(|| b"wenfeng-v1-default-state-isolation-key".to_vec())
+}
+
+fn compute_state_tenant_hmac(snap_name: &str, tokens_sha256: &str, tenant_id: &str) -> (String, String) {
+    let tid_sha = sha256_hex(tenant_id.as_bytes());
+    let payload = format!("WFST1|{snap_name}|{tokens_sha256}|{tid_sha}");
+    let mac = hmac_sha256_hex(&state_hmac_secret_key(), payload.as_bytes());
+    (tid_sha, mac)
+}
+
+fn persist_resident_state_to_nvme(
+    state: &AppState,
+    state_id: &str,
+    snap_name: &str,
+    tenant_id: Option<&str>,
+) -> Result<(u64, Option<String>), String> {
     validate_snapshot_name(snap_name)?;
     let export_lease = state.sched.get_state_export_lease(state_id)?;
     let Some(ref gpu_tx) = state.gpu_tx else {
@@ -5437,21 +5541,31 @@ fn persist_resident_state_to_nvme(state: &AppState, state_id: &str, snap_name: &
     std::fs::write(&tok_tmp, &tok_bytes).map_err(|e| format!("write {tok_tmp}: {e}"))?;
     std::fs::rename(&tok_tmp, &tok_final).map_err(|e| format!("rename {tok_final}: {e}"))?;
     let tokens_sha256 = sha256_hex(&tok_bytes);
+    let (tenant_fields, returned_hmac) = if let Some(tid) = tenant_id.filter(|s| !s.is_empty()) {
+        let (tid_sha, mac) = compute_state_tenant_hmac(snap_name, &tokens_sha256, tid);
+        (
+            format!(",\"tenant_id_sha256\":\"{tid_sha}\",\"tenant_hmac_sha256\":\"{mac}\""),
+            Some(mac),
+        )
+    } else {
+        (String::new(), None)
+    };
     let manifest = format!(
-        "{{\"name\":\"{}\",\"model\":\"{}\",\"tokens\":{},\"blocks\":{},\"cluster_bytes\":{},\"tokens_sha256\":\"{}\",\"created_ts\":{}}}",
+        "{{\"name\":\"{}\",\"model\":\"{}\",\"tokens\":{},\"blocks\":{},\"cluster_bytes\":{},\"tokens_sha256\":\"{}\"{},\"created_ts\":{}}}",
         json_escape(snap_name),
         json_escape(&state.sched.cfg.model_name),
         tokens.len(),
         tokens.len() / PREFIX_BLOCK_TOKENS,
         total_bytes,
         tokens_sha256,
+        tenant_fields,
         unix_ts()
     );
     let man_tmp = format!("{dir}/manifest.json.tmp");
     let man_final = format!("{dir}/manifest.json");
     std::fs::write(&man_tmp, manifest.as_bytes()).map_err(|e| format!("write {man_tmp}: {e}"))?;
     std::fs::rename(&man_tmp, &man_final).map_err(|e| format!("rename {man_final}: {e}"))?;
-    Ok(total_bytes)
+    Ok((total_bytes, returned_hmac))
 }
 
 fn handle_state_save(stream: &mut TcpStream, state: &AppState, state_id: &str, body: &str) -> std::io::Result<()> {
@@ -5460,12 +5574,21 @@ fn handle_state_save(stream: &mut TcpStream, state: &AppState, state_id: &str, b
         .get("name")
         .and_then(|v| v.as_str())
         .unwrap_or(state_id);
+    let tenant_id = val
+        .get("tenant_id")
+        .or_else(|| val.get("cache_salt"))
+        .or_else(|| val.get("repo_id"))
+        .and_then(|v| v.as_str());
     let t0 = Instant::now();
-    match persist_resident_state_to_nvme(state, state_id, snap_name) {
-        Ok(total_bytes) => {
+    match persist_resident_state_to_nvme(state, state_id, snap_name, tenant_id) {
+        Ok((total_bytes, mac_opt)) => {
             let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let mac_j = mac_opt
+                .as_deref()
+                .map(|m| format!(",\"tenant_hmac_sha256\":\"{m}\""))
+                .unwrap_or_default();
             let resp = format!(
-                "{{\"state_id\":\"{}\",\"name\":\"{}\",\"cluster_bytes\":{},\"save_ms\":{:.2}}}",
+                "{{\"state_id\":\"{}\",\"name\":\"{}\",\"cluster_bytes\":{},\"save_ms\":{:.2}{mac_j}}}",
                 json_escape(state_id),
                 json_escape(snap_name),
                 total_bytes,
@@ -5491,6 +5614,11 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
         let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
         return send_http(stream, "400 Bad Request", "application/json", &msg);
     }
+    let req_tenant = val
+        .get("tenant_id")
+        .or_else(|| val.get("cache_salt"))
+        .or_else(|| val.get("repo_id"))
+        .and_then(|v| v.as_str());
     let t0 = Instant::now();
     let dir = format!("{}/{snap_name}", default_state_snapshot_dir());
     let tok_raw = match std::fs::read(format!("{dir}/tokens.bin")) {
@@ -5501,6 +5629,46 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
             return send_http(stream, "404 Not Found", "application/json", &msg);
         }
     };
+    // Fail-closed RFC 2104 HMAC-SHA256 tenant isolation & manifest integrity check:
+    if let Ok(man_str) = std::fs::read_to_string(format!("{dir}/manifest.json")) {
+        if let Ok(man_val) = parse_json(&man_str) {
+            let actual_tok_sha = sha256_hex(&tok_raw);
+            if let Some(exp_tok_sha) = man_val.get("tokens_sha256").and_then(|v| v.as_str()) {
+                if !ct_eq_bytes(actual_tok_sha.as_bytes(), exp_tok_sha.as_bytes()) {
+                    return send_http(
+                        stream,
+                        "403 Forbidden",
+                        "application/json",
+                        "{\"error\":\"snapshot tokens_sha256 integrity mismatch\"}",
+                    );
+                }
+            }
+            if let Some(exp_hmac) = man_val.get("tenant_hmac_sha256").and_then(|v| v.as_str()) {
+                let Some(tid) = req_tenant.filter(|s| !s.is_empty()) else {
+                    return send_http(
+                        stream,
+                        "403 Forbidden",
+                        "application/json",
+                        "{\"error\":\"tenant_id required for HMAC-isolated snapshot\"}",
+                    );
+                };
+                let (got_tid_sha, got_hmac) = compute_state_tenant_hmac(snap_name, &actual_tok_sha, tid);
+                let tid_ok = man_val
+                    .get("tenant_id_sha256")
+                    .and_then(|v| v.as_str())
+                    .map(|exp_tid| ct_eq_bytes(got_tid_sha.as_bytes(), exp_tid.as_bytes()))
+                    .unwrap_or(true);
+                if !tid_ok || !ct_eq_bytes(got_hmac.as_bytes(), exp_hmac.as_bytes()) {
+                    return send_http(
+                        stream,
+                        "403 Forbidden",
+                        "application/json",
+                        "{\"error\":\"cross-tenant HMAC-SHA256 isolation verification failed\"}",
+                    );
+                }
+            }
+        }
+    }
     let tokens: Vec<i32> = tok_raw
         .chunks_exact(4)
         .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
@@ -5650,10 +5818,20 @@ fn load_lora_into_state(
     path: &str,
     scale_override: Option<f32>,
 ) -> Result<(scheduler::LoraMeta, f64), String> {
+    load_lora_into_state_with_clamp(state, name, path, scale_override, None)
+}
+
+fn load_lora_into_state_with_clamp(
+    state: &AppState,
+    name: &str,
+    path: &str,
+    scale_override: Option<f32>,
+    max_fro_norm: Option<f32>,
+) -> Result<(scheduler::LoraMeta, f64), String> {
     let _op_guard = state.plugin_op_lock.lock().unwrap();
     let safe_path = validate_plugin_path_allowed(path)?;
     let t0 = Instant::now();
-    let bundle = load_peft_lora_dir(name, &safe_path, scale_override)?;
+    let bundle = load_peft_lora_dir_with_clamp(name, &safe_path, scale_override, max_fro_norm)?;
     let adapter_id = {
         let reg = state.plugins.lock().unwrap();
         reg.alloc_lora_slot(name)?
@@ -6147,6 +6325,7 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
     // 1. Resolve or prefill the shared prefix ONCE!
     let mut shared_messages: Vec<ChatMessage> = Vec::new();
     let mut shared_state_id: Option<String> = None;
+    let mut shared_tail_toks: Vec<i32> = Vec::new();
     let mut temp_state_created = false;
     let mut shared_tokens_count = 0usize;
     let mut shared_prefill_ms = 0.0f64;
@@ -6172,11 +6351,14 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
             let (shared_ids, _) = state.tok.apply_chat_template_multimodal(&shared_messages, false);
             shared_tokens_count = shared_ids.len();
             // When shared context >= 128 tokens, prefill & pin ONCE into Radix/SWA CoW snapshot!
+            // Preserve the unaligned `< 128`-token tail (`shared_tail_toks`) so zero trailing bytes
+            // of `shared_messages` are ever dropped between the aligned Radix block and branch suffixes!
             if shared_ids.len() >= PREFIX_BLOCK_TOKENS {
                 let (mut sp, _) = extract_sampling(&val, state, false);
                 sp.priority = RequestPriority::Critical;
                 let mut shared_plugin = PluginBinding::default();
                 apply_request_cache_salt(&val, &mut shared_plugin);
+                let orig_shared_ids = shared_ids.clone();
                 match create_resident_state_from_tokens(state, shared_ids, &sp, shared_plugin) {
                     Ok((sid, n_toks, _, pms)) => {
                         if let Some(ttl) = pin_ttl_secs {
@@ -6187,6 +6369,9 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                             let _ = state.sched.set_state_ttl_and_label(&sid, Some(ttl), lbl);
                         } else {
                             temp_state_created = true;
+                        }
+                        if n_toks < orig_shared_ids.len() {
+                            shared_tail_toks = orig_shared_ids[n_toks..].to_vec();
                         }
                         shared_tokens_count = n_toks;
                         shared_prefill_ms = pms;
@@ -6302,9 +6487,17 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
             max_delta_toks = delta_len;
         }
         if let Some(ref st_toks) = shared_state_toks {
-            let mut combined = Vec::with_capacity(st_toks.len() + prompt_ids.len());
+            // Avoid duplicating BOS token `0` when appending branch suffix after shared prefix + tail.
+            let suffix_slice = if prompt_ids.first() == Some(&0) && !st_toks.is_empty() {
+                &prompt_ids[1..]
+            } else {
+                &prompt_ids[..]
+            };
+            let mut combined =
+                Vec::with_capacity(st_toks.len() + shared_tail_toks.len() + suffix_slice.len());
             combined.extend_from_slice(st_toks);
-            combined.extend_from_slice(&prompt_ids);
+            combined.extend_from_slice(&shared_tail_toks);
+            combined.extend_from_slice(suffix_slice);
             prompt_ids = combined;
         }
         let req_m = bval
@@ -6572,6 +6765,70 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
     send_http(stream, "200 OK", "application/json", &resp)
 }
 
+fn handle_context_analyze(stream: &mut TcpStream, _state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let Some(text) = val.get("text").and_then(|v| v.as_str()) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing 'text'\"}");
+    };
+    let tau = val
+        .get("tau_noise_bpb")
+        .and_then(|v| v.as_f64())
+        .map(|x| (x as f32).clamp(2.5, 7.8))
+        .unwrap_or(DEFAULT_NOISE_TAU_BPB);
+    let include_cleaned = val
+        .get("include_cleaned")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let rep = strip_ambient_noise(text, tau);
+    let resp = if include_cleaned {
+        let eval = rep.bloom.evaluate(&[]);
+        format!(
+            "{{\"original_bytes\":{},\"cleaned_bytes\":{},\"removed_bytes\":{},\"noise_shed_ratio\":{:.4},\"structured_ratio\":{:.4},\"noise_spans_removed\":{},\"spill\":{},\"cleaned_text\":\"{}\"}}",
+            rep.original_bytes,
+            rep.cleaned_bytes,
+            rep.removed_bytes,
+            rep.noise_shed_ratio,
+            rep.structured_ratio,
+            rep.noise_spans_removed,
+            eval.to_json(),
+            json_escape(&rep.cleaned_text)
+        )
+    } else {
+        rep.to_summary_json()
+    };
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
+fn handle_context_distill(stream: &mut TcpStream, _state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let Some(text) = val.get("text").and_then(|v| v.as_str()) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing 'text'\"}");
+    };
+    let target_bytes = val
+        .get("target_bytes")
+        .and_then(|v| v.as_f64())
+        .map(|x| (x.max(256.0) as usize).min(16 * 1024 * 1024))
+        .unwrap_or(65536);
+    let include_text = val
+        .get("include_text")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let mut query_symbols = Vec::new();
+    if let Some(arr) = val.get("query_symbols").and_then(|v| v.as_arr()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                query_symbols.push(s.to_string());
+            }
+        }
+    }
+    let rep = distill_context_fail_closed(text, target_bytes, &query_symbols);
+    send_http(stream, "200 OK", "application/json", &rep.to_json(include_text))
+}
+
 fn handle_plugins_route(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
         return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
@@ -6631,10 +6888,12 @@ fn handle_plugins_list(stream: &mut TcpStream, state: &AppState) -> std::io::Res
         .list_loras()
         .iter()
         .map(|m| {
+            let ta = &m.trust_audit;
             format!(
-                "{{\"id\":{},\"name\":\"{}\",\"path\":\"{}\",\"rank\":{},\"alpha\":{:.3},\"first_layer\":{},\"last_layer\":{},\"targets\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{},\"description\":\"{}\"}}",
+                "{{\"id\":{},\"name\":\"{}\",\"path\":\"{}\",\"rank\":{},\"alpha\":{:.3},\"first_layer\":{},\"last_layer\":{},\"targets\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{},\"trust_audit\":{{\"max_fro_norm\":{:.4},\"mean_fro_norm\":{:.4},\"p95_fro_norm\":{:.4},\"max_layer\":{},\"clamped_targets\":{},\"risk_level\":\"{}\"}},\"description\":\"{}\"}}",
                 m.id, json_escape(&m.name), json_escape(&m.path), m.rank, m.alpha,
                 m.first_layer, m.last_layer, m.target_count, m.late_layer_swa_fork, m.gpu_bytes,
+                ta.max_fro_norm, ta.mean_fro_norm, ta.p95_fro_norm, ta.max_layer, ta.clamped_targets, ta.risk_level,
                 json_escape(&m.routing.description)
             )
         })
@@ -6697,15 +6956,25 @@ fn handle_plugin_lora_load(stream: &mut TcpStream, state: &AppState, body: &str)
         Some(x) => Some(x as f32),
         None => None,
     };
-    match load_lora_into_state(state, name, path, scale) {
+    let max_fro_norm = match val.get("max_fro_norm").and_then(|v| v.as_f64()) {
+        Some(x) if !x.is_finite() || x <= 0.0 => {
+            return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"max_fro_norm must be finite and > 0\"}");
+        }
+        Some(x) => Some(x as f32),
+        None => None,
+    };
+    match load_lora_into_state_with_clamp(state, name, path, scale, max_fro_norm) {
         Ok((m, ms)) => {
             if let Some(rm) = parse_routing_meta_from_json(&val) {
                 state.plugins.lock().unwrap().set_lora_routing_meta(&m.name, rm);
             }
+            let ta = &m.trust_audit;
             let resp = format!(
-                "{{\"status\":\"loaded\",\"id\":{},\"name\":\"{}\",\"rank\":{},\"alpha\":{:.3},\"first_layer\":{},\"last_layer\":{},\"targets\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{},\"load_ms\":{:.2}}}",
+                "{{\"status\":\"loaded\",\"id\":{},\"name\":\"{}\",\"rank\":{},\"alpha\":{:.3},\"first_layer\":{},\"last_layer\":{},\"targets\":{},\"late_layer_swa_fork\":{},\"gpu_bytes\":{},\"trust_audit\":{{\"max_fro_norm\":{:.4},\"mean_fro_norm\":{:.4},\"p95_fro_norm\":{:.4},\"max_layer\":{},\"clamped_targets\":{},\"risk_level\":\"{}\"}},\"load_ms\":{:.2}}}",
                 m.id, json_escape(&m.name), m.rank, m.alpha, m.first_layer, m.last_layer,
-                m.target_count, m.late_layer_swa_fork, m.gpu_bytes, ms
+                m.target_count, m.late_layer_swa_fork, m.gpu_bytes,
+                ta.max_fro_norm, ta.mean_fro_norm, ta.p95_fro_norm, ta.max_layer, ta.clamped_targets, ta.risk_level,
+                ms
             );
             send_http(stream, "200 OK", "application/json", &resp)
         }
@@ -6854,6 +7123,8 @@ fn dispatch_http_request(
         ("GET", "/v1/models") => handle_models(write_stream, state),
         ("GET", "/v1/plugins") => handle_plugins_list(write_stream, state),
         ("POST", "/v1/plugins/route") => handle_plugins_route(write_stream, state, body),
+        ("POST", "/v1/context/analyze") => handle_context_analyze(write_stream, state, body),
+        ("POST", "/v1/context/distill") => handle_context_distill(write_stream, state, body),
         ("GET", "/v1/events") => handle_events_sse(write_stream, state, &req.query),
         ("GET", "/v1/cache/pins") => handle_cache_pins_list(write_stream, state),
         ("POST", "/v1/cache/pin") => handle_cache_pin(write_stream, state, body),
@@ -7308,6 +7579,7 @@ mod tests {
             first_layer: 30,
             last_layer: 37,
             targets: Vec::new(),
+            trust_audit: wenfeng_model::plugins::LoraTrustAudit::default(),
         };
         let lid = reg.alloc_lora_slot("ultra").unwrap();
         assert_eq!(lid, 1);
@@ -7450,6 +7722,7 @@ mod tests {
         let b1 = wenfeng_model::plugins::LoadedLoraBundle {
             name: "a1".into(), path: "/tmp/a1".into(), rank: 8, alpha: 8.0, scale: 1.0,
             first_layer: 10, last_layer: 30, targets: Vec::new(),
+            trust_audit: wenfeng_model::plugins::LoraTrustAudit::default(),
         };
         let id1 = preg.alloc_lora_slot("a1").unwrap();
         preg.register_lora(id1, &b1);

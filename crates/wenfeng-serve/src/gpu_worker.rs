@@ -393,12 +393,39 @@ impl SpecMem {
         }
     }
 
+    #[inline]
+    fn block_is_low_value_noise(block: &[i32]) -> bool {
+        if block.len() < 64 {
+            return false;
+        }
+        let mut tmp = [0i32; 128];
+        let n = block.len().min(128);
+        tmp[..n].copy_from_slice(&block[..n]);
+        tmp[..n].sort_unstable();
+        let mut uniq = 1usize;
+        for i in 1..n {
+            if tmp[i] != tmp[i - 1] {
+                uniq += 1;
+            }
+        }
+        // Skip sustained incompressible random hashes (`>= 94.5%` unique) or degenerate loops (`<= 8%` unique)
+        uniq * 100 >= n * 95 || uniq * 100 <= n * 8
+    }
+
     fn record_slice(&mut self, alias_salt: u64, seq: &[i32]) {
         if !self.enabled || seq.len() < 4 {
             return;
         }
-        let start = seq.len().saturating_sub(2048);
-        self.record_range(alias_salt, &seq[start..], 3, seq.len() - start);
+        let start = seq.len().saturating_sub(4096);
+        let slice = &seq[start..];
+        let mut off = 0usize;
+        while off < slice.len() {
+            let end = (off + 128).min(slice.len());
+            if !Self::block_is_low_value_noise(&slice[off..end]) {
+                self.record_range(alias_salt, slice, off.max(3), end);
+            }
+            off = end;
+        }
     }
 
     fn record_tail(&mut self, alias_salt: u64, seq: &[i32], new_count: usize) {
@@ -528,6 +555,24 @@ impl PldIndex {
         }
     }
 
+    #[inline]
+    fn pld_block_is_noise(block: &[i32]) -> bool {
+        if block.len() < 64 {
+            return false;
+        }
+        let mut tmp = [0i32; 128];
+        let n = block.len().min(128);
+        tmp[..n].copy_from_slice(&block[..n]);
+        tmp[..n].sort_unstable();
+        let mut uniq = 1usize;
+        for i in 1..n {
+            if tmp[i] != tmp[i - 1] {
+                uniq += 1;
+            }
+        }
+        uniq * 100 >= n * 95
+    }
+
     fn sync(&mut self, history: &[i32]) {
         let end = history.len().saturating_sub(1);
         if end < 4 || self.indexed_end >= end {
@@ -540,6 +585,30 @@ impl PldIndex {
             self.t12 = vec![[0u32; 4]; PLD_TABLE_LEN];
         }
         let tail_start = end.saturating_sub(PLD_WINDOW).max(4);
+        // Full-1M Noise-Gated Long-Range Anchor Indexing (0 extra RAM, 0-ULP lossless!):
+        // On first sync of long contexts (> 64K), scan `0..tail_start` in 128-token blocks,
+        // skipping sustained Regime-3 noise blocks so lockfile hashes never thrash buckets,
+        // and index deep `n = 8, 12` anchors so D-Spark+PLD drafts directly from symbols buried
+        // up to 1M tokens back!
+        if self.indexed_end == 0 && tail_start > 12 {
+            let step = if tail_start > 262_144 { 2usize } else { 1usize };
+            let mut blk = 0usize;
+            while blk < tail_start {
+                let blk_end = (blk + 128).min(tail_start);
+                if !Self::pld_block_is_noise(&history[blk..blk_end]) {
+                    let mut p = blk.max(8);
+                    while p < blk_end {
+                        let p32 = p as u32;
+                        Self::put4(&mut self.t8, Self::hash_n(&history[p - 8..p]), p32);
+                        if p >= 12 {
+                            Self::put4(&mut self.t12, Self::hash_n(&history[p - 12..p]), p32);
+                        }
+                        p += step;
+                    }
+                }
+                blk = blk_end;
+            }
+        }
         let start = if self.indexed_end == 0 {
             tail_start
         } else {
@@ -5656,5 +5725,26 @@ mod fatal_tests {
         assert!(is_fatal_cluster_err("ced_sp4 r4_all L19 rc=-4"));
         assert!(is_fatal_cluster_err("sp4_w2_wait_copy L17 sb=1 rc=-1"));
         assert!(is_fatal_cluster_err("sp4_w2_wait_copy(ilv) L3 sb=2 rc=-1"));
+    }
+
+    #[test]
+    fn test_pld_full_long_range_anchor_recall_past_64k_window() {
+        let mut pld = super::PldIndex::new();
+        // Build an 80,000-token history (> 65,536 PLD_WINDOW) with a structured anchor buried at offset 200
+        let mut hist = vec![0i32; 80_000];
+        for i in 0..80_000 {
+            // Structured repeating background (tier != noise)
+            hist[i] = 100 + ((i % 48) as i32);
+        }
+        // Buried unique 12-token trigger + 8-token continuation at position 200 (far outside 64K window!)
+        let trigger: [i32; 12] = [9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9010, 9011, 9012];
+        let cont: [i32; 8] = [8801, 8802, 8803, 8804, 8805, 8806, 8807, 8808];
+        hist[200..212].copy_from_slice(&trigger);
+        hist[212..220].copy_from_slice(&cont);
+        // Append the 12-token trigger at the very end of the 80K history
+        hist.extend_from_slice(&trigger);
+
+        let hit = pld.match_longest(&hist, &[], 8, 8);
+        assert_eq!(hit.as_deref(), Some(&cont[..]), "long-range PLD must recall deep anchors past 64K");
     }
 }

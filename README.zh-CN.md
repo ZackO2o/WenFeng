@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.13.0</h1>
+<h1 align="center">WenFeng v1.14.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,29 +13,29 @@
 
 <p align="center">
   <strong>零依赖纯 Rust + Blackwell <code>sm_121a</code> 原生直读 Hugging Face Safetensors 推理引擎 · 专为 4&times; NVIDIA DGX Spark (GB10) 打造</strong><br/>
-  <em>100% 真原生无损 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong>蜂群原生 <code>/v1/state/fanout</code>（100% CoW 命中）&middot; 32K SP4 峰值 <code>17,508 tok/s</code> &middot; 真 <code>1M</code> 仅 <code>73.87 秒</code> &middot; <code>C=32</code> <code>393.5 tok/s</code></strong> &middot; <code>271/271</code> 零溢出 &middot; <code>156/156</code> 单测</em>
+  <em>100% 真原生无损 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong>信息论上下文哨兵 &amp; 超 <code>1M</code> 熔断蒸馏 &middot; 蜂群 CoW 分叉 &middot; 32K 峰值 <code>17,508 tok/s</code> &middot; 真 <code>1M</code> 仅 <code>73.87 秒</code> &middot; <code>C=32</code> <code>393.5 tok/s</code></strong> &middot; <code>271/271</code> 零溢出 &middot; <code>164/164</code> 单测</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.13.0-10b981?style=flat-square" alt="Release v1.13.0" />
-  <img src="https://img.shields.io/badge/蜂群原生-CoW_Fanout_%C2%B7_优先级_%C2%B7_TTL钉驻_%C2%B7_SSE-06b6d4?style=flat-square" alt="蜂群原生" />
+  <img src="https://img.shields.io/badge/release-v1.14.0-10b981?style=flat-square" alt="Release v1.14.0" />
+  <img src="https://img.shields.io/badge/信息论哨兵-3区段降噪_%C2%B7_128B熔断_%C2%B7_HMAC隔离-06b6d4?style=flat-square" alt="信息论哨兵" />
   <img src="https://img.shields.io/badge/SASS_双门控-271%2F271_零溢出_%C2%B7_0_奇号UR-0ea5e9?style=flat-square" alt="271/271 零溢出" />
   <img src="https://img.shields.io/badge/无损Prefill-17%2C508峰值_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="无损 Prefill" />
   <img src="https://img.shields.io/badge/真1M冷态-103.1万_tok_73.87秒_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="真 1M 冷态" />
   <img src="https://img.shields.io/badge/C%3D32并发-393.5_tok%2Fs_(T%3D1.0_372.3)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 并发" />
-  <img src="https://img.shields.io/badge/单测-156%2F156_PASS_%C2%B7_0_告警-3b82f6?style=flat-square" alt="156/156 PASS" />
+  <img src="https://img.shields.io/badge/单测-164%2F164_PASS_%C2%B7_0_告警-3b82f6?style=flat-square" alt="164/164 PASS" />
   <img src="https://img.shields.io/badge/零依赖-0_Crates_%C2%B7_内核无Python-6366f1?style=flat-square" alt="零依赖" />
   <img src="https://img.shields.io/badge/锁频保护-%3C%3D2200_MHz-8b5cf6?style=flat-square" alt="ClockGuard 2200 MHz" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.13.0 实机基准数据](assets/wenfeng_benchmarks.png)
+![WenFeng v1.14.0 实机基准数据](assets/wenfeng_benchmarks.png)
 
 ---
 
 ## 一眼看懂：这些数据在真实使用中意味着什么？
 
-不需要懂 CUDA 汇编，你也能立刻看懂 **WenFeng v1.13.0** 在 **4 台 NVIDIA DGX Spark (GB10)** 上运行 **官方原版 552B `DeepSeek-V4.1-Flash-1214`** 的真实体验：
+不需要懂 CUDA 汇编，你也能立刻看懂 **WenFeng v1.14.0** 在 **4 台 NVIDIA DGX Spark (GB10)** 上运行 **官方原版 552B `DeepSeek-V4.1-Flash-1214`** 的真实体验：
 
 | 日常真实场景 | 实机实测成绩（`--mode lossless` 全无损） | 普通人直观体感 |
 |---|---:|---|
@@ -49,7 +49,25 @@
 
 ---
 
-## WenFeng v1.13.0 更新亮点（蜂群原生无损推理引擎 + 独立零依赖侧车套件）
+## WenFeng v1.14.0 更新亮点（信息论上下文哨兵、LoRA 信任域体检、全 1M 投机召回与 HMAC 多租户隔离）
+
+**100% 原创纯 Rust 零外部 crate 引擎代码**（`context_intel.rs`、`plugins.rs`、`resident.rs`、`gpu_worker.rs`、`swarm_ctrl.rs`、`lib.rs`、`bench.rs`），**零 CUDA 数值改动（`ΔNLL = 0.00000000`、`271/271` 零溢出 + 零奇号 UR `LDGSTS`）**。在 `0912`（`4× GB10`，`<= 2,200 MHz` ClockGuard）实机认证：**`164/164` 单测全过**、**`9/9` 真机端到端全绿**、**`3/3` 对抗长文回归全过**、**`0` 新增 Xid**、**`0 B` Swap 增长**：
+
+1. **🧠 纯 Rust 三区段噪声门控 + 零正则三轴显著性 + `128 B` 整词熔断雷达（`context_intel.rs`、`lib.rs`）**：
+   - 新增零 GPU 端点 **`POST /v1/context/analyze`** 与 **`POST /v1/context/distill`**，并在 `/v1/chat/completions` 提供严格可选的 `context_guard: "strip_noise"` 与 `context_overflow: "distill"`（默认关闭，普通请求 100% 原字 0-ULP 无损！）。
+   - 采用精确香农 $H_0$ 上界 + 纯 Rust LZ77 速率（`min(lz_bpb, H_0)`）、512B 尾窗回溯、双侧邻域 `min(left, right)` 边界吸附，干净代码 + UUID **`0.00%` 误杀**；实机含噪代码仓 **`prompt_tokens` 从 `8,707 → 86`（直降 `-99.0%`）** 且 100% 精准召回埋藏密钥；`EvictionBloom128` 精准追踪被裁锚点，提问命中即返回 `CAPACITY_EXCEEDED`（0 静默幻觉）。
+2. **🔬 外部 PEFT LoRA 精确 `O(r²(K+N))` Gram-Trace 信任域体检仪（`plugins.rs`、`scheduler.rs`、`lib.rs`）**：
+   - 加载期 `< 1 ms` 精确计算每层 `||scale * (B @ A)||_F`（无需展开大矩阵），在 `GET /v1/plugins` 与 `POST /v1/plugins/lora/load` 返回 `trust_audit`（`max_fro_norm` / `mean_fro_norm` / `p95_fro_norm` / `max_layer` / `risk_level`），默认 **0 改动原权重**，并支持显式 `max_fro_norm` 对称 $\sqrt{\tau/f}$ 防崩钳制。
+3. **⚡ 全 1M 噪声门控长程投机索引（`PldIndex` &amp; `SpecMem`）+ 2-bit 语义 Radix LFU 淘汰（`gpu_worker.rs`、`resident.rs`）**：
+   - 将 `PldIndex` 从 64K 尾窗扩展至**全 1M 噪声跳过长程锚点索引**（0 额外显存/内存，100% 由 40 层主模型 0-ULP 验收），并过滤 `SpecMem` 噪声块；给 `PagedKvPool` 每个 128-tok 块打上零分配 2-bit 语义标签（噪声叶子优先淘汰、代码/合同结构锚点受保护）。
+4. **🔐 RFC 2104 `HMAC-SHA256` 多租户快照认证 + Fanout 未对齐尾块保全（`swarm_ctrl.rs`、`lib.rs`）**：
+   - `/v1/state/{id}/save` 绑定 `tenant_id`/`cache_salt` 生成常时校验 `HMAC-SHA256`（实测错误/缺失租户直接 **HTTP `403`**，匹配租户 **`4.12 ms` HTTP `200`**）；修复 `/v1/state/fanout` 对 `< 128` 尾块与重复 BOS 的保全逻辑。
+5. **🧰 升级侧车套件、单机 Late-Layer LoRA 防崩训练器与 `--suite adversarial`（`tools/`、`bench.rs`）**：
+   - [`wenfeng_swarm.py`](tools/wenfeng-swarm/wenfeng_swarm.py) 新增 `--strip-noise`、`--distill-bytes`、`--diff-patch`（尾缀追加 100% 复用 Radix KV）与零驱逐 `STATE_HANDOFF.md` 合并；新增独立训练器 [`tools/wenfeng-lora-trainer/train_late_lora.py`](tools/wenfeng-lora-trainer/train_late_lora.py) 支持单台 GB10 稳定训练 `L21–39` 1M 零拷 LoRA；新增 `wenfeng bench --suite adversarial`（`1-Char 翻转 + 50% 噪声洪水 + 策略极性翻转` 实机 **`3/3 PASS`**）。
+
+---
+
+## WenFeng v1.13.0 历史亮点（蜂群原生无损推理引擎 + 独立零依赖侧车套件）
 
 全部升级为 **100% 原创纯 Rust 零外部 crate 内核代码**（`crates/wenfeng-serve/src/swarm_ctrl.rs`、`scheduler.rs`、`gpu_worker.rs`、`lib.rs`），**零 CUDA 数值改动（`ΔNLL = 0.00000000`、`271/271` 零溢出 SASS）**，并配套完全解耦的侧车工具套件（`tools/wenfeng-swarm/`）。在 `0912`（`4× GB10`，`<= 2,200 MHz` ClockGuard）实机认证：**`156/156` 单测全过**、**`8/8` 真机端到端验收全绿**、**`0` 新增 Xid**、**`0 B` Swap 增长**：
 

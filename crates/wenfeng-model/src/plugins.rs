@@ -31,6 +31,17 @@ pub struct LoraTargetTensor {
     pub b_bf16: Vec<u16>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LoraTrustAudit {
+    pub max_fro_norm: f32,
+    pub mean_fro_norm: f32,
+    pub p95_fro_norm: f32,
+    pub max_layer: i32,
+    pub max_tgt_id: i32,
+    pub clamped_targets: usize,
+    pub risk_level: &'static str,
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedLoraBundle {
     pub name: String,
@@ -41,9 +52,119 @@ pub struct LoadedLoraBundle {
     pub first_layer: i32,
     pub last_layer: i32,
     pub targets: Vec<LoraTargetTensor>,
+    pub trust_audit: LoraTrustAudit,
+}
+
+#[inline]
+fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+impl LoraTargetTensor {
+    /// Exact $O(r^2 (K + N))$ Gram-trace Frobenius norm `||scale * (B @ A)||_F`
+    /// computed without materializing the `[N, K]` matrix:
+    /// `||B A||_F = sqrt(tr((A A^T)(B^T B))) = sqrt(sum_{i,j} <A_i, A_j> * <B_i, B_j>)`.
+    pub fn exact_fro_norm(&self) -> f32 {
+        let r = self.rank as usize;
+        if r == 0 || self.k_full == 0 || self.n_full == 0 || self.scale == 0.0 {
+            return 0.0;
+        }
+        let mut ga = vec![0.0f64; r * r];
+        let mut gb = vec![0.0f64; r * r];
+        for i in 0..r {
+            let ai = &self.a_bf16[i * self.k_full..(i + 1) * self.k_full];
+            let bi = &self.b_bf16[i * self.n_full..(i + 1) * self.n_full];
+            for j in i..r {
+                let aj = &self.a_bf16[j * self.k_full..(j + 1) * self.k_full];
+                let bj = &self.b_bf16[j * self.n_full..(j + 1) * self.n_full];
+                let mut da = 0.0f64;
+                for k in 0..self.k_full {
+                    da += (bf16_to_f32(ai[k]) as f64) * (bf16_to_f32(aj[k]) as f64);
+                }
+                let mut db = 0.0f64;
+                for n in 0..self.n_full {
+                    db += (bf16_to_f32(bi[n]) as f64) * (bf16_to_f32(bj[n]) as f64);
+                }
+                ga[i * r + j] = da;
+                ga[j * r + i] = da;
+                gb[i * r + j] = db;
+                gb[j * r + i] = db;
+            }
+        }
+        let mut tr = 0.0f64;
+        for idx in 0..(r * r) {
+            tr += ga[idx] * gb[idx];
+        }
+        (self.scale.abs() as f64 * tr.max(0.0).sqrt()) as f32
+    }
+
+    /// Opt-in symmetric trust-region clamp: when `exact_fro_norm() > max_norm`, scales BOTH
+    /// `A` and `B` equally by `sqrt(max_norm / fro)` to preserve BF16 dynamic range.
+    pub fn clamp_symmetric_fro_norm(&mut self, max_norm: f32) -> bool {
+        if !max_norm.is_finite() || max_norm <= 0.0 {
+            return false;
+        }
+        let fro = self.exact_fro_norm();
+        if fro <= max_norm || fro <= 1e-12 {
+            return false;
+        }
+        let factor = (max_norm / fro).sqrt();
+        for v in &mut self.a_bf16 {
+            *v = f32_to_bf16_rn(bf16_to_f32(*v) * factor);
+        }
+        for v in &mut self.b_bf16 {
+            *v = f32_to_bf16_rn(bf16_to_f32(*v) * factor);
+        }
+        true
+    }
 }
 
 impl LoadedLoraBundle {
+    /// Computes exact Gram-trace trust-region health across all loaded targets (`< 1 ms`, 0 weight mutation).
+    pub fn compute_trust_audit(targets: &[LoraTargetTensor], clamped_targets: usize) -> LoraTrustAudit {
+        if targets.is_empty() {
+            return LoraTrustAudit {
+                risk_level: "healthy",
+                ..LoraTrustAudit::default()
+            };
+        }
+        let mut norms = Vec::with_capacity(targets.len());
+        let mut max_n = 0.0f32;
+        let mut max_layer = -1i32;
+        let mut max_tgt_id = -1i32;
+        let mut sum = 0.0f64;
+        for t in targets {
+            let fn_v = t.exact_fro_norm();
+            norms.push(fn_v);
+            sum += fn_v as f64;
+            if fn_v >= max_n {
+                max_n = fn_v;
+                max_layer = t.layer_id;
+                max_tgt_id = t.tgt_id;
+            }
+        }
+        norms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p95_idx = ((norms.len() * 95) / 100).min(norms.len() - 1);
+        let p95 = norms[p95_idx];
+        let mean = (sum / (norms.len() as f64)) as f32;
+        let risk_level = if max_n <= 0.50 {
+            "healthy"
+        } else if max_n <= 1.50 {
+            "elevated"
+        } else {
+            "high_drift"
+        };
+        LoraTrustAudit {
+            max_fro_norm: max_n,
+            mean_fro_norm: mean,
+            p95_fro_norm: p95,
+            max_layer,
+            max_tgt_id,
+            clamped_targets,
+            risk_level,
+        }
+    }
+
     /// True iff NO layer `<= 20` is modified, guaranteeing 100.000% bit-exact CSA2 KV sharing
     /// across ALL 1,048,576 tokens (`L2, L8, L14, L20` untouched -> 0-Copy 1M Late-Layer SWA-Fork!).
     pub fn supports_late_layer_swa_fork(&self) -> bool {
@@ -290,6 +411,18 @@ pub fn load_peft_lora_dir(
     path: &str,
     scale_override: Option<f32>,
 ) -> Result<LoadedLoraBundle, String> {
+    load_peft_lora_dir_with_clamp(name, path, scale_override, None)
+}
+
+/// Loads any standard Hugging Face PEFT LoRA directory (`adapter_config.json` + `adapter_model.safetensors`)
+/// OR single `.safetensors` file with zero external dependencies, exact Gram-trace Frobenius auditing,
+/// and opt-in symmetric trust-region clamping (`max_fro_norm = None` leaves 100% of weights bit-exact).
+pub fn load_peft_lora_dir_with_clamp(
+    name: &str,
+    path: &str,
+    scale_override: Option<f32>,
+    max_fro_norm: Option<f32>,
+) -> Result<LoadedLoraBundle, String> {
     let p = Path::new(path);
     let dir = if p.is_file() {
         p.parent().unwrap_or_else(|| Path::new("."))
@@ -437,6 +570,17 @@ pub fn load_peft_lora_dir(
             1.0
         }
     });
+    let mut clamped_targets = 0usize;
+    if let Some(tau) = max_fro_norm {
+        if tau.is_finite() && tau > 0.0 {
+            for t in &mut targets {
+                if t.clamp_symmetric_fro_norm(tau) {
+                    clamped_targets += 1;
+                }
+            }
+        }
+    }
+    let trust_audit = LoadedLoraBundle::compute_trust_audit(&targets, clamped_targets);
     Ok(LoadedLoraBundle {
         name: name.to_string(),
         path: path.to_string(),
@@ -446,6 +590,7 @@ pub fn load_peft_lora_dir(
         first_layer,
         last_layer,
         targets,
+        trust_audit,
     })
 }
 
@@ -662,6 +807,7 @@ mod tests {
             first_layer: 30,
             last_layer: 37,
             targets: Vec::new(),
+            trust_audit: LoraTrustAudit::default(),
         };
         assert!(b.supports_late_layer_swa_fork());
     }
@@ -763,5 +909,47 @@ mod tests {
         assert!((glp.layers[0].layer_scale - 0.65).abs() < 1e-6);
         assert_eq!(glp.layers[0].w_bf16[5], f32_to_bf16_rn(0.5));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_lora_gram_trace_fro_norm_and_symmetric_clamp() {
+        // Construct rank-2 LoRA target: A=[2, 4], B=[2, 3], scale=2.0
+        let a_vals: [f32; 8] = [1.0, 2.0, -1.0, 0.5, -0.5, 1.5, 2.0, -1.0];
+        let b_vals: [f32; 6] = [0.5, -1.0, 2.0, 1.5, 0.5, -0.5];
+        let mut tgt = LoraTargetTensor {
+            layer_id: 30,
+            tgt_id: LORA_TGT_WKV,
+            rank: 2,
+            scale: 2.0,
+            k_full: 4,
+            n_full: 3,
+            a_bf16: a_vals.iter().map(|&v| f32_to_bf16_rn(v)).collect(),
+            b_bf16: b_vals.iter().map(|&v| f32_to_bf16_rn(v)).collect(),
+        };
+        // Brute-force ||scale * B^T @ A||_F over N=3, K=4
+        let mut sq = 0.0f64;
+        for n in 0..3 {
+            for k in 0..4 {
+                let mut v = 0.0f64;
+                for r in 0..2 {
+                    v += (bf16_to_f32(tgt.b_bf16[r * 3 + n]) as f64)
+                        * (bf16_to_f32(tgt.a_bf16[r * 4 + k]) as f64);
+                }
+                v *= 2.0;
+                sq += v * v;
+            }
+        }
+        let exact_bf = sq.sqrt() as f32;
+        let gram_fro = tgt.exact_fro_norm();
+        assert!((gram_fro - exact_bf).abs() < 1e-3, "gram={gram_fro} vs brute={exact_bf}");
+        assert!(gram_fro > 1.0);
+
+        // Symmetric clamp to 0.15 must reduce exact Frobenius norm within BF16 rounding tolerance
+        assert!(tgt.clamp_symmetric_fro_norm(0.15));
+        let post_fro = tgt.exact_fro_norm();
+        assert!((post_fro - 0.15).abs() < 0.005, "post_fro={post_fro}");
+        let audit = LoadedLoraBundle::compute_trust_audit(&[tgt], 1);
+        assert_eq!(audit.risk_level, "healthy");
+        assert_eq!(audit.clamped_targets, 1);
     }
 }

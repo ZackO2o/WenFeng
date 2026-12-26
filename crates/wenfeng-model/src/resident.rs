@@ -159,9 +159,36 @@ pub struct CachedPrefixBlock {
     /// Redis-inspired 8-bit logarithmic Morris LFU counter (initial 5, max 255) + decay tick
     pub lfu_counter: u8,
     pub lfu_decay_tick: u64,
+    /// 2-bit information-theoretic salience tier (`0 = Noise/Low-reuse`, `1 = Normal`, `2 = Structured Anchor`).
+    /// Biases Sampled-16 LFU victim eviction so high-entropy noise leaves evict ahead of valuable code/doc prefixes
+    /// (zero GPU cost, zero KV math change -> 100% 0-ULP lossless).
+    pub salience_tier: u8,
     /// Quarantined due to a numerical fault on a slot that used/shared this block:
     /// excluded from all future prefix matches and freed immediately when `refcount == 0 && child_count == 0`.
     pub tainted: bool,
+}
+
+/// Zero-allocation stack-only $O(128 \log 128)$ 2-bit block salience classifier:
+/// - `0` (Noise): `>= 94.5%` unique tokens (`>= 121 / 128`) typical of sustained SHA hashes / base64 / minified noise
+/// - `2` (Anchor): `35%..=78%` unique tokens (`44..=100 / 128`) typical of structured code, APIs, and contracts
+/// - `1` (Normal): all other blocks (repetitive tables or mixed prose)
+#[inline]
+pub fn classify_prefix_block_salience(tokens: &[i32; PREFIX_BLOCK_TOKENS]) -> u8 {
+    let mut tmp = *tokens;
+    tmp.sort_unstable();
+    let mut uniq = 1usize;
+    for i in 1..PREFIX_BLOCK_TOKENS {
+        if tmp[i] != tmp[i - 1] {
+            uniq += 1;
+        }
+    }
+    if uniq >= 121 {
+        0
+    } else if (44..=100).contains(&uniq) {
+        2
+    } else {
+        1
+    }
 }
 
 /// Short `< 128` token 0-ULP Prefix Snapshot (`16..=126` even tokens) using 4–5 private snapshot pages + 1 SWA-128 snap.
@@ -499,7 +526,13 @@ impl PagedKvPool {
     fn lfu_effective_score(blk: &CachedPrefixBlock, now_tick: u64) -> (u8, u64) {
         let elapsed = now_tick.saturating_sub(blk.lfu_decay_tick);
         let decayed = blk.lfu_counter.saturating_sub((elapsed / 64).min(255) as u8);
-        (decayed, blk.last_used_tick)
+        // Semantic salience weighting: evict Noise leaves (tier 0) first; protect Structured Anchors (tier 2)
+        let weighted = match blk.salience_tier {
+            0 => decayed.saturating_sub(3),
+            2 => decayed.saturating_add(4),
+            _ => decayed,
+        };
+        (weighted, blk.last_used_tick)
     }
 
     /// O(1) Radix Leaf-First Sampled-16 LFU Eviction:
@@ -1552,6 +1585,7 @@ impl PagedKvPool {
                     last_used_tick: tick,
                     lfu_counter: 5,
                     lfu_decay_tick: tick,
+                    salience_tier: classify_prefix_block_salience(&chunk),
                     tainted: false,
                 },
             );
@@ -2183,6 +2217,7 @@ impl PagedKvPool {
                     last_used_tick: tick,
                     lfu_counter: 10,
                     lfu_decay_tick: tick,
+                    salience_tier: classify_prefix_block_salience(&chunk),
                     tainted: false,
                 },
             );
@@ -3135,5 +3170,34 @@ mod tests {
         pool.free_slot(s1);
         assert_eq!(pool.cached_prefix_blocks(), 0, "tainted blocks must auto-free when last sibling releases");
         assert_eq!(pool.used_pages(), 0);
+    }
+
+    #[test]
+    fn test_semantic_salience_evicts_noise_leaf_before_anchor_leaf() {
+        let mut pool = PagedKvPool::new(4, 256);
+        // Noise block: 128/128 distinct random-like token IDs -> salience_tier == 0
+        let noise_p: Vec<i32> = (10000..10130).collect();
+        // Structured anchor block: 64 distinct repeated tokens across 128 positions -> salience_tier == 2
+        let anchor_p: Vec<i32> = (0..130).map(|i| 20000 + (i % 64)).collect();
+
+        let s0 = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve(s0, &noise_p).unwrap();
+        let _ = pool.commit_computed_prefix(s0, &noise_p, 128);
+        pool.free_slot(s0);
+
+        let s1 = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve(s1, &anchor_p).unwrap();
+        let _ = pool.commit_computed_prefix(s1, &anchor_p, 128);
+        pool.free_slot(s1);
+
+        assert_eq!(pool.cached_prefix_blocks(), 2);
+        // Evict exactly 1 block (5 pages): noise leaf (tier 0) MUST be evicted before anchor leaf (tier 2)
+        let reclaimed = pool.evict_lru_unpinned(5);
+        assert_eq!(reclaimed, 5);
+        assert_eq!(pool.cached_prefix_blocks(), 1);
+        let s2 = pool.alloc_slot().unwrap();
+        let m_anchor = pool.attach_prefix_and_reserve(s2, &anchor_p).unwrap();
+        assert_eq!(m_anchor.matched_tokens, 128, "structured anchor block must survive noise eviction");
+        pool.free_slot(s2);
     }
 }

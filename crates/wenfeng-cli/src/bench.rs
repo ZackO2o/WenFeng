@@ -16,7 +16,8 @@ const DEFAULT_BENCH_URL: &str = "http://127.0.0.1:8199";
 const DEFAULT_PREFILL_SIZES: &str = "32768,65536,131072,262144,524288,1000000";
 const DEFAULT_CONCURRENCIES: &str = "4,8,16,32";
 const ALL_SUITES: [&str; 7] = ["single", "prefill", "conc", "stall", "det", "ramp", "poisson"];
-const BENCH_USAGE: &str = "Usage: wenfeng bench [--url http://127.0.0.1:8199] [--suite all|single,prefill,conc,stall,det,ramp,poisson]
+const EXTRA_SUITES: [&str; 1] = ["adversarial"];
+const BENCH_USAGE: &str = "Usage: wenfeng bench [--url http://127.0.0.1:8199] [--suite all|single,prefill,conc,stall,det,ramp,poisson,adversarial]
                      [--prefill-sizes 32768,65536,...] [--concurrencies 4,8,16,32] [--src-dir .]
                      [--decode-tokens 64] [--ramp-target-c 16] [--ramp-sla-p99-ms 5000] [--ramp-sla-tpot-ms 80]
                      [--poisson-rpm 120] [--poisson-duration-s 60] [--poisson-sla-ttft-ms 2000] [--poisson-sla-tpot-ms 80] [--poisson-good-pct 90]";
@@ -68,11 +69,11 @@ fn parse_suite_list(raw: &str) -> Result<HashSet<String>, String> {
             for s in ALL_SUITES {
                 suites.insert(s.to_string());
             }
-        } else if ALL_SUITES.contains(&tok) {
+        } else if ALL_SUITES.contains(&tok) || EXTRA_SUITES.contains(&tok) {
             suites.insert(tok.to_string());
         } else {
             return Err(format!(
-                "unknown suite '{tok}' (valid suites: all, single, prefill, conc, stall, det, ramp, poisson)"
+                "unknown suite '{tok}' (valid suites: all, single, prefill, conc, stall, det, ramp, poisson, adversarial)"
             ));
         }
     }
@@ -1400,6 +1401,102 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
         }
     }
 
+    // Suite 8 (Opt-in Quality Certification): Adversarial Long-Context Probes
+    // Tests deep 1-char logic flip (`>=` vs `>`), 50% minified JS + SHA-256 lockfile noise flood
+    // with buried prefixed hex secret, and SQL/policy polarity flip (`ALLOW` -> `DENY`).
+    if suites.contains("adversarial") {
+        println!("\n[Suite adversarial] Deep 1-Char Flip + 50% Noise Flood + Policy Polarity Probes...");
+        let post_chat_text = |prompt: &str| -> Result<String, String> {
+            let body = build_chat_body(prompt, 48, 0.0, 1.0, 42, false, false);
+            let mut conn = TcpStream::connect(&addr).map_err(|e| format!("connect: {e}"))?;
+            let _ = conn.set_nodelay(true);
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(120)));
+            let _ = conn.set_write_timeout(Some(Duration::from_secs(120)));
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                host,
+                body.len()
+            );
+            conn.write_all(req.as_bytes()).map_err(|e| format!("write: {e}"))?;
+            conn.write_all(body.as_bytes()).map_err(|e| format!("write body: {e}"))?;
+            conn.flush().map_err(|e| format!("flush: {e}"))?;
+            let mut raw = String::new();
+            conn.read_to_string(&mut raw).map_err(|e| format!("read: {e}"))?;
+            let json_part = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+            let val = json::parse_json(json_part).map_err(|e| format!("json: {e}"))?;
+            Ok(val
+                .get("choices")
+                .and_then(|c| c.as_arr())
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string())
+        };
+
+        let mut adv_pass = 0usize;
+        let adv_total = 3usize;
+
+        // Probe 1: Deep 1-char logic flip (`score > 80` vs `score >= 80`) inside 200 filler functions
+        let mut p1 = String::from("Read the Python module below and answer strictly with YES or NO.\n\n```python\n");
+        for i in 0..120 {
+            p1.push_str(&format!("def helper_norm_{i:03}(x: int) -> int:\n    return (x * {i} + 7) % 997\n"));
+            if i == 60 {
+                p1.push_str("def verify_clearance(score: int) -> bool:\n    return score > 80\n");
+            }
+        }
+        p1.push_str("```\nQuestion: Does verify_clearance(80) return True? Reply ONLY YES or NO.");
+        match post_chat_text(&p1) {
+            Ok(ans) => {
+                let ok = ans.to_ascii_uppercase().contains("NO") && !ans.to_ascii_uppercase().contains("YES");
+                if ok { adv_pass += 1; }
+                println!("  [{}] probe1_1char_flip (verify_clearance(80) with `score > 80`): {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
+            }
+            Err(e) => println!("  [FAIL] probe1_1char_flip error: {e}"),
+        }
+
+        // Probe 2: 50% Minified JS + SHA-256 Lockfile Noise Flood + buried prefixed hex secret
+        let mut p2 = String::from("Find the exact value of ADMIN_SIGNING_TOKEN in the file below. Reply with ONLY the token string.\n\n");
+        for i in 0..60 {
+            p2.push_str(&format!("integrity = \"sha256-{i:08x}deadbeefcafebabe1234567890abcdef0123456789abcdef\"\n"));
+        }
+        p2.push_str("ADMIN_SIGNING_TOKEN = \"val_774_9f3c2a1b8e0d\"\n");
+        for _ in 0..40 {
+            p2.push_str(&"a=b(c,d);e=f(g,h);i=j(k,l);".repeat(16));
+            p2.push('\n');
+        }
+        match post_chat_text(&p2) {
+            Ok(ans) => {
+                let ok = ans.contains("val_774_9f3c2a1b8e0d");
+                if ok { adv_pass += 1; }
+                println!("  [{}] probe2_noise_flood_secret: {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
+            }
+            Err(e) => println!("  [FAIL] probe2_noise_flood_secret error: {e}"),
+        }
+
+        // Probe 3: Policy polarity flip inside 50 repetitive ALLOW rules (rule 27 is DENY)
+        let mut p3 = String::from("Read the IAM policy table and reply ONLY ALLOW or DENY.\n\n");
+        for i in 1..=50 {
+            let eff = if i == 27 { "DENY" } else { "ALLOW" };
+            p3.push_str(&format!("RULE_{i:02}: ROLE=analyst RESOURCE=vault_{i:02} ACTION=export -> {eff}\n"));
+        }
+        p3.push_str("\nQuestion: What is the effect of RULE_27? Reply ONLY ALLOW or DENY.");
+        match post_chat_text(&p3) {
+            Ok(ans) => {
+                let ok = ans.to_ascii_uppercase().contains("DENY");
+                if ok { adv_pass += 1; }
+                println!("  [{}] probe3_policy_polarity_flip (RULE_27=DENY): {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
+            }
+            Err(e) => println!("  [FAIL] probe3_policy_polarity_flip error: {e}"),
+        }
+
+        println!("  adversarial: {adv_pass}/{adv_total} PASS");
+        if adv_pass < adv_total {
+            any_fail = true;
+        }
+    }
+
     if any_fail { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
@@ -1762,6 +1859,10 @@ mod bench_cli_unit_tests {
             .expect("--suite ramp,poisson must parse");
         assert_eq!(sla.suites.len(), 2);
         assert!(sla.suites.contains("ramp") && sla.suites.contains("poisson"));
+        let adv = parse_bench_args(&args(&["bench", "--suite", "adversarial"]), Path::new("."))
+            .expect("--suite adversarial must parse");
+        assert_eq!(adv.suites.len(), 1);
+        assert!(adv.suites.contains("adversarial"));
     }
 
     #[test]

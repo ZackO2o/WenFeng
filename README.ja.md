@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.13.0</h1>
+<h1 align="center">WenFeng v1.14.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,22 +17,22 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.13.0-10b981?style=flat-square" alt="Release v1.13.0" />
-  <img src="https://img.shields.io/badge/Swarm--Native-CoW_Fanout_%C2%B7_Priority_%C2%B7_TTL_Pin_%C2%B7_SSE-06b6d4?style=flat-square" alt="Swarm-Native" />
+  <img src="https://img.shields.io/badge/release-v1.14.0-10b981?style=flat-square" alt="Release v1.14.0" />
+  <img src="https://img.shields.io/badge/Context_Intel-3--Regime_%C2%B7_128B_Bloom_%C2%B7_HMAC--SHA256-06b6d4?style=flat-square" alt="Context Intel" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="271/271 0-Spill" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold" />
   <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse" />
-  <img src="https://img.shields.io/badge/Tests-156%2F156_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="156/156 PASS" />
+  <img src="https://img.shields.io/badge/Tests-164%2F164_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="164/164 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.13.0 実機ベンチマーク](assets/wenfeng_benchmarks.png)
+![WenFeng v1.14.0 実機ベンチマーク](assets/wenfeng_benchmarks.png)
 
 ---
 
-## ひと目でわかる WenFeng v1.12.0（専門知識なしで直感的に理解）
+## ひと目でわかる WenFeng v1.14.0（専門知識なしで直感的に理解）
 
 **4 台の NVIDIA DGX Spark (GB10)** 上で、未改変・無量子化の **552B `DeepSeek-V4.1-Flash-1214`** を動かしたときの実機体感です：
 
@@ -44,6 +44,17 @@
 | **⚡ キャッシュ済み文脈への追質問（`32K` / `256K`）** | **`0.028 秒`**（`128万 tok/s`） / **`0.028 秒`**（`859万 tok/s`） | 28 ミリ秒で即座に再開、`T=0` では冷/温ともにビット完全一致（`match=true`）。 |
 | **✍️ 単流 vs 32 並列多様な対話（`C=32` 過去最高記録）** | 単流 **`121.0`**（数式）・**`117.3`**（コード）・**`393.5 tok/s`**（`C=32`, `372.3 @ T=1.0`） | 2-Barrier Ring4 A2A と 3-bit Engram により `C=32` を **`393.5 tok/s`** へ更新（`32/32`・TTFT ばらつき `1 ms`）。 |
 | **🛡️ 空き UMA 拡大 &amp; 8 テナント同時ストーム（`14/14` 全合格）** | **`+3.78 GiB`** UMA 解放（Rank 0 空き **`22.82 GiB`**）· **`14.22 秒`** 全合格 · 新規 Xid **`0`** | 3-bit 差分 Engram スケールで RAM を半減（`5.72 → 2.86 GiB`）、NVMe スケール IOPS `0`・Swap 増加 `0 B`。 |
+
+---
+
+## v1.14.0 の主な進化（情報理論コンテキストガード・LoRA 信頼領域監査・全 1M 投機インデックス・HMAC マルチテナント隔離）
+
+**100% オリジナル Pure Rust（ゼロ外部 crate）** で `ΔNLL = 0.00000000`・`271/271` 0-Spill SASS を維持したまま **`164/164` 単体テスト**・**`9/9` 実機 E2E**・**`3/3` 敵対的長文プローブ** 全合格（新規 Xid `0`・Swap 増加 `0 B`）：
+
+1. **🧠 3 領域ノイズゲート + ゼロ正規表現 3 軸顕著性 + `128 B` 追い出し Bloom (`POST /v1/context/analyze|distill`)**：クリーンコード誤削除 `0.00%`、ノイズ洪水プロンプトを **`8,707 → 86` tok (`-99.0%`)** に圧縮しつつ埋込シークレットを 100% 再現。
+2. **🔬 外部 PEFT LoRA `O(r²(K+N))` Gram-Trace 信頼領域監査 (`plugins.rs`)**：ロード時 `< 1 ms` で全層 Frobenius ノルムを監査（デフォルト重み無改変・任意 `max_fro_norm` 対称クランプ対応）。
+3. **⚡ 全 1M ノイズスキップ投機検索 (`PldIndex` / `SpecMem`) + 2-bit 意味重み付き Radix LFU (`resident.rs`)**：64K 窓を超えた全 1M 領域の 0-ULP 無劣化ドラフトと高並列ノイズ優先追い出しを実現。
+4. **🔐 RFC 2104 `HMAC-SHA256` テナント隔離 (`/v1/state/save|load`, 不一致時 HTTP `403`・一致時 `4.12 ms` HTTP `200`)** + 独立 [`tools/wenfeng-lora-trainer/`](tools/wenfeng-lora-trainer/)・`wenfeng_swarm.py --strip-noise --diff-patch`・`wenfeng bench --suite adversarial` (`3/3 PASS`)。
 
 ---
 

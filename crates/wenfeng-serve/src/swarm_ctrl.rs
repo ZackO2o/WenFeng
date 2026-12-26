@@ -740,8 +740,8 @@ pub fn redact_secrets(input: &str) -> String {
     out
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 returning lowercase 64-char hex (zero external crates).
-pub fn sha256_hex(data: &[u8]) -> String {
+/// Pure-Rust FIPS 180-4 SHA-256 returning raw 32-byte digest (zero external crates).
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -804,11 +804,62 @@ pub fn sha256_hex(data: &[u8]) -> String {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
     }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 returning lowercase 64-char hex (zero external crates).
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256_bytes(data);
     let mut hex = String::with_capacity(64);
-    for word in h {
-        hex.push_str(&format!("{word:08x}"));
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
     }
     hex
+}
+
+/// Pure-Rust RFC 2104 `HMAC-SHA256` returning lowercase 64-char hex (zero external crates).
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = sha256_bytes(key);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for &b in &k_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha256_bytes(&inner);
+
+    let mut outer = [0u8; 96];
+    for i in 0..64 {
+        outer[i] = k_block[i] ^ 0x5c;
+    }
+    outer[64..96].copy_from_slice(&inner_hash);
+    let mac = sha256_bytes(&outer);
+    let mut hex = String::with_capacity(64);
+    for b in mac {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+/// Constant-time equality check over byte slices (prevents timing leaks on HMAC checks).
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 // ============================================================================
@@ -926,6 +977,13 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert!(ct_eq_bytes(b"wenfeng", b"wenfeng"));
+        assert!(!ct_eq_bytes(b"wenfeng", b"wenfenx"));
         assert!(vision_box_2d_schema().is_some());
     }
 }

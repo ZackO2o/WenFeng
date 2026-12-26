@@ -64,6 +64,7 @@ pub struct LoraMeta {
     pub late_layer_swa_fork: bool,
     pub gpu_bytes: usize,
     pub target_count: usize,
+    pub trust_audit: wenfeng_model::plugins::LoraTrustAudit,
     pub routing: PluginRoutingMeta,
 }
 
@@ -129,6 +130,7 @@ impl PluginRegistry {
             late_layer_swa_fork: bundle.supports_late_layer_swa_fork(),
             gpu_bytes: bundle.total_bytes(),
             target_count: bundle.targets.len(),
+            trust_audit: bundle.trust_audit.clone(),
             routing: PluginRoutingMeta::default(),
         };
         if id > 0 && (id as usize) < MAX_LORA_ADAPTERS {

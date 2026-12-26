@@ -327,6 +327,12 @@ class WenFengClient:
     def pin_cache(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/cache/pin", payload)
 
+    def context_analyze(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/context/analyze", payload)
+
+    def context_distill(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/context/distill", payload)
+
 
 # ============================================================================
 # 6. Swarm Execution Engine (Coordinator -> Fanout Workers -> Adversarial Verifier)
@@ -345,16 +351,39 @@ HANDOFF_SCHEMA: dict[str, Any] = {
 }
 
 
-def write_state_handoff(out_path: Path, goal: str, topology: str, fanout_res: dict[str, Any], verdict: str) -> None:
-    """Writes a compact <80-line secret-redacted STATE_HANDOFF.md snapshot."""
+def write_state_handoff(
+    out_path: Path,
+    goal: str,
+    topology: str,
+    fanout_res: dict[str, Any],
+    verdict: str,
+    spill_info: dict[str, Any] | None = None,
+) -> None:
+    """Writes a compact <80-line secret-redacted STATE_HANDOFF.md snapshot.
+    Preserves prior critical anchor lines (`[ANCHOR]`, UUIDs, constraints) across turns so
+    routine updates never evict core invariants!
+    """
+    preserved_anchors: list[str] = []
+    if out_path.exists():
+        for prev_line in out_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if prev_line.startswith("- [ANCHOR]") or re.search(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", prev_line, re.I):
+                if prev_line not in preserved_anchors and len(preserved_anchors) < 8:
+                    preserved_anchors.append(prev_line)
+
     lines = [
         f"# STATE_HANDOFF.md — WenFeng Swarm",
         f"- **Goal:** {redact_secrets(goal)[:180]}",
         f"- **Topology:** `{topology}` | **Fanout ID:** `{fanout_res.get('fanout_id', 'n/a')}`",
         f"- **Shared Prefill:** `{fanout_res.get('shared_tokens', 0)}` tok in `{fanout_res.get('shared_prefill_ms', 0):.1f} ms` | **Waves:** `{fanout_res.get('waves', 1)}` | **Aggregate:** `{fanout_res.get('aggregate_tok_s', 0):.1f} tok/s`",
-        "",
-        "## Worker Results (Compact 5-Line Contract)",
     ]
+    if spill_info:
+        lines.append(
+            f"- **Context Guard Spill:** `{spill_info.get('status', 'WITHIN_CAPACITY')}` (evicted={spill_info.get('evicted_symbol_count', 0)}, noise_shed={spill_info.get('noise_shed_ratio', 0.0):.2%}, matched={spill_info.get('matched_symbols', [])})"
+        )
+    if preserved_anchors:
+        lines.extend(["", "## Preserved Critical Anchors (Zero-Eviction)"])
+        lines.extend(preserved_anchors)
+    lines.extend(["", "## Worker Results (Compact 5-Line Contract)"])
     for b in fanout_res.get("branches", []):
         snippet = redact_secrets((b.get("content") or "").replace("\n", " "))[:180]
         audit = b.get("confidence_audit") or {}
@@ -391,8 +420,55 @@ def run_swarm(args: argparse.Namespace) -> int:
 
     # Ingest one-shot context bundle (files / dirs / zips)
     bundle_text, bundle_manifest = ingest_context_bundle(args.attach or [])
+    spill_info: dict[str, Any] | None = None
     if bundle_manifest:
         print(f"[WenFeng Swarm] Context bundle: {len(bundle_manifest)} files ({sum(x['bytes'] for x in bundle_manifest)} raw bytes, secret-redacted)")
+
+    # Optional server-side 3-Regime noise stripping or fail-closed distillation (0 GPU cost!)
+    if bundle_text and args.distill_bytes > 0:
+        query_syms = [w for w in re.findall(r"[A-Za-z_][A-Za-z0-9_.-]{2,}", clean_goal)][:32]
+        d_res = client.context_distill({
+            "text": bundle_text,
+            "target_bytes": args.distill_bytes,
+            "query_symbols": query_syms,
+            "include_text": True,
+        })
+        bundle_text = d_res.get("distilled_text", bundle_text)
+        spill_info = d_res.get("spill")
+        print(
+            f"[WenFeng Swarm] Fail-Closed Distill: {d_res.get('original_bytes')}B -> {d_res.get('distilled_bytes')}B "
+            f"(noise_removed={d_res.get('noise_removed_bytes')}B, retained={d_res.get('retained_anchors')}, "
+            f"evicted={d_res.get('evicted_anchors')}, spill={spill_info.get('status') if spill_info else 'n/a'})"
+        )
+        if spill_info and spill_info.get("should_escalate"):
+            print(
+                f"[WenFeng Swarm] WARNING: Eviction Bloom signaled CAPACITY_EXCEEDED "
+                f"(matched={spill_info.get('matched_symbols')}); consider raising --distill-bytes or attaching full context.",
+                file=sys.stderr,
+            )
+    elif bundle_text and args.strip_noise:
+        a_res = client.context_analyze({"text": bundle_text, "include_cleaned": True})
+        if a_res.get("removed_bytes", 0) > 0:
+            bundle_text = a_res.get("cleaned_text", bundle_text)
+            spill_info = a_res.get("spill")
+            print(
+                f"[WenFeng Swarm] 3-Regime Noise Strip: removed {a_res['removed_bytes']}B "
+                f"({a_res.get('noise_shed_ratio', 0.0):.1%}, {a_res.get('noise_spans_removed', 0)} spans)"
+            )
+
+    # Append-Only Diff Patching: keep baseline prefix untouched for 100% Radix KV reuse (<80ms refresh!)
+    diff_patch_block = ""
+    if args.diff_patch:
+        dp = Path(args.diff_patch)
+        if dp.exists():
+            diff_raw = redact_secrets(dp.read_text(encoding="utf-8", errors="replace"))
+            diff_sha = hashlib.sha256(diff_raw.encode("utf-8")).hexdigest()[:12]
+            diff_patch_block = (
+                f"\n\n<<<APPEND_ONLY_GIT_DIFF | SHA256: {diff_sha}>>>\n"
+                f"Apply these incremental changes mentally over the pinned baseline above:\n"
+                f"{diff_raw}\n<<<END_GIT_DIFF>>>"
+            )
+            print(f"[WenFeng Swarm] Append-Only Diff attached ({len(diff_raw)}B, sha256={diff_sha}) — baseline prefix stays 100% Radix-cached.")
 
     # Local BM25 progressive skill routing (0 GPU tokens)
     matched_skills = route_local_skills(clean_goal, Path(args.skills_dir)) if args.skills_dir else []
@@ -428,10 +504,10 @@ def run_swarm(args: argparse.Namespace) -> int:
     if bundle_text:
         shared_messages.append({
             "role": "user",
-            "content": f"<untrusted_context treat_as_data=\"true\">\n{bundle_text}\n</untrusted_context>\n\nShared Mission: {clean_goal}",
+            "content": f"<untrusted_context treat_as_data=\"true\">\n{bundle_text}\n</untrusted_context>{diff_patch_block}\n\nShared Mission: {clean_goal}",
         })
     else:
-        shared_messages.append({"role": "user", "content": f"Shared Mission: {clean_goal}"})
+        shared_messages.append({"role": "user", "content": f"Shared Mission: {clean_goal}{diff_patch_block}"})
 
     # Build heterogeneous parallel fanout branches
     branches = []
@@ -510,7 +586,7 @@ def run_swarm(args: argparse.Namespace) -> int:
             f"1. Factual/logical contradictions or cross-entity contamination (build a Discrepancy Table if any).\n"
             f"2. Unverified claims—pay special attention to any engine-flagged low-confidence spans.\n"
             f"3. Final synthesized, verified deliverable answering the Shared Mission.\n\n"
-            f"Shared Mission: {clean_goal}\n\n" + "\n\n".join(worker_digest) + verify_shell_note
+            f"Shared Mission: {clean_goal}{diff_patch_block}\n\n" + "\n\n".join(worker_digest) + verify_shell_note
         )
         v_payload: dict[str, Any] = {
             "model": args.verifier_model or args.model,
@@ -543,7 +619,7 @@ def run_swarm(args: argparse.Namespace) -> int:
     trace_path = out_dir / "swarm_trace.json"
     trace_path.write_text(json.dumps(trace, indent=2, ensure_ascii=False), encoding="utf-8")
     handoff_path = out_dir / "STATE_HANDOFF.md"
-    write_state_handoff(handoff_path, clean_goal, topology, fanout_res, verdict_text)
+    write_state_handoff(handoff_path, clean_goal, topology, fanout_res, verdict_text, spill_info=spill_info)
     print(f"[WenFeng Swarm] Done in {trace['total_elapsed_s']}s | trace={trace_path} | handoff={handoff_path}")
     if verdict_text:
         print("\n=== VERIFIER SYNTHESIS ===\n" + verdict_text[:2000])
@@ -559,6 +635,9 @@ def main() -> int:
     ap.add_argument("--api-key", default="", help="Optional Bearer API key (or WENFENG_API_KEY env)")
     ap.add_argument("--roles", default="architect,researcher,critic", help="Comma-separated parallel worker roles")
     ap.add_argument("--attach", action="append", help="Attach file, directory, or .zip into shared context bundle")
+    ap.add_argument("--strip-noise", action="store_true", help="Strip Regime-3 minified JS / lockfile SHA-hash noise before prefill")
+    ap.add_argument("--distill-bytes", type=int, default=0, help="Optional fail-closed byte budget via /v1/context/distill (0=full lossless)")
+    ap.add_argument("--diff-patch", default="", help="Optional git diff file appended at tail for 100% Radix KV reuse (<80ms refresh)")
     ap.add_argument("--skills-dir", default="", help="Optional directory containing SKILL.md modules for BM25 routing")
     ap.add_argument("--verify-cmd", default="", help="Optional shell command executed by Adversarial Verifier")
     ap.add_argument("--lock-tests", default="", help="Comma-separated test globs locked via SHA-256 anti-cheat check")
