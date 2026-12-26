@@ -540,6 +540,44 @@ static int post_write_and_flag(
     return post_write_and_flag_opt(r, slab, local_off, remote_off, payload_bytes, flag_off, local_flag_ptr, epoch, 1, 0, NULL);
 }
 
+/* Single-Doorbell Dual RDMA WRITE + trailing 8B inline epoch flag (strict RC FIFO ordering).
+ * Pipelines two disjoint RDMA writes (e.g. All-to-All 1-hop direct + 2-hop opp staging) in ONE RTT! */
+static int post_dual_write_and_flag(
+    RailLink* r, uint8_t* slab,
+    size_t local_off1, size_t remote_off1, size_t bytes1,
+    size_t local_off2, size_t remote_off2, size_t bytes2,
+    size_t flag_off, uint64_t* local_flag_ptr, uint64_t epoch
+) {
+    r->unsignaled = 0;
+    *local_flag_ptr = epoch;
+    ibv_wr_start(r->qpx);
+    if (bytes1 > 0) {
+        r->qpx->wr_id = epoch;
+        r->qpx->wr_flags = ((int)bytes1 <= r->max_inline) ? IBV_SEND_INLINE : 0;
+        ibv_wr_rdma_write(r->qpx, r->remote_rkey, r->remote_vaddr + remote_off1);
+        if ((int)bytes1 <= r->max_inline) {
+            ibv_wr_set_inline_data(r->qpx, slab + local_off1, bytes1);
+        } else {
+            ibv_wr_set_sge(r->qpx, r->mr->lkey, (uintptr_t)(slab + local_off1), (uint32_t)bytes1);
+        }
+    }
+    if (bytes2 > 0) {
+        r->qpx->wr_id = epoch;
+        r->qpx->wr_flags = ((int)bytes2 <= r->max_inline) ? IBV_SEND_INLINE : 0;
+        ibv_wr_rdma_write(r->qpx, r->remote_rkey, r->remote_vaddr + remote_off2);
+        if ((int)bytes2 <= r->max_inline) {
+            ibv_wr_set_inline_data(r->qpx, slab + local_off2, bytes2);
+        } else {
+            ibv_wr_set_sge(r->qpx, r->mr->lkey, (uintptr_t)(slab + local_off2), (uint32_t)bytes2);
+        }
+    }
+    r->qpx->wr_id = epoch | (1ULL << 62);
+    r->qpx->wr_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+    ibv_wr_rdma_write(r->qpx, r->remote_rkey, r->remote_vaddr + flag_off);
+    ibv_wr_set_inline_data(r->qpx, local_flag_ptr, sizeof(uint64_t));
+    return ibv_wr_complete(r->qpx);
+}
+
 static int drain_one_cq(RailLink* r) {
     struct ibv_wc wc;
     double deadline = 0.0;
@@ -1261,38 +1299,27 @@ static int ring4_alltoall_4hca(
                slab + data_off + (size_t)rank * chunk_bytes, chunk_bytes);
     }
 
-    /* Step 1: 1-hop CW -> (rank+1)&3 and CCW -> (rank+3)&3 on all 4 HCAs simultaneously! */
+    /* Step 1+2A Pipelined (Single-Doorbell 2-Barrier A2A!):
+     * Disjoint destinations rx[rank] (1-hop direct) and rx[4] (2-hop opposite staging) are chained
+     * back-to-back on the same RC QPs -> 1 RTT barrier + 4 CQ drains instead of 2 RTTs + 8 drains! */
     {
         uint64_t ep = ++(*epoch_io);
         int dst_cw  = (rank + 1) & 3;
         int dst_ccw = (rank + 3) & 3;
+        int opp     = (rank + 2) & 3;
         size_t s_cw  = data_off + (size_t)dst_cw  * chunk_bytes;
         size_t s_ccw = data_off + (size_t)dst_ccw * chunk_bytes;
+        size_t s_opp = data_off + (size_t)opp     * chunk_bytes;
         size_t r_dst = rx_off   + (size_t)rank    * chunk_bytes;
-        if (post_write_and_flag(&next_r[0], slab, s_cw,          r_dst,          full_a, flag_base + 128, &tx_f[0], ep) != 0) return -1;
-        if (post_write_and_flag(&next_r[1], slab, s_cw + full_a, r_dst + full_a, full_b, flag_base + 136, &tx_f[1], ep) != 0) return -2;
-        if (post_write_and_flag(&prev_r[0], slab, s_ccw,          r_dst,          full_a, flag_base + 144, &tx_f[2], ep) != 0) return -3;
-        if (post_write_and_flag(&prev_r[1], slab, s_ccw + full_a, r_dst + full_a, full_b, flag_base + 152, &tx_f[3], ep) != 0) return -4;
+        size_t stg   = rx_off   + 4ULL            * chunk_bytes;
+        if (post_dual_write_and_flag(&next_r[0], slab, s_cw,          r_dst,          full_a, s_opp,                stg,                h0a, flag_base + 128, &tx_f[0], ep) != 0) return -1;
+        if (post_dual_write_and_flag(&next_r[1], slab, s_cw + full_a, r_dst + full_a, full_b, s_opp + h0a,          stg + h0a,          h0b, flag_base + 136, &tx_f[1], ep) != 0) return -2;
+        if (post_dual_write_and_flag(&prev_r[0], slab, s_ccw,         r_dst,          full_a, s_opp + half0,        stg + half0,        h1a, flag_base + 144, &tx_f[2], ep) != 0) return -3;
+        if (post_dual_write_and_flag(&prev_r[1], slab, s_ccw + full_a,r_dst + full_a, full_b, s_opp + half0 + h1a,  stg + half0 + h1a,  h1b, flag_base + 152, &tx_f[3], ep) != 0) return -4;
         if (wait_flag(&rx_f[0], ep) != 0 || wait_flag(&rx_f[1], ep) != 0 ||
             wait_flag(&rx_f[2], ep) != 0 || wait_flag(&rx_f[3], ep) != 0) return -5;
         if (drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0 ||
             drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0) return -6;
-    }
-
-    /* Step 2A: 2-hop opposite rank (rank+2)&3 — split 50/50 CW+CCW into neighbor's staging rx[4]! */
-    {
-        uint64_t ep = ++(*epoch_io);
-        int opp = (rank + 2) & 3;
-        size_t s_opp = data_off + (size_t)opp * chunk_bytes;
-        size_t stg   = rx_off   + 4ULL * chunk_bytes;
-        if (post_write_and_flag(&next_r[0], slab, s_opp,                stg,                h0a, flag_base + 128, &tx_f[0], ep) != 0) return -7;
-        if (post_write_and_flag(&next_r[1], slab, s_opp + h0a,          stg + h0a,          h0b, flag_base + 136, &tx_f[1], ep) != 0) return -8;
-        if (post_write_and_flag(&prev_r[0], slab, s_opp + half0,        stg + half0,        h1a, flag_base + 144, &tx_f[2], ep) != 0) return -9;
-        if (post_write_and_flag(&prev_r[1], slab, s_opp + half0 + h1a,  stg + half0 + h1a,  h1b, flag_base + 152, &tx_f[3], ep) != 0) return -10;
-        if (wait_flag(&rx_f[0], ep) != 0 || wait_flag(&rx_f[1], ep) != 0 ||
-            wait_flag(&rx_f[2], ep) != 0 || wait_flag(&rx_f[3], ep) != 0) return -11;
-        if (drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0 ||
-            drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0) return -12;
     }
 
     /* Step 2B: Forward neighbor's staging rx[4] into opposite destination's rx[src]! */

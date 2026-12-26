@@ -510,6 +510,11 @@ extern "C" {
         m_full: i32,
     ) -> i32;
     pub fn nr_engine_sp4_wait_pack_event(handle: *mut std::ffi::c_void) -> i32;
+    pub fn nr_engine_sp4_wait_moe_meta_event(
+        handle: *mut std::ffi::c_void,
+        out_meta_off: *mut usize,
+        out_meta_chunk_bytes: *mut usize,
+    ) -> i32;
     pub fn nr_engine_sp4_sync_tail(
         handle: *mut std::ffi::c_void,
         m_full: i32,

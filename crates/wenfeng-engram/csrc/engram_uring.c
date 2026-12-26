@@ -326,8 +326,10 @@ struct WenfengEngramReader {
     uint32_t* cache_tags[2]; /* 0=L1, 1=L14; 0xFFFFFFFFu = empty */
     uint8_t*  cache_data[2]; /* cache_slots * 264 */
     volatile uint8_t cache_locks[ENGRAM_CACHE_LOCK_STRIPES];
-    /* Full RAM-resident compact UE8M0 scale table (2.86 GiB x 2 = 5.72 GiB -> 0 scale NVMe IOPS!) */
-    uint8_t* full_scale[2];
+    /* Full RAM-resident bit-exact 3-bit differential UE8M0 scale table:
+     * 1 uint32_t per 8-scale row (base_min:8 | 8x3-bit deltas:24) = 1.43 GiB x 2 = 2.86 GiB (2x smaller!)
+     * Automatically falls back to 64 MiB scale-page cache if any row has span > 7 -> 100% bit-exact! */
+    uint32_t* full_scale[2];
     uint64_t full_scale_rows[2];
     int full_scale_enabled;
     volatile int full_scale_ready;
@@ -501,7 +503,7 @@ static int engram_run_weight_slice(WenfengEngramReader* r, int qid) {
     const uint64_t w_base = r->hf_w_off[li];
     const EngramReq* sorted = r->job_sorted;
     uint8_t* out_rows = r->job_out_rows;
-    const uint8_t* fs_ptr = use_fs ? r->full_scale[li] : NULL;
+    const uint32_t* fs_ptr = use_fs ? r->full_scale[li] : NULL;
     const uint64_t fs_rows = use_fs ? r->full_scale_rows[li] : 0ULL;
     EngramIoQueue* q = &r->queues[qid];
     UringCtx* u = &q->u;
@@ -569,7 +571,11 @@ static int engram_run_weight_slice(WenfengEngramReader* r, int qid) {
                 memcpy(dst0, win + in_off, 256);
                 if (fs_ptr) {
                     if (g < fs_rows) {
-                        memcpy(dst0 + 256, fs_ptr + g * 8ULL, 8);
+                        uint32_t pk = fs_ptr[g];
+                        uint8_t base = (uint8_t)(pk & 0xFFu);
+                        for (int si = 0; si < 8; ++si) {
+                            dst0[256 + si] = (uint8_t)(base + ((pk >> (8 + si * 3)) & 7u));
+                        }
                     } else {
                         memset(dst0 + 256, 0x7F, 8);
                     }
@@ -642,7 +648,7 @@ static void* engram_scale_loader_main(void* arg) {
 
     for (int li = 0; li < 2; ++li) {
         uint64_t nrows = r->full_scale_rows[li];
-        uint8_t* dst = r->full_scale[li];
+        uint32_t* dst = r->full_scale[li];
         uint32_t s_elem = r->hf_s_elem[li];
         if (!dst || nrows == 0 || !la->s_path[li]) {
             all_ok = 0;
@@ -657,48 +663,55 @@ static void* engram_scale_loader_main(void* arg) {
         uint64_t total_src_bytes = nrows * s_row_bytes;
         (void)posix_fadvise(fd, (off_t)r->hf_s_off[li], (off_t)total_src_bytes, POSIX_FADV_SEQUENTIAL);
 
-        if (s_elem == 1u) {
-            uint64_t done_b = 0;
-            while (done_b < total_src_bytes) {
-                size_t want = (size_t)((total_src_bytes - done_b > (16ULL << 20)) ? (16ULL << 20) : (total_src_bytes - done_b));
-                ssize_t got = pread(fd, dst + done_b, want, (off_t)(r->hf_s_off[li] + done_b));
-                if (got <= 0) {
-                    if (got < 0 && errno == EINTR) continue;
+        size_t chunk_src_b = CHUNK_ROWS * (size_t)s_row_bytes;
+        uint8_t* tmp_buf = (uint8_t*)realloc(raw_buf, chunk_src_b);
+        if (!tmp_buf) {
+            close(fd);
+            all_ok = 0;
+            break;
+        }
+        raw_buf = tmp_buf;
+        uint64_t row_off = 0;
+        while (row_off < nrows) {
+            uint64_t take = (nrows - row_off > CHUNK_ROWS) ? CHUNK_ROWS : (nrows - row_off);
+            size_t need_b = (size_t)(take * s_row_bytes);
+            size_t got_b = 0;
+            while (got_b < need_b) {
+                ssize_t n = pread(fd, raw_buf + got_b, need_b - got_b,
+                                  (off_t)(r->hf_s_off[li] + row_off * s_row_bytes + got_b));
+                if (n <= 0) {
+                    if (n < 0 && errno == EINTR) continue;
                     all_ok = 0;
                     break;
                 }
-                done_b += (uint64_t)got;
+                got_b += (size_t)n;
             }
-        } else {
-            size_t chunk_src_b = CHUNK_ROWS * (size_t)s_row_bytes;
-            uint8_t* tmp_buf = (uint8_t*)realloc(raw_buf, chunk_src_b);
-            if (!tmp_buf) {
-                close(fd);
-                all_ok = 0;
-                break;
-            }
-            raw_buf = tmp_buf;
-            uint64_t row_off = 0;
-            while (row_off < nrows) {
-                uint64_t take = (nrows - row_off > CHUNK_ROWS) ? CHUNK_ROWS : (nrows - row_off);
-                size_t need_b = (size_t)(take * s_row_bytes);
-                size_t got_b = 0;
-                while (got_b < need_b) {
-                    ssize_t n = pread(fd, raw_buf + got_b, need_b - got_b,
-                                      (off_t)(r->hf_s_off[li] + row_off * s_row_bytes + got_b));
-                    if (n <= 0) {
-                        if (n < 0 && errno == EINTR) continue;
-                        all_ok = 0;
-                        break;
-                    }
-                    got_b += (size_t)n;
+            if (!all_ok) break;
+            for (uint64_t i = 0; i < take; ++i) {
+                uint8_t s8[8];
+                if (s_elem == 1u) {
+                    memcpy(s8, raw_buf + i * 8ULL, 8);
+                } else {
+                    engram_decode_scale_bytes(raw_buf + i * s_row_bytes, s_elem, s8);
                 }
-                if (!all_ok) break;
-                for (uint64_t i = 0; i < take; ++i) {
-                    engram_decode_scale_bytes(raw_buf + i * s_row_bytes, s_elem, dst + (row_off + i) * 8ULL);
+                uint8_t mn = s8[0], mx = s8[0];
+                for (int k = 1; k < 8; ++k) {
+                    if (s8[k] < mn) mn = s8[k];
+                    if (s8[k] > mx) mx = s8[k];
                 }
-                row_off += take;
+                if ((uint32_t)(mx - mn) > 7u) {
+                    /* Fail-closed: if any row exceeds 3-bit differential span, disable packed full_scale */
+                    all_ok = 0;
+                    break;
+                }
+                uint32_t pk = (uint32_t)mn;
+                for (int k = 0; k < 8; ++k) {
+                    pk |= ((uint32_t)(s8[k] - mn) & 7u) << (8 + k * 3);
+                }
+                dst[row_off + i] = pk;
             }
+            if (!all_ok) break;
+            row_off += take;
         }
         (void)posix_fadvise(fd, (off_t)r->hf_s_off[li], (off_t)total_src_bytes, POSIX_FADV_DONTNEED);
         close(fd);
@@ -713,9 +726,9 @@ static void* engram_scale_loader_main(void* arg) {
     __atomic_store_n(&r->full_scale_ready, 1, __ATOMIC_RELEASE);
     if (all_ok) {
         double dt_s = (now_us() - t0) * 1e-6;
-        double gib = (double)((r->full_scale_rows[0] + r->full_scale_rows[1]) * 8ULL) / 1073741824.0;
+        double gib = (double)((r->full_scale_rows[0] + r->full_scale_rows[1]) * 4ULL) / 1073741824.0;
         fprintf(stderr,
-                "[WenFeng Engram] Full RAM-resident UE8M0 scales READY (%.2f GiB in %.2fs -> 0 scale NVMe IOPS!)\n",
+                "[WenFeng Engram] Full RAM-resident 3-bit packed UE8M0 scales READY (%.2f GiB in %.2fs -> 0 scale NVMe IOPS!)\n",
                 gib, dt_s);
     }
     return NULL;
@@ -856,17 +869,17 @@ void* wenfeng_engram_reader_open_hf_head(
         }
     }
 
-    /* Async-boot 100% RAM-resident UE8M0 scale tables (default ON when host has >= 100 GiB pre-boot
-     * MemAvailable; Elastic CUDA VMM frees +6.5 GiB so Desktop/Docker GB10 nodes still keep >12 GiB free;
+    /* Async-boot 100% RAM-resident 3-bit differential UE8M0 scale tables (2.86 GiB total — 2x smaller
+     * than raw 5.72 GiB! Default ON when host has >= 14 GiB pre-boot MemAvailable so 0 scale NVMe IOPS;
      * operators may force ON with WENFENG_ENGRAM_FULL_SCALE=1 or OFF with =0). */
     const char* fs_env = getenv("WENFENG_ENGRAM_FULL_SCALE");
     int force_fs_on = (fs_env && fs_env[0] == '1');
     int force_fs_off = (fs_env && fs_env[0] == '0');
     uint64_t pre_avail_mib = engram_host_mem_avail_mib();
     int want_fs = !force_fs_off && (s_rows_l1 > 0ULL && s_rows_l14 > 0ULL);
-    if (want_fs && !force_fs_on && pre_avail_mib > 0ULL && pre_avail_mib < 100000ULL) {
+    if (want_fs && !force_fs_on && pre_avail_mib > 0ULL && pre_avail_mib < 14000ULL) {
         fprintf(stderr,
-                "[WenFeng Engram] Host MemAvailable=%llu MiB < 100000 MiB -> auto-disabling 5.72 GiB full_scale "
+                "[WenFeng Engram] Host MemAvailable=%llu MiB < 14000 MiB -> auto-disabling 2.86 GiB 3-bit full_scale "
                 "(using 64 MiB 4KiB Scale-Page Cache; set WENFENG_ENGRAM_FULL_SCALE=1 to force)\n",
                 (unsigned long long)pre_avail_mib);
         want_fs = 0;
@@ -874,14 +887,14 @@ void* wenfeng_engram_reader_open_hf_head(
     if (want_fs) {
         int alloc_ok = 1;
         for (int li = 0; li < 2; ++li) {
-            size_t nbytes = (size_t)(r->hf_s_rows[li] * 8ULL);
+            size_t nbytes = (size_t)(r->hf_s_rows[li] * 4ULL);
             size_t alloc_b = (nbytes + 4095ULL) & ~4095ULL;
             void* p = NULL;
             if (posix_memalign(&p, 4096, alloc_b) == 0) {
-                /* full_scale (5.72 GiB) is eagerly loaded 100% into RAM at boot; enable THP
-                 * (MADV_HUGEPAGE) to cut ~1.46M 4KiB dTLB entries down to ~2,900 2MiB pages! */
+                /* 3-bit packed full_scale (2.86 GiB total) is eagerly loaded at boot; enable THP
+                 * (MADV_HUGEPAGE) to cut dTLB pressure 512x! */
                 madvise(p, alloc_b, MADV_HUGEPAGE);
-                r->full_scale[li] = (uint8_t*)p;
+                r->full_scale[li] = (uint32_t*)p;
                 r->full_scale_rows[li] = r->hf_s_rows[li];
             } else {
                 alloc_ok = 0;

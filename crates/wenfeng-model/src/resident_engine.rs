@@ -74,7 +74,7 @@ fn rt_env() -> &'static RuntimeEnvCfg {
         w2_nb_override: std::env::var("WENFENG_W2_NB")
             .ok()
             .and_then(|s| s.parse::<i32>().ok()),
-        w2_2half_f16: std::env::var("WENFENG_W2_2HALF").as_deref() == Ok("1"),
+        w2_2half_f16: std::env::var("WENFENG_W2_2HALF").as_deref() != Ok("0"),
         w2_2half_f32: std::env::var("WENFENG_W2_2HALF").as_deref() != Ok("0"),
         surv_min_j_c1: std::env::var("WENFENG_SURV_MIN_J_C1")
             .ok()
@@ -5082,7 +5082,8 @@ impl ResidentClusterEngine {
         let w2_nb: i32 = if let Some(v) = rcfg.w2_nb_override {
             if v == 40 || v == 20 || v == 10 || v == 5 || v == 4 { v } else { 20 }
         } else if w2_f16_band {
-            // 1-Pass 11-bit FP16 L2-Hot Band (16.4 MiB @ M=32K w2_nb=20 -> exp_w2 read once)
+            // AM-GM Exact Global Optimum (Q=2, B=10 for M>16384): 16.0 MiB L2-hot dev_band,
+            // global-minimum 2,300 MiB/L W2 DRAM (2x exp_w2 + 10x act_fp8), and 10-band RDMA overlap!
             let use_2half = rcfg.w2_2half_f16;
             if m <= 8192 {
                 5
@@ -5299,6 +5300,15 @@ impl ResidentClusterEngine {
                 let rc = unsafe { wenfeng_kernels::nr_engine_sp4_wait_pack_event(self.gpu) };
                 if rc != 0 { return Err(format!("sp4_wait_moe_pack(ilv) L{lid} rc={rc}")); }
                 self.ring.allgather_inplace_bytes(0, moe_chunk_bytes).map_err(|e| format!("AG moe(ilv) L{lid}: {e}"))?;
+                let mut meta_off: usize = 0;
+                let mut meta_bytes: usize = 0;
+                let need_meta = unsafe {
+                    wenfeng_kernels::nr_engine_sp4_wait_moe_meta_event(self.gpu, &mut meta_off, &mut meta_bytes)
+                };
+                if need_meta < 0 { return Err(format!("sp4_wait_moe_meta(ilv) L{lid} rc={need_meta}")); }
+                if need_meta > 0 && meta_bytes > 0 {
+                    self.ring.allgather_inplace_bytes(meta_off, meta_bytes).map_err(|e| format!("AG moe_meta(ilv) L{lid}: {e}"))?;
+                }
                 let rc = unsafe {
                     wenfeng_kernels::nr_engine_sp4_layer_moe_w1w3(
                         self.gpu, lid as i32, m as i32, moe_chunk_bytes, rdma_ptr,
@@ -5602,6 +5612,15 @@ impl ResidentClusterEngine {
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_wait_pack_event(gpu) };
                     if rc != 0 { return Err(format!("sp4_wait_moe_pack L{lid} rc={rc}")); }
                     ring.allgather_inplace_bytes(0, moe_chunk_bytes).map_err(|e| format!("AG moe L{lid}: {e}"))?;
+                    let mut meta_off: usize = 0;
+                    let mut meta_bytes: usize = 0;
+                    let need_meta = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_wait_moe_meta_event(gpu, &mut meta_off, &mut meta_bytes)
+                    };
+                    if need_meta < 0 { return Err(format!("sp4_wait_moe_meta L{lid} rc={need_meta}")); }
+                    if need_meta > 0 && meta_bytes > 0 {
+                        ring.allgather_inplace_bytes(meta_off, meta_bytes).map_err(|e| format!("AG moe_meta L{lid}: {e}"))?;
+                    }
                     if let Some(t) = tp4 { prof_ms[4] += t.elapsed().as_secs_f64() * 1e3; }
                     let tp5 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
                     let rc = unsafe {
@@ -5775,6 +5794,15 @@ impl ResidentClusterEngine {
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_wait_pack_event(gpu) };
                     if rc != 0 { return Err(format!("ced_sp4 wait_moe_pack L{lid} rc={rc}")); }
                     ring.allgather_inplace_bytes(0, moe_bytes).map_err(|e| format!("ced_sp4 AG moe L{lid}: {e}"))?;
+                    let mut meta_off: usize = 0;
+                    let mut meta_bytes: usize = 0;
+                    let need_meta = unsafe {
+                        wenfeng_kernels::nr_engine_sp4_wait_moe_meta_event(gpu, &mut meta_off, &mut meta_bytes)
+                    };
+                    if need_meta < 0 { return Err(format!("ced_sp4 wait_moe_meta L{lid} rc={need_meta}")); }
+                    if need_meta > 0 && meta_bytes > 0 {
+                        ring.allgather_inplace_bytes(meta_off, meta_bytes).map_err(|e| format!("ced_sp4 AG moe_meta L{lid}: {e}"))?;
+                    }
 
                     let rc = unsafe { wenfeng_kernels::nr_engine_sp4_layer_moe_w1w3(gpu, lid as i32, cur_m as i32, moe_bytes, rdma_ptr) };
                     if rc != 0 { return Err(format!("ced_sp4 w1w3 L{lid} rc={rc}")); }

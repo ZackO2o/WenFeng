@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.11.1</h1>
+<h1 align="center">WenFeng v1.12.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,21 +13,22 @@
 
 <p align="center">
   <strong>의존성 제로 순수 Rust + Blackwell <code>sm_121a</code> Hugging Face Safetensors 직접 추론 엔진 (4&times; NVIDIA DGX Spark / GB10 전용)</strong><br/>
-  <em>100% 네이티브 무손실 <code>--mode lossless</code> &middot; <strong>에이전트 프리픽스 <code>96.4%</code> 재사용 &middot; Echo-Logprobs <code>0.000000</code> 완전 불변 &middot; <code>192K</code> 콜드 SP4 LoRA <code>14,833 tok/s</code></strong> &middot; <code>266/266</code> 0-Spill &amp; <code>0/589</code> 홀수 UR &middot; <code>150/150</code> 테스트 통과</em>
+  <em>100% 네이티브 무손실 <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong>32K SP4 최고 <code>17,508 tok/s</code> &middot; <code>201K</code> 콜드 <code>15,878 tok/s</code> &middot; TRUE <code>1M</code> (<code>103만</code> tok) <code>73.87초</code> &middot; <code>C=32</code> <code>393.5 tok/s</code></strong> &middot; <code>271/271</code> 0-Spill &middot; <code>+3.78 GiB</code> 여유 UMA</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.11.1-10b981?style=flat-square" alt="Release v1.11.1" />
-  <img src="https://img.shields.io/badge/SASS_Dual_Gate-266%2F266_0--Spill_%C2%B7_0%2F589_Odd--UR-06b6d4?style=flat-square" alt="266/266 0-Spill" />
-  <img src="https://img.shields.io/badge/Agent_Prefix-96.4%25_Hit_(3.15x)_%C2%B7_0%2F7_DSML_Leaks-059669?style=flat-square" alt="Agent Prefix" />
-  <img src="https://img.shields.io/badge/Echo_Logprobs-0.000000_L100..256_%C2%B7_max__tokens%3D0-14b8a6?style=flat-square" alt="Echo Logprobs" />
-  <img src="https://img.shields.io/badge/4x138K_Cold-15%2C068_tok%2Fs_%C2%B7_4%2F4_NIAH_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="4x138K Cold" />
+  <img src="https://img.shields.io/badge/release-v1.12.0-10b981?style=flat-square" alt="Release v1.12.0" />
+  <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-06b6d4?style=flat-square" alt="271/271 0-Spill" />
+  <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill" />
+  <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold" />
+  <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse" />
+  <img src="https://img.shields.io/badge/3--Bit_Engram-2.86_GiB_(2x)_%C2%B7_%2B3.78_GiB_Free_UMA-8b5cf6?style=flat-square" alt="3-Bit Engram" />
   <img src="https://img.shields.io/badge/Tests-150%2F150_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="150/150 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.11.1 실측 벤치마크](assets/wenfeng_benchmarks.png)
+![WenFeng v1.12.0 실측 벤치마크](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -37,12 +38,21 @@ CUDA 전문가가 아니어도 **4대의 NVIDIA DGX Spark (GB10)** 에서 **순�
 
 | 일상적인 실무 시나리오 | 실측 성능 (`--mode lossless` 완전 무손실) | 사용자 체감 |
 |---|---:|---|
-| **🤖 AI 코딩 에이전트의 `3.5K` 시스템+도구 프롬프트 재사용** | **`96.4%` 캐시 적중** (`680 ms → 216 ms`, **`3.15×`**) + 편집 **`174.6 tok/s`** | 새 턴과 병렬 에이전트에서 시스템 프롬프트의 ~96% 를 건너뛰며, 원시 DSML 누출 **`0/7`** 달성. |
-| **📖 4개 독립 `138K` 문서 동시 콜드 판독 (`554K` 토큰) / TRUE `1M`** | **`15,068 tok/s`** (`36.8초`, `4/4` 정확 회수) / **`74.1초`** (`976K`) | 200페이지 분량의 서로 다른 코드베이스 4개를 동시 처리해도 OOM·신규 Xid 0건. |
-| **🔬 정밀 평가·퍼플렉시티 (`echo: true, logprobs: 1, max_tokens: 0`)** | `L = 100..256` 최대 편차 **`0.000000`** (재현 편차 **`0.000000`**) | 프롬프트 길이와 무관하게 접두사 로그 확률이 비트 단위로 일치하며 OpenAI 4필드 및 LoRA/GLP 지원. |
-| **⚡ 캐시된 문맥에 이어서 질문 (`32K` / `256K`)** | **`0.033초`** / **`0.028초`** (`859만 tok/s`) | 멀티턴 대화 및 코드 수정 시 즉시 응답하며, `T=0` 에서 콜드/웜 출력이 비트 단위로 동일합니다. |
-| **✍️ 수학·코드·다중 동시 대화 (단일 vs 32명 동시)** | 단일 **`121.0`** (수학) · **`117.3`** (코드) · 32동시 **`378.7 tok/s`** | `ramp C=8` **`4.22초` PASS**, 32명 동시 요청도 오류 없이 안정 처리 (`32/32`). |
-| **🛡️ 프로덕션 복원력 (중단 회수 · 선택적 503 · 6테넌트 폭주)** | 연결 중단 회수 **`0.225초`** · 폭주 **`7.50초`** 전 통과 · 신규 Xid **`0`** | `<think>` 중 끊겨도 225 ms 만에 GPU 슬롯 회수, 메모리 압박 시 초대형 요청만 HTTP 503 으로 선별 차단. |
+| **📖 초대형 코드베이스 콜드 판독 (`201K` / `402K` / `786K` / TRUE `1M`)** | **`15,878`** / **`15,551`** / **`14,658`** / **`13,965 tok/s`** (`1,031,584` tok **`73.87초`**, `32K` 피크 **`17,508 tok/s`**) | 103만 토큰 대형 저장소를 73.9초 만에 완전 무손실(`ΔNLL = 0.000000`) 100% NIAH 정확도로 판독, 신규 Xid `0`건. |
+| **🧬 초장문 실시간 LoRA (`311K` 콜드 `NearCyber` `wq_b` LoRA)** | **`15,065 tok/s`** (`20.63초`, 100% NIAH) + **`7/7`** 모델 동시 서빙 | 6개 LoRA/GLP 플러그인과 순정 552B 를 동시 서빙하면서도 311K 콜드 프리필 15K+ tok/s 유지. |
+| **🤖 AI 코딩 에이전트 (시스템+도구 프리픽스 + 병렬 도구 호출)** | **`98.2%` 캐시 적중** + 편집 **`174.6 tok/s`** + **`0/7`** DSML 누출 | 매 턴 96–98% 프리픽스를 재사용하며 깔끔한 병렬 도구 호출과 `0.225초` 중단 회수를 보장합니다. |
+| **⚡ 캐시된 문맥에 이어서 질문 (`32K` / `256K`)** | **`0.028초`** (`128만 tok/s`) / **`0.028초`** (`859만 tok/s`) | 28 ms 만에 즉시 재개되며 `T=0` 콜드/웜 출력이 비트 단위로 동일합니다 (`match=true`). |
+| **✍️ 단일 vs 32명 동시 다양한 대화 (`C=32` 역대 최고 기록)** | 단일 **`121.0`** (수학) · **`117.3`** (코드) · **`393.5 tok/s`** (`C=32`, `372.3 @ T=1.0`) | 2-Barrier Ring4 A2A 와 3-bit Engram 으로 `C=32` **`393.5 tok/s`** 신기록 달성 (`32/32`, TTFT 편차 `1 ms`). |
+| **🛡️ UMA 메모리 여유 &amp; 8테넌트 프로덕션 폭주 (`14/14` 통과)** | **`+3.78 GiB`** UMA 확보 (Rank 0 여유 **`22.82 GiB`**) · **`14.22초`** 전 통과 · 신규 Xid **`0`** | 3-bit 차분 Engram 스케일로 RAM 절반 절감 (`5.72 → 2.86 GiB`), 스케일 NVMe IOPS `0` · Swap 증가 `0 B`. |
+
+---
+
+## WenFeng v1.12.0 주요 혁신 (8대 100% 오리지널 무손실 브레이크스루)
+
+1. **⚡ `WF-RegQ16-MXFP8` 16-Warp 레지스터 상주 Q 정밀 8-bit 인덱서 (`wenfeng_prefill_mxfp4.cuh`)**: `65.5 KiB` `smQ`/`smScore` 를 제거하고 워프당 `32×128` Q 를 32 레지스터/레인에 상주(`24.7 KiB` SMEM, `512T`, `wf_bitonic512_512t`). 정밀 8-bit 풀스캔 **`177.5 TFLOPS`** 달성 (128K `-9.3%`, 1M `-85 ms/chunk`, `ΔNLL = 0.000000`).
+2. **📐 AM-GM 최적 `(Q=2, B=10)` L2 정책 W2 + 2-Barrier Ring4 A2A (`resident_engine.rs`, `wenfeng_prefill_mxfp4.cuh`, `ring4_collective.c`)**: 최소 DRAM 지점(`16.0 MiB` L2 고정 `dev_band`, `2,300 MiB/L`) + `exp_w2` `L2::evict_first` + `post_dual_write_and_flag` 단일 BlueFlame 도어벨(**3 RTT → 2 RTT**)로 W2 A2A **`-94 ms/chunk`** 단축 및 `C=32` **`393.5 tok/s`** 경신.
+3. **🚀 `WF-SplitMoE-AG` RDMA 뒤 Router 중첩 + 전 크기 2-CTA/SM `128×64` W1W3 (`wenfeng_resident_fwd.cu`, `resident_engine.rs`)**: `43.25 MiB` `x_fp8` RDMA 동안 Router + Shared Expert 동시 실행(`mhc+rtr: 115.5 → 100.0 ms`) 및 전 구간 2-CTA/SM `128×64` W1W3(`493 → 437 ms`) 활성화.
+4. **📡 `WF-Edge66K-SWA` 66 KiB 경계 KV AG + `WF-Tile32-All5-LoRA` + `WF-3BitEngram` (`wenfeng_lora_glp.cuh`, `engram_uring.c`)**: 비-KV 소스 레이어 `unpack_kv` **`12.5 → 0.9 ms`**(`13.9×`), `311K` `NearCyber` LoRA **`15,065 tok/s`**, 3-bit 차분 UE8M0 패킹으로 Engram 스케일 RAM **`5.72 → 2.86 GiB`** 절반 감축(Rank 0 여유 **`22.82 GiB`**). 전체 **`150/150`** 단위 테스트 · **`271/271`** 0-Spill &amp; 0-Odd-UR `LDGSTS` · 신규 Xid **`0`** 통과.
 
 ---
 
@@ -76,12 +86,12 @@ CUDA 전문가가 아니어도 **4대의 NVIDIA DGX Spark (GB10)** 에서 **순�
 |---|---:|---:|---|
 | **4노드 콜드 부팅 (552B + 189 GiB Engram + Vision)** | **`74.0 s`** | **`74.0 s`** | HF `*.safetensors` 직접 로드 · Worker 디스크 `0 GiB` |
 | **콜드 `4×138K` 독립 동시 Prefill (`554K` 토큰)** | **`15,068 tok/s`** (**`36.77 s`**) | — | **`4/4` 정확 회수** · 200GbE RDMA 벌크 제어 · 신규 Xid `0` |
-| **콜드 단일 Prefill (`pp65K` / `pp131K` / `pp262K`)** | **`14,727` / `15,027` / `14,618 tok/s`** | **`20,451–20,625 tok/s`** | 100% NIAH · Echo-Logprobs 길이 불변 편차 **`0.000000`** |
-| **TRUE 1M 콜드 NIAH (`976K` 토큰)** | **`13,176 tok/s`** (**`74.10 s`**) | **`20,736 tok/s`** (`47.26 s`) | **정확 일치 PASS** · LoRA+GLP 1M SP4 지원 |
-| **에이전트 `3.5K` 프리픽스 재사용 / 파일 편집 PLD** | **`96.4%` 적중 (`3.15×`)** / **`174.6 tok/s`** | — | DSML 누출 `0/7` · `count_tokens` `336==336` · 중단 `0.225 s` |
-| **단일 스트림 `C=1` (수학 / 코드 / 산문)** | **`121.0` / `117.3` / `77.3–79.1 tok/s`** | — | `T=0` 콜드=웜 해시 **`match=true`** · 32K 웜 재사용 `0.033 s` |
-| **고동시성 `C=4 / C=8 / C=16 / C=32` + `ramp C=8`** | **`153.5 / 188.6 / 267.9 / 378.7 tok/s`** | — | `ramp C=8` **`PASS 4.22 s`** · `C=32` `32/32` PASS |
-| **6테넌트 동시 Agent+프로덕션 폭주** | **`7.50 s` 전 통과 · `active_slots=0`** | — | 2×60K+4 SSE+Vision+Agent+JSON+4 중단+Echo-LP · 신규 Xid `0` |
+| **콜드 단일 Prefill (`32K` 피크 / `201K` / `402K` / `786K`)** | **`17,508` / `15,878` / `15,551` / `14,658 tok/s`** | **`20,451–20,625 tok/s`** | 100% NIAH · `ΔNLL = 0.000000` · `311K` `NearCyber` LoRA **`15,065 tok/s`** |
+| **TRUE 1M 콜드 NIAH (`1,031,584` 토큰)** | **`13,965 tok/s`** (**`73.87 s`**) | **`20,736 tok/s`** (`47.26 s`) | **1.03M 토큰 정확 일치 PASS** · 6개 라이브 LoRA/GLP 지원 |
+| **에이전트 프리픽스 재사용 / 파일 편집 PLD** | **`98.2%` 적중** / **`174.6 tok/s`** | — | DSML 누출 `0/7` · `count_tokens` `336==336` · 중단 `0.225 s` |
+| **단일 스트림 `C=1` (수학 / 코드 / 산문)** | **`121.0` / `117.3` / `77.6–79.5 tok/s`** | — | `T=0` 콜드=웜 해시 **`match=true`** · 32K 웜 재사용 `0.028 s` |
+| **고동시성 `C=4 / C=8 / C=16 / C=32` (`T=0.0` / `T=1.0`)** | **`160.1 / 210.7 / 287.3 / 393.5 tok/s`** (`372.3 @ T=1.0`) | — | **`C=32` 역대 최고 기록** · TTFT 편차 `0–1 ms` · 3-bit Engram **`+3.78 GiB`** 확보 |
+| **8테넌트 동시 Agent+프로덕션 폭주 (`7/7` 모델 + `14/14`)** | **`14.22 s` 전 통과 · `active_slots=0`** | — | 2×120K+4 SSE+Vision+Agent+JSON+3 중단+LoRA · 신규 Xid `0` |
 
 ---
 

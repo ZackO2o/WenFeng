@@ -115,7 +115,7 @@ void nr_lora_stage_a_bf16_kernel(
             const int il = i - g * grp8;
             const size_t x_idx = (static_cast<size_t>(g) * static_cast<size_t>(M) + static_cast<size_t>(m)) * static_cast<size_t>(grp8) + static_cast<size_t>(il);
             const uint4 xv = __ldg(x8_base + x_idx);
-            const uint4 av = __ldcs(a8 + i);
+            const uint4 av = __ldg(a8 + i);
             const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
             const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&av);
             #pragma unroll
@@ -129,7 +129,7 @@ void nr_lora_stage_a_bf16_kernel(
         const uint4* x8 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K);
         for (int i = tid; i < k8; i += 256) {
             const uint4 xv = __ldg(x8 + i);
-            const uint4 av = __ldcs(a8 + i);
+            const uint4 av = __ldg(a8 + i);
             const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
             const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&av);
             #pragma unroll
@@ -188,7 +188,7 @@ void nr_lora_stage_a_sh_swiglu_bf16_kernel(
     for (int i = tid; i < k8; i += 256) {
         const uint4 gv = __ldg(g8 + i);
         const uint4 uv = __ldg(u8 + i);
-        const uint4 av = __ldcs(a8 + i);
+        const uint4 av = __ldg(a8 + i);
         const __nv_bfloat162* pg = reinterpret_cast<const __nv_bfloat162*>(&gv);
         const __nv_bfloat162* pu = reinterpret_cast<const __nv_bfloat162*>(&uv);
         const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&av);
@@ -255,7 +255,7 @@ void nr_lora_stage_a_mxfp8_kernel(
         const float sc = is_nan_x ? 0.0f : nr_ue8m0_to_f32(sc_u8);
         const __nv_fp8_e4m3 x_fp8_val = *reinterpret_cast<const __nv_fp8_e4m3*>(&raw_x);
         const float xv = is_nan_x ? 0.0f : (static_cast<float>(x_fp8_val) * sc);
-        const float av = __bfloat162float(__ldcs(ar + k));
+        const float av = __bfloat162float(__ldg(ar + k));
         acc = fmaf(xv, av, acc);
     }
     #pragma unroll
@@ -308,7 +308,7 @@ void nr_lora_stage_b_add_bf16_kernel(
     const __nv_bfloat16* B_base = ptrs.B[aid];
     float acc = 0.0f;
     for (int r = 0; r < rank; ++r) {
-        acc = fmaf(sm_z[r], __bfloat162float(__ldcs(B_base + static_cast<size_t>(r) * N + n)), acc);
+        acc = fmaf(sm_z[r], __bfloat162float(__ldg(B_base + static_cast<size_t>(r) * N + n)), acc);
     }
     // Guard against runaway LoRA delta overflow (clamp finite delta to safe FP16/BF16 dynamic range)
     if (isfinite(acc)) {
@@ -324,6 +324,300 @@ void nr_lora_stage_b_add_bf16_kernel(
         *dst = __float2half(__half2float(*dst) + acc);
     } else if (y_f32) {
         y_f32[y_idx] += acc;
+    }
+}
+
+// ============================================================================
+// WF-Tile32-All5-LoRA: 0-Spill Token-Tiled (BM=32) Prefill LoRA for ALL 5 Targets
+// - Stage A: reads X ONCE per 8-rank block (8x less X DRAM) & shares A[r, k0..k0+255]
+//   in SMEM across 32 tokens (32x less A DRAM), supporting contiguous, group-major
+//   (d_o_mid), and fused clamped BF16 shared-expert SwiGLU inputs.
+// - Stage B: hoists B[r, c2..c2+1] ONCE into registers via __ldg (32x less B DRAM),
+//   applies vectorized bf162/half2 RMW across 32 tokens (64x-128x fewer CTAs).
+// - Preserves 0-ULP base isolation (rows with aid==0 or scale==0 never touch Y).
+// ============================================================================
+template <bool FUSED_SH_SWIGLU>
+__global__ __launch_bounds__(256, 2)
+void wf_lora_tile32_stage_a_kernel(
+    const __nv_bfloat16* __restrict__ x,      // [M, K] or [K/x_grp_stride, M, x_grp_stride] or [M, 2*K] if FUSED_SH_SWIGLU
+    const int32_t* __restrict__ row_aid,      // [M]
+    const float* __restrict__ row_scale,      // [M]
+    NrLoraTargetPtrs ptrs,
+    float* __restrict__ z_out,                // [M, kNMaxLoraRank]
+    int M, int K, int x_grp_stride = 0
+) {
+    const int m0  = static_cast<int>(blockIdx.x) * 32;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5, lane = tid & 31;
+
+    __shared__ int32_t sm_aid[32];
+    __shared__ float   sm_sc[32];
+    __shared__ uint4   sm_A[8][32]; // 4 KiB: 8 ranks x 256 BF16 weights shared across 32 tokens
+
+    if (tid < 32) {
+        const int gm = m0 + tid;
+        int32_t aid = (gm < M && row_aid) ? __ldg(row_aid + gm) : 0;
+        float   sc  = (gm < M && row_scale) ? __ldg(row_scale + gm) : 1.0f;
+        if (aid <= 0 || aid >= kNMaxLoraAdapters || !ptrs.A[aid] || ptrs.rank[aid] <= 0 || sc == 0.0f) {
+            aid = 0;
+            sc  = 0.0f;
+        }
+        sm_aid[tid] = aid;
+        sm_sc[tid]  = sc;
+    }
+    __syncthreads();
+
+    // Fast tile-level adapter classification (uniform active adapter vs empty vs mixed)
+    int first_aid = 0;
+    bool mixed = false;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const int a = sm_aid[i];
+        if (a > 0) {
+            if (first_aid == 0) first_aid = a;
+            else if (first_aid != a) mixed = true;
+        }
+    }
+    if (first_aid == 0) return; // Entire 32-token tile is base model (0-ULP skip!)
+
+    const int k8 = K >> 3;
+    const int grp8 = x_grp_stride >> 3;
+    const uint4* x8_base = reinterpret_cast<const uint4*>(x);
+
+    auto run_for_adapter = [&](int target_aid) {
+        const int rank = ptrs.rank[target_aid];
+        const float a_scale = ptrs.scale[target_aid];
+        const uint4* A_base = reinterpret_cast<const uint4*>(ptrs.A[target_aid]);
+
+        // Process ranks in strips of 8 so accumulators fit in 32 regs (0 spills guaranteed!)
+        for (int r0 = 0; r0 < rank; r0 += 8) {
+            const int nr = (rank - r0 < 8) ? (rank - r0) : 8;
+            float acc[4][8];
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) acc[t][r] = 0.0f;
+            }
+
+            // Active mask for this warp's 4 tokens
+            const int lm_base = wid * 4;
+            bool act[4];
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) act[t] = (sm_aid[lm_base + t] == target_aid);
+
+            for (int kb = 0; kb < k8; kb += 32) {
+                // Collaboratively load nr x 32 uint4 (256 BF16) of A into SMEM once for all 32 tokens
+                const int r_ld = wid;
+                const int idx_k = kb + lane;
+                if (r_ld < nr && idx_k < k8) {
+                    sm_A[r_ld][lane] = __ldg(A_base + static_cast<size_t>(r0 + r_ld) * static_cast<size_t>(k8) + static_cast<size_t>(idx_k));
+                } else if (r_ld < 8) {
+                    sm_A[r_ld][lane] = make_uint4(0u, 0u, 0u, 0u);
+                }
+                __syncthreads();
+
+                if (idx_k < k8) {
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        if (!act[t]) continue;
+                        const int gm = m0 + lm_base + t;
+                        uint4 xv;
+                        if constexpr (FUSED_SH_SWIGLU) {
+                            const size_t row8 = static_cast<size_t>(gm) * static_cast<size_t>(k8) * 2ULL;
+                            const uint4 gv = __ldg(x8_base + row8 + static_cast<size_t>(idx_k));
+                            const uint4 uv = __ldg(x8_base + row8 + static_cast<size_t>(k8) + static_cast<size_t>(idx_k));
+                            const __nv_bfloat162* pg = reinterpret_cast<const __nv_bfloat162*>(&gv);
+                            const __nv_bfloat162* pu = reinterpret_cast<const __nv_bfloat162*>(&uv);
+                            __nv_bfloat162* px = reinterpret_cast<__nv_bfloat162*>(&xv);
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                float2 fg = __bfloat1622float2(pg[j]);
+                                float2 fu = __bfloat1622float2(pu[j]);
+                                const float g0 = fminf(fg.x, 10.0f), u0 = fmaxf(-10.0f, fminf(fu.x, 10.0f));
+                                const float g1 = fminf(fg.y, 10.0f), u1 = fmaxf(-10.0f, fminf(fu.y, 10.0f));
+                                px[j] = __float22bfloat162_rn(make_float2(
+                                    (g0 * __frcp_rn(1.0f + __expf(-g0))) * u0,
+                                    (g1 * __frcp_rn(1.0f + __expf(-g1))) * u1));
+                            }
+                        } else if (grp8 > 0) {
+                            const int g  = idx_k / grp8;
+                            const int il = idx_k - g * grp8;
+                            const size_t x_idx = (static_cast<size_t>(g) * static_cast<size_t>(M) + static_cast<size_t>(gm)) * static_cast<size_t>(grp8) + static_cast<size_t>(il);
+                            xv = __ldg(x8_base + x_idx);
+                        } else {
+                            xv = __ldg(x8_base + static_cast<size_t>(gm) * static_cast<size_t>(k8) + static_cast<size_t>(idx_k));
+                        }
+                        const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                        const float2 fx0 = __bfloat1622float2(px[0]);
+                        const float2 fx1 = __bfloat1622float2(px[1]);
+                        const float2 fx2 = __bfloat1622float2(px[2]);
+                        const float2 fx3 = __bfloat1622float2(px[3]);
+
+                        #pragma unroll
+                        for (int r = 0; r < 8; ++r) {
+                            if (r < nr) {
+                                const uint4 av = sm_A[r][lane];
+                                const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&av);
+                                float2 fa0 = __bfloat1622float2(pa[0]);
+                                float2 fa1 = __bfloat1622float2(pa[1]);
+                                float2 fa2 = __bfloat1622float2(pa[2]);
+                                float2 fa3 = __bfloat1622float2(pa[3]);
+                                float a = acc[t][r];
+                                a = fmaf(fx0.x, fa0.x, fmaf(fx0.y, fa0.y, a));
+                                a = fmaf(fx1.x, fa1.x, fmaf(fx1.y, fa1.y, a));
+                                a = fmaf(fx2.x, fa2.x, fmaf(fx2.y, fa2.y, a));
+                                a = fmaf(fx3.x, fa3.x, fmaf(fx3.y, fa3.y, a));
+                                acc[t][r] = a;
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+
+            // Warp-reduce each (token, rank) and write z_out[gm, r0 + r]
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (!act[t]) continue;
+                const int lm = lm_base + t;
+                const int gm = m0 + lm;
+                const float tot_sc = a_scale * sm_sc[lm];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    if (r < nr) {
+                        float v = acc[t][r];
+                        #pragma unroll
+                        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+                        if (lane == 0) {
+                            z_out[static_cast<size_t>(gm) * kNMaxLoraRank + (r0 + r)] = v * tot_sc;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if (!mixed) {
+        run_for_adapter(first_aid);
+    } else {
+        for (int a = 1; a < kNMaxLoraAdapters; ++a) {
+            bool present = false;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) if (sm_aid[i] == a) present = true;
+            if (present) run_for_adapter(a);
+        }
+    }
+}
+
+// Stage B (BM=32, BN=512 = 256 threads x 2 cols vectorized bf162/half2 RMW, register-hoisted B_T)
+__global__ __launch_bounds__(256, 4)
+void wf_lora_tile32_stage_b_add_kernel(
+    const float* __restrict__ z_in,           // [M, kNMaxLoraRank]
+    const int32_t* __restrict__ row_aid,      // [M]
+    const float* __restrict__ row_scale,      // [M]
+    NrLoraTargetPtrs ptrs,
+    __nv_bfloat16* __restrict__ y_bf16,       // [M, y_ld] (nullable)
+    __half* __restrict__ y_f16,               // [M, y_ld] (nullable)
+    int M, int N, int y_ld = 0, int y_col_off = 0
+) {
+    const int m0  = static_cast<int>(blockIdx.y) * 32;
+    const int n0  = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 2;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    __shared__ int32_t sm_aid[32];
+    __shared__ float   sm_z[32][16]; // 2 KiB: supports up to rank 16 per pass
+
+    if (tid < 32) {
+        const int gm = m0 + tid;
+        int32_t aid = (gm < M && row_aid) ? __ldg(row_aid + gm) : 0;
+        float   sc  = (gm < M && row_scale) ? __ldg(row_scale + gm) : 1.0f;
+        if (aid <= 0 || aid >= kNMaxLoraAdapters || !ptrs.B[aid] || ptrs.rank[aid] <= 0 || sc == 0.0f) {
+            aid = 0;
+        }
+        sm_aid[tid] = aid;
+    }
+    __syncthreads();
+
+    int first_aid = 0;
+    bool mixed = false;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const int a = sm_aid[i];
+        if (a > 0) {
+            if (first_aid == 0) first_aid = a;
+            else if (first_aid != a) mixed = true;
+        }
+    }
+    if (first_aid == 0) return;
+
+    const size_t ld = static_cast<size_t>(y_ld > 0 ? y_ld : N);
+    const bool col_valid = (n0 + 1 < N);
+
+    auto apply_adapter = [&](int target_aid) {
+        const int rank = ptrs.rank[target_aid];
+        const __nv_bfloat16* B_base = ptrs.B[target_aid];
+        // Load z_in[m0..m0+31, 0..rank-1] into SMEM (rank <= 16 guaranteed by caller)
+        for (int idx = tid; idx < 32 * 16; idx += 256) {
+            const int lm = idx >> 4, r = idx & 15;
+            if (r < rank && sm_aid[lm] == target_aid) {
+                sm_z[lm][r] = z_in[static_cast<size_t>(m0 + lm) * kNMaxLoraRank + r];
+            } else {
+                sm_z[lm][r] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        if (!col_valid) { __syncthreads(); return; }
+
+        // Hoist B[target_aid, 0..rank-1, n0..n0+1] ONCE into registers for all 32 tokens!
+        float2 b_reg[16];
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            if (r < rank) {
+                const __nv_bfloat162 bv = __ldg(reinterpret_cast<const __nv_bfloat162*>(B_base + static_cast<size_t>(r) * static_cast<size_t>(N) + n0));
+                b_reg[r] = __bfloat1622float2(bv);
+            } else {
+                b_reg[r] = make_float2(0.0f, 0.0f);
+            }
+        }
+
+        for (int lm = 0; lm < 32; ++lm) {
+            if (sm_aid[lm] != target_aid) continue;
+            float a0 = 0.0f, a1 = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                if (r < rank) {
+                    const float z = sm_z[lm][r];
+                    a0 = fmaf(z, b_reg[r].x, a0);
+                    a1 = fmaf(z, b_reg[r].y, a1);
+                }
+            }
+            if (isfinite(a0)) a0 = fmaxf(-65504.0f, fminf(65504.0f, a0));
+            if (isfinite(a1)) a1 = fmaxf(-65504.0f, fminf(65504.0f, a1));
+
+            const size_t y_idx = static_cast<size_t>(m0 + lm) * ld + static_cast<size_t>(y_col_off + n0);
+            if (y_bf16) {
+                __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(y_bf16 + y_idx);
+                float2 cur = __bfloat1622float2(*dst);
+                *dst = __float22bfloat162_rn(make_float2(cur.x + a0, cur.y + a1));
+            } else if (y_f16) {
+                __half2* dst = reinterpret_cast<__half2*>(y_f16 + y_idx);
+                float2 cur = __half22float2(*dst);
+                *dst = __float22half2_rn(make_float2(cur.x + a0, cur.y + a1));
+            }
+        }
+        __syncthreads();
+    };
+
+    if (!mixed) {
+        apply_adapter(first_aid);
+    } else {
+        for (int a = 1; a < kNMaxLoraAdapters; ++a) {
+            bool present = false;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) if (sm_aid[i] == a) present = true;
+            if (present) apply_adapter(a);
+        }
     }
 }
 

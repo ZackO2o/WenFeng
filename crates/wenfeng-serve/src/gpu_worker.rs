@@ -2300,19 +2300,35 @@ pub fn spawn_gpu_coordinator(
                         hit_mid_swa_split = true;
                     }
                 }
+                // WF-FrontAlign-CED: for long prompts (>= 4096) with even-aligned rem == 2 (prompt_len % 4 == 2),
+                // emit the 2-token alignment sliver FIRST under CED (L0..L19 only, ~12 ms vs ~150 ms 40L tail pass)
+                // while keeping subsequent chunk starts even (preserving 420B local CSA2 compression!).
+                if !in_swa_bridge
+                    && !hit_mid_swa_split
+                    && !job.prefill_only_state
+                    && job.vision_spans.is_empty()
+                    && start == 0
+                    && job.prompt_len >= 4096
+                    && (job.prompt_len & 3) == 2
+                {
+                    end = 2;
+                }
                 // Keep large SP=4 prefill chunks (>= 1024) a multiple of 4 so M_sp = m / 4 hits Replicated-Dense SP=4;
                 // for 512..1023 non-multiple-of-4 prompts (e.g. 509t / 755t), finish in ONE TP4 MXFP4-dbuf32 pass
                 // instead of splitting off a slow 1..3-token remainder pass!
                 if !hit_mid_swa_split && end - start >= 1024 && ((end - start) & 3) != 0 {
                     end = start + ((end - start) & !3);
                 }
-                // For long prompts (`>= 2048`) whose final chunk lands exactly on `prompt_len` with a non-zero
+                // For medium prompts (`2048..4095`) whose final chunk lands exactly on `prompt_len` with a non-zero
                 // sub-block remainder (`4..124` tokens past `prefix_target`), stop 4 tokens early (still % 4 == 0!)
                 // so we capture a 0-ULP exact SWA-128 + KV tail snapshot right at `prompt_len - 4`!
+                // For long prompts (`>= 4096`), inline SWA snapshotting already captures `prefix_target` (~99.8% of
+                // prompt) with zero extra chunk, avoiding a wasteful trailing 40-layer M=4 TP4 pass (+120-160 ms!).
                 if !in_swa_bridge
                     && !job.prefill_only_state
                     && job.vision_spans.is_empty()
                     && job.prompt_len >= 2048
+                    && job.prompt_len < 4096
                     && end == job.prompt_len
                     && end > job.prefix_target + 4
                     && end - start >= 1028

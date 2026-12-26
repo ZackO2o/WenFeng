@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.11.1</h1>
+<h1 align="center">WenFeng v1.12.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,36 +13,46 @@
 
 <p align="center">
   <strong>ゼロ依存 Pure Rust + Blackwell <code>sm_121a</code> Hugging Face Safetensors 直接推論エンジン（4&times; NVIDIA DGX Spark / GB10 向け）</strong><br/>
-  <em>100% ネイティブ無劣化 <code>--mode lossless</code> &middot; <strong>Agent システム接頭辞 <code>96.4%</code> 再利用 &middot; Echo-Logprobs <code>0.000000</code> 完全一致 &middot; <code>192K</code> 冷態 SP4 LoRA <code>14,833 tok/s</code></strong> &middot; <code>266/266</code> 0-Spill &amp; <code>0/589</code> 奇数 UR &middot; <code>150/150</code> テスト合格</em>
+  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong>32K SP4 最高 <code>17,508 tok/s</code> &middot; <code>201K</code> 冷態 <code>15,878 tok/s</code> &middot; TRUE <code>1M</code>（<code>103万</code> tok）<code>73.87 秒</code> &middot; <code>C=32</code> <code>393.5 tok/s</code></strong> &middot; <code>271/271</code> 0-Spill &middot; <code>+3.78 GiB</code> 空き UMA</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.11.1-10b981?style=flat-square" alt="Release v1.11.1" />
-  <img src="https://img.shields.io/badge/SASS_Dual_Gate-266%2F266_0--Spill_%C2%B7_0%2F589_Odd--UR-06b6d4?style=flat-square" alt="266/266 0-Spill" />
-  <img src="https://img.shields.io/badge/Agent_Prefix-96.4%25_Hit_(3.15x)_%C2%B7_0%2F7_DSML_Leaks-059669?style=flat-square" alt="Agent Prefix" />
-  <img src="https://img.shields.io/badge/Echo_Logprobs-0.000000_L100..256_%C2%B7_max__tokens%3D0-14b8a6?style=flat-square" alt="Echo Logprobs" />
-  <img src="https://img.shields.io/badge/4x138K_Cold-15%2C068_tok%2Fs_%C2%B7_4%2F4_NIAH_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="4x138K Cold" />
+  <img src="https://img.shields.io/badge/release-v1.12.0-10b981?style=flat-square" alt="Release v1.12.0" />
+  <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-06b6d4?style=flat-square" alt="271/271 0-Spill" />
+  <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill" />
+  <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold" />
+  <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse" />
+  <img src="https://img.shields.io/badge/3--Bit_Engram-2.86_GiB_(2x)_%C2%B7_%2B3.78_GiB_Free_UMA-8b5cf6?style=flat-square" alt="3-Bit Engram" />
   <img src="https://img.shields.io/badge/Tests-150%2F150_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="150/150 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.11.1 実機ベンチマーク](assets/wenfeng_benchmarks.png)
+![WenFeng v1.12.0 実機ベンチマーク](assets/wenfeng_benchmarks.png)
 
 ---
 
-## ひと目でわかる WenFeng v1.11.1（専門知識なしで直感的に理解）
+## ひと目でわかる WenFeng v1.12.0（専門知識なしで直感的に理解）
 
 **4 台の NVIDIA DGX Spark (GB10)** 上で、未改変・無量子化の **552B `DeepSeek-V4.1-Flash-1214`** を動かしたときの実機体感です：
 
 | よくある実運用シーン | 実機測定値（`--mode lossless` 完全無劣化） | 実際の体感 |
 |---|---:|---|
-| **🤖 AI コーディングエージェントの `3.5K` システム+ツール再利用** | **`96.4%` ヒット**（`680 ms → 216 ms`, **`3.15×`**）+ 編集 **`174.6 tok/s`** | 新ターンや並列エージェントでシステムプロンプトの ~96% をスキップ、DSML 生タグ漏洩 **`0/7`**。 |
-| **📖 4 並列 `138K` 完全独立冷読込（`554K` トークン）/ TRUE `1M`** | **`15,068 tok/s`**（`36.8 秒`, `4/4` NIAH）/ **`74.1 秒`**（`976K`） | 4 件の独立した 200 ページ規模コードベースを同時処理しても OOM・新規 Xid ゼロ。 |
-| **🔬 厳密な評価・パープレキシティ計測（`echo: true, logprobs: 1, max_tokens: 0`）** | `L = 100..256` 最大差分 **`0.000000`**（再現差分 **`0.000000`**） | 入力長が変わっても接頭辞ログ確率がビット完全一致。OpenAI 準拠 4 フィールド＆LoRA/GLP 対応。 |
-| **⚡ キャッシュ済み文脈への追質問（`32K` / `256K`）** | **`0.033 秒`** / **`0.028 秒`**（`859万 tok/s`） | 複数ターンの開発・対話が一瞬で応答。`T=0` では冷起動・キャッシュ時ともビット完全一致。 |
-| **✍️ 数式・コード・並列対話（単流 vs 32 並列）** | 単流 **`121.0`**（数式）・**`117.3`**（コード）・32 並列 **`378.7 tok/s`** | `ramp C=8` **`4.22 秒` PASS**、32 人同時接続でもエラーゼロ（`32/32` 合格）。 |
-| **🛡️ 本番耐障害性（途中切断・選択的 HTTP 503・6 テナントストーム）** | 切断キャンセル **`0.225 秒`** · ストーム **`7.50 秒`** 全合格 · 新規 Xid **`0`** | `<think>` 中の切断でも 225 ms で GPU スロット回収。メモリ逼迫時も巨大リクエストのみ 503 で軽量対話を保護。 |
+| **📖 超長文コードベース冷読込（`201K` / `402K` / `786K` / TRUE `1M`）** | **`15,878`** / **`15,551`** / **`14,658`** / **`13,965 tok/s`**（`1,031,584` tok を **`73.87 秒`**、`32K` 最高 **`17,508 tok/s`**） | 103 万トークンの大規模リポジトリを 73.9 秒で完全無劣化読込（`ΔNLL = 0.000000`・100% NIAH・新規 Xid `0`）。 |
+| **🧬 長文ライブ LoRA（`311K` 冷態 `NearCyber` `wq_b` LoRA）** | **`15,065 tok/s`**（`20.63 秒`・100% NIAH）+ **`7/7`** モデル同時稼働 | 6 本の LoRA/GLP モデルをベース 552B と並列稼働させつつ 15K tok/s 超の冷態プリフィルを維持。 |
+| **🤖 AI コーディングエージェント（システム+ツール再利用・ツール呼出）** | **`98.2%` キャッシュ命中** + 編集 **`174.6 tok/s`** + **`0/7`** DSML 漏洩 | 毎ターン ~96–98% の接頭辞計算を省略し、並列ツール呼出・`0.225 秒` 切断キャンセルを完全保証。 |
+| **⚡ キャッシュ済み文脈への追質問（`32K` / `256K`）** | **`0.028 秒`**（`128万 tok/s`） / **`0.028 秒`**（`859万 tok/s`） | 28 ミリ秒で即座に再開、`T=0` では冷/温ともにビット完全一致（`match=true`）。 |
+| **✍️ 単流 vs 32 並列多様な対話（`C=32` 過去最高記録）** | 単流 **`121.0`**（数式）・**`117.3`**（コード）・**`393.5 tok/s`**（`C=32`, `372.3 @ T=1.0`） | 2-Barrier Ring4 A2A と 3-bit Engram により `C=32` を **`393.5 tok/s`** へ更新（`32/32`・TTFT ばらつき `1 ms`）。 |
+| **🛡️ 空き UMA 拡大 &amp; 8 テナント同時ストーム（`14/14` 全合格）** | **`+3.78 GiB`** UMA 解放（Rank 0 空き **`22.82 GiB`**）· **`14.22 秒`** 全合格 · 新規 Xid **`0`** | 3-bit 差分 Engram スケールで RAM を半減（`5.72 → 2.86 GiB`）、NVMe スケール IOPS `0`・Swap 増加 `0 B`。 |
+
+---
+
+## v1.12.0 の主な改善点（8 つの 100% オリジナル無劣化ブレークスルー）
+
+1. **⚡ `WF-RegQ16-MXFP8` 16-Warp レジスタ常駐 Q 厳密 8-bit インデクサ (`wenfeng_prefill_mxfp4.cuh`)**：`65.5 KiB` `smQ`・`smScore` を撤廃し各 Warp が `32×128` Q を 32 レジスタ/レーンに常駐（`24.7 KiB` SMEM・`512T`・`wf_bitonic512_512t`）。厳密 8-bit 全走査で **`177.5 TFLOPS`**（128K `-9.3%`・1M `-85 ms/chunk`・`ΔNLL = 0.000000`）。
+2. **📐 AM-GM 厳密 `(Q=2, B=10)` L2 最適化 W2 + 2-Barrier Ring4 A2A (`resident_engine.rs`, `wenfeng_prefill_mxfp4.cuh`, `ring4_collective.c`)**：最小 DRAM 点（`16.0 MiB` L2 固定 `dev_band`・`2,300 MiB/L`）+ `exp_w2` `L2::evict_first` + `post_dual_write_and_flag` 単一 BlueFlame ドアベル（**3 RTT → 2 RTT**）により W2 A2A **`-94 ms/chunk`** かつ `C=32` **`393.5 tok/s`** を達成。
+3. **🚀 `WF-SplitMoE-AG` RDMA 裏 Router 重畳 + 全サイズ 2-CTA/SM `128×64` W1W3 (`wenfeng_resident_fwd.cu`, `resident_engine.rs`)**：`43.25 MiB` `x_fp8` RDMA の裏で Router + Shared Expert を並列実行（`mhc+rtr: 115.5 → 100.0 ms`）し、2-CTA/SM `128×64` W1W3（`493 → 437 ms`）を全サイズで有効化。
+4. **📡 `WF-Edge66K-SWA` 66 KiB 境界 KV AG + `WF-Tile32-All5-LoRA` + `WF-3BitEngram` (`wenfeng_lora_glp.cuh`, `engram_uring.c`)**：非 KV ソース層の `unpack_kv` を **`12.5 → 0.9 ms`**（`13.9×`）へ短縮、`311K` `NearCyber` LoRA **`15,065 tok/s`**、3-bit 差分 UE8M0 圧縮で Engram スケール RAM を **`5.72 → 2.86 GiB`** に半減（Rank 0 空き **`22.82 GiB`**）。全 **`150/150`** 単体テスト合格・**`271/271`** 0-Spill &amp; 0-Odd-UR `LDGSTS`・新規 Xid **`0`**。
 
 ---
 
@@ -76,12 +86,12 @@
 |---|---:|---:|---|
 | **4 ノード冷起動（552B + 189 GiB Engram + Vision）** | **`74.0 s`** | **`74.0 s`** | HF `*.safetensors` 直接読込・Worker `0 GiB` ディスク |
 | **冷態 `4×138K` 独立同時 Prefill（`554K` トークン）** | **`15,068 tok/s`**（**`36.77 s`**） | — | **`4/4` 完全一致**・200GbE RDMA バルク制御・新規 Xid `0` |
-| **冷態単流 Prefill（`pp65K` / `pp131K` / `pp262K`）** | **`14,727` / `15,027` / `14,618 tok/s`** | **`20,451–20,625 tok/s`** | 100% NIAH・Echo-Logprobs 長さ不変差分 **`0.000000`** |
-| **TRUE 1M 冷態 NIAH（`976K` トークン）** | **`13,176 tok/s`**（**`74.10 s`**） | **`20,736 tok/s`**（`47.26 s`） | **完全一致 PASS**・LoRA+GLP 1M SP4 対応 |
-| **Agent `3.5K` 接頭辞再利用 / ファイル編集 PLD** | **`96.4%` ヒット（`3.15×`）** / **`174.6 tok/s`** | — | DSML 漏洩 `0/7`・`count_tokens` `336==336`・切断 `0.225 s` |
-| **単流 `C=1`（数式 / コード / 文章）** | **`121.0` / `117.3` / `77.3–79.1 tok/s`** | — | `T=0` 冷/熱ハッシュ **`match=true`**・32K 温再利用 `0.033 s` |
-| **高並列 `C=4 / C=8 / C=16 / C=32` + `ramp C=8`** | **`153.5 / 188.6 / 267.9 / 378.7 tok/s`** | — | `ramp C=8` **`PASS 4.22 s`**・`C=32` `32/32` PASS |
-| **6 テナント同時 Agent+本番ストーム** | **`7.50 s` 全合格 · `active_slots=0`** | — | 2×60K+4 SSE+Vision+Agent+JSON+4 切断+Echo-LP・新規 Xid `0` |
+| **冷態単流 Prefill（`32K` 最高 / `201K` / `402K` / `786K`）** | **`17,508` / `15,878` / `15,551` / `14,658 tok/s`** | **`20,451–20,625 tok/s`** | 100% NIAH・`ΔNLL = 0.000000`・`311K` `NearCyber` LoRA **`15,065 tok/s`** |
+| **TRUE 1M 冷態 NIAH（`1,031,584` トークン）** | **`13,965 tok/s`**（**`73.87 s`**） | **`20,736 tok/s`**（`47.26 s`） | **1.03M トークン完全一致 PASS**・6 本のライブ LoRA/GLP 対応 |
+| **Agent 接頭辞再利用 / ファイル編集 PLD** | **`98.2%` ヒット** / **`174.6 tok/s`** | — | DSML 漏洩 `0/7`・`count_tokens` `336==336`・切断 `0.225 s` |
+| **単流 `C=1`（数式 / コード / 文章）** | **`121.0` / `117.3` / `77.6–79.5 tok/s`** | — | `T=0` 冷/熱ハッシュ **`match=true`**・32K 温再利用 `0.028 s` |
+| **高並列 `C=4 / C=8 / C=16 / C=32`（`T=0.0` / `T=1.0`）** | **`160.1 / 210.7 / 287.3 / 393.5 tok/s`** (`372.3 @ T=1.0`) | — | **`C=32` 過去最高記録**・TTFT 差 `0–1 ms`・3-bit Engram **`+3.78 GiB`** 空き |
+| **8 テナント同時 Agent+本番ストーム（`7/7` モデル + `14/14`）** | **`14.22 s` 全合格 · `active_slots=0`** | — | 2×120K+4 SSE+Vision+Agent+JSON+3 切断+LoRA・新規 Xid `0` |
 
 ---
 
