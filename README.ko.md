@@ -13,7 +13,7 @@
 
 <p align="center">
   <strong>의존성 제로 순수 Rust + Blackwell <code>sm_121a</code> Hugging Face Safetensors 직접 추론 엔진 (4&times; NVIDIA DGX Spark / GB10 전용)</strong><br/>
-  <em>100% 네이티브 무손실 <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong>32K SP4 최고 <code>17,508 tok/s</code> &middot; <code>201K</code> 콜드 <code>15,878 tok/s</code> &middot; TRUE <code>1M</code> (<code>103만</code> tok) <code>73.87초</code> &middot; <code>C=32</code> <code>393.5 tok/s</code></strong> &middot; <code>271/271</code> 0-Spill &middot; <code>+3.78 GiB</code> 여유 UMA</em>
+  <em>100% 네이티브 무손실 <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>C=32</code> 역대 최고 <code>414.0 tok/s</code> &middot; 25개 피트폴 근본 치유 &middot; 32K SP4 최고 <code>17,508 tok/s</code> &middot; TRUE <code>1M</code> <code>73.87초</code></strong> &middot; <code>271/271</code> 0-Spill &middot; <code>173/173</code> 테스트</em>
 </p>
 
 <p align="center">
@@ -42,14 +42,14 @@ CUDA 전문가가 아니어도 **4대의 NVIDIA DGX Spark (GB10)** 에서 **순�
 | **🧬 초장문 실시간 LoRA (`311K` 콜드 `NearCyber` `wq_b` LoRA)** | **`15,065 tok/s`** (`20.63초`, 100% NIAH) + **`7/7`** 모델 동시 서빙 | 6개 LoRA/GLP 플러그인과 순정 552B 를 동시 서빙하면서도 311K 콜드 프리필 15K+ tok/s 유지. |
 | **🤖 AI 코딩 에이전트 (시스템+도구 프리픽스 + 병렬 도구 호출)** | **`98.2%` 캐시 적중** + 편집 **`174.6 tok/s`** + **`0/7`** DSML 누출 | 매 턴 96–98% 프리픽스를 재사용하며 깔끔한 병렬 도구 호출과 `0.225초` 중단 회수를 보장합니다. |
 | **⚡ 캐시된 문맥에 이어서 질문 (`32K` / `256K`)** | **`0.028초`** (`128만 tok/s`) / **`0.028초`** (`859만 tok/s`) | 28 ms 만에 즉시 재개되며 `T=0` 콜드/웜 출력이 비트 단위로 동일합니다 (`match=true`). |
-| **✍️ 단일 vs 32명 동시 다양한 대화 (`C=32` 역대 최고 기록)** | 단일 **`121.0`** (수학) · **`117.3`** (코드) · **`393.5 tok/s`** (`C=32`, `372.3 @ T=1.0`) | 2-Barrier Ring4 A2A 와 3-bit Engram 으로 `C=32` **`393.5 tok/s`** 신기록 달성 (`32/32`, TTFT 편차 `1 ms`). |
+| **✍️ 단일 vs 32명 동시 다양한 대화 (`C=32` 역대 최고 기록)** | 단일 **`121.0`** (수학) · **`117.3`** (코드) · **`414.0 tok/s`** (`C=32`, `C=16` **`291.1`**) | 논블로킹 디코드 스케줄링 + Condvar 휴면 Ring4 + 2-Barrier A2A 로 `C=32` **`414.0 tok/s`** 신기록 달성 (`32/32`, TTFT 편차 `1 ms`). |
 | **🛡️ UMA 메모리 여유 &amp; 8테넌트 프로덕션 폭주 (`14/14` 통과)** | **`+3.78 GiB`** UMA 확보 (Rank 0 여유 **`22.82 GiB`**) · **`14.22초`** 전 통과 · 신규 Xid **`0`** | 3-bit 차분 Engram 스케일로 RAM 절반 절감 (`5.72 → 2.86 GiB`), 스케일 NVMe IOPS `0` · Swap 증가 `0 B`. |
 
 ---
 
 ## WenFeng v1.15.0 주요 혁신 (25개 프로덕션 피트폴 근본 치유 · `C=32` `414.0 tok/s` 신기록 · 멀티이미지 청크 RDMA · PR #24/#25 통합)
 
-**100% 오리지널 순수 Rust + CUDA `sm_121a`** 로 `ΔNLL = 0.00000000` · `271/271` 0-Spill SASS 를 유지하면서 **`173/173` 단위 테스트** · **`7/7` 실측 피트폴 검증** · **`3/3` 적대적 장문 프로브** 전 통과 (**`C=32` `414.0 tok/s` / `C=16` `291.1 tok/s` 신기록** · `tool_choice="none"` 캐시 **`95.9%`** · 12장 `>80 MiB` 멀티이미지 RDMA 무중단 · 신규 Xid `0` · Swap 증가 `0 B`):
+**100% 오리지널 순수 Rust + CUDA `sm_121a`** 로 `ΔNLL = 0.00000000` · `271/271` 0-Spill SASS 를 유지하면서 **`173/173` 단위 테스트** · **`8/8` 실측 피트폴 검증** · **`3/3` 적대적 장문 프로브** 전 통과 (**`C=32` `414.0 tok/s` / `C=16` `291.1 tok/s` 신기록** · `tool_choice="none"` 캐시 **`95.9%`** · 12장 `76.7 MiB (>64 MiB)` 멀티이미지 RDMA 무중단 · 신규 Xid `0` · Swap 증가 `0 B`):
 
 - **🛠️ 스트리밍 DSML SVG `/>` 절단 수정 + 전 6경로 `max_tokens` 안전성 + `$ref`/`$defs` JSON Schema + SSE 5s Keepalive** (PR #25 통합 + Anthropic/Responses 보완).
 - **🖼️ 멀티이미지 `<=4096`행 청크 RDMA · 이미지 전 프리픽스 캐시 · `ThinkingGuard` `max -> reserve_budget` & 재난급 `32×12` 루프 가드**.
@@ -122,7 +122,7 @@ CUDA 전문가가 아니어도 **4대의 NVIDIA DGX Spark (GB10)** 에서 **순�
 | **TRUE 1M 콜드 NIAH (`1,031,584` 토큰)** | **`13,965 tok/s`** (**`73.87 s`**) | **`20,736 tok/s`** (`47.26 s`) | **1.03M 토큰 정확 일치 PASS** · 6개 라이브 LoRA/GLP 지원 |
 | **에이전트 프리픽스 재사용 / 파일 편집 PLD** | **`98.2%` 적중** / **`174.6 tok/s`** | — | DSML 누출 `0/7` · `count_tokens` `336==336` · 중단 `0.225 s` |
 | **단일 스트림 `C=1` (수학 / 코드 / 산문)** | **`121.0` / `117.3` / `77.6–79.5 tok/s`** | — | `T=0` 콜드=웜 해시 **`match=true`** · 32K 웜 재사용 `0.028 s` |
-| **고동시성 `C=4 / C=8 / C=16 / C=32` (`T=0.0` / `T=1.0`)** | **`160.1 / 210.7 / 287.3 / 393.5 tok/s`** (`372.3 @ T=1.0`) | — | **`C=32` 역대 최고 기록** · TTFT 편차 `0–1 ms` · 3-bit Engram **`+3.78 GiB`** 확보 |
+| **고동시성 `C=4 / C=8 / C=16 / C=32` (`T=0.0` / `T=1.0`)** | **`160.1 / 210.7 / 291.1 / 414.0 tok/s`** (`372.3 @ T=1.0`) | — | **`C=32` 역대 최고 기록 (`32/32`)** · TTFT 편차 `0–1 ms` · 3-bit Engram **`+3.78 GiB`** 확보 |
 | **8테넌트 동시 Agent+프로덕션 폭주 (`7/7` 모델 + `14/14`)** | **`14.22 s` 전 통과 · `active_slots=0`** | — | 2×120K+4 SSE+Vision+Agent+JSON+3 중단+LoRA · 신규 Xid `0` |
 
 ---
@@ -133,7 +133,7 @@ CUDA 전문가가 아니어도 **4대의 NVIDIA DGX Spark (GB10)** 에서 **순�
 # 1. 공식 DeepSeek-V4.1-Flash-1214 다운로드 (Rank 0 에만 저장, Worker 는 0 GiB)
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 경고 제로 빌드 · 150/150 테스트 · 266/266 듀얼 SASS 감사
+# 2. 경고 제로 빌드 · 173/173 테스트 · 271/271 듀얼 SASS 감사
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
@@ -147,3 +147,15 @@ NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100
 전체 환경 변수, LoRA/GLP 핫플러그 가이드, 4노드 펌웨어 정책 및 FP64 NLL 감사 기록은 영문 메인 문서 [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md), [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) 를 참고하세요.
 
 License: **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** &copy; 2026 **ZackO2o**
+
+---
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=ZackO2o%2FWenFeng&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&legend=top-left" />
+  </picture>
+</a>

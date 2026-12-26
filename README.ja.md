@@ -13,7 +13,7 @@
 
 <p align="center">
   <strong>ゼロ依存 Pure Rust + Blackwell <code>sm_121a</code> Hugging Face Safetensors 直接推論エンジン（4&times; NVIDIA DGX Spark / GB10 向け）</strong><br/>
-  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong>32K SP4 最高 <code>17,508 tok/s</code> &middot; <code>201K</code> 冷態 <code>15,878 tok/s</code> &middot; TRUE <code>1M</code>（<code>103万</code> tok）<code>73.87 秒</code> &middot; <code>C=32</code> <code>393.5 tok/s</code></strong> &middot; <code>271/271</code> 0-Spill &middot; <code>+3.78 GiB</code> 空き UMA</em>
+  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>C=32</code> 過去最高 <code>414.0 tok/s</code> &middot; 25 項目ピットフォール根治 &middot; 32K SP4 最高 <code>17,508 tok/s</code> &middot; TRUE <code>1M</code> <code>73.87 秒</code></strong> &middot; <code>271/271</code> 0-Spill &middot; <code>173/173</code> テスト</em>
 </p>
 
 <p align="center">
@@ -42,14 +42,14 @@
 | **🧬 長文ライブ LoRA（`311K` 冷態 `NearCyber` `wq_b` LoRA）** | **`15,065 tok/s`**（`20.63 秒`・100% NIAH）+ **`7/7`** モデル同時稼働 | 6 本の LoRA/GLP モデルをベース 552B と並列稼働させつつ 15K tok/s 超の冷態プリフィルを維持。 |
 | **🤖 AI コーディングエージェント（システム+ツール再利用・ツール呼出）** | **`98.2%` キャッシュ命中** + 編集 **`174.6 tok/s`** + **`0/7`** DSML 漏洩 | 毎ターン ~96–98% の接頭辞計算を省略し、並列ツール呼出・`0.225 秒` 切断キャンセルを完全保証。 |
 | **⚡ キャッシュ済み文脈への追質問（`32K` / `256K`）** | **`0.028 秒`**（`128万 tok/s`） / **`0.028 秒`**（`859万 tok/s`） | 28 ミリ秒で即座に再開、`T=0` では冷/温ともにビット完全一致（`match=true`）。 |
-| **✍️ 単流 vs 32 並列多様な対話（`C=32` 過去最高記録）** | 単流 **`121.0`**（数式）・**`117.3`**（コード）・**`393.5 tok/s`**（`C=32`, `372.3 @ T=1.0`） | 2-Barrier Ring4 A2A と 3-bit Engram により `C=32` を **`393.5 tok/s`** へ更新（`32/32`・TTFT ばらつき `1 ms`）。 |
+| **✍️ 単流 vs 32 並列多様な対話（`C=32` 過去最高記録）** | 単流 **`121.0`**（数式）・**`117.3`**（コード）・**`414.0 tok/s`**（`C=32`, `C=16` **`291.1`**） | 非ブロッキング Decode 制御 + Condvar 休眠 Ring4 + 2-Barrier A2A により `C=32` を **`414.0 tok/s`** へ更新（`32/32`・TTFT ばらつき `1 ms`）。 |
 | **🛡️ 空き UMA 拡大 &amp; 8 テナント同時ストーム（`14/14` 全合格）** | **`+3.78 GiB`** UMA 解放（Rank 0 空き **`22.82 GiB`**）· **`14.22 秒`** 全合格 · 新規 Xid **`0`** | 3-bit 差分 Engram スケールで RAM を半減（`5.72 → 2.86 GiB`）、NVMe スケール IOPS `0`・Swap 増加 `0 B`。 |
 
 ---
 
 ## v1.15.0 の主な進化（25 項目実運用ピットフォール根治・`C=32` `414.0 tok/s` 過去最高更新・マルチ画像分割 RDMA・PR #24/#25 統合）
 
-**100% オリジナル Pure Rust + CUDA `sm_121a`** で `ΔNLL = 0.00000000`・`271/271` 0-Spill SASS を維持したまま **`173/173` 単体テスト**・**`7/7` 実機ピットフォール検証**・**`3/3` 敵対的長文プローブ** 全合格（**`C=32` `414.0 tok/s` / `C=16` `291.1 tok/s` 新記録**・`tool_choice="none"` キャッシュ **`95.9%`**・12 枚 `>80 MiB` マルチ画像 RDMA 無停止・新規 Xid `0`・Swap 増加 `0 B`）：
+**100% オリジナル Pure Rust + CUDA `sm_121a`** で `ΔNLL = 0.00000000`・`271/271` 0-Spill SASS を維持したまま **`173/173` 単体テスト**・**`8/8` 実機ピットフォール検証**・**`3/3` 敵対的長文プローブ** 全合格（**`C=32` `414.0 tok/s` / `C=16` `291.1 tok/s` 新記録**・`tool_choice="none"` キャッシュ **`95.9%`**・12 枚 `76.7 MiB (>64 MiB)` マルチ画像 RDMA 無停止・新規 Xid `0`・Swap 増加 `0 B`）：
 
 - **🛠️ ストリーミング DSML SVG `/>` 切断修正 + 全 6 経路 `max_tokens` 安全性 + `$ref`/`$defs` JSON Schema + SSE 5s Keepalive**（PR #25 統合＋Anthropic/Responses 補完）。
 - **🖼️ マルチ画像 `<=4096` 行分割 RDMA・画像前プレフィックス保護・`ThinkingGuard` `max -> reserve_budget` & 災害級 `32×12` ループガード**。
@@ -122,7 +122,7 @@
 | **TRUE 1M 冷態 NIAH（`1,031,584` トークン）** | **`13,965 tok/s`**（**`73.87 s`**） | **`20,736 tok/s`**（`47.26 s`） | **1.03M トークン完全一致 PASS**・6 本のライブ LoRA/GLP 対応 |
 | **Agent 接頭辞再利用 / ファイル編集 PLD** | **`98.2%` ヒット** / **`174.6 tok/s`** | — | DSML 漏洩 `0/7`・`count_tokens` `336==336`・切断 `0.225 s` |
 | **単流 `C=1`（数式 / コード / 文章）** | **`121.0` / `117.3` / `77.6–79.5 tok/s`** | — | `T=0` 冷/熱ハッシュ **`match=true`**・32K 温再利用 `0.028 s` |
-| **高並列 `C=4 / C=8 / C=16 / C=32`（`T=0.0` / `T=1.0`）** | **`160.1 / 210.7 / 287.3 / 393.5 tok/s`** (`372.3 @ T=1.0`) | — | **`C=32` 過去最高記録**・TTFT 差 `0–1 ms`・3-bit Engram **`+3.78 GiB`** 空き |
+| **高並列 `C=4 / C=8 / C=16 / C=32`（`T=0.0` / `T=1.0`）** | **`160.1 / 210.7 / 291.1 / 414.0 tok/s`** (`372.3 @ T=1.0`) | — | **`C=32` 過去最高記録 (`32/32`)**・TTFT 差 `0–1 ms`・3-bit Engram **`+3.78 GiB`** 空き |
 | **8 テナント同時 Agent+本番ストーム（`7/7` モデル + `14/14`）** | **`14.22 s` 全合格 · `active_slots=0`** | — | 2×120K+4 SSE+Vision+Agent+JSON+3 切断+LoRA・新規 Xid `0` |
 
 ---
@@ -133,7 +133,7 @@
 # 1. 公式 DeepSeek-V4.1-Flash-1214 を Rank 0 のみにダウンロード（Worker は 0 GiB）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. ゼロ警告ビルド・150/150 テスト・266/266 デュアル SASS 監査
+# 2. ゼロ警告ビルド・173/173 テスト・271/271 デュアル SASS 監査
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
@@ -147,3 +147,15 @@ NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100
 詳細な環境変数、LoRA/GLP ホットプラグ手順、ファームウェア指針、FP64 NLL 監査記録は英語版メインドキュメント [README.md](README.md)、[ARCHITECTURE.md](ARCHITECTURE.md)、[docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md)、[docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) をご参照ください。
 
 License: **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** &copy; 2026 **ZackO2o**
+
+---
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=ZackO2o%2FWenFeng&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&legend=top-left" />
+  </picture>
+</a>

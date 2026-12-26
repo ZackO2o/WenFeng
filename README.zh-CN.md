@@ -51,7 +51,7 @@
 
 ## WenFeng v1.15.0 更新亮点（25 组生产坑全面治本清零、`C=32` `414.0 tok/s` 新纪录、多图分块 RDMA 与 PR #24/#25 整合）
 
-**100% 原创零外部 crate 纯 Rust + CUDA `sm_121a` 治本加固**，**零精度退化（`ΔNLL = 0.00000000`、`271/271` 零溢出 + 零奇号 UR `LDGSTS`）**。在 `0912`（`4× GB10`，`<= 2,200 MHz` ClockGuard）实机认证：**`173/173` 单测零告警全过**、**`7/7` 现场坑点实证实绿**、**`3/3` 对抗长文全过**、**`C=32` 冲至 `414.0 tok/s`（`C=16` `291.1 tok/s`）**、**`0` 新增 Xid**、**`0 B` Swap 增长**：
+**100% 原创零外部 crate 纯 Rust + CUDA `sm_121a` 治本加固**，**零精度退化（`ΔNLL = 0.00000000`、`271/271` 零溢出 + 零奇号 UR `LDGSTS`）**。在 `0912`（`4× GB10`，`<= 2,200 MHz` ClockGuard）实机认证：**`173/173` 单测零告警全过**、**`8/8` 现场坑点实证实绿**、**`3/3` 对抗长文全过**、**`C=32` 冲至 `414.0 tok/s`（`C=16` `291.1 tok/s`）**、**`0` 新增 Xid**、**`0 B` Swap 增长**：
 
 1. **🛠️ 流式 DSML 防截断、全 6 路径 `max_tokens` 截断安全与 `tool_choice="none"` 前缀保活（融合 `@DCH126-coder` PR #25 并补全跨协议）**：
    - 修复流式 `write_file` 写 SVG/HTML `<rect/>` 被误判自闭合截断；未闭合 `<invoke>`/`<parameter>` 绝不强捞残缺调用；OpenAI `/v1/chat/completions`、Anthropic `/v1/messages`、`/v1/responses` 全 6 路径统一按 `loop_detected` → `length`/`max_tokens`/`incomplete` → `tool_calls`/`tool_use` 报错并剥离残余/空格 DSML。
@@ -154,7 +154,7 @@
 | **TRUE 1M 满百万上下文冷态测试 (`1,031,584` tok)** | **`13,965 tok/s`**（**`73.87 s`**） | **`20,736 tok/s`**（`47.26 s`） | **103.1 万 Token 精确大海捞针 PASS**，支持 6 路热加载 LoRA/GLP |
 | **Agent 共享系统+工具前缀复用 / 文件编辑 PLD** | **`98.2%` 命中** / **`174.6 tok/s`** | — | `0/7` DSML 泄漏，Anthropic `count_tokens` `336==336`，断连 `0.225s` 回收 |
 | **单流冷态解码 `C=1`（数学 / 代码 / 散文）** | **`121.0` / `117.3` / `77.6–79.5 tok/s`** | — | `T=0` 冷热哈希 **`match=true`**，32K 缓存复用 **`0.028 s`** |
-| **高并发 `C=4 / C=8 / C=16 / C=32`（`T=0.0` / `T=1.0`）** | **`160.1 / 210.7 / 287.3 / 393.5 tok/s`** (`372.3 @ T=1.0`) | — | **`C=32` 历史新纪录**，`0–1 ms` TTFT 抖动，3-bit Engram 释放 **`+3.78 GiB`** UMA |
+| **高并发 `C=4 / C=8 / C=16 / C=32`（`T=0.0` / `T=1.0`）** | **`160.1 / 210.7 / 291.1 / 414.0 tok/s`** (`372.3 @ T=1.0`) | — | **`C=32` 历史新纪录 (`32/32`)**，`0–1 ms` TTFT 抖动，3-bit Engram 释放 **`+3.78 GiB`** UMA |
 | **6 租户混合 Agent+生产+断连风暴** | **`7.50 s` 全过 · `active_slots=0`** | — | 2×60K Live-Donor+4 SSE+视觉+Agent+JSON+4 断连+Echo-LP，`0` 错/`0` 新 Xid |
 
 > 🔬 完整 129,280 词表 FP64 NLL 精确审计证据与复现命令请参见英文主文档 [README.md](README.md) 与 [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md)。
@@ -180,7 +180,7 @@
 # 1. 下载官方原版 DeepSeek-V4.1-Flash-1214（仅 Rank 0 需要下载，Worker 节点 0 GiB 硬盘！）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 零告警编译 + 全工作区单测（150/150）+ 双门控 SASS 审计（266/266 零溢出 & 0/589 奇号 UR）
+# 2. 零告警编译 + 全工作区单测（173/173）+ 双门控 SASS 审计（271/271 零溢出 & 0 奇号 UR LDGSTS）
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
@@ -199,3 +199,15 @@ NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100
 - 百万上下文 KV 池防爆分析：[docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md)
 - 全部 31 位贡献者名录：[CONTRIBUTORS.md](CONTRIBUTORS.md)
 - 许可证：**[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** &copy; 2026 **ZackO2o**
+
+---
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=ZackO2o%2FWenFeng&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&legend=top-left" />
+  </picture>
+</a>
