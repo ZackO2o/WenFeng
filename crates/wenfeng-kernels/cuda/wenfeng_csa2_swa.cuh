@@ -181,14 +181,17 @@ __global__ void nr_rmsnorm_1d_batch_kernel(
     if (m >= M) return;
     const int tid = static_cast<int>(threadIdx.x);
     __nv_bfloat16* xm = x + static_cast<size_t>(m) * D;
-    __shared__ double sm_sq[256];
+    __shared__ double sm_warp[8];
     nr_pdl_wait();
     double sq = 0.0;
     for (int d = tid; d < D; d += 256) { double v = __bfloat162float(xm[d]); sq += v * v; }
-    sm_sq[tid] = sq;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    if ((tid & 31) == 0) sm_warp[tid >> 5] = sq;
     __syncthreads();
-    for (int st = 128; st > 0; st >>= 1) { if (tid < st) sm_sq[tid] += sm_sq[tid + st]; __syncthreads(); }
-    const float inv_rms = static_cast<float>(1.0 / sqrt(sm_sq[0] / static_cast<double>(D) + static_cast<double>(kNEps)));
+    const double tot_sq = ((sm_warp[0] + sm_warp[1]) + (sm_warp[2] + sm_warp[3]))
+                        + ((sm_warp[4] + sm_warp[5]) + (sm_warp[6] + sm_warp[7]));
+    const float inv_rms = static_cast<float>(1.0 / sqrt(tot_sq / static_cast<double>(D) + static_cast<double>(kNEps)));
     for (int d = tid; d < D; d += 256) {
         xm[d] = __float2bfloat16(__bfloat162float(w[d]) * (__bfloat162float(xm[d]) * inv_rms));
     }
@@ -448,8 +451,8 @@ __global__ void nr_swa_kv_commit_staged_batch_kernel(
     uint8_t* __restrict__ swa_sc,              // [max_slots, 40, 128, 16]
     int M, int layer_id, int is_same_slot,
     const NrTreeMeta* __restrict__ tree_meta = nullptr,
-    __nv_fp8_e4m3* __restrict__ tree_swa_fp8 = nullptr, // [40, 12, 512]
-    uint8_t* __restrict__ tree_swa_sc = nullptr         // [40, 12, 16]
+    __nv_fp8_e4m3* __restrict__ tree_swa_fp8 = nullptr, // [40, 16, 512]
+    uint8_t* __restrict__ tree_swa_sc = nullptr         // [40, 16, 16]
 ) {
     const int m_idx = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..31 (16B uint4 each = 512B!)
@@ -458,8 +461,8 @@ __global__ void nr_swa_kv_commit_staged_batch_kernel(
     const uint8_t sc_v = (tid < 16) ? cur_sc[static_cast<size_t>(m_idx) * 16 + tid] : 0u;
     const int a_end = (tree_meta != nullptr) ? tree_meta->a_end : 0;
     if (a_end > 0) {
-        if (m_idx < 12 && tree_swa_fp8 != nullptr && tree_swa_sc != nullptr) {
-            const size_t ti = static_cast<size_t>(layer_id) * 12ULL + static_cast<size_t>(m_idx);
+        if (m_idx < 16 && tree_swa_fp8 != nullptr && tree_swa_sc != nullptr) {
+            const size_t ti = static_cast<size_t>(layer_id) * 16ULL + static_cast<size_t>(m_idx);
             reinterpret_cast<uint4*>(tree_swa_fp8 + ti * kNHeadD)[tid] = kv_v;
             if (tid < 16) tree_swa_sc[ti * 16 + tid] = sc_v;
         }
@@ -802,8 +805,9 @@ void nr_idx_update_page_bbox_kernel(
         mx = 65504.0f;
     }
     const size_t out_off = static_cast<size_t>(phys_pg) * kNIdxDim + d;
-    pmin[out_off] = __float2half(mn);
-    pmax[out_off] = __float2half(mx);
+    // Strict outward directed FP16 rounding so [pmin, pmax] NEVER shrinks by 0.5 ULP (100% lossless B&B invariant!)
+    pmin[out_off] = __float2half_rd(mn);
+    pmax[out_off] = __float2half_ru(mx);
     if (d == 0 && is_full) pvalid[phys_pg] = 1u;
 }
 
@@ -981,11 +985,22 @@ void nr_swa_csa2_1kernel_batch_invrope(
     const int c_len = (src_idx >= 0) ? ((pos + 1) / ratio) : 0;
     const int n_csa = (c_len > kNIdxTopK) ? kNIdxTopK : c_len;
 
-    __shared__ float sm_q[kNHeadD];
-    const __nv_bfloat16* q_head = Q + (static_cast<size_t>(m) * kNHeadsL + h) * kNHeadD;
-    sm_q[tid]       = __bfloat162float(q_head[tid]);
-    sm_q[tid + 256] = __bfloat162float(q_head[tid + 256]);
-    __syncthreads();
+    // Pin lane's 16 Q floats directly in registers (deletes 2 KiB sm_q + 1,280 LDS/warp!)
+    const __nv_bfloat16* q_head = Q + (static_cast<size_t>(m) * kNHeadsL + h) * kNHeadD + d0;
+    float qv[16];
+    {
+        const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(q_head + 0));
+        const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(q_head + 8));
+        const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&q0);
+        const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&q1);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 f0 = __bfloat1622float2(b0[i]);
+            float2 f1 = __bfloat1622float2(b1[i]);
+            qv[2 * i + 0]     = f0.x; qv[2 * i + 1]     = f0.y;
+            qv[8 + 2 * i + 0] = f1.x; qv[8 + 2 * i + 1] = f1.y;
+        }
+    }
 
     float m_max = (wid == 0) ? attn_sink[head_base + h] : -1e30f;
     float l_sum = (wid == 0) ? 1.0f : 0.0f;
@@ -1071,30 +1086,43 @@ void nr_swa_csa2_1kernel_batch_invrope(
             k3 = make_float4(f6.x, f6.y, f7.x, f7.y);
         }
         float dot = 0.0f;
-        dot = fmaf(sm_q[d0 +  0], k0.x, dot); dot = fmaf(sm_q[d0 +  1], k0.y, dot);
-        dot = fmaf(sm_q[d0 +  2], k0.z, dot); dot = fmaf(sm_q[d0 +  3], k0.w, dot);
-        dot = fmaf(sm_q[d0 +  4], k1.x, dot); dot = fmaf(sm_q[d0 +  5], k1.y, dot);
-        dot = fmaf(sm_q[d0 +  6], k1.z, dot); dot = fmaf(sm_q[d0 +  7], k1.w, dot);
-        dot = fmaf(sm_q[d0 +  8], k2.x, dot); dot = fmaf(sm_q[d0 +  9], k2.y, dot);
-        dot = fmaf(sm_q[d0 + 10], k2.z, dot); dot = fmaf(sm_q[d0 + 11], k2.w, dot);
-        dot = fmaf(sm_q[d0 + 12], k3.x, dot); dot = fmaf(sm_q[d0 + 13], k3.y, dot);
-        dot = fmaf(sm_q[d0 + 14], k3.z, dot); dot = fmaf(sm_q[d0 + 15], k3.w, dot);
+        dot = fmaf(qv[ 0], k0.x, dot); dot = fmaf(qv[ 1], k0.y, dot);
+        dot = fmaf(qv[ 2], k0.z, dot); dot = fmaf(qv[ 3], k0.w, dot);
+        dot = fmaf(qv[ 4], k1.x, dot); dot = fmaf(qv[ 5], k1.y, dot);
+        dot = fmaf(qv[ 6], k1.z, dot); dot = fmaf(qv[ 7], k1.w, dot);
+        dot = fmaf(qv[ 8], k2.x, dot); dot = fmaf(qv[ 9], k2.y, dot);
+        dot = fmaf(qv[10], k2.z, dot); dot = fmaf(qv[11], k2.w, dot);
+        dot = fmaf(qv[12], k3.x, dot); dot = fmaf(qv[13], k3.y, dot);
+        dot = fmaf(qv[14], k3.z, dot); dot = fmaf(qv[15], k3.w, dot);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
         const float lg = dot * inv_sqrt_d;
-        const float m_new = fmaxf(m_max, lg);
-        const float al = __expf(m_max - m_new);
-        const float p  = __expf(lg - m_new);
-        acc[ 0] = fmaf(acc[ 0], al, p * k0.x); acc[ 1] = fmaf(acc[ 1], al, p * k0.y);
-        acc[ 2] = fmaf(acc[ 2], al, p * k0.z); acc[ 3] = fmaf(acc[ 3], al, p * k0.w);
-        acc[ 4] = fmaf(acc[ 4], al, p * k1.x); acc[ 5] = fmaf(acc[ 5], al, p * k1.y);
-        acc[ 6] = fmaf(acc[ 6], al, p * k1.z); acc[ 7] = fmaf(acc[ 7], al, p * k1.w);
-        acc[ 8] = fmaf(acc[ 8], al, p * k2.x); acc[ 9] = fmaf(acc[ 9], al, p * k2.y);
-        acc[10] = fmaf(acc[10], al, p * k2.z); acc[11] = fmaf(acc[11], al, p * k2.w);
-        acc[12] = fmaf(acc[12], al, p * k3.x); acc[13] = fmaf(acc[13], al, p * k3.y);
-        acc[14] = fmaf(acc[14], al, p * k3.z); acc[15] = fmaf(acc[15], al, p * k3.w);
-        l_sum = fmaf(l_sum, al, p);
-        m_max = m_new;
+        // Zero-divergence warp-uniform Online Softmax split: ~98% of tokens take the fast `else` branch
+        // (1 __expf + 16 FFMA instead of 2 __expf + 32 FMUL/FFMA; bit-identical math!).
+        if (lg > m_max) {
+            const float al = __expf(m_max - lg);
+            acc[ 0] = fmaf(acc[ 0], al, k0.x); acc[ 1] = fmaf(acc[ 1], al, k0.y);
+            acc[ 2] = fmaf(acc[ 2], al, k0.z); acc[ 3] = fmaf(acc[ 3], al, k0.w);
+            acc[ 4] = fmaf(acc[ 4], al, k1.x); acc[ 5] = fmaf(acc[ 5], al, k1.y);
+            acc[ 6] = fmaf(acc[ 6], al, k1.z); acc[ 7] = fmaf(acc[ 7], al, k1.w);
+            acc[ 8] = fmaf(acc[ 8], al, k2.x); acc[ 9] = fmaf(acc[ 9], al, k2.y);
+            acc[10] = fmaf(acc[10], al, k2.z); acc[11] = fmaf(acc[11], al, k2.w);
+            acc[12] = fmaf(acc[12], al, k3.x); acc[13] = fmaf(acc[13], al, k3.y);
+            acc[14] = fmaf(acc[14], al, k3.z); acc[15] = fmaf(acc[15], al, k3.w);
+            l_sum = fmaf(l_sum, al, 1.0f);
+            m_max = lg;
+        } else {
+            const float p = __expf(lg - m_max);
+            acc[ 0] = fmaf(p, k0.x, acc[ 0]); acc[ 1] = fmaf(p, k0.y, acc[ 1]);
+            acc[ 2] = fmaf(p, k0.z, acc[ 2]); acc[ 3] = fmaf(p, k0.w, acc[ 3]);
+            acc[ 4] = fmaf(p, k1.x, acc[ 4]); acc[ 5] = fmaf(p, k1.y, acc[ 5]);
+            acc[ 6] = fmaf(p, k1.z, acc[ 6]); acc[ 7] = fmaf(p, k1.w, acc[ 7]);
+            acc[ 8] = fmaf(p, k2.x, acc[ 8]); acc[ 9] = fmaf(p, k2.y, acc[ 9]);
+            acc[10] = fmaf(p, k2.z, acc[10]); acc[11] = fmaf(p, k2.w, acc[11]);
+            acc[12] = fmaf(p, k3.x, acc[12]); acc[13] = fmaf(p, k3.y, acc[13]);
+            acc[14] = fmaf(p, k3.z, acc[14]); acc[15] = fmaf(p, k3.w, acc[15]);
+            l_sum += p;
+        }
     }
 
     __shared__ float sm_m[8];

@@ -1431,11 +1431,11 @@ static int ring4_alltoall_4hca(
                slab + data_off + (size_t)rank * chunk_bytes, chunk_bytes);
     }
 
-    /* Step 1+2A Pipelined (Single-Doorbell 2-Barrier A2A!):
-     * Disjoint destinations rx[rank] (1-hop direct) and rx[4] (2-hop opposite staging) are chained
-     * back-to-back on the same RC QPs -> 1 RTT barrier + 4 CQ drains instead of 2 RTTs + 8 drains! */
+    /* Step 1+2A Pipelined (Single-Doorbell 2-Barrier A2A!) + Decoupled CW/CCW Step 2B Early Relay!
+     * Fires CW Step 2B the instant CW Step 1+2A flags land (without waiting for CCW), and vice versa! */
     {
-        uint64_t ep = ++(*epoch_io);
+        uint64_t ep1 = ++(*epoch_io);
+        uint64_t ep2 = ++(*epoch_io);
         int dst_cw  = (rank + 1) & 3;
         int dst_ccw = (rank + 3) & 3;
         int opp     = (rank + 2) & 3;
@@ -1444,31 +1444,46 @@ static int ring4_alltoall_4hca(
         size_t s_opp = data_off + (size_t)opp     * chunk_bytes;
         size_t r_dst = rx_off   + (size_t)rank    * chunk_bytes;
         size_t stg   = rx_off   + 4ULL            * chunk_bytes;
-        if (post_dual_write_and_flag(&next_r[0], slab, s_cw,          r_dst,          full_a, s_opp,                stg,                h0a, flag_base + 128, &tx_f[0], ep) != 0) return -1;
-        if (post_dual_write_and_flag(&next_r[1], slab, s_cw + full_a, r_dst + full_a, full_b, s_opp + h0a,          stg + h0a,          h0b, flag_base + 136, &tx_f[1], ep) != 0) return -2;
-        if (post_dual_write_and_flag(&prev_r[0], slab, s_ccw,         r_dst,          full_a, s_opp + half0,        stg + half0,        h1a, flag_base + 144, &tx_f[2], ep) != 0) return -3;
-        if (post_dual_write_and_flag(&prev_r[1], slab, s_ccw + full_a,r_dst + full_a, full_b, s_opp + half0 + h1a,  stg + half0 + h1a,  h1b, flag_base + 152, &tx_f[3], ep) != 0) return -4;
-        if (wait_flag(&rx_f[0], ep) != 0 || wait_flag(&rx_f[1], ep) != 0 ||
-            wait_flag(&rx_f[2], ep) != 0 || wait_flag(&rx_f[3], ep) != 0) return -5;
-        if (drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0 ||
-            drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0) return -6;
-    }
+        if (post_dual_write_and_flag(&next_r[0], slab, s_cw,          r_dst,          full_a, s_opp,                stg,                h0a, flag_base + 128, &tx_f[0], ep1) != 0) return -1;
+        if (post_dual_write_and_flag(&next_r[1], slab, s_cw + full_a, r_dst + full_a, full_b, s_opp + h0a,          stg + h0a,          h0b, flag_base + 136, &tx_f[1], ep1) != 0) return -2;
+        if (post_dual_write_and_flag(&prev_r[0], slab, s_ccw,         r_dst,          full_a, s_opp + half0,        stg + half0,        h1a, flag_base + 144, &tx_f[2], ep1) != 0) return -3;
+        if (post_dual_write_and_flag(&prev_r[1], slab, s_ccw + full_a,r_dst + full_a, full_b, s_opp + half0 + h1a,  stg + half0 + h1a,  h1b, flag_base + 152, &tx_f[3], ep1) != 0) return -4;
 
-    /* Step 2B: Forward neighbor's staging rx[4] into opposite destination's rx[src]! */
-    {
-        uint64_t ep = ++(*epoch_io);
-        int src_from_prev = (rank + 3) & 3; /* arrived CW -> forward CW to (rank+1)&3's rx[src_from_prev] */
-        int src_from_next = (rank + 1) & 3; /* arrived CCW -> forward CCW to (rank+3)&3's rx[src_from_next] */
-        size_t stg    = rx_off + 4ULL * chunk_bytes;
-        size_t r_cw   = rx_off + (size_t)src_from_prev * chunk_bytes;
-        size_t r_ccw  = rx_off + (size_t)src_from_next * chunk_bytes + half0;
-        if (post_write_and_flag(&next_r[0], slab, stg,               r_cw,        h0a, flag_base + 128, &tx_f[0], ep) != 0) return -13;
-        if (post_write_and_flag(&next_r[1], slab, stg + h0a,         r_cw + h0a,  h0b, flag_base + 136, &tx_f[1], ep) != 0) return -14;
-        if (post_write_and_flag(&prev_r[0], slab, stg + half0,       r_ccw,       h1a, flag_base + 144, &tx_f[2], ep) != 0) return -15;
-        if (post_write_and_flag(&prev_r[1], slab, stg + half0 + h1a, r_ccw + h1a, h1b, flag_base + 152, &tx_f[3], ep) != 0) return -16;
-        if (wait_flag(&rx_f[0], ep) != 0 || wait_flag(&rx_f[1], ep) != 0 ||
-            wait_flag(&rx_f[2], ep) != 0 || wait_flag(&rx_f[3], ep) != 0) return -17;
+        /* Step 2B: Independent CW/CCW early relay into opposite destination's rx[src]! */
+        int src_from_prev = (rank + 3) & 3;
+        int src_from_next = (rank + 1) & 3;
+        size_t r_cw  = rx_off + (size_t)src_from_prev * chunk_bytes;
+        size_t r_ccw = rx_off + (size_t)src_from_next * chunk_bytes + half0;
+        int h2_cw = 0, h2_ccw = 0;
+        double deadline = 0.0;
+        uint32_t spins = 0;
+        while (!h2_cw || !h2_ccw) {
+            if (!h2_cw &&
+                __atomic_load_n(&rx_f[0], __ATOMIC_ACQUIRE) >= ep1 &&
+                __atomic_load_n(&rx_f[1], __ATOMIC_ACQUIRE) >= ep1) {
+                if (post_write_and_flag(&next_r[0], slab, stg,       r_cw,       h0a, flag_base + 160, &tx_f[4], ep2) != 0) return -13;
+                if (post_write_and_flag(&next_r[1], slab, stg + h0a, r_cw + h0a, h0b, flag_base + 168, &tx_f[5], ep2) != 0) return -14;
+                h2_cw = 1;
+            }
+            if (!h2_ccw &&
+                __atomic_load_n(&rx_f[2], __ATOMIC_ACQUIRE) >= ep1 &&
+                __atomic_load_n(&rx_f[3], __ATOMIC_ACQUIRE) >= ep1) {
+                if (post_write_and_flag(&prev_r[0], slab, stg + half0,       r_ccw,       h1a, flag_base + 176, &tx_f[6], ep2) != 0) return -15;
+                if (post_write_and_flag(&prev_r[1], slab, stg + half0 + h1a, r_ccw + h1a, h1b, flag_base + 184, &tx_f[7], ep2) != 0) return -16;
+                h2_ccw = 1;
+            }
+            if (!h2_cw || !h2_ccw) {
+                if ((++spins & 4095u) == 0u) {
+                    if (deadline == 0.0) deadline = now_us() + 5000000.0;
+                    else if (now_us() > deadline) return -5;
+                }
+            }
+        }
+        if (wait_flag(&rx_f[4], ep2) != 0 || wait_flag(&rx_f[5], ep2) != 0 ||
+            wait_flag(&rx_f[6], ep2) != 0 || wait_flag(&rx_f[7], ep2) != 0) return -17;
         if (drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0 ||
+            drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0 ||
+            drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0 ||
             drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0) return -18;
     }
 
@@ -2164,6 +2179,8 @@ typedef struct {
     uint64_t bidir_seq_f32;
     uint64_t cmd_epoch;
     uint64_t cmd_seq;
+    uint64_t tiny_ag_seq;
+    uint64_t tiny_ag_epoch;
     uint64_t mailbox_seq;
     /* Persistent async comm thread for overlapping RDMA (kv_ag, moe_ag, banded w2_rs) behind GPU compute! */
     pthread_t       async_thr;
@@ -2670,8 +2687,8 @@ int wenfeng_ring4_allgather4_bf16(void* handle, size_t n_elems, int buf_idx) {
     const size_t q1       = half0 - q0;
     const size_t q2       = (half1 / 2ULL) & ~63ULL;
     const size_t q3       = half1 - q2;
-    const int do_inl      = (half0 <= 4096ULL && half1 <= 4096ULL) ? 1 : 0;
-    const int do_inl_h2   = (q0 <= 4096ULL && q1 <= 4096ULL && q2 <= 4096ULL && q3 <= 4096ULL) ? 1 : 0;
+    const int do_inl      = (half0 <= 5120ULL && half1 <= 5120ULL) ? 1 : 0;
+    const int do_inl_h2   = (q0 <= 5120ULL && q1 <= 5120ULL && q2 <= 5120ULL && q3 <= 5120ULL) ? 1 : 0;
 
     const uint64_t seq = h->bidir_seq++;
     const size_t fslot = (size_t)(seq & 7ULL);
@@ -2881,16 +2898,19 @@ int wenfeng_ring4_bcast_cmd(void* handle, void* buf, size_t nbytes) {
         uint64_t* tx_f = (uint64_t*)(h->slab + CMD_TX_OFF + slot * 32ULL);
 
         if (h->rank == 0) {
+            const int force_sig = ((ep & 15ULL) == 0ULL) ? 1 : 0;
+            const int do_inl    = (nbytes <= 512ULL) ? 1 : 0;
+            int s0 = 0, s1 = 0;
             memcpy(h->slab + slot_off, buf, nbytes);
-            if (post_write_and_flag(&h->next_r[0], h->slab, slot_off, slot_off, nbytes,
-                                    CMD_CW_OFF + slot * 8ULL, &tx_f[0], ep) != 0) {
+            if (post_write_and_flag_opt(&h->next_r[0], h->slab, slot_off, slot_off, nbytes,
+                                        CMD_CW_OFF + slot * 8ULL, &tx_f[0], ep, force_sig, do_inl, &s0) != 0) {
                 ring4_fault_log(0, "bcast_cmd rank0 post CW", ep, &h->next_r[0], -2);
                 ring4_latch_fault(h, -2); return -2; }
-            if (post_write_and_flag(&h->prev_r[0], h->slab, slot_off, slot_off, nbytes,
-                                    CMD_CCW_OFF + slot * 8ULL, &tx_f[1], ep) != 0) {
+            if (post_write_and_flag_opt(&h->prev_r[0], h->slab, slot_off, slot_off, nbytes,
+                                        CMD_CCW_OFF + slot * 8ULL, &tx_f[1], ep, force_sig, do_inl, &s1) != 0) {
                 ring4_fault_log(0, "bcast_cmd rank0 post CCW", ep, &h->prev_r[0], -2);
                 ring4_latch_fault(h, -2); return -2; }
-            if (drain_one_cq(&h->next_r[0]) != 0 || drain_one_cq(&h->prev_r[0]) != 0) {
+            if ((s0 && drain_one_cq(&h->next_r[0]) != 0) || (s1 && drain_one_cq(&h->prev_r[0]) != 0)) {
                 ring4_fault_log(0, "bcast_cmd rank0 drain", ep, &h->next_r[0], -2);
                 ring4_latch_fault(h, -2); return -2; }
             if ((ep & 31ULL) == 0ULL) {
@@ -2905,15 +2925,18 @@ int wenfeng_ring4_bcast_cmd(void* handle, void* buf, size_t nbytes) {
                     ring4_latch_fault(h, -2); return -2; }
             }
         } else if (h->rank == 1) {
+            const int force_sig = ((ep & 15ULL) == 0ULL) ? 1 : 0;
+            const int do_inl    = (nbytes <= 512ULL) ? 1 : 0;
+            int s0 = 0;
             if (wait_flag_cmd_idle(f_cw, ep, h->peer_fds[0], 0.0, "rank1 cw-wait") != 0) {
                 ring4_fault_log(1, "bcast_cmd rank1 cw-wait", ep, &h->next_r[0], -3);
                 ring4_latch_fault(h, -3); return -3; }
-            if (post_write_and_flag(&h->next_r[0], h->slab, slot_off, slot_off, nbytes,
-                                    CMD_CW_OFF + slot * 8ULL, &tx_f[0], ep) != 0) {
+            if (post_write_and_flag_opt(&h->next_r[0], h->slab, slot_off, slot_off, nbytes,
+                                        CMD_CW_OFF + slot * 8ULL, &tx_f[0], ep, force_sig, do_inl, &s0) != 0) {
                 ring4_fault_log(1, "bcast_cmd rank1 post CW", ep, &h->next_r[0], -3);
                 ring4_latch_fault(h, -3); return -3; }
             memcpy(buf, h->slab + slot_off, nbytes);
-            if (drain_one_cq(&h->next_r[0]) != 0) {
+            if (s0 && drain_one_cq(&h->next_r[0]) != 0) {
                 ring4_fault_log(1, "bcast_cmd rank1 drain", ep, &h->next_r[0], -3);
                 ring4_latch_fault(h, -3); return -3; }
             if ((ep & 31ULL) == 0ULL) {
@@ -3196,6 +3219,48 @@ int wenfeng_ring4_allgather_bytes(void* handle, const void* send_ptr, void* recv
     int gate = ring4_sync_gate(h);
     if (gate != 0) return gate;
     if (!send_ptr || !recv_4x_ptr || chunk_bytes == 0) return -1;
+
+    /* Fast Path: 8-Slot Race-Free 2-Hop Inline Tiny AllGather (chunk_bytes <= 256 B)!
+     * Replaces 4 RTT + 14 CQ drains with 2 inline hops + 0 RTR + 0.375 CQ drains (~6 us vs ~50 us),
+     * accelerating EVERY D-Spark Markov step, tree branch step, and control-plane gather! */
+    if (chunk_bytes <= 256ULL) {
+        const size_t TINY_BASE   = LIVE_FLAG_OFF + 16384ULL; /* [16 KiB .. 32 KiB) inside 1 MiB flag region */
+        const size_t TINY_FBASE  = TINY_BASE + 0ULL;         /* 8 slots x 64 B rx/tx flags = 512 B */
+        const size_t TINY_DBASE  = TINY_BASE + 1024ULL;      /* 8 slots x 4 ranks x 256 B = 8 KiB */
+        const size_t slot        = (size_t)((h->tiny_ag_seq++) & 7ULL);
+        const uint64_t ep        = ++h->tiny_ag_epoch;
+        const int rank           = h->rank;
+        const int prev_rank      = (rank + 3) & 3;
+        const int force_sig      = (slot == 7) ? 1 : 0;
+        const size_t s_data      = TINY_DBASE + slot * 1024ULL;
+        const size_t my_off      = s_data + (size_t)rank * 256ULL;
+        const size_t prev_off    = s_data + (size_t)prev_rank * 256ULL;
+        const size_t f_off       = TINY_FBASE + slot * 64ULL;
+        volatile uint64_t* f_cw  = (volatile uint64_t*)(h->slab + f_off + 0ULL);
+        volatile uint64_t* f_ccw = (volatile uint64_t*)(h->slab + f_off + 8ULL);
+        volatile uint64_t* f_h2  = (volatile uint64_t*)(h->slab + f_off + 16ULL);
+        uint64_t* tx_f           = (uint64_t*)(h->slab + f_off + 32ULL);
+        int sn0 = 0, sp0 = 0, sh0 = 0;
+
+        memcpy(h->slab + my_off, send_ptr, chunk_bytes);
+        if (post_write_and_flag_opt(&h->next_r[0], h->slab, my_off, my_off, chunk_bytes,
+                                    f_off + 0ULL, &tx_f[0], ep, 0, 1, &sn0) != 0) { ring4_latch_fault(h, -31); return -31; }
+        if (post_write_and_flag_opt(&h->prev_r[0], h->slab, my_off, my_off, chunk_bytes,
+                                    f_off + 8ULL, &tx_f[1], ep, force_sig, 1, &sp0) != 0) { ring4_latch_fault(h, -32); return -32; }
+        if (wait_flag(f_cw, ep) != 0) { ring4_latch_fault(h, -33); return -33; }
+        if (post_write_and_flag_opt(&h->next_r[0], h->slab, prev_off, prev_off, chunk_bytes,
+                                    f_off + 16ULL, &tx_f[2], ep, force_sig, 1, &sh0) != 0) { ring4_latch_fault(h, -34); return -34; }
+        if (wait_flag(f_ccw, ep) != 0 || wait_flag(f_h2, ep) != 0) { ring4_latch_fault(h, -35); return -35; }
+        if ((sn0 && drain_one_cq(&h->next_r[0]) != 0) ||
+            (sp0 && drain_one_cq(&h->prev_r[0]) != 0) ||
+            (sh0 && drain_one_cq(&h->next_r[0]) != 0)) { ring4_latch_fault(h, -36); return -36; }
+        for (int r = 0; r < 4; ++r) {
+            memcpy((uint8_t*)recv_4x_ptr + (size_t)r * chunk_bytes,
+                   h->slab + s_data + (size_t)r * 256ULL, chunk_bytes);
+        }
+        return 0;
+    }
+
     const size_t pad_chunk = (chunk_bytes + 255ULL) & ~255ULL;
     if (pad_chunk * 4ULL > LIVE_MAILBOX_OFF) return -2;
     const size_t DATA_OFF  = LIVE_DATA_OFF;

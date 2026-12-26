@@ -2987,10 +2987,10 @@ pub fn spawn_gpu_coordinator(
                     kv_oom_indices.push(idx);
                     continue;
                 }
-                let pt = j.lease.snapshot_page_tables();
-                let cur_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                let cur_lens = j.lease.page_table_lens();
                 if cur_lens != j.synced_pt_lens {
-                    if let Err(e) = engine.sync_slot_page_tables_head(j.slot_id, &pt) {
+                    let pt = j.lease.snapshot_page_tables();
+                    if let Err(e) = engine.sync_slot_page_tables_delta_head(j.slot_id, j.synced_pt_lens, &pt) {
                         eprintln!("[WenFeng GPU] sync PT grow error slot={}: {e}", j.slot_id);
                         kv_oom_indices.push(idx);
                         continue;
@@ -3046,10 +3046,10 @@ pub fn spawn_gpu_coordinator(
                     let base_pos = active[idx].history.len() - 1;
                     let max_verify_len = MAX_SPEC_EXTEND_K + 1; // up to 16 (anchor + 15 drafts)
                     if active[idx].lease.reserve(base_pos + max_verify_len).is_ok() {
-                        let pt = active[idx].lease.snapshot_page_tables();
-                        let cur_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                        let cur_lens = active[idx].lease.page_table_lens();
                         let pt_ok = if cur_lens != active[idx].synced_pt_lens {
-                            match engine.sync_slot_page_tables_head(active[idx].slot_id, &pt) {
+                            let pt = active[idx].lease.snapshot_page_tables();
+                            match engine.sync_slot_page_tables_delta_head(active[idx].slot_id, active[idx].synced_pt_lens, &pt) {
                                 Ok(()) => {
                                     active[idx].synced_pt_lens = cur_lens;
                                     true
@@ -3106,7 +3106,7 @@ pub fn spawn_gpu_coordinator(
                                 });
                                 if let Some(ext) = pld_hit.filter(|e| e.len() >= 4) {
                                     used_ngram_skip = true;
-                                    Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: ext, branch_b: Vec::new(), branch_c: Vec::new() })
+                                    Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: ext, ..Default::default() })
                                 } else {
                                     let h = &active[idx].history;
                                     let (sm_hi, sm_hi_k) = if allow_sm {
@@ -3117,7 +3117,7 @@ pub fn spawn_gpu_coordinator(
                                     if sm_hi.len() >= 5 {
                                         used_ngram_skip = true;
                                         sm_feedback = sm_hi_k;
-                                        Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: sm_hi, branch_b: Vec::new(), branch_c: Vec::new() })
+                                        Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: sm_hi, ..Default::default() })
                                     } else {
                                         let (sm_lo, sm_lo_k) = if allow_sm {
                                             spec_mem.propose_chain_tracked_cfg(asalt, h, &[], ngram_cap.min(11), 5, sm_hits8, sm_hits5)
@@ -3127,7 +3127,7 @@ pub fn spawn_gpu_coordinator(
                                         if sm_lo.len() >= 5 {
                                             used_ngram_skip = true;
                                             sm_feedback = sm_lo_k;
-                                            Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: sm_lo, branch_b: Vec::new(), branch_c: Vec::new() })
+                                            Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: sm_lo, ..Default::default() })
                                         } else {
                                             let hl = h.len();
                                             let t4 = [
@@ -3156,22 +3156,26 @@ pub fn spawn_gpu_coordinator(
                             match draft_res {
                                 Ok(mut tree) => {
                                     let dsp_us = t_dsp0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
-                                    // Only enter 3-branch tree mode when `branch_a` fits in `<= 5` tokens;
+                                    // Only enter 5-branch tree mode when `branch_a` fits in `<= 5` tokens;
                                     // if CHAIN2 produced a high-confidence 6..10-token chain, preserve the full linear chain!
+                                    let has_alt = !tree.branch_b.is_empty()
+                                        || !tree.branch_c.is_empty()
+                                        || !tree.branch_d.is_empty()
+                                        || !tree.branch_e.is_empty();
                                     let use_tree = !used_ngram_skip
                                         && slot_cap >= 2
                                         && tree.branch_a.len() <= 5
-                                        && (!tree.branch_b.is_empty() || !tree.branch_c.is_empty());
+                                        && has_alt;
                                     if use_tree {
-                                        // 100% Lossless 3-Branch Static-Mask Tree Verify (`A:1..a_end-1`, `B@pos0`, `C@pos1`, M <= 12)!
+                                        // 100% Lossless 5-Branch Static-Mask Tree Verify (`A`, `B@0`, `C@1`, `D=Top3@0`, `E@2`, M <= 16)!
                                         tree.branch_a.truncate(slot_cap.min(5));
                                         let len_a = tree.branch_a.len();
                                         let a_end = 1 + len_a;
-                                        let rem_b = 12usize.saturating_sub(a_end);
+                                        let rem_b = 16usize.saturating_sub(a_end);
                                         tree.branch_b.truncate(slot_cap.min(3).min(rem_b));
                                         let len_b = tree.branch_b.len();
                                         let b_start = a_end;
-                                        let rem_c = 12usize.saturating_sub(a_end + len_b);
+                                        let rem_c = 16usize.saturating_sub(b_start + len_b);
                                         if len_a >= 2 && slot_cap >= 2 {
                                             tree.branch_c.truncate((slot_cap - 1).min(3).min(rem_c));
                                         } else {
@@ -3179,15 +3183,28 @@ pub fn spawn_gpu_coordinator(
                                         }
                                         let len_c = tree.branch_c.len();
                                         let c_start = b_start + len_b;
-                                        let verify_len = a_end + len_b + len_c;
+                                        let rem_d = 16usize.saturating_sub(c_start + len_c);
+                                        tree.branch_d.truncate(slot_cap.min(2).min(rem_d));
+                                        let len_d = tree.branch_d.len();
+                                        let d_start = c_start + len_c;
+                                        let rem_e = 16usize.saturating_sub(d_start + len_d);
+                                        if len_a >= 3 && slot_cap >= 3 {
+                                            tree.branch_e.truncate((slot_cap - 2).min(2).min(rem_e));
+                                        } else {
+                                            tree.branch_e.clear();
+                                        }
+                                        let len_e = tree.branch_e.len();
+                                        let e_start = d_start + len_d;
+                                        let verify_len = e_start + len_e;
 
                                         let mut verify_slots = vec![slot_id; verify_len];
                                         let mut verify_toks = Vec::with_capacity(verify_len);
                                         let mut verify_pos = Vec::with_capacity(verify_len);
                                         let mut verify_et4 = Vec::with_capacity(verify_len);
-                                        let mut map_192 = [0i8; 192];
-                                        let mut parent_12 = [-1i8; 12];
-                                        let mut br_12 = [0i8; 12];
+                                        let mut map_256 = [0i8; 256];
+                                        let mut parent_16 = [-1i8; 16];
+                                        let mut br_16 = [0i8; 16];
+                                        let fork_depth_8: [i8; 8] = [0, 1, 2, 1, 3, 0, 0, 0];
 
                                         // Row 0: anchor
                                         verify_toks.push(anchor_tok);
@@ -3196,21 +3213,21 @@ pub fn spawn_gpu_coordinator(
                                         chain_a.push(anchor_tok);
                                         chain_a.extend_from_slice(&tree.branch_a);
                                         verify_et4.push(active[idx].spec_toks4(base_pos, &chain_a, 0));
-                                        map_192[0] = 0;
+                                        map_256[0] = 0;
 
-                                        // Branch A: rows 1..a_end
+                                        // Branch A (br=0): rows 1..a_end
                                         for k in 1..a_end {
                                             verify_toks.push(chain_a[k]);
                                             verify_pos.push((base_pos + k) as i32);
                                             verify_et4.push(active[idx].spec_toks4(base_pos, &chain_a, k));
-                                            parent_12[k] = (k - 1) as i8;
-                                            br_12[k] = 0;
+                                            parent_16[k] = (k - 1) as i8;
+                                            br_16[k] = 0;
                                             for d in 0..=k {
-                                                map_192[k * 16 + d] = d as i8;
+                                                map_256[k * 16 + d] = d as i8;
                                             }
                                         }
 
-                                        // Branch B (@pos0 Top-2): rows b_start..b_start+len_b
+                                        // Branch B (br=1, @pos0 Top-2): rows b_start..c_start
                                         let mut chain_b = Vec::with_capacity(1 + len_b);
                                         chain_b.push(anchor_tok);
                                         chain_b.extend_from_slice(&tree.branch_b);
@@ -3220,15 +3237,15 @@ pub fn spawn_gpu_coordinator(
                                             verify_toks.push(chain_b[k]);
                                             verify_pos.push((base_pos + k) as i32);
                                             verify_et4.push(active[idx].spec_toks4(base_pos, &chain_b, k));
-                                            parent_12[row] = if i == 0 { 0 } else { (row - 1) as i8 };
-                                            br_12[row] = 1;
-                                            map_192[row * 16 + 0] = 0;
+                                            parent_16[row] = if i == 0 { 0 } else { (row - 1) as i8 };
+                                            br_16[row] = 1;
+                                            map_256[row * 16 + 0] = 0;
                                             for di in 0..=i {
-                                                map_192[row * 16 + 1 + di] = (b_start + di) as i8;
+                                                map_256[row * 16 + 1 + di] = (b_start + di) as i8;
                                             }
                                         }
 
-                                        // Branch C (@pos1 Top-2): rows c_start..c_start+len_c
+                                        // Branch C (br=2, @pos1 Top-2): rows c_start..d_start
                                         let mut chain_c = Vec::with_capacity(2 + len_c);
                                         if len_c > 0 {
                                             chain_c.push(anchor_tok);
@@ -3241,16 +3258,64 @@ pub fn spawn_gpu_coordinator(
                                             verify_toks.push(chain_c[k]);
                                             verify_pos.push((base_pos + k) as i32);
                                             verify_et4.push(active[idx].spec_toks4(base_pos, &chain_c, k));
-                                            parent_12[row] = if i == 0 { 1 } else { (row - 1) as i8 };
-                                            br_12[row] = 2;
-                                            map_192[row * 16 + 0] = 0;
-                                            map_192[row * 16 + 1] = 1;
+                                            parent_16[row] = if i == 0 { 1 } else { (row - 1) as i8 };
+                                            br_16[row] = 2;
+                                            map_256[row * 16 + 0] = 0;
+                                            map_256[row * 16 + 1] = 1;
                                             for di in 0..=i {
-                                                map_192[row * 16 + 2 + di] = (c_start + di) as i8;
+                                                map_256[row * 16 + 2 + di] = (c_start + di) as i8;
                                             }
                                         }
 
-                                        let _ = engine.set_tree_meta_head(a_end as i32, base_pos as i32, &map_192, &parent_12, &br_12);
+                                        // Branch D (br=3, @pos0 Top-3): rows d_start..e_start
+                                        let mut chain_d = Vec::with_capacity(1 + len_d);
+                                        if len_d > 0 {
+                                            chain_d.push(anchor_tok);
+                                            chain_d.extend_from_slice(&tree.branch_d);
+                                        }
+                                        for i in 0..len_d {
+                                            let row = d_start + i;
+                                            let k = 1 + i;
+                                            verify_toks.push(chain_d[k]);
+                                            verify_pos.push((base_pos + k) as i32);
+                                            verify_et4.push(active[idx].spec_toks4(base_pos, &chain_d, k));
+                                            parent_16[row] = if i == 0 { 0 } else { (row - 1) as i8 };
+                                            br_16[row] = 3;
+                                            map_256[row * 16 + 0] = 0;
+                                            for di in 0..=i {
+                                                map_256[row * 16 + 1 + di] = (d_start + di) as i8;
+                                            }
+                                        }
+
+                                        // Branch E (br=4, @pos2 Top-2): rows e_start..verify_len
+                                        let mut chain_e = Vec::with_capacity(3 + len_e);
+                                        if len_e > 0 {
+                                            chain_e.push(anchor_tok);
+                                            chain_e.push(chain_a[1]);
+                                            chain_e.push(chain_a[2]);
+                                            chain_e.extend_from_slice(&tree.branch_e);
+                                        }
+                                        for i in 0..len_e {
+                                            let row = e_start + i;
+                                            let k = 3 + i;
+                                            verify_toks.push(chain_e[k]);
+                                            verify_pos.push((base_pos + k) as i32);
+                                            verify_et4.push(active[idx].spec_toks4(base_pos, &chain_e, k));
+                                            parent_16[row] = if i == 0 { 2 } else { (row - 1) as i8 };
+                                            br_16[row] = 4;
+                                            map_256[row * 16 + 0] = 0;
+                                            map_256[row * 16 + 1] = 1;
+                                            map_256[row * 16 + 2] = 2;
+                                            for di in 0..=i {
+                                                map_256[row * 16 + 3 + di] = (e_start + di) as i8;
+                                            }
+                                        }
+
+                                        // Prefire NVMe io_uring L1/L14 Engram BEFORE set_tree_meta + CMD_OP_STEP RDMA!
+                                        engine.prefire_engram_decode_pair_head(&verify_et4);
+                                        let _ = engine.set_tree_meta_head(
+                                            a_end as i32, base_pos as i32, &map_256, &parent_16, &br_16, &fork_depth_8,
+                                        );
                                         {
                                             let (egid, egal) = active[idx].effective_glp();
                                             let r_lid = vec![active[idx].plugin.lora_id; verify_len];
@@ -3320,6 +3385,9 @@ pub fn spawn_gpu_coordinator(
                                                         } else if len_b > 0 && tok == verify_toks[b_start] {
                                                             cur_row = b_start;
                                                             won_alt = true;
+                                                        } else if len_d > 0 && tok == verify_toks[d_start] {
+                                                            cur_row = d_start;
+                                                            won_alt = true;
                                                         } else {
                                                             break;
                                                         }
@@ -3332,6 +3400,15 @@ pub fn spawn_gpu_coordinator(
                                                         } else {
                                                             break;
                                                         }
+                                                    } else if cur_row == 2 {
+                                                        if len_a > 2 && tok == verify_toks[3] {
+                                                            cur_row = 3;
+                                                        } else if len_e > 0 && tok == verify_toks[e_start] {
+                                                            cur_row = e_start;
+                                                            won_alt = true;
+                                                        } else {
+                                                            break;
+                                                        }
                                                     } else if cur_row < a_end {
                                                         if cur_row + 1 < a_end && tok == verify_toks[cur_row + 1] {
                                                             cur_row += 1;
@@ -3340,6 +3417,18 @@ pub fn spawn_gpu_coordinator(
                                                         }
                                                     } else if cur_row < c_start {
                                                         if cur_row + 1 < c_start && tok == verify_toks[cur_row + 1] {
+                                                            cur_row += 1;
+                                                        } else {
+                                                            break;
+                                                        }
+                                                    } else if cur_row < d_start {
+                                                        if cur_row + 1 < d_start && tok == verify_toks[cur_row + 1] {
+                                                            cur_row += 1;
+                                                        } else {
+                                                            break;
+                                                        }
+                                                    } else if cur_row < e_start {
+                                                        if cur_row + 1 < e_start && tok == verify_toks[cur_row + 1] {
                                                             cur_row += 1;
                                                         } else {
                                                             break;
@@ -3433,7 +3522,7 @@ pub fn spawn_gpu_coordinator(
                                                 }
                                             }
                                             Err(e) => {
-                                                let _ = engine.set_tree_meta_head(0, 0, &[0; 192], &[-1; 12], &[0; 12]);
+                                                let _ = engine.set_tree_meta_head(0, 0, &[0; 256], &[-1; 16], &[0; 16], &[0; 8]);
                                                 eprintln!("[WenFeng GPU] spec_verify(tree) error: {e}");
                                                 let _ = active[idx].out_tx.send(GpuTokenEvent::Error);
                                                 active.remove(idx);
@@ -3492,6 +3581,7 @@ pub fn spawn_gpu_coordinator(
                                         verify_pos.push((base_pos + k) as i32);
                                         verify_et4.push(active[idx].spec_toks4(base_pos, &verify_toks, k));
                                     }
+                                    engine.prefire_engram_decode_pair_head(&verify_et4);
                                     {
                                         let (egid, egal) = active[idx].effective_glp();
                                         let r_lid = vec![active[idx].plugin.lora_id; verify_len];
@@ -3676,10 +3766,10 @@ pub fn spawn_gpu_coordinator(
                             all_ready = false;
                             break;
                         }
-                        let pt = active[idx].lease.snapshot_page_tables();
-                        let cur_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                        let cur_lens = active[idx].lease.page_table_lens();
                         if cur_lens != active[idx].synced_pt_lens {
-                            match engine.sync_slot_page_tables_head(active[idx].slot_id, &pt) {
+                            let pt = active[idx].lease.snapshot_page_tables();
+                            match engine.sync_slot_page_tables_delta_head(active[idx].slot_id, active[idx].synced_pt_lens, &pt) {
                                 Ok(()) => active[idx].synced_pt_lens = cur_lens,
                                 Err(_) => {
                                     all_ready = false;

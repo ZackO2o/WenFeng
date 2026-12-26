@@ -3111,11 +3111,14 @@ fn handle_models(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
     let vis_flag = if state.has_vision { "true" } else { "false" };
     let ids = state.plugins.lock().unwrap().active_model_ids(&state.sched.cfg.model_name);
     let max_out = max_output_tokens_limit();
+    let kv_pages_total = state.sched.cfg.max_kv_pages;
+    let kv_capacity_tokens = (kv_pages_total / 5) * 128;
+    let eff_ctx = MAX_MODEL_CONTEXT.min(kv_capacity_tokens);
     let items: Vec<String> = ids
         .iter()
         .map(|id| {
             format!(
-                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"max_thinking_tokens\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"vision_box_2d\":true,\"lora\":true,\"lora_trust_audit\":true,\"glp\":true,\"swarm_fanout\":true,\"priority_queue\":true,\"prefix_pin_ttl\":true,\"confidence_audit\":true,\"context_intel\":true,\"state_hmac_isolation\":true,\"events_sse\":true}}}}",
+                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"effective_context_tokens\":{eff_ctx},\"kv_pages_total\":{kv_pages_total},\"kv_capacity_tokens\":{kv_capacity_tokens},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"max_thinking_tokens\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"vision_box_2d\":true,\"lora\":true,\"lora_trust_audit\":true,\"glp\":true,\"swarm_fanout\":true,\"priority_queue\":true,\"prefix_pin_ttl\":true,\"confidence_audit\":true,\"context_intel\":true,\"state_hmac_isolation\":true,\"events_sse\":true}}}}",
                 json_escape(id)
             )
         })

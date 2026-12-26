@@ -290,6 +290,7 @@ struct WenfengEngramReader {
     pthread_mutex_t pool_mu;
     pthread_cond_t pool_cv;
     volatile uint64_t pool_epoch;
+    volatile uint64_t w_wake_epoch[ENGRAM_NQ]; /* per-worker targeted wakeup (only active 1..n_active-1 wake!) */
     volatile int pool_stop;
     volatile int pool_sleepers;
     volatile uint64_t w_done_epoch[ENGRAM_NQ];
@@ -603,12 +604,12 @@ static void* engram_pool_worker_main(void* arg) {
     }
     uint64_t local_ep = 0;
     for (;;) {
-        uint64_t ep = __atomic_load_n(&r->pool_epoch, __ATOMIC_ACQUIRE);
+        uint64_t ep = __atomic_load_n(&r->w_wake_epoch[qid], __ATOMIC_ACQUIRE);
         if (ep == local_ep) {
             /* Brief ~25 us active spin for sub-microsecond decode wakeup, then 0% CPU condvar sleep */
             for (int sp = 0; sp < 4000; ++sp) {
                 engram_cpu_relax();
-                ep = __atomic_load_n(&r->pool_epoch, __ATOMIC_ACQUIRE);
+                ep = __atomic_load_n(&r->w_wake_epoch[qid], __ATOMIC_ACQUIRE);
                 if (ep != local_ep || __atomic_load_n(&r->pool_stop, __ATOMIC_ACQUIRE)) break;
             }
         }
@@ -617,7 +618,7 @@ static void* engram_pool_worker_main(void* arg) {
             pthread_mutex_lock(&r->pool_mu);
             /* C11 Dekker SEQ_CST pair prevents lost-wakeup deadlock with main thread. */
             __atomic_fetch_add(&r->pool_sleepers, 1, __ATOMIC_SEQ_CST);
-            while ((ep = __atomic_load_n(&r->pool_epoch, __ATOMIC_SEQ_CST)) == local_ep &&
+            while ((ep = __atomic_load_n(&r->w_wake_epoch[qid], __ATOMIC_SEQ_CST)) == local_ep &&
                    !__atomic_load_n(&r->pool_stop, __ATOMIC_ACQUIRE)) {
                 pthread_cond_wait(&r->pool_cv, &r->pool_mu);
             }
@@ -1217,7 +1218,9 @@ static int engram_hf_read_rows_uring(
     if (r->full_scale_enabled) engram_wait_scale_ready(r);
     const int use_fs = (r->full_scale_ok && r->full_scale[li] != NULL) ? 1 : 0;
 
-    /* 1. Build (gid, orig_idx) array and LBA-sort via 3-pass 10-bit LSD radix sort (n_rows > 1) */
+    /* 1. Build (gid, orig_idx) array and LBA-sort:
+     *    - Fast in-place insertion sort for n_rows <= 64 (avoids 3x 4 KiB memset & 3072-bin histogram scan on 24-row decode!)
+     *    - 3-pass 10-bit LSD radix sort for n_rows > 64 (prefill / wide batches). */
     EngramReq* sorted = r->reqs;
     size_t n_uniq = 0;
     if (n_rows == 1) {
@@ -1226,6 +1229,30 @@ static int engram_hf_read_rows_uring(
         r->miss_idx[0] = 0u;
         r->uniq_end[0] = 1u;
         n_uniq = 1;
+    } else if (n_rows <= 64) {
+        for (size_t i = 0; i < n_rows; ++i) {
+            EngramReq key;
+            key.page = gids[i];
+            key.slot = 0u;
+            key.dst_row = (uint32_t)i;
+            size_t j = i;
+            while (j > 0 && r->reqs[j - 1].page > key.page) {
+                r->reqs[j] = r->reqs[j - 1];
+                j--;
+            }
+            r->reqs[j] = key;
+        }
+        sorted = r->reqs;
+        size_t i = 0;
+        while (i < n_rows) {
+            uint64_t g = sorted[i].page;
+            size_t j = i + 1;
+            while (j < n_rows && sorted[j].page == g) j++;
+            r->miss_idx[n_uniq] = (uint64_t)i;
+            r->uniq_end[n_uniq] = (uint32_t)j;
+            n_uniq++;
+            i = j;
+        }
     } else {
         for (size_t i = 0; i < n_rows; ++i) {
             r->reqs[i].page = gids[i];
@@ -1294,9 +1321,11 @@ static int engram_hf_read_rows_uring(
 
     int rc = 0;
     if (n_active > 1) {
-        uint64_t ep = r->pool_epoch + 1ULL;
-        /* C11 Dekker SEQ_CST pair prevents lost-wakeup deadlock with sleeping workers. */
-        __atomic_store_n(&r->pool_epoch, ep, __ATOMIC_SEQ_CST);
+        uint64_t ep = ++r->pool_epoch;
+        /* Targeted wake: publish w_wake_epoch ONLY for active workers 1..n_active-1 so idle workers stay parked! */
+        for (int q = 1; q < n_active; ++q) {
+            __atomic_store_n(&r->w_wake_epoch[q], ep, __ATOMIC_SEQ_CST);
+        }
         if (__atomic_load_n(&r->pool_sleepers, __ATOMIC_SEQ_CST) > 0) {
             pthread_mutex_lock(&r->pool_mu);
             pthread_cond_broadcast(&r->pool_cv);
@@ -1304,8 +1333,8 @@ static int engram_hf_read_rows_uring(
         }
         int rc0 = engram_run_weight_slice(r, 0);
         if (rc0 != 0) rc = rc0;
-        /* Broadcast wakes all 1..n_queues-1 workers and each updates w_done_epoch[q] = ep; join all before returning. */
-        for (int q = 1; q < r->n_queues; ++q) {
+        /* Targeted wakeup wakes only 1..n_active-1 workers and each updates w_done_epoch[q] = ep; join active workers with 120s bounded wait. */
+        for (int q = 1; q < n_active; ++q) {
             /* bounded completion wait — the old pure spin had no deadline, so a stuck
              * worker (kernel-level NVMe hang etc.) pinned this core at 100% forever. Spin ~25 ms
              * actively for the normal sub-millisecond case, then usleep backoff; after a generous
@@ -1633,6 +1662,50 @@ int wenfeng_engram_fetch_batch_bf16(
                     uint16_t* dst32 = dst + blk * 32;
                     for (int j = 0; j < 32; ++j) dst32[j] = engram_f32_to_bf16(fp8[src32[j]] * sc);
                 }
+            }
+        }
+        return rc;
+    }
+    return -1;
+}
+
+/* Raw 264-Byte (256B FP8 + 8B UE8M0) Decode Engram Fetch (ZERO 1-core scalar CPU BF16 dequant!):
+ * Enables Rank 0 -> Ranks 1..3 2-hop Broadcast at 2x smaller wire payload (6,336 B/tok vs 12,288 B/tok)
+ * and 4x less aggregate fabric traffic, followed by GPU-side inline dequantization (0-ULP identical!). */
+int wenfeng_engram_fetch_batch_raw264(
+    void* handle, int layer_id, const uint64_t* row_ids, int m, uint8_t* out_raw264
+) {
+    WenfengEngramReader* r = (WenfengEngramReader*)handle;
+    if (!r || !row_ids || !out_raw264 || m <= 0) return -1;
+    const size_t total_rows = (size_t)m * 24ULL;
+    if (r->mode == 2) {
+        return 0; /* Worker does not read disk; receives raw264 via 2-hop RDMA broadcast */
+    }
+    if (r->mode == 1) {
+        const int li = (layer_id == 1) ? 0 : 1;
+        uint32_t* ctags = r->cache_tags[li];
+        uint8_t*  cdata = r->cache_data[li];
+        if (engram_ensure_scratch(r, total_rows) != 0) return -2;
+        size_t n_miss = 0;
+        for (size_t i = 0; i < total_rows; ++i) {
+            uint64_t gid = row_ids[i];
+            if (ctags) {
+                size_t hslot = engram_row_hash(gid, r->cache_mask);
+                if (ctags[hslot] == (uint32_t)gid) {
+                    memcpy(out_raw264 + i * 264ULL, cdata + hslot * 264ULL, 264ULL);
+                    continue;
+                }
+            }
+            r->uniq_pages[n_miss] = gid;
+            r->uniq_beg[n_miss]   = (uint32_t)i;
+            n_miss++;
+        }
+        if (n_miss == 0) return 0;
+        uint8_t* tmp_rows = r->tmp_rows;
+        int rc = engram_hf_read_rows_uring(r, li, r->uniq_pages, n_miss, tmp_rows);
+        if (rc == 0) {
+            for (size_t k = 0; k < n_miss; ++k) {
+                memcpy(out_raw264 + (size_t)r->uniq_beg[k] * 264ULL, tmp_rows + k * 264ULL, 264ULL);
             }
         }
         return rc;

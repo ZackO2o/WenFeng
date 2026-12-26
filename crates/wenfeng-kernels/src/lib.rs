@@ -75,6 +75,25 @@ extern "C" {
         pages: *const i32,
         n_pages: i32,
     ) -> i32;
+    pub fn nr_engine_append_page_table_4src(
+        handle: *mut std::ffi::c_void,
+        slot: i32,
+        l0: i32,
+        p0: i32,
+        l1: i32,
+        p1: i32,
+        l2: i32,
+        p2: i32,
+        l3: i32,
+        p3: i32,
+        l3b: i32,
+        p3b: i32,
+    ) -> i32;
+    pub fn nr_engine_refresh_slot_page_bboxes(
+        handle: *mut std::ffi::c_void,
+        slot: i32,
+        seq_len: i32,
+    ) -> i32;
     pub fn nr_engine_swa_snap_save(handle: *mut std::ffi::c_void, slot: i32, snap_id: i32) -> i32;
     pub fn nr_engine_swa_snap_load(handle: *mut std::ffi::c_void, slot: i32, snap_id: i32) -> i32;
     pub fn nr_engine_copy_kv_pages(
@@ -94,6 +113,18 @@ extern "C" {
         handle: *mut std::ffi::c_void,
         layer_id: i32,
         h_eng_bf16_batch: *const u16,
+        m: i32,
+    ) -> i32;
+    pub fn nr_engine_engram_batch_raw264(
+        handle: *mut std::ffi::c_void,
+        layer_id: i32,
+        h_eng_raw264: *const u8,
+        m: i32,
+    ) -> i32;
+    pub fn nr_engine_engram_sharded_proj_raw264(
+        handle: *mut std::ffi::c_void,
+        layer_id: i32,
+        h_eng_raw264: *const u8,
         m: i32,
     ) -> i32;
     pub fn nr_engine_engram_sharded_proj(
@@ -264,9 +295,10 @@ extern "C" {
         handle: *mut std::ffi::c_void,
         a_end: i32,
         batch_p0: i32,
-        h_map_192: *const i8,
-        h_parent_12: *const i8,
-        h_br_12: *const i8,
+        h_map_256: *const i8,
+        h_parent_16: *const i8,
+        h_br_16: *const i8,
+        h_fork_depth_8: *const i8,
     ) -> i32;
     pub fn nr_engine_dspark_markov_step_top2_conf_sampled(
         handle: *mut std::ffi::c_void,
@@ -279,6 +311,21 @@ extern "C" {
         h_out_lg1: *mut f32,
         h_out_id2: *mut i32,
         h_out_lg2: *mut f32,
+        h_out_conf_prob: *mut f32,
+    ) -> i32;
+    pub fn nr_engine_dspark_markov_step_top3_conf_sampled(
+        handle: *mut std::ffi::c_void,
+        blk: i32,
+        step_j: i32,
+        prev_tok: i32,
+        inv_temp: f32,
+        gumbel_seed: u64,
+        h_out_id1: *mut i32,
+        h_out_lg1: *mut f32,
+        h_out_id2: *mut i32,
+        h_out_lg2: *mut f32,
+        h_out_id3: *mut i32,
+        h_out_lg3: *mut f32,
         h_out_conf_prob: *mut f32,
     ) -> i32;
     pub fn nr_engine_tree_commit(

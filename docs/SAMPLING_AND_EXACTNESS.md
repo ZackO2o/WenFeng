@@ -1,6 +1,6 @@
-# WenFeng v1.15.0 — Sampling, Numerical Exactness, Plugin Isolation & Security Contract
+# WenFeng v1.16.0 — Sampling, Numerical Exactness, Plugin Isolation & Security Contract
 
-This document states the exact engineering contracts, boundaries, and verification posture of **WenFeng v1.15.0** across sampling, Cert-INT8 LM Head exactness, hot-plug plugin lifecycle, and network security.
+This document states the exact engineering contracts, boundaries, and verification posture of **WenFeng v1.16.0** across sampling, Cert-INT8 LM Head exactness, hot-plug plugin lifecycle, and network security.
 
 ---
 
@@ -28,8 +28,9 @@ This document states the exact engineering contracts, boundaries, and verificati
 
 ## 3. LM Head Exactness (`#29`, `#30`) & Sampling Consistency (`#31`)
 
-- **Greedy (`T = 0.0`) Bit-Exact Determinism**:
-  - Across all batch sizes and cold vs. warm prefix states (`BINV=1`), `T = 0.0` uses deterministic 32-bit exact tie-breaking (lowest token ID wins on exact ties) and verified `match=true` cold-vs-warm hash parity (`wenfeng bench --suite det`).
+- **Greedy (`T = 0.0`) Bit-Exact Determinism & `WENFENG_BINV_MAX_M` Boundary (`#36`)**:
+  - For all decode/verify batches within the batch-invariant kernel envelope (`M <= WENFENG_BINV_MAX_M`, default **`16`**, covering `C = 1..4` and cold-vs-warm prefix verification), `T = 0.0` executes bit-identical `BINV=1` paths with deterministic 32-bit tie-breaking (lowest token ID wins on exact ties) and verified `ΔNLL = 0.000000` / `match=true` cold-vs-warm hash parity (`wenfeng bench --suite det`).
+  - For higher-concurrency batches (`M > WENFENG_BINV_MAX_M`, e.g., `C >= 8` speculative batches), WenFeng dispatches to high-throughput `cuBLASLt` Tensor Core kernels; outputs remain statistically lossless (`ΔNLL = 0`) with full BF16/FP32 precision, though 1-ULP accumulation-order differences across variable batch shapes can flip rare near-tie argmax positions across runs. Operators requiring strict bit-identical `T = 0.0` reproducibility at `C >= 8` can raise `WENFENG_BINV_MAX_M` (up to `256`) at the trade-off of lower peak high-concurrency throughput.
 - **Two-Stage Cert-INT8 LM Head (`#29`, `#30`)**:
   - Stage 1 screens the 129,280 vocabulary per rank using INT8 dot products and selects Top-64 per rank (4×64 = global Top-256 union) for Stage-2 full-precision BF16/FP32 exact rescoring.
   - If any row triggers the INT8 overflow bound, Stage 2 automatically falls back to full-vocab BF16 scoring.
@@ -43,6 +44,6 @@ This document states the exact engineering contracts, boundaries, and verificati
 ## 4. Hardware & Fault-Injection Verification Notes (`#32–#34`, `#36–#37`)
 
 - **Live `0912` 4× GB10 Certification**:
-  - `271/271` active `sm_121a` CUDA kernels pass the dual SASS gate (`0 LOCAL/STACK` spills and `0` odd-UR `LDGSTS`).
-  - `176/176` workspace unit tests pass with `RUSTFLAGS="-D warnings"`.
+  - `280/280` active `sm_121a` CUDA kernels pass the dual SASS gate (`0 LOCAL/STACK` spills and `0` odd-UR `LDGSTS`).
+  - `196/196` workspace unit tests pass with `RUSTFLAGS="-D warnings"`.
   - Real-silicon metrics reported in `README.md` are measured directly on the author's 4× NVIDIA DGX Spark (GB10) cluster (`0912`, `ClockGuard <= 2,200 MHz`, `0` new Xids, `0 B` swap growth); reproducibility harnesses (`wenfeng bench --suite all`, `wenfeng audit-sass`, `POST /v1/nll`, `docs/NLL_PROVENANCE.md`) are included directly in this repository.

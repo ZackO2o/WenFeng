@@ -55,6 +55,13 @@ extern "C" {
         m: i32,
         out_bf16: *mut u16,
     ) -> i32;
+    fn wenfeng_engram_fetch_batch_raw264(
+        handle: *mut std::ffi::c_void,
+        layer_id: i32,
+        row_ids: *const u64,
+        m: i32,
+        out_raw264: *mut u8,
+    ) -> i32;
     fn wenfeng_engram_fetch_sp4_packed(
         handle: *mut std::ffi::c_void,
         layer_id: i32,
@@ -196,6 +203,39 @@ impl EngramUringReader {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (layer_id, row_ids_flat, m, out_bf16);
+            Err("requires Linux".into())
+        }
+    }
+
+    pub fn fetch_batch_raw264(
+        &mut self,
+        layer_id: u32,
+        row_ids_flat: &[u64],
+        m: usize,
+        out_raw264: &mut [u8],
+    ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            if row_ids_flat.len() < m * ENGRAM_ROWS_PER_LAYER || out_raw264.len() < m * ENGRAM_ROWS_PER_LAYER * 264 {
+                return Err("engram raw264 buffer too small".into());
+            }
+            let rc = unsafe {
+                wenfeng_engram_fetch_batch_raw264(
+                    self.handle,
+                    layer_id as i32,
+                    row_ids_flat.as_ptr(),
+                    m as i32,
+                    out_raw264.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("wenfeng_engram_fetch_batch_raw264 L{layer_id} rc={rc}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (layer_id, row_ids_flat, m, out_raw264);
             Err("requires Linux".into())
         }
     }

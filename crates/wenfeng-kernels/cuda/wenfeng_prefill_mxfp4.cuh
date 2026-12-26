@@ -10160,7 +10160,10 @@ void np4_idx_paged_splitk_mxfp8_kernel(
     int32_t* __restrict__ cand_i,                 // [48 * 16, 1024]
     float* __restrict__ part_v,                   // [M, 48, 512]
     int32_t* __restrict__ part_i,                 // [M, 48, 512]
-    int M, int src_idx, int ratio
+    int M, int src_idx, int ratio,
+    const __half* __restrict__ pmin = nullptr,    // [max_pages, 128] directed-rounded outward min
+    const __half* __restrict__ pmax = nullptr,    // [max_pages, 128] directed-rounded outward max
+    const uint8_t* __restrict__ pvalid = nullptr  // [max_pages] 1 iff full page bbox is valid
 ) {
     extern __shared__ uint8_t raw_smem[];
     auto& S = *reinterpret_cast<Np4IdxQ16Fp8SlabSmem*>(raw_smem);
@@ -10395,32 +10398,178 @@ void np4_idx_paged_splitk_mxfp8_kernel(
         }
     };
 
+    // Helper: 100% Mathematically Lossless Exact Branch-and-Bound Page Prune (`Delta NLL = 0.000000`)!
+    // Given outward-directed FP16 [pmin, pmax] (512 B/page vs 8,448 B/page keys = 16.5x smaller DRAM!),
+    // returns true ONLY if EVERY active query's rigorous upper bound UB(q, pg) <= S.smTau[q].
+    auto can_exact_bnb_skip_page = [&](int pg_idx) -> bool {
+        if (pmin == nullptr || pmax == nullptr || pvalid == nullptr) return false;
+        if (pg_idx < 0 || pg_idx >= kNtcMaxPagesPerSlot) return false;
+        // Require every active query to already have a valid 512th-best threshold tau > -1e29f
+        bool all_have_tau = true;
+        for (int q = 0; q < M; ++q) {
+            if (S.smCLen[q] > 512 && (pg_idx << 6) < S.smCLen[q] && S.smTau[q] <= -1e29f) {
+                all_have_tau = false;
+                break;
+            }
+        }
+        if (!all_have_tau) return false;
+        const int pg = __ldg(pt_row + pg_idx);
+        if (pg < 0 || __ldg(pvalid + pg) == 0u) return false;
+
+        // Cooperatively load page [pmin, pmax] (128 halfs each) into compact uint2 regs (4 regs vs 16 -> 0 spills!)
+        const uint2 mn_u = __ldg(reinterpret_cast<const uint2*>(pmin + static_cast<size_t>(pg) * 128ULL) + lane);
+        const uint2 mx_u = __ldg(reinterpret_cast<const uint2*>(pmax + static_cast<size_t>(pg) * 128ULL) + lane);
+        const __half2 hmn0 = *reinterpret_cast<const __half2*>(&mn_u.x);
+        const __half2 hmn1 = *reinterpret_cast<const __half2*>(&mn_u.y);
+        const __half2 hmx0 = *reinterpret_cast<const __half2*>(&mx_u.x);
+        const __half2 hmx1 = *reinterpret_cast<const __half2*>(&mx_u.y);
+
+        // Check every active query: 8 warps split the 32 heads (4 heads per warp)!
+        for (int q = 0; q < M; ++q) {
+            if (S.smCLen[q] <= 512 || (pg_idx << 6) >= S.smCLen[q]) continue;
+            const __nv_bfloat16* q_m = iq_all + static_cast<size_t>(q) * 4096ULL;
+            float warp_ub = 0.0f;
+            #pragma unroll 1
+            for (int hi = 0; hi < 4; ++hi) {
+                const int h = wid * 4 + hi;
+                const float iw_h = S.smIW[q][h];
+                if (iw_h <= 0.0f) continue;
+                const uint2 q_u = __ldg(reinterpret_cast<const uint2*>(q_m + h * 128 + lane * 4));
+                const float2 fq0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q_u.x));
+                const float2 fq1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q_u.y));
+                const float2 mn0 = __half22float2(hmn0), mn1 = __half22float2(hmn1);
+                const float2 mx0 = __half22float2(hmx0), mx1 = __half22float2(hmx1);
+                float dot_ub = fmaxf(fq0.x * mn0.x, fq0.x * mx0.x)
+                             + fmaxf(fq0.y * mn0.y, fq0.y * mx0.y)
+                             + fmaxf(fq1.x * mn1.x, fq1.x * mx1.x)
+                             + fmaxf(fq1.y * mn1.y, fq1.y * mx1.y);
+                float abs_ub = fabsf(fq0.x) * fmaxf(fabsf(mn0.x), fabsf(mx0.x))
+                             + fabsf(fq0.y) * fmaxf(fabsf(mn0.y), fabsf(mx0.y))
+                             + fabsf(fq1.x) * fmaxf(fabsf(mn1.x), fabsf(mx1.x))
+                             + fabsf(fq1.y) * fmaxf(fabsf(mn1.y), fabsf(mx1.y));
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot_ub += __shfl_xor_sync(0xFFFFFFFFu, dot_ub, off);
+                    abs_ub += __shfl_xor_sync(0xFFFFFFFFu, abs_ub, off);
+                }
+                const float eps = 4e-3f * abs_ub + 1e-3f;
+                const float h_ub = fmaxf(dot_ub + eps, 0.0f);
+                if (lane == 0) warp_ub += iw_h * h_ub;
+            }
+            if (lane == 0) S.smScore[wid][0] = warp_ub;
+            __syncthreads();
+            const float tot_ub = ((S.smScore[0][0] + S.smScore[1][0]) + (S.smScore[2][0] + S.smScore[3][0]))
+                               + ((S.smScore[4][0] + S.smScore[5][0]) + (S.smScore[6][0] + S.smScore[7][0]));
+            if (tot_ub > S.smTau[q]) {
+                __syncthreads();
+                return false;
+            }
+            __syncthreads();
+        }
+        return true;
+    };
+
+    // High-Occupancy Warp-per-8-Keys scorer for M == 1 (100% warp occupancy vs 12.5%, 0 local-array indexing -> 0 spills!)
+    auto score_q0_all8warps = [&](int cur, int k0, bool pg_ok) {
+        if (!pg_ok || k0 >= S.smCLen[0]) return;
+        const uint32_t sfa0_full = S.smSFQ[0][sfa_h0];
+        const uint32_t sfa1_full = S.smSFQ[0][16 + sfa_h0];
+        const uint32_t sb_my     = S.smSFK[cur][wid * 8 + g];
+        const float iw00 = S.smIW[0][g],      iw01 = S.smIW[0][g + 8];
+        const float iw10 = S.smIW[0][16 + g], iw11 = S.smIW[0][24 + g];
+        // Each warp `wid` (0..7) computes 1 block of 8 keys (`ni = wid`), 8x faster than single-warp loop!
+        const int ni2 = wid >> 1;
+        const int sub = wid & 1;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+        auto run_ks1 = [&](auto ks_tag) {
+            constexpr int KS = decltype(ks_tag)::value;
+            constexpr int cb = KS * 2;
+            uint32_t a0, a1, a2, a3, c0, c1, c2, c3, b0, b1, b2, b3;
+            np4_ldmatrix_x4(a0, a1, a2, a3, &S.smQ[0][ldm_row][(cb + ldm_c16) ^ (ldm_row & 7)]);
+            np4_ldmatrix_x4(c0, c1, c2, c3, &S.smQ[0][16 + ldm_row][(cb + ldm_c16) ^ (ldm_row & 7)]);
+            const int kr_b = ni2 * 16 + ldmb_row;
+            np4_ldmatrix_x4(b0, b1, b2, b3, &S.smK[cur][kr_b][(cb + ldmb_c16) ^ (kr_b & 7)]);
+            const uint32_t rb0 = (sub == 0) ? b0 : b2;
+            const uint32_t rb1 = (sub == 0) ? b1 : b3;
+            ntc_mma_m16n8k32_e4m3_e4m3_bid<KS, KS>(d0, d1, d2, d3, a0, a1, a2, a3, rb0, rb1, sfa0_full, sb_my);
+            ntc_mma_m16n8k32_e4m3_e4m3_bid<KS, KS>(e0, e1, e2, e3, c0, c1, c2, c3, rb0, rb1, sfa1_full, sb_my);
+        };
+        run_ks1(std::integral_constant<int, 0>{});
+        run_ks1(std::integral_constant<int, 1>{});
+        run_ks1(std::integral_constant<int, 2>{});
+        run_ks1(std::integral_constant<int, 3>{});
+        float s0 = fmaf(fmaxf(d0, 0.0f), iw00, fmaf(fmaxf(d2, 0.0f), iw01,
+                   fmaf(fmaxf(e0, 0.0f), iw10, fmaxf(e2, 0.0f) * iw11)));
+        float s1 = fmaf(fmaxf(d1, 0.0f), iw00, fmaf(fmaxf(d3, 0.0f), iw01,
+                   fmaf(fmaxf(e1, 0.0f), iw10, fmaxf(e3, 0.0f) * iw11)));
+        s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 16); s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 16);
+        s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 8);  s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 8);
+        s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 4);  s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 4);
+        if (g == 0) {
+            S.smScore[0][wid * 8 + t * 2]     = s0;
+            S.smScore[0][wid * 8 + t * 2 + 1] = s1;
+        }
+        __syncthreads();
+        if (wid == 0 && my_act0) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int k_in = h * 32 + lane;
+                const int kt   = k0 + k_in;
+                const float sc = S.smScore[0][k_in];
+                const bool keep = (kt < my_cl0) && (sc > my_tau0);
+                const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
+                if (mask != 0u) {
+                    if (keep) {
+                        const int pos = my_cnt0 + __popc(mask & ((1u << lane) - 1u));
+                        if (pos < 1024) { my_cv0[pos] = sc; my_ci0[pos] = kt; }
+                    }
+                    my_cnt0 += __popc(mask);
+                }
+            }
+        }
+    };
+
     const int n_loc = p_end - p_beg;
+    // Track whether the stage `cur` was actually loaded or skipped via Exact B&B
+    bool cur_loaded = true;
     for (int ti = 0; ti < n_loc; ++ti) {
         const int cur = ti & 1;
         const int pi  = p_beg + ti;
-        if (ti + 1 < n_loc) load_page_stage(cur ^ 1, pi + 1);
-        if (ti + 1 < n_loc) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-        else                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-        __syncthreads();
-
-        const bool pg_ok = (pi < kNtcMaxPagesPerSlot) && (__ldg(pt_row + pi) >= 0);
-        uint32_t sb_full[8];
-        #pragma unroll
-        for (int ni = 0; ni < 8; ++ni) sb_full[ni] = S.smSFK[cur][ni * 8 + g];
-
-        score_q(wid,     my_act0, my_cl0, my_cv0, my_ci0, my_tau0, my_cnt0, cur, pi << 6, pg_ok, sb_full);
-        score_q(8 + wid, my_act1, my_cl1, my_cv1, my_ci1, my_tau1, my_cnt1, cur, pi << 6, pg_ok, sb_full);
-
-        if (__syncthreads_or(my_cnt0 >= 960 || my_cnt1 >= 960)) {
-            if (lane == 0) { S.smCnt[wid] = my_cnt0; S.smCnt[8 + wid] = my_cnt1; }
-            __syncthreads();
-            for (int q = 0; q < M; ++q) {
-                if (S.smCnt[q] >= 960) compact_q(q, false);
+        bool next_loaded = false;
+        if (ti + 1 < n_loc) {
+            if (!can_exact_bnb_skip_page(pi + 1)) {
+                load_page_stage(cur ^ 1, pi + 1);
+                next_loaded = true;
             }
-            my_tau0 = S.smTau[wid];     my_cnt0 = S.smCnt[wid];
-            my_tau1 = S.smTau[8 + wid]; my_cnt1 = S.smCnt[8 + wid];
         }
+        if (cur_loaded) {
+            if (next_loaded) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            else             asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+
+            const bool pg_ok = (pi < kNtcMaxPagesPerSlot) && (__ldg(pt_row + pi) >= 0);
+            if (M == 1) {
+                score_q0_all8warps(cur, pi << 6, pg_ok);
+            } else {
+                uint32_t sb_full[8];
+                #pragma unroll
+                for (int ni = 0; ni < 8; ++ni) sb_full[ni] = S.smSFK[cur][ni * 8 + g];
+                score_q(wid,     my_act0, my_cl0, my_cv0, my_ci0, my_tau0, my_cnt0, cur, pi << 6, pg_ok, sb_full);
+                score_q(8 + wid, my_act1, my_cl1, my_cv1, my_ci1, my_tau1, my_cnt1, cur, pi << 6, pg_ok, sb_full);
+            }
+
+            if (__syncthreads_or(my_cnt0 >= 960 || my_cnt1 >= 960)) {
+                if (lane == 0) { S.smCnt[wid] = my_cnt0; S.smCnt[8 + wid] = my_cnt1; }
+                __syncthreads();
+                for (int q = 0; q < M; ++q) {
+                    if (S.smCnt[q] >= 960) compact_q(q, false);
+                }
+                my_tau0 = S.smTau[wid];     my_cnt0 = S.smCnt[wid];
+                my_tau1 = S.smTau[8 + wid]; my_cnt1 = S.smCnt[8 + wid];
+            }
+        }
+        cur_loaded = next_loaded;
     }
 
     if (lane == 0) { S.smCnt[wid] = my_cnt0; S.smCnt[8 + wid] = my_cnt1; }

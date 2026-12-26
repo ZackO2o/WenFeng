@@ -1894,7 +1894,7 @@ impl PagedKvPool {
             self.evict_lru_unpinned(deficit + headroom);
         }
         if needed_total > self.free_count {
-            return Err("KV pool capacity reached (hard 8 GiB free-RAM floor protected)");
+            return Err("KV pool page capacity exhausted (insufficient free/evictable pages under configured --kv-pages ceiling)");
         }
         for (src, &cnt) in needed_per_src.iter().enumerate() {
             for _ in 0..cnt {
@@ -1974,6 +1974,22 @@ impl PagedKvPool {
 
     pub fn cached_prefix_blocks(&self) -> usize {
         self.prefix_cache.len()
+    }
+
+    /// O(1) zero-allocation physical page table length query across all 4 KV sources
+    /// (eliminates up to 524K HashMap lookups + 10 MiB heap alloc/step on C=32 long-context decode!).
+    #[inline]
+    pub fn slot_page_table_lens(&self, slot: usize) -> [usize; NUM_KV_SOURCES] {
+        if slot >= self.slot_active.len() {
+            return [0; NUM_KV_SOURCES];
+        }
+        let np = self.slot_pinned_prefixes[slot].len();
+        [
+            np + self.slot_pages[slot][0].len(),
+            np + self.slot_pages[slot][1].len(),
+            np + self.slot_pages[slot][2].len(),
+            np * 2 + self.slot_pages[slot][3].len(),
+        ]
     }
 
     /// Returns the flat physical page table for `(slot, src_idx)` combining pinned shared prefix pages

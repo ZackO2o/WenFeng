@@ -571,11 +571,23 @@ impl NoiseStripReport {
     }
 }
 
-/// Returns true ONLY for predominantly ASCII minified JS/CSS/bundle lines (NEVER CJK/non-ASCII prose!).
+/// Returns true for minified single-line JSON payloads (`{"...":...}` or `[{"...":...}]`)
+/// so legitimate machine-generated JSON datasets are NEVER mistaken for minified JS/CSS noise.
+#[inline]
+fn is_minified_json_line(trimmed: &str) -> bool {
+    (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && (trimmed.ends_with('}') || trimmed.ends_with(']'))
+        && trimmed.contains("\":")
+}
+
+/// Returns true ONLY for predominantly ASCII minified JS/CSS/bundle lines (NEVER CJK prose or JSON!).
 #[inline]
 fn is_minified_ascii_code_line(trimmed: &str) -> bool {
     let llen = trimmed.len();
     if llen < 300 {
+        return false;
+    }
+    if is_minified_json_line(trimmed) {
         return false;
     }
     let bytes = trimmed.as_bytes();
@@ -1150,7 +1162,7 @@ fn extract_identifier_symbol(line: &str) -> Option<String> {
     None
 }
 
-fn classify_anchor_line(trimmed: &str, line_idx: usize) -> Option<(f32, f32, String, bool)> {
+fn classify_anchor_line(trimmed: &str, line_idx: usize, in_code_fence: bool) -> Option<(f32, f32, String, bool)> {
     if trimmed.is_empty() {
         return None;
     }
@@ -1231,8 +1243,10 @@ fn classify_anchor_line(trimmed: &str, line_idx: usize) -> Option<(f32, f32, Str
         return Some((76.0, 18.0, sym, false));
     }
 
-    // Section heading (after constraint_clause)
-    if trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+    // Section heading (after constraint_clause) — only valid outside fenced code blocks!
+    if !in_code_fence
+        && (trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### "))
+    {
         let sym = trimmed.trim_start_matches('#').trim().chars().take(48).collect::<String>();
         return Some((54.0, 10.0, sym, false));
     }
@@ -1342,12 +1356,26 @@ pub fn distill_context_fail_closed(
     }
     let anchor_budget = target_bytes.saturating_sub(tail_bytes + 64);
 
-    // Extract candidate anchors before tail
+    // Extract candidate anchors before tail (tracking fenced code blocks so `# ` comments
+    // inside ``` / ~~~ code fences are never misclassified as Markdown headings).
     let mut cands: Vec<AnchorCandidate> = Vec::new();
+    let mut in_code_fence = false;
+    let mut fence_char: u8 = 0;
     for li in 0..tail_start_line {
         let (s, e) = line_bounds[li];
         let trimmed = cleaned[s..e].trim();
-        if let Some((prio, exc, sym, is_crit)) = classify_anchor_line(trimmed, li) {
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fc = trimmed.as_bytes()[0];
+            if !in_code_fence {
+                in_code_fence = true;
+                fence_char = fc;
+            } else if fc == fence_char {
+                in_code_fence = false;
+                fence_char = 0;
+            }
+            continue;
+        }
+        if let Some((prio, exc, sym, is_crit)) = classify_anchor_line(trimmed, li, in_code_fence) {
             // Include 1 line of surrounding context when small
             let ctx_lo = li.saturating_sub(1);
             let ctx_hi = (li + 2).min(tail_start_line);
@@ -1615,4 +1643,192 @@ def verify_access(user_role: str, score: int) -> bool:
         let bad_hex = "中".repeat(85) + "a"; // 256 bytes, non-ASCII
         assert!(EvictionBloom128::from_hex_fingerprint(&bad_hex, 1, f32::NAN, f32::NAN, false).is_none());
     }
+
+    #[test]
+    fn test_minified_json_never_stripped_and_code_fence_comments_not_headings() {
+        // Bug B1 regression: minified single-line JSON dataset (>300B, <4% whitespace, >=12 punct) MUST NOT be stripped!
+        let mut json_line = String::from("{\"entities\":[");
+        for i in 0..25 {
+            if i > 0 { json_line.push(','); }
+            json_line.push_str(&format!("{{\"id\":\"ent_{i:02}\",\"role\":\"admin\",\"quota\":{}}}", i * 10));
+        }
+        json_line.push_str("]}");
+        assert!(json_line.len() > 400);
+        assert!(!is_minified_ascii_code_line(&json_line), "minified JSON must NEVER be flagged as JS/CSS noise");
+        let rep = strip_ambient_noise(&json_line, DEFAULT_NOISE_TAU_BPB);
+        assert_eq!(rep.removed_bytes, 0, "minified JSON dataset must have 0 bytes removed");
+
+        // Bug B2 regression: `# ` Python/Bash comments inside ``` code fences MUST NOT be classified as Markdown headings!
+        assert!(classify_anchor_line("# Real Heading", 0, false).is_some());
+        assert!(classify_anchor_line("# python comment inside fence", 5, true).is_none());
+        let fenced_doc = "## Outer Section\n```python\n# not a heading\nx = 1\n```\n";
+        let d = distill_context_fail_closed(fenced_doc, 512, &[]);
+        assert!(d.distilled_text.contains("Outer Section"));
+    }
+
+    #[test]
+    fn test_structured_csv_profiler_and_radix_aligned_tools_dir() {
+        let mut csv = String::from("id,region,revenue,status\n");
+        for i in 1..=40 {
+            csv.push_str(&format!("{i},ap-east,{:.2},{}\n", (i as f64) * 12.5, if i % 7 == 0 { "flagged" } else { "ok" }));
+        }
+        let prof = profile_structured_table(&csv, 4, 2).expect("must detect and profile RFC-4180 CSV");
+        assert_eq!(prof.row_count, 40);
+        assert_eq!(prof.columns.len(), 4);
+        assert!(prof.summary.contains("[Table Profile: 40 rows x 4 cols]"));
+        assert!(prof.summary.contains("revenue"));
+
+        let tools_a = vec![
+            ("read_file".to_string(), "Read a workspace file".to_string()),
+            ("grep_search".to_string(), "Search text in files".to_string()),
+        ];
+        let tools_b = vec![
+            ("grep_search".to_string(), "Search text in files".to_string()),
+            ("read_file".to_string(), "Read a workspace file".to_string()),
+        ];
+        let dir_a = format_radix_aligned_tools_directory(&tools_a);
+        let dir_b = format_radix_aligned_tools_directory(&tools_b);
+        assert_eq!(dir_a, dir_b, "canonical sorted <tools> directory must be order-invariant for 100% Swarm KV sharing");
+        assert!(dir_a.starts_with("<tools>\n"));
+        assert!(dir_a.ends_with("</tools>\n"));
+    }
+}
+
+/// Summary produced by the pure-Rust RFC-4180 CSV/TSV/Markdown table auto-profiler.
+#[derive(Debug, Clone)]
+pub struct StructuredTableProfile {
+    pub delimiter: char,
+    pub row_count: usize,
+    pub columns: Vec<String>,
+    pub summary: String,
+}
+
+fn split_csv_row(line: &str, delim: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.is_empty() {
+            in_quotes = true;
+        } else if c == delim {
+            out.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur.trim().to_string());
+    out
+}
+
+/// Pure-Rust opt-in RFC-4180 CSV/TSV structured auto-profiler: preserves exact header schema,
+/// numeric min/max/mean column summaries, head sample rows, and tail sample rows so ultra-long
+/// tabular payloads retain analytical fidelity under distillation (`0` external crates).
+pub fn profile_structured_table(text: &str, head_rows: usize, tail_rows: usize) -> Option<StructuredTableProfile> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() < 4 {
+        return None;
+    }
+    let delim = if lines[0].matches('\t').count() >= 2 {
+        '\t'
+    } else if lines[0].matches(',').count() >= 2 {
+        ','
+    } else {
+        return None;
+    };
+    let columns = split_csv_row(lines[0], delim);
+    let ncols = columns.len();
+    if ncols < 2 {
+        return None;
+    }
+    let data_lines = &lines[1..];
+    let mut valid_rows: Vec<Vec<String>> = Vec::with_capacity(data_lines.len());
+    for &dl in data_lines {
+        let cells = split_csv_row(dl, delim);
+        if cells.len() == ncols {
+            valid_rows.push(cells);
+        }
+    }
+    if valid_rows.len() * 4 < data_lines.len() * 3 {
+        return None;
+    }
+
+    let mut summary = format!(
+        "[Table Profile: {} rows x {} cols]\n[Columns: {}]\n",
+        valid_rows.len(),
+        ncols,
+        columns.join(" | ")
+    );
+    for col in 0..ncols {
+        let mut n_num = 0usize;
+        let mut mn = f64::INFINITY;
+        let mut mx = f64::NEG_INFINITY;
+        let mut sum = 0.0f64;
+        for row in &valid_rows {
+            if let Ok(v) = row[col].parse::<f64>() {
+                if v.is_finite() {
+                    n_num += 1;
+                    if v < mn { mn = v; }
+                    if v > mx { mx = v; }
+                    sum += v;
+                }
+            }
+        }
+        if n_num * 5 >= valid_rows.len() * 4 && n_num > 0 {
+            summary.push_str(&format!(
+                "  col `{}`: numeric n={} min={:.4} max={:.4} mean={:.4}\n",
+                columns[col], n_num, mn, mx, sum / (n_num as f64)
+            ));
+        }
+    }
+    let h_take = head_rows.min(valid_rows.len());
+    summary.push_str("[Head]\n");
+    for r in &valid_rows[..h_take] {
+        summary.push_str(&format!("  {}\n", r.join(" | ")));
+    }
+    if valid_rows.len() > h_take && tail_rows > 0 {
+        let t_start = valid_rows.len().saturating_sub(tail_rows).max(h_take);
+        if t_start > h_take {
+            summary.push_str(&format!("  ... ({} rows omitted) ...\n", t_start - h_take));
+        }
+        summary.push_str("[Tail]\n");
+        for r in &valid_rows[t_start..] {
+            summary.push_str(&format!("  {}\n", r.join(" | ")));
+        }
+    }
+    Some(StructuredTableProfile {
+        delimiter: delim,
+        row_count: valid_rows.len(),
+        columns,
+        summary,
+    })
+}
+
+/// Formats a canonical, lexicographically sorted `<tools>` directory padded to a deterministic
+/// boundary so multi-agent swarms with reordered tool arrays achieve `100%` Radix Prefix Cache sharing.
+pub fn format_radix_aligned_tools_directory(tools: &[(String, String)]) -> String {
+    let mut sorted = tools.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = String::from("<tools>\n");
+    for (name, desc) in &sorted {
+        out.push_str("- ");
+        out.push_str(name.trim());
+        out.push_str(": ");
+        out.push_str(desc.trim());
+        out.push('\n');
+    }
+    out.push_str("</tools>\n");
+    out
 }

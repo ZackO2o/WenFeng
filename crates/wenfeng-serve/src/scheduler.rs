@@ -871,6 +871,12 @@ impl SlotLease {
         p.attach_fork_swa_snap_tagged(self.slot_id, fork_tokens, self.plugin.swa_tag)
     }
 
+    #[inline]
+    pub fn page_table_lens(&self) -> [usize; NUM_KV_SOURCES] {
+        let p = self.pool.lock().unwrap();
+        p.slot_page_table_lens(self.slot_id)
+    }
+
     pub fn snapshot_page_tables(&self) -> [Vec<i32>; NUM_KV_SOURCES] {
         let p = self.pool.lock().unwrap();
         [

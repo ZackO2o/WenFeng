@@ -507,15 +507,15 @@ struct NrEngineCtx {
     size_t         vis_rows_cap;
     __nv_bfloat16 *d_vis_bf16;
     size_t         vis_bf16_cap;
-    // Lossless 3-Branch Static-Mask Tree-DSpark buffers (461 KiB total, CUDA-Graph-Safe!)
-    NrTreeMeta         *d_tree_meta;      // [1] 224 B
-    __nv_fp8_e4m3      *d_tree_swa_fp8;   // [40, 12, 512]
-    uint8_t            *d_tree_swa_sc;    // [40, 12, 16]
-    uint8_t            *d_tree_comp_fp4;  // [2, 4, 4, 288]
-    float              *d_tree_ckv;       // [4, 12, 512]
-    float              *d_tree_csc;       // [4, 12, 512]
-    unsigned long long *d_top2_cta;       // [192 * 2]
-    unsigned long long *d_top2_out;       // [2]
+    // Lossless 5-Branch Static-Mask Tree-DSpark buffers (615 KiB total, CUDA-Graph-Safe, M <= 16!)
+    NrTreeMeta         *d_tree_meta;      // [1] 304 B
+    __nv_fp8_e4m3      *d_tree_swa_fp8;   // [40, 16, 512]
+    uint8_t            *d_tree_swa_sc;    // [40, 16, 16]
+    uint8_t            *d_tree_comp_fp4;  // [4, 4, 4, 288] (alt branches 1..4)
+    float              *d_tree_ckv;       // [4, 16, 512]
+    float              *d_tree_csc;       // [4, 16, 512]
+    unsigned long long *d_top2_cta;       // [192 * 3] (shared by Top-2 & Top-3 Markov)
+    unsigned long long *d_top2_out;       // [3]
     int                bf16_pack12;       // 12-bit 0-ULP exact lossless BF16 packing (-25% DRAM!)
     int                idx_kslab;         // Breakthrough #1: L2-resident K-slab size for 100% bit-exact 1M MXFP8 indexer (default 65536 = 8.25 MiB!)
     // WenFeng Hot-Plug PEFT LoRA + GLP v1-v4 State (0-ULP base isolation when inactive!)
@@ -1019,11 +1019,11 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     const char* i2l_env = std::getenv("WENFENG_IDX_2LVL");
     c->idx_2lvl = (i2l_env && i2l_env[0] == '1') ? 1 : 0;
     c->idx_cand_valid = 0;
-    // Default dspark_diet=0, dspark_fp4_tc=1 (2x faster Blackwell MXFP8xMXFP4 TC D-Spark draft; 0 effect on target 0-ULP fidelity!)
+    // Default dspark_diet=0, dspark_fp4_tc=0 (Full MXFP8 3L D-Spark draft: +5.9..+40.4 tok/s higher lossless acceptance & -100 MiB VRAM vs FP4 draft; opt-in WENFENG_DSPARK_FP4_TC=1)
     const char* diet_env = std::getenv("WENFENG_DSPARK_DIET");
     c->dspark_diet = (diet_env && diet_env[0] == '1') ? 1 : 0;
     const char* fp4tc_env = std::getenv("WENFENG_DSPARK_FP4_TC");
-    c->dspark_fp4_tc = (fp4tc_env && fp4tc_env[0] == '0') ? 0 : 1;
+    c->dspark_fp4_tc = (fp4tc_env && fp4tc_env[0] == '1') ? 1 : 0;
     // Strict 100% Batch-Invariant (BINV=1) M range (default 16: 100% bit-exact C=1..C=4 small-M + full-speed C=8 cuBLASLt!)
     const char* binv_env = std::getenv("WENFENG_BINV_MAX_M");
     c->binv_max_m = (binv_env && binv_env[0]) ? std::max(0, std::min(256, std::atoi(binv_env))) : 16;
@@ -1192,8 +1192,10 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         (!vmm_kv_ok && !alloc(&c->d_comp_fp4, csa_e * 288ULL)) ||
         (!vmm_kv_ok && !alloc(&c->d_idxk_fp8, csa_e * kNIdxDim)) ||
         (!vmm_kv_ok && !alloc(&c->d_idxk_sc, csa_e * 4)) ||
-        ((c->quest_pages > 0 || c->prefill_quest) && !alloc(&c->d_idxk_pmin, static_cast<size_t>(max_kv_pages) * kNIdxDim * 2ULL)) ||
-        ((c->quest_pages > 0 || c->prefill_quest) && !alloc(&c->d_idxk_pmax, static_cast<size_t>(max_kv_pages) * kNIdxDim * 2ULL)) ||
+        ((c->quest_pages > 0 || c->prefill_quest || std::getenv("WENFENG_EXACT_BNB") == nullptr || std::getenv("WENFENG_EXACT_BNB")[0] != '0')
+            && !alloc(&c->d_idxk_pmin, static_cast<size_t>(max_kv_pages) * kNIdxDim * 2ULL)) ||
+        ((c->quest_pages > 0 || c->prefill_quest || std::getenv("WENFENG_EXACT_BNB") == nullptr || std::getenv("WENFENG_EXACT_BNB")[0] != '0')
+            && !alloc(&c->d_idxk_pmax, static_cast<size_t>(max_kv_pages) * kNIdxDim * 2ULL)) ||
         !alloc(&c->d_idxk_pvalid, static_cast<size_t>(max_kv_pages)) ||
         !alloc(&c->d_idx_pscores, static_cast<size_t>(kNMaxPagesPerSlot) * 4ULL) ||
         !alloc(&c->d_idx_top_pgs, 512ULL * 4ULL) ||
@@ -1301,13 +1303,13 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         !alloc(&c->d_spec_even_csc, static_cast<size_t>(max_slots) * 3 * kNMaxSpecEven * kNHeadD * 4) ||
         !alloc(&c->d_spec_even_pos, static_cast<size_t>(max_slots) * 3 * kNMaxSpecEven * 4) ||
         !alloc(&c->d_tree_meta, sizeof(NrTreeMeta)) ||
-        !alloc(&c->d_tree_swa_fp8, static_cast<size_t>(kNLayers) * 12ULL * kNHeadD) ||
-        !alloc(&c->d_tree_swa_sc, static_cast<size_t>(kNLayers) * 12ULL * 16ULL) ||
-        !alloc(&c->d_tree_comp_fp4, 2ULL * 4ULL * 4ULL * 288ULL) ||
-        !alloc(&c->d_tree_ckv, 4ULL * 12ULL * kNHeadD * 4ULL) ||
-        !alloc(&c->d_tree_csc, 4ULL * 12ULL * kNHeadD * 4ULL) ||
-        !alloc(&c->d_top2_cta, 192ULL * 2ULL * sizeof(unsigned long long)) ||
-        !alloc(&c->d_top2_out, 2ULL * sizeof(unsigned long long)) ||
+        !alloc(&c->d_tree_swa_fp8, static_cast<size_t>(kNLayers) * 16ULL * kNHeadD) ||
+        !alloc(&c->d_tree_swa_sc, static_cast<size_t>(kNLayers) * 16ULL * 16ULL) ||
+        !alloc(&c->d_tree_comp_fp4, 4ULL * 4ULL * 4ULL * 288ULL) ||
+        !alloc(&c->d_tree_ckv, 4ULL * 16ULL * kNHeadD * 4ULL) ||
+        !alloc(&c->d_tree_csc, 4ULL * 16ULL * kNHeadD * 4ULL) ||
+        !alloc(&c->d_top2_cta, 192ULL * 3ULL * sizeof(unsigned long long)) ||
+        !alloc(&c->d_top2_out, 3ULL * sizeof(unsigned long long)) ||
         !alloc(&c->d_row_lora_id, MSP * 4ULL) ||
         !alloc(&c->d_row_lora_scale, MSP * 4ULL) ||
         !alloc(&c->d_row_glp_id, MSP * 4ULL) ||
@@ -2034,6 +2036,61 @@ extern "C" int nr_engine_set_page_table(void* handle, int slot, int src_idx, con
     return 0;
 }
 
+// Zero-sync async single-page append kernel (replaces full PT broadcast + 4x cudaStreamSynchronize on page growth!)
+__global__ void nr_append_pt_4src_kernel(
+    int32_t* __restrict__ page_tbl, int slot,
+    int l0, int p0, int l1, int p1, int l2, int p2, int l3, int p3, int l3b, int p3b
+) {
+    if (threadIdx.x != 0) return;
+    const size_t base = static_cast<size_t>(slot * kNKvSources) * kNMaxPagesPerSlot;
+    if (l0 >= 0 && l0 < kNMaxPagesPerSlot)   page_tbl[base + 0ULL * kNMaxPagesPerSlot + l0]  = p0;
+    if (l1 >= 0 && l1 < kNMaxPagesPerSlot)   page_tbl[base + 1ULL * kNMaxPagesPerSlot + l1]  = p1;
+    if (l2 >= 0 && l2 < kNMaxPagesPerSlot)   page_tbl[base + 2ULL * kNMaxPagesPerSlot + l2]  = p2;
+    if (l3 >= 0 && l3 < kNMaxPagesPerSlot)   page_tbl[base + 3ULL * kNMaxPagesPerSlot + l3]  = p3;
+    if (l3b >= 0 && l3b < kNMaxPagesPerSlot) page_tbl[base + 3ULL * kNMaxPagesPerSlot + l3b] = p3b;
+}
+
+extern "C" int nr_engine_append_page_table_4src(
+    void* handle, int slot,
+    int l0, int p0, int l1, int p1, int l2, int p2, int l3, int p3, int l3b, int p3b
+) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c || slot < 0 || slot >= c->max_slots) return -1;
+    if (c->vmm_enabled) {
+        int max_pg = -1;
+        if (l0 >= 0 && p0 > max_pg) max_pg = p0;
+        if (l1 >= 0 && p1 > max_pg) max_pg = p1;
+        if (l2 >= 0 && p2 > max_pg) max_pg = p2;
+        if (l3 >= 0 && p3 > max_pg) max_pg = p3;
+        if (l3b >= 0 && p3b > max_pg) max_pg = p3b;
+        if (max_pg >= 0) {
+            int vrc = nr_vmm_ensure_page(c, max_pg);
+            if (vrc != 0) return vrc;
+        }
+    }
+    if (c->idxk_cache_slot == slot) c->idxk_cache_slot = -1;
+    nr_append_pt_4src_kernel<<<1, 1, 0, c->stream>>>(c->d_page_tbl, slot, l0, p0, l1, p1, l2, p2, l3, p3, l3b, p3b);
+    return 0;
+}
+
+// Populates directed-rounded outward FP16 [pmin, pmax] page bounding boxes for all 4 KV sources of `slot`
+// (already-valid pages early-exit in 1 cycle; enables 100% lossless Exact B&B pruning at 64K..1M!).
+extern "C" int nr_engine_refresh_slot_page_bboxes(void* handle, int slot, int seq_len) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c || slot < 0 || slot >= c->max_slots || seq_len <= 0) return -1;
+    if (!c->d_idxk_pmin || !c->d_idxk_pmax || !c->d_idxk_pvalid) return 0;
+    static constexpr int kSrcRatios[4] = { 2, 2, 2, 1 };
+    for (int src = 0; src < kNKvSources; ++src) {
+        const int cl = seq_len / kSrcRatios[src];
+        const int n_full_pages = cl / kNKvPageToks;
+        if (n_full_pages <= 0) continue;
+        const int32_t* pt_row = c->d_page_tbl + (static_cast<size_t>(slot) * kNKvSources + src) * kNMaxPagesPerSlot;
+        nr_idx_update_page_bbox_kernel<<<n_full_pages, 128, 0, c->stream>>>(
+            pt_row, c->d_idxk_fp8, c->d_idxk_sc, c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid, n_full_pages * kNKvPageToks);
+    }
+    return 0;
+}
+
 extern "C" int nr_engine_swa_snap_save(void* handle, int slot, int snap_id) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || slot < 0 || slot >= c->max_slots || snap_id < 0 || snap_id >= kNMaxSwaSnaps) return -1;
@@ -2084,36 +2141,75 @@ extern "C" int nr_engine_swa_snap_load(void* handle, int slot, int snap_id) {
     return 0;
 }
 
+// Batched GPU D2D KV Page Relocator (1 launch copies up to 8,192 pages = 220 MiB in ~1.8 ms, 0 spills!)
+__global__ void nr_kv_pages_d2d_copy_kernel(
+    uint8_t* __restrict__ comp_fp4,
+    uint8_t* __restrict__ idxk_fp8,
+    uint8_t* __restrict__ idxk_sc,
+    uint8_t* __restrict__ idxk_pvalid,
+    const int32_t* __restrict__ dst_pages,
+    const int32_t* __restrict__ src_pages,
+    int n_pages
+) {
+    const int p = static_cast<int>(blockIdx.x);
+    if (p >= n_pages) return;
+    const int dst = dst_pages[p];
+    const int src = src_pages[p];
+    if (dst == src) return;
+    const int tid = static_cast<int>(threadIdx.x); // 256 threads
+    constexpr size_t kCompVecs = (64ULL * 288ULL) / 16ULL; // 1152 uint4
+    constexpr size_t kIdxVecs  = (64ULL * 128ULL) / 16ULL; //  512 uint4
+    constexpr size_t kScVecs   = (64ULL * 4ULL) / 16ULL;   //   16 uint4
+    uint4* c_dst = reinterpret_cast<uint4*>(comp_fp4 + static_cast<size_t>(dst) * 64ULL * 288ULL);
+    const uint4* c_src = reinterpret_cast<const uint4*>(comp_fp4 + static_cast<size_t>(src) * 64ULL * 288ULL);
+    for (int i = tid; i < static_cast<int>(kCompVecs); i += 256) c_dst[i] = c_src[i];
+    uint4* k_dst = reinterpret_cast<uint4*>(idxk_fp8 + static_cast<size_t>(dst) * 64ULL * 128ULL);
+    const uint4* k_src = reinterpret_cast<const uint4*>(idxk_fp8 + static_cast<size_t>(src) * 64ULL * 128ULL);
+    for (int i = tid; i < static_cast<int>(kIdxVecs); i += 256) k_dst[i] = k_src[i];
+    if (tid < static_cast<int>(kScVecs)) {
+        uint4* s_dst = reinterpret_cast<uint4*>(idxk_sc + static_cast<size_t>(dst) * 64ULL * 4ULL);
+        const uint4* s_src = reinterpret_cast<const uint4*>(idxk_sc + static_cast<size_t>(src) * 64ULL * 4ULL);
+        s_dst[tid] = s_src[tid];
+    }
+    if (tid == 0 && idxk_pvalid != nullptr) idxk_pvalid[dst] = 0u;
+}
+
 extern "C" int nr_engine_copy_kv_pages(
     void* handle, const int32_t* h_dst_pages, const int32_t* h_src_pages, int n_pages
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || !h_dst_pages || !h_src_pages || n_pages <= 0 || n_pages > 16) return -1;
-    constexpr size_t kCompPageBytes = static_cast<size_t>(kNKvPageToks) * 288ULL; // 18,432 B
-    constexpr size_t kIdxKPageBytes = static_cast<size_t>(kNKvPageToks) * 128ULL; //  8,192 B
-    constexpr size_t kIdxSPageBytes = static_cast<size_t>(kNKvPageToks) * 4ULL;   //    256 B
+    if (!c || !h_dst_pages || !h_src_pages || n_pages <= 0 || n_pages > 8192) return -1;
+    int max_pg = -1;
     for (int i = 0; i < n_pages; ++i) {
         const int dst = h_dst_pages[i], src = h_src_pages[i];
         if (dst < 0 || dst >= c->max_kv_pages || src < 0 || src >= c->max_kv_pages) return -2;
-        if (c->vmm_enabled) {
-            int vrc = nr_vmm_ensure_page(c, (dst > src) ? dst : src);
-            if (vrc != 0) return vrc;
-        }
-        if (dst == src) continue;
-        WENFENG_CHECK(cudaMemcpyAsync(
-            c->d_comp_fp4 + static_cast<size_t>(dst) * kCompPageBytes,
-            c->d_comp_fp4 + static_cast<size_t>(src) * kCompPageBytes,
-            kCompPageBytes, cudaMemcpyDeviceToDevice, c->stream));
-        WENFENG_CHECK(cudaMemcpyAsync(
-            c->d_idxk_fp8 + static_cast<size_t>(dst) * kIdxKPageBytes,
-            c->d_idxk_fp8 + static_cast<size_t>(src) * kIdxKPageBytes,
-            kIdxKPageBytes, cudaMemcpyDeviceToDevice, c->stream));
-        WENFENG_CHECK(cudaMemcpyAsync(
-            c->d_idxk_sc + static_cast<size_t>(dst) * kIdxSPageBytes,
-            c->d_idxk_sc + static_cast<size_t>(src) * kIdxSPageBytes,
-            kIdxSPageBytes, cudaMemcpyDeviceToDevice, c->stream));
-        if (c->d_idxk_pvalid) {
-            WENFENG_CHECK(cudaMemsetAsync(c->d_idxk_pvalid + dst, 0, 1, c->stream));
+        if (dst > max_pg) max_pg = dst;
+        if (src > max_pg) max_pg = src;
+    }
+    if (c->vmm_enabled && max_pg >= 0) {
+        int vrc = nr_vmm_ensure_page(c, max_pg);
+        if (vrc != 0) return vrc;
+    }
+    if (c->d_lt_ws != nullptr) {
+        int32_t* d_dst = reinterpret_cast<int32_t*>(c->d_lt_ws);
+        int32_t* d_src = d_dst + n_pages;
+        WENFENG_CHECK(cudaMemcpyAsync(d_dst, h_dst_pages, static_cast<size_t>(n_pages) * 4, cudaMemcpyHostToDevice, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(d_src, h_src_pages, static_cast<size_t>(n_pages) * 4, cudaMemcpyHostToDevice, c->stream));
+        nr_kv_pages_d2d_copy_kernel<<<n_pages, 256, 0, c->stream>>>(
+            c->d_comp_fp4, reinterpret_cast<uint8_t*>(c->d_idxk_fp8), c->d_idxk_sc, c->d_idxk_pvalid,
+            d_dst, d_src, n_pages);
+        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    } else {
+        constexpr size_t kCompPageBytes = static_cast<size_t>(kNKvPageToks) * 288ULL;
+        constexpr size_t kIdxKPageBytes = static_cast<size_t>(kNKvPageToks) * 128ULL;
+        constexpr size_t kIdxSPageBytes = static_cast<size_t>(kNKvPageToks) * 4ULL;
+        for (int i = 0; i < n_pages; ++i) {
+            const int dst = h_dst_pages[i], src = h_src_pages[i];
+            if (dst == src) continue;
+            WENFENG_CHECK(cudaMemcpyAsync(c->d_comp_fp4 + static_cast<size_t>(dst) * kCompPageBytes, c->d_comp_fp4 + static_cast<size_t>(src) * kCompPageBytes, kCompPageBytes, cudaMemcpyDeviceToDevice, c->stream));
+            WENFENG_CHECK(cudaMemcpyAsync(c->d_idxk_fp8 + static_cast<size_t>(dst) * kIdxKPageBytes, c->d_idxk_fp8 + static_cast<size_t>(src) * kIdxKPageBytes, kIdxKPageBytes, cudaMemcpyDeviceToDevice, c->stream));
+            WENFENG_CHECK(cudaMemcpyAsync(c->d_idxk_sc  + static_cast<size_t>(dst) * kIdxSPageBytes, c->d_idxk_sc  + static_cast<size_t>(src) * kIdxSPageBytes, kIdxSPageBytes, cudaMemcpyDeviceToDevice, c->stream));
+            if (c->d_idxk_pvalid) WENFENG_CHECK(cudaMemsetAsync(c->d_idxk_pvalid + dst, 0, 1, c->stream));
         }
     }
     c->idxk_cache_slot = -1;
@@ -2271,6 +2367,93 @@ static inline int nr_launch_router_pack12_binv(
             ntc_router_pack12_bm_tc_kernel<4>, X, W_p12, W_meta, W_raw, Y_f32, M, N);
         return 1;
     }
+}
+
+// 0-ULP Bit-Exact GPU Fused Engram Raw264 (256B FP8 + 8B UE8M0) -> BF16-rounded MXFP8 Quantizer!
+// Eliminates 1-core CPU scalar dequant, 3-rank zero-fill, 4x BF16 AllReduce, and separate BF16->MXFP8 launch!
+// Grid: (M * 192 + 7) / 8 blocks x 256 threads (1 warp = 1 block of 32 elements).
+__global__ void nr_engram_raw264_to_mxfp8_batch_kernel(
+    const uint8_t* __restrict__ raw264,   // [M * 24, 264]
+    __nv_fp8_e4m3* __restrict__ out_q,    // [M, 6144]
+    uint8_t* __restrict__ out_s,          // [M, 192]
+    int M
+) {
+    const int blk_id = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+    const int total_blks = M * 192;
+    if (blk_id >= total_blks) return;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row24 = blk_id >> 3;       // 0 .. M*24-1
+    const int sub8  = blk_id & 7;        // 0 .. 7
+    const uint8_t* row_ptr = raw264 + static_cast<size_t>(row24) * 264ULL;
+    const float sc_in = nr_ue8m0_to_f32(__ldg(row_ptr + 256 + sub8));
+    const uint8_t raw_b = __ldg(row_ptr + sub8 * 32 + lane);
+    __nv_fp8_e4m3 f8;
+    std::memcpy(&f8, &raw_b, 1);
+    // Round through BF16 exactly like the reference CPU-dequant->BF16->MXFP8 pipeline (0-ULP identical!)
+    const float v = __bfloat162float(__float2bfloat16(static_cast<float>(f8) * sc_in));
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const uint8_t s_out = nr_ue8m0_from_amax_fp8(amax);
+    const float inv_s = nr_ue8m0_inv(s_out);
+    const float sv = v * inv_s;
+    __nv_fp8_e4m3 qv;
+    if (isfinite(sv)) {
+        qv = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sv)));
+    } else {
+        qv.__x = 0x7Fu;
+    }
+    out_q[static_cast<size_t>(blk_id) * 32ULL + lane] = qv;
+    if (lane == 0) out_s[blk_id] = s_out;
+}
+
+extern "C" int nr_engine_engram_batch_raw264(void* handle, int layer_id, const uint8_t* h_eng_raw264, int M) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c || layer_id < 0 || layer_id >= kNLayers || M <= 0 || M > kNMaxSpBatch) return -1;
+    const auto& L = c->layers[layer_id];
+    if (!L.eng_wkv_w) return -2;
+    const size_t raw_bytes = static_cast<size_t>(M) * 24ULL * 264ULL;
+    uint8_t* d_raw = reinterpret_cast<uint8_t*>(c->d_eng_in);
+    WENFENG_CHECK(cudaMemcpyAsync(d_raw, h_eng_raw264, raw_bytes, cudaMemcpyHostToDevice, c->stream));
+    nr_engram_raw264_to_mxfp8_batch_kernel<<<(M * 192 + 7) / 8, 256, 0, c->stream>>>(d_raw, c->d_eng_q, c->d_eng_s, M);
+    if (M >= c->lt_min_m && np4_cublaslt_mxfp8_bf16(
+            c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
+            L.eng_wkv_w, L.eng_wkv_swz, reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, c->d_lt_a_swz,
+            c->d_eng_kv, M, 25600, 6144, 6144, 25600, 0, 0.0f)) {
+    } else if (M >= 1 && M <= 256 && c->smallm_tc) {
+        nr_launch_mxfp8_binv(c->stream, false,
+            reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, L.eng_wkv_w, L.eng_wkv_s,
+            c->d_eng_kv, nullptr, M, 25600, 6144, 0, 6144, 25600, 0, 0, 0, 1);
+    } else if (M > 1) {
+        ntc_gemm_mxfp8_sm121_kernel<<<dim3((25600 + 127) / 128, (M + 63) / 64, 1), 256, 0, c->stream>>>(
+            reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, L.eng_wkv_w, L.eng_wkv_s,
+            c->d_eng_kv, nullptr, M, 25600, 6144, 0, 6144, 25600, 0, 0, 0);
+    } else {
+        nr_linear_mxfp8_m1_fast_kernel<<<(25600 + 15) / 16, 256, 0, c->stream>>>(
+            c->d_eng_q, c->d_eng_s, reinterpret_cast<const __nv_fp8_e4m3*>(L.eng_wkv_w), L.eng_wkv_s, c->d_eng_kv, nullptr, 25600, 6144, 0);
+    }
+    nr_engram_gate_add_batch_kernel<<<M, 256, 0, c->stream>>>(c->d_h4, c->d_eng_kv, L.eng_qw, L.eng_kw, M);
+    return 0;
+}
+
+extern "C" int nr_engine_engram_sharded_proj_raw264(void* handle, int layer_id, const uint8_t* h_eng_raw264, int M) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c || layer_id < 0 || layer_id >= kNLayers || M <= 0 || M > 64 || !c->d_rdma_mapped) return -1;
+    const auto& L = c->layers[layer_id];
+    if (!L.eng_wkv_w) return -2;
+    const size_t raw_bytes = static_cast<size_t>(M) * 24ULL * 264ULL;
+    uint8_t* d_raw = reinterpret_cast<uint8_t*>(c->d_eng_in);
+    WENFENG_CHECK(cudaMemcpyAsync(d_raw, h_eng_raw264, raw_bytes, cudaMemcpyHostToDevice, c->stream));
+    nr_engram_raw264_to_mxfp8_batch_kernel<<<(M * 192 + 7) / 8, 256, 0, c->stream>>>(d_raw, c->d_eng_q, c->d_eng_s, M);
+    const size_t row_off = static_cast<size_t>(c->rank) * 6400ULL;
+    const uint8_t* w_loc = L.eng_wkv_w + row_off * 6144ULL;
+    const uint8_t* s_loc = L.eng_wkv_s + (row_off >> 5) * 192ULL;
+    __nv_bfloat16* dst   = nr_ag4_slot(c->d_rdma_mapped, 0, c->rank, M);
+    nr_launch_mxfp8_binv(c->stream, false,
+        reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, w_loc, s_loc,
+        dst, nullptr, M, 6400, 6144, 0, 6144, 6400, 0, 0, 0, 1);
+    WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    return 0;
 }
 
 extern "C" int nr_engine_engram_batch(void* handle, int layer_id, const uint16_t* h_eng_bf16_batch, int M) {
@@ -2615,7 +2798,7 @@ extern "C" int nr_engine_layer_attn_batch(
                 nr_linear_bf16_batch_kernel<<<dim3((512 + 7) / 8, M), 256, 0, c->stream>>>(c->d_x_bf16, L.comp_wgate, c->d_comp_csc, M, 512, kNH);
             }
         }
-        if (M <= 12 && c->d_tree_meta) {
+        if (M <= 16 && c->d_tree_meta) {
             nr_tree_save_comp_kernel<<<M, 256, 0, c->stream>>>(
                 c->d_comp_ckv, (ratio == 2) ? c->d_comp_csc : nullptr,
                 c->d_tree_meta, c->d_tree_ckv, c->d_tree_csc, M, src_idx);
@@ -2624,7 +2807,7 @@ extern "C" int nr_engine_layer_attn_batch(
             ndsp_spec_record_even_carry_multi_kernel<<<dim3(2, M), 256, 0, c->stream>>>(
                 c->d_comp_ckv, c->d_comp_csc, c->d_slots, c->d_pos, c->d_spec_base_pos_tbl,
                 c->d_spec_even_ckv, c->d_spec_even_csc, c->d_spec_even_pos, M, src_idx,
-                (M <= 12) ? c->d_tree_meta : nullptr);
+                (M <= 16) ? c->d_tree_meta : nullptr);
         }
         ntc_csa2_compress_write_batch_kernel<<<M, 256, 0, c->stream>>>(
             c->d_comp_ckv, (ratio == 2) ? c->d_comp_csc : nullptr,
@@ -2632,12 +2815,12 @@ extern "C" int nr_engine_layer_attn_batch(
             c->d_slots, c->d_pos, c->d_page_tbl, c->d_carry_ckv, c->d_carry_csc,
             c->d_comp_fp4, c->d_idxk_fp8, c->d_idxk_sc, M, src_idx, ratio,
             c->kv_ro_slot, c->kv_ro_end, c->d_idxk_pvalid,
-            (M <= 12) ? c->d_tree_meta : nullptr, (M <= 12) ? c->d_tree_comp_fp4 : nullptr);
+            (M <= 16) ? c->d_tree_meta : nullptr, (M <= 16) ? c->d_tree_comp_fp4 : nullptr);
         if (ratio == 2) {
             ntc_csa2_save_unpaired_carry_kernel<<<M, 256, 0, c->stream>>>(
                 c->d_comp_ckv, c->d_comp_csc, c->d_slots, c->d_pos,
                 c->d_carry_ckv, c->d_carry_csc, M, src_idx,
-                (M <= 12) ? c->d_tree_meta : nullptr);
+                (M <= 16) ? c->d_tree_meta : nullptr);
         }
         if (c->idxk_cache_src == src_idx) c->idxk_cache_slot = -1;
     }
@@ -2857,7 +3040,7 @@ extern "C" int nr_engine_layer_attn_batch(
             c->d_swa_fp8, c->d_swa_sc, c->d_comp_fp4, c->d_page_tbl, c->d_topk,
             c->d_mqa_split_o, c->d_mqa_split_m, c->d_mqa_split_l,
             M, layer_id, src_idx, ratio, is_same_slot,
-            (M <= 12) ? c->d_tree_meta : nullptr, (M <= 12) ? c->d_tree_comp_fp4 : nullptr, swa_lo);
+            (M <= 16) ? c->d_tree_meta : nullptr, (M <= 16) ? c->d_tree_comp_fp4 : nullptr, swa_lo);
         ntc_mqa16_split4_combine_kernel<<<dim3(16, M), 256, 0, c->stream>>>(
             c->d_mqa_split_o, c->d_mqa_split_m, c->d_mqa_split_l, c->d_pos,
             L.attn_sink, freqs, c->d_attn_o, M, c->rank * 16);
@@ -2884,7 +3067,7 @@ extern "C" int nr_engine_layer_attn_batch(
     // Stage 2: Single-launch race-free commit staged KV into SWA-128 ring AFTER attention finishes!
     nr_swa_kv_commit_staged_batch_kernel<<<M, 32, 0, c->stream>>>(
         c->d_kv_cur_fp8, c->d_kv_cur_sc, c->d_slots, c->d_pos, c->d_swa_fp8, c->d_swa_sc, M, layer_id, is_same_slot,
-        (M <= 12) ? c->d_tree_meta : nullptr, (M <= 12) ? c->d_tree_swa_fp8 : nullptr, (M <= 12) ? c->d_tree_swa_sc : nullptr);
+        (M <= 16) ? c->d_tree_meta : nullptr, (M <= 16) ? c->d_tree_swa_fp8 : nullptr, (M <= 16) ? c->d_tree_swa_sc : nullptr);
 
     // 8. 2-group wo_a_loc ([1024, 4096] x 2) -> wo_b_loc ([5120, 2048]) -> d_sub_f32 (or direct BF16 RDMA slab!)
     nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 256), 256, 0, c->stream>>>(
@@ -3218,17 +3401,12 @@ extern "C" int nr_engine_layer_ffn_batch(
         cudaEventRecord(c->ev_mhc_done, c->mhc_stream);
     }
 
-    // 4. GPU Router -> Top-6 IDs + RW (Unified 0-ULP pack12 Split-K=8 TC for M=1..binv_max_m -> 100% BINV=1!)
+    // 4. GPU Router -> Top-6 IDs + RW (Unified 0-ULP pack12 BF16 TC for M=1..40, cuBLASLt BF16 for M>=41 -> 100% lossless!)
     if (M >= c->lt_min_m && M >= 41 && np4_cublaslt_bf16_f32(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.gate_w, c->d_x_bf16, c->d_r_raw, M, kNExp, kNH)) {
         ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M);
-    } else if (M >= 1 && M < c->lt_min_m && M <= 256 && c->bf16_pack12 && L.gate_p12_data != nullptr) {
+    } else if (M >= 1 && M <= std::max(40, c->binv_max_m) && M <= 256 && c->bf16_pack12 && L.gate_p12_data != nullptr) {
         const int rtr_sk = nr_launch_router_pack12_binv(c->stream, false, c->d_x_bf16, L.gate_p12_data, L.gate_p12_meta, L.gate_w, c->d_r_raw, M, kNExp);
         ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, rtr_sk);
-    } else if (M >= 2 && M <= 256 && L.gate_wi8 != nullptr) {
-        ndsp_quant_x_i8_batch_kernel<<<M, 256, 0, c->stream>>>(c->d_x_bf16, c->d_xq_batch, c->d_xmeta_batch, M);
-        ntc_router_i8_smallm_kernel<<<dim3((kNExp + 7) / 8, (M + 7) / 8), 256, 0, c->stream>>>(
-            c->d_xq_batch, c->d_xmeta_batch, L.gate_wi8, L.gate_wsc, c->d_r_raw, M, kNExp);
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M);
     } else if (M >= 2 && M <= 16) {
         ntc_router_bf16_smallm_kernel<<<dim3((kNExp + 7) / 8, (M + 7) / 8), 256, 0, c->stream>>>(c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp);
         ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M);
@@ -3770,7 +3948,7 @@ extern "C" int nr_engine_launch_segment_ag4(
                         c->d_x_bf16, L.comp_wgate, c->d_comp_csc, M, 512, kNH);
                 }
             }
-            if (M <= 12 && c->d_tree_meta) {
+            if (M <= 16 && c->d_tree_meta) {
                 nr_tree_save_comp_kernel<<<M, 256, 0, c->copy_stream>>>(
                     c->d_comp_ckv, (ratio == 2) ? c->d_comp_csc : nullptr,
                     c->d_tree_meta, c->d_tree_ckv, c->d_tree_csc, M, src_idx);
@@ -3779,19 +3957,19 @@ extern "C" int nr_engine_launch_segment_ag4(
                 ndsp_spec_record_even_carry_multi_kernel<<<dim3(2, M), 256, 0, c->copy_stream>>>(
                     c->d_comp_ckv, c->d_comp_csc, c->d_slots, c->d_pos, c->d_spec_base_pos_tbl,
                     c->d_spec_even_ckv, c->d_spec_even_csc, c->d_spec_even_pos, M, src_idx,
-                    (M <= 12) ? c->d_tree_meta : nullptr);
+                    (M <= 16) ? c->d_tree_meta : nullptr);
             }
             ntc_csa2_compress_write_batch_kernel<<<M, 256, 0, c->copy_stream>>>(
                 c->d_comp_ckv, (ratio == 2) ? c->d_comp_csc : nullptr,
                 L.comp_norm, L.idx_wk, L.idx_knorm, freqs,
                 c->d_slots, c->d_pos, c->d_page_tbl, c->d_carry_ckv, c->d_carry_csc,
                 c->d_comp_fp4, c->d_idxk_fp8, c->d_idxk_sc, M, src_idx, ratio, -1, 0, c->d_idxk_pvalid,
-                (M <= 12) ? c->d_tree_meta : nullptr, (M <= 12) ? c->d_tree_comp_fp4 : nullptr);
+                (M <= 16) ? c->d_tree_meta : nullptr, (M <= 16) ? c->d_tree_comp_fp4 : nullptr);
             if (ratio == 2) {
                 ntc_csa2_save_unpaired_carry_kernel<<<M, 256, 0, c->copy_stream>>>(
                     c->d_comp_ckv, c->d_comp_csc, c->d_slots, c->d_pos,
                     c->d_carry_ckv, c->d_carry_csc, M, src_idx,
-                    (M <= 12) ? c->d_tree_meta : nullptr);
+                    (M <= 16) ? c->d_tree_meta : nullptr);
             }
             cudaEventRecord(c->ev_sh_done, c->copy_stream);
         }
@@ -3885,7 +4063,8 @@ extern "C" int nr_engine_launch_segment_ag4(
                     np4_idx_paged_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->copy_stream>>>(
                         c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
                         c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_cand_v, c->d_idx_cand_i,
-                        part_v, part_i, M, src_idx, ratio);
+                        part_v, part_i, M, src_idx, ratio,
+                        c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
                     np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->copy_stream>>>(
                         part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
                 } else if (eff_need_idx == 2 && M <= 128 && c->d_idx_grp_meta != nullptr) {
@@ -3961,7 +4140,7 @@ extern "C" int nr_engine_launch_segment_ag4(
                     ntc_gemm_bf16_sm121_kernel<<<dim3((512 + 63) / 64, (M + 31) / 32), 256, 0, c->stream>>>(c->d_x_bf16, L.comp_wgate, c->d_comp_csc, M, 512, kNH);
                 }
             }
-            if (M <= 12 && c->d_tree_meta) {
+            if (M <= 16 && c->d_tree_meta) {
                 nr_tree_save_comp_kernel<<<M, 256, 0, c->stream>>>(
                     c->d_comp_ckv, (ratio == 2) ? c->d_comp_csc : nullptr,
                     c->d_tree_meta, c->d_tree_ckv, c->d_tree_csc, M, src_idx);
@@ -3970,19 +4149,19 @@ extern "C" int nr_engine_launch_segment_ag4(
                 ndsp_spec_record_even_carry_multi_kernel<<<dim3(2, M), 256, 0, c->stream>>>(
                     c->d_comp_ckv, c->d_comp_csc, c->d_slots, c->d_pos, c->d_spec_base_pos_tbl,
                     c->d_spec_even_ckv, c->d_spec_even_csc, c->d_spec_even_pos, M, src_idx,
-                    (M <= 12) ? c->d_tree_meta : nullptr);
+                    (M <= 16) ? c->d_tree_meta : nullptr);
             }
             ntc_csa2_compress_write_batch_kernel<<<M, 256, 0, c->stream>>>(
                 c->d_comp_ckv, (ratio == 2) ? c->d_comp_csc : nullptr,
                 L.comp_norm, L.idx_wk, L.idx_knorm, freqs,
                 c->d_slots, c->d_pos, c->d_page_tbl, c->d_carry_ckv, c->d_carry_csc,
                 c->d_comp_fp4, c->d_idxk_fp8, c->d_idxk_sc, M, src_idx, ratio, -1, 0, c->d_idxk_pvalid,
-                (M <= 12) ? c->d_tree_meta : nullptr, (M <= 12) ? c->d_tree_comp_fp4 : nullptr);
+                (M <= 16) ? c->d_tree_meta : nullptr, (M <= 16) ? c->d_tree_comp_fp4 : nullptr);
             if (ratio == 2) {
                 ntc_csa2_save_unpaired_carry_kernel<<<M, 256, 0, c->stream>>>(
                     c->d_comp_ckv, c->d_comp_csc, c->d_slots, c->d_pos,
                     c->d_carry_ckv, c->d_carry_csc, M, src_idx,
-                    (M <= 12) ? c->d_tree_meta : nullptr);
+                    (M <= 16) ? c->d_tree_meta : nullptr);
             }
         }
         // 4b. Fork/Join #3: 100% CUDA-Graph-Safe 1M-Context MXFP4 Paged Sparse Indexer
@@ -4024,7 +4203,8 @@ extern "C" int nr_engine_launch_segment_ag4(
                     np4_idx_paged_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
                         c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
                         c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_cand_v, c->d_idx_cand_i,
-                        part_v, part_i, M, src_idx, ratio);
+                        part_v, part_i, M, src_idx, ratio,
+                        c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
                     np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
                         part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
                 } else if (eff_need_idx == 2 && M <= 128 && c->d_idx_grp_meta != nullptr) {
@@ -4048,9 +4228,22 @@ extern "C" int nr_engine_launch_segment_ag4(
                     c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
             }
         }
-        // 5. Attention (Split-8 MQA-16 TC for M <= binv_max_m or CSA2 M <= 32 + Fused 0-ULP MXFP8 Combine!)
+        // 5. Attention:
+        //    - L0/L1 (src_idx < 0, SWA-only <=128 tok): 1-kernel S=1 Fused MXFP8 MQA-16 (0 Split-8 amplification, 0 combine!)
+        //    - L2..L39 (src_idx >= 0): Split-8 MQA-16 TC + Fused 0-ULP MXFP8 Combine!
         bool attn_o_quant_fused = false;
-        if (M <= c->binv_max_m || (M <= 32 && src_idx >= 0)) {
+        if (src_idx < 0 && M <= 64) {
+            const bool attn_pdl = use_pdl && !fork_comp && !fork_idx;
+            nr_launch_maybe_pdl(attn_pdl, dim3(M, 1), dim3(256), 0, c->stream, ntc_swa_mqa16_tc_s1_fused_sm121_kernel,
+                c->d_q_loc, c->d_slots, c->d_pos, c->d_kv_cur_fp8, c->d_kv_cur_sc,
+                c->d_swa_fp8, c->d_swa_sc, L.attn_sink, freqs,
+                L.turbo_fp4 ? c->d_attn_o : static_cast<__nv_bfloat16*>(nullptr),
+                L.turbo_fp4 ? static_cast<__nv_fp8_e4m3*>(nullptr) : c->d_o_fp8,
+                L.turbo_fp4 ? static_cast<uint8_t*>(nullptr) : c->d_o_sc,
+                M, c->rank * 16, lid, is_same_slot,
+                static_cast<const NrTreeMeta*>((M <= 16) ? c->d_tree_meta : nullptr), 0);
+            if (!L.turbo_fp4) attn_o_quant_fused = true;
+        } else if (M <= c->binv_max_m || (M <= 32 && src_idx >= 0)) {
             // Only PDL-chain split4 when no cross-stream fork_comp/fork_idx join just happened!
             const bool attn_pdl = use_pdl && !fork_comp && !fork_idx;
             nr_launch_maybe_pdl(attn_pdl, dim3(M, 8), dim3(256), 0, c->stream, ntc_swa_csa2_mqa16_tc_split4_sm121_kernel,
@@ -4058,8 +4251,8 @@ extern "C" int nr_engine_launch_segment_ag4(
                 c->d_swa_fp8, c->d_swa_sc, c->d_comp_fp4, c->d_page_tbl, c->d_topk,
                 c->d_mqa_split_o, c->d_mqa_split_m, c->d_mqa_split_l,
                 M, lid, src_idx, ratio, is_same_slot,
-                static_cast<const NrTreeMeta*>((M <= 12) ? c->d_tree_meta : nullptr),
-                static_cast<const uint8_t*>((M <= 12) ? c->d_tree_comp_fp4 : nullptr), 0);
+                static_cast<const NrTreeMeta*>((M <= 16) ? c->d_tree_meta : nullptr),
+                static_cast<const uint8_t*>((M <= 16) ? c->d_tree_comp_fp4 : nullptr), 0);
             if (!L.turbo_fp4) {
                 nr_launch_maybe_pdl(use_pdl, dim3(16, M), dim3(256), 0, c->stream, ntc_mqa16_split4_combine_kernel,
                     c->d_mqa_split_o, c->d_mqa_split_m, c->d_mqa_split_l, c->d_pos,
@@ -4085,11 +4278,11 @@ extern "C" int nr_engine_launch_segment_ag4(
             cudaStreamWaitEvent(c->copy_stream, c->ev_sh_start, 0);
             nr_swa_kv_commit_staged_batch_kernel<<<M, 32, 0, c->copy_stream>>>(
                 c->d_kv_cur_fp8, c->d_kv_cur_sc, c->d_slots, c->d_pos, c->d_swa_fp8, c->d_swa_sc, M, lid, is_same_slot,
-                (M <= 12) ? c->d_tree_meta : nullptr, (M <= 12) ? c->d_tree_swa_fp8 : nullptr, (M <= 12) ? c->d_tree_swa_sc : nullptr);
+                (M <= 16) ? c->d_tree_meta : nullptr, (M <= 16) ? c->d_tree_swa_fp8 : nullptr, (M <= 16) ? c->d_tree_swa_sc : nullptr);
         } else {
             nr_swa_kv_commit_staged_batch_kernel<<<M, 32, 0, c->stream>>>(
                 c->d_kv_cur_fp8, c->d_kv_cur_sc, c->d_slots, c->d_pos, c->d_swa_fp8, c->d_swa_sc, M, lid, is_same_slot,
-                (M <= 12) ? c->d_tree_meta : nullptr, (M <= 12) ? c->d_tree_swa_fp8 : nullptr, (M <= 12) ? c->d_tree_swa_sc : nullptr);
+                (M <= 16) ? c->d_tree_meta : nullptr, (M <= 16) ? c->d_tree_swa_fp8 : nullptr, (M <= 16) ? c->d_tree_swa_sc : nullptr);
         }
 
         // 6. wo_a -> wo_b -> directly into ag4 slot 0!
@@ -5134,6 +5327,16 @@ extern "C" int nr_engine_load_dspark_layer(
     }
     if (mtp_idx == kNDsparkLayers - 1 && c->dspark_main_proj_w && c->dspark_final_norm) {
         c->dspark_loaded = 1;
+        // Pre-warm cuBLASLt plans for D-Spark multi-slot concurrency buckets at boot (eliminates 5-30 ms P99 spikes!)
+        if (c->lt_handle && c->d_lt_ws) {
+            static constexpr int kDspWarmMs[3] = { 32, 64, 128 };
+            for (int wm : kDspWarmMs) {
+                if (wm >= c->lt_min_m && wm <= kNMaxSmallBatch) {
+                    nr_warmup_lt_plans_for_m(c, wm, 0);
+                }
+            }
+            WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        }
     }
     return 0;
 }
@@ -5411,10 +5614,10 @@ extern "C" int nr_engine_spec_rollback(void* handle, int slot, int base_pos, int
     return nr_engine_spec_rollback_multi(handle, &slot, &base_pos, &new_len, &verify_len, 1);
 }
 
-// Lossless 3-Branch Static-Mask Tree-DSpark Meta Upload + Winning-Branch Exact Commit!
+// Lossless 5-Branch Static-Mask Tree-DSpark Meta Upload + Winning-Branch Exact Commit (`M <= 16`)!
 extern "C" int nr_engine_set_tree_meta(
     void* handle, int a_end, int batch_p0,
-    const int8_t* h_map_192, const int8_t* h_parent_12, const int8_t* h_br_12
+    const int8_t* h_map_256, const int8_t* h_parent_16, const int8_t* h_br_16, const int8_t* h_fork_depth_8
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || !c->d_tree_meta) return -1;
@@ -5422,9 +5625,10 @@ extern "C" int nr_engine_set_tree_meta(
     tm.a_end = a_end;
     tm.batch_p0 = batch_p0;
     if (a_end > 0) {
-        if (h_map_192) std::memcpy(tm.map, h_map_192, 12 * 16);
-        if (h_parent_12) std::memcpy(tm.parent, h_parent_12, 12);
-        if (h_br_12) std::memcpy(tm.br, h_br_12, 12);
+        if (h_map_256)      std::memcpy(tm.map, h_map_256, 16 * 16);
+        if (h_parent_16)    std::memcpy(tm.parent, h_parent_16, 16);
+        if (h_br_16)        std::memcpy(tm.br, h_br_16, 16);
+        if (h_fork_depth_8) std::memcpy(tm.br_fork_depth, h_fork_depth_8, 8);
     }
     if (c->h_dspark_stage != nullptr) {
         void* p = reinterpret_cast<uint8_t*>(c->h_dspark_stage) + 7168; // dedicated 512B pinned tail (safe for M<=512!)
@@ -5441,7 +5645,7 @@ extern "C" int nr_engine_tree_commit(
     const int32_t* h_win_rows, int won_alt_branch
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || slot < 0 || slot >= c->max_slots || n_keep <= 0 || n_keep > 12 || !h_win_rows) return -1;
+    if (!c || slot < 0 || slot >= c->max_slots || n_keep <= 0 || n_keep > 16 || !h_win_rows) return -1;
     // Always clear d_tree_meta->a_end = 0 so subsequent linear steps have zero tree overhead!
     WENFENG_CHECK(cudaMemsetAsync(c->d_tree_meta, 0, sizeof(int32_t), c->stream));
 
@@ -5453,7 +5657,7 @@ extern "C" int nr_engine_tree_commit(
         int rc = nr_engine_spec_rollback(handle, slot, base_pos, base_pos, a_end);
         if (rc != 0) return rc;
         // 2. Stage winning rows, slots, and positions into pinned buffer & copy H2D
-        int32_t h_s[12], h_p[12];
+        int32_t h_s[16], h_p[16];
         for (int k = 0; k < n_keep; ++k) {
             h_s[k] = slot;
             h_p[k] = base_pos + k;
@@ -5905,16 +6109,13 @@ extern "C" int nr_engine_dspark_launch_full_chain_k(void* handle, int slot, int 
             nr_copy_bf16_batch_kernel<<<((M * kNHeadD >> 3) + 255) / 256, 256, 0, c->stream>>>(
                 c->d_kv_cur, r1_layer_kv, M * kNHeadD);
         }
-        ndsp_bidir_attn_tc_split8_kernel<<<dim3(M, 8), 256, 0, c->stream>>>(
-            c->d_q_loc, c->d_dspark_win_kv + static_cast<size_t>(mid) * layer_stride,
-            c->d_kv_cur, c->d_dspark_meta,
-            c->d_mqa_split_o, c->d_mqa_split_m, c->d_mqa_split_l,
-            1, blk, (r1_len > 0) ? r1_layer_kv : nullptr, r1_len);
         __nv_bfloat16* attn_dst = nr_ag4_slot(c->d_rdma_mapped, 0, c->rank, M);
         if (diet) {
-            ntc_mqa16_split4_combine_kernel<<<dim3(16, M), 256, 0, c->stream>>>(
-                c->d_mqa_split_o, c->d_mqa_split_m, c->d_mqa_split_l, c->d_pos,
-                D.attn_sink, freqs, c->d_attn_o, M, c->rank * 16);
+            ndsp_bidir_attn_tc_s1_fused_kernel<<<M, 256, 0, c->stream>>>(
+                c->d_q_loc, c->d_dspark_win_kv + static_cast<size_t>(mid) * layer_stride,
+                c->d_kv_cur, c->d_dspark_meta, c->d_pos, D.attn_sink, freqs,
+                c->d_attn_o, nullptr, nullptr, 1, blk, c->rank * 16,
+                (r1_len > 0) ? r1_layer_kv : nullptr, r1_len);
             nr_bf16_to_f16_batch_kernel<<<(M * 8192 + 255) / 256, 256, 0, c->stream>>>(c->d_attn_o, c->d_o_f16, M * 8192);
             ntc_gemv_mxfp4_smallm_sm121_kernel<<<dim3((1024 + 7) / 8, gy4, 2), 256, 0, c->stream>>>(
                 c->d_o_f16, D.woa_fp4, D.woa_s4, c->d_o_mid, nullptr, M, 1024, 4096, 0, 8192, 2048, 4096, 1024, 1024);
@@ -5922,9 +6123,11 @@ extern "C" int nr_engine_dspark_launch_full_chain_k(void* handle, int slot, int 
             ntc_gemv_mxfp4_smallm_sm121_kernel<<<dim3((kNH + 7) / 8, gy4, 1), 256, 0, c->stream>>>(
                 c->d_omid_f16, D.wob_fp4, D.wob_s4, attn_dst, nullptr, M, kNH, 2048, 0, 2048, kNH, 0, 0, 0);
         } else if (fp4_tc) {
-            ntc_mqa16_split4_combine_kernel<<<dim3(16, M), 256, 0, c->stream>>>(
-                c->d_mqa_split_o, c->d_mqa_split_m, c->d_mqa_split_l, c->d_pos,
-                D.attn_sink, freqs, nullptr, M, c->rank * 16, c->d_o_fp8, c->d_o_sc);
+            ndsp_bidir_attn_tc_s1_fused_kernel<<<M, 256, 0, c->stream>>>(
+                c->d_q_loc, c->d_dspark_win_kv + static_cast<size_t>(mid) * layer_stride,
+                c->d_kv_cur, c->d_dspark_meta, c->d_pos, D.attn_sink, freqs,
+                nullptr, c->d_o_fp8, c->d_o_sc, 1, blk, c->rank * 16,
+                (r1_len > 0) ? r1_layer_kv : nullptr, r1_len);
             ntc_gemm_mxfp8_fp4_m16_n32_k256_sm121_kernel<<<dim3((1024 + 31) / 32, 1, 2), 128, 0, c->stream>>>(
                 reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc, D.woa_fp4, D.woa_s4, c->d_o_mid, M, 1024, 4096, 8192, 2048, 4096, 1024, 1024);
             nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 64), 256, 0, c->stream>>>(
@@ -5932,9 +6135,11 @@ extern "C" int nr_engine_dspark_launch_full_chain_k(void* handle, int slot, int 
             ntc_gemm_mxfp8_fp4_m16_n32_k256_sm121_kernel<<<dim3((kNH + 31) / 32, 1, 1), 128, 0, c->stream>>>(
                 reinterpret_cast<const uint8_t*>(c->d_omid_fp8), c->d_omid_sc, D.wob_fp4, D.wob_s4, attn_dst, M, kNH, 2048, 2048, kNH, 0, 0, 0);
         } else {
-            ntc_mqa16_split4_combine_kernel<<<dim3(16, M), 256, 0, c->stream>>>(
-                c->d_mqa_split_o, c->d_mqa_split_m, c->d_mqa_split_l, c->d_pos,
-                D.attn_sink, freqs, nullptr, M, c->rank * 16, c->d_o_fp8, c->d_o_sc);
+            ndsp_bidir_attn_tc_s1_fused_kernel<<<M, 256, 0, c->stream>>>(
+                c->d_q_loc, c->d_dspark_win_kv + static_cast<size_t>(mid) * layer_stride,
+                c->d_kv_cur, c->d_dspark_meta, c->d_pos, D.attn_sink, freqs,
+                nullptr, c->d_o_fp8, c->d_o_sc, 1, blk, c->rank * 16,
+                (r1_len > 0) ? r1_layer_kv : nullptr, r1_len);
             ntc_gemm_mxfp8_m16_n32_k256_quant_kernel<<<dim3((1024 + 31) / 32, 1, 2), 128, 0, c->stream>>>(
                 reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc, D.woa_w, D.woa_s, c->d_omid_fp8, c->d_omid_sc, M, 1024, 4096, 8192, 2048, 4096, 1024, 1024);
             ntc_gemm_mxfp8_m16_n32_k256_sm121_kernel<<<dim3((kNH + 31) / 32, 1, 1), 128, 0, c->stream>>>(
@@ -6204,6 +6409,55 @@ extern "C" int nr_engine_dspark_markov_step_top2_conf_sampled(
     };
     unpack(pk[0], h_out_id1, h_out_lg1);
     unpack(pk[1], h_out_id2, h_out_lg2);
+    return 0;
+}
+
+extern "C" int nr_engine_dspark_markov_step_top3_conf_sampled(
+    void* handle, int blk, int step_j, int prev_tok, float inv_temp, uint64_t gumbel_seed,
+    int32_t* h_out_id1, float* h_out_lg1, int32_t* h_out_id2, float* h_out_lg2,
+    int32_t* h_out_id3, float* h_out_lg3, float* h_out_conf_prob
+) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c || !c->dspark_loaded || step_j < 0 || step_j >= kNDsparkMaxBlock) return -1;
+    const bool do_conf = (h_out_conf_prob != nullptr && c->dspark_conf_w != nullptr);
+    const bool pinned  = (c->h_dspark_stage != nullptr);
+    uint8_t* h_mk = pinned ? (reinterpret_cast<uint8_t*>(c->h_dspark_stage) + 8192) : nullptr;
+    static const bool c1_force_int8_t3 = (std::getenv("WENFENG_C1_HEAD_INT8") != nullptr && std::getenv("WENFENG_C1_HEAD_INT8")[0] == '1');
+    const bool use_hot = (c->dspark_hot_v > 0 && c->dspark_hot_fp4 != nullptr && !c1_force_int8_t3);
+    const int V_mk = use_hot ? c->dspark_hot_v : kNVocabL;
+    const int8_t* mk_i8 = use_hot ? c->dspark_hot_mk_i8 : c->dspark_mk_head_i8;
+    const float*  mk_sc = use_hot ? c->dspark_hot_mk_sc : c->dspark_mk_head_sc;
+    ndsp_markov_argmax_top3_kernel<<<192, 256, 0, c->stream>>>(
+        c->d_dspark_base_logits + static_cast<size_t>(step_j) * V_mk,
+        c->dspark_mk_embed, mk_i8, mk_sc, prev_tok, V_mk, c->d_top2_cta,
+        c->rank * kNVocabL, inv_temp, gumbel_seed,
+        use_hot ? c->dspark_hot_base_local : 0, c->rank);
+    ndsp_top3_reduce192_kernel<<<1, 256, 0, c->stream>>>(c->d_top2_cta, c->d_top2_out);
+    if (do_conf) {
+        ndsp_confidence_eval_one_kernel<<<1, 256, 0, c->stream>>>(
+            c->d_x_bf16, c->dspark_mk_embed, c->dspark_conf_w, prev_tok, step_j, c->d_dspark_conf_out);
+        WENFENG_CHECK(cudaMemcpyAsync(pinned ? reinterpret_cast<float*>(h_mk + 1600) : h_out_conf_prob,
+                                      c->d_dspark_conf_out, 4, cudaMemcpyDeviceToHost, c->stream));
+    } else if (h_out_conf_prob != nullptr) {
+        *h_out_conf_prob = 1.0f;
+    }
+    unsigned long long pk_stack[3] = {0ULL, 0ULL, 0ULL};
+    WENFENG_CHECK(cudaMemcpyAsync(pinned ? reinterpret_cast<unsigned long long*>(h_mk + 1536) : pk_stack,
+                                  c->d_top2_out, 24, cudaMemcpyDeviceToHost, c->stream));
+    WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    const unsigned long long* pk = pinned ? reinterpret_cast<const unsigned long long*>(h_mk + 1536) : pk_stack;
+    if (pinned && do_conf) *h_out_conf_prob = *reinterpret_cast<const float*>(h_mk + 1600);
+    auto unpack = [](unsigned long long v, int32_t* oid, float* olg) {
+        uint32_t ord_f = static_cast<uint32_t>(v >> 32);
+        uint32_t raw_f = (ord_f & 0x80000000u) ? (ord_f ^ 0x80000000u) : (~ord_f);
+        float lg = 0.0f;
+        std::memcpy(&lg, &raw_f, 4);
+        *oid = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(v & 0xFFFFFFFFu));
+        *olg = lg;
+    };
+    unpack(pk[0], h_out_id1, h_out_lg1);
+    unpack(pk[1], h_out_id2, h_out_lg2);
+    unpack(pk[2], h_out_id3, h_out_lg3);
     return 0;
 }
 
@@ -6788,14 +7042,11 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
         ndsp_kv_norm_rope_qdq_scatter_kernel<<<M, 256, 0, c->stream>>>(c->d_kv_cur, D.kv_norm, c->d_pos, freqs, nullptr, nullptr, M);
         const bool dsp_multi_tc_attn = (M <= 256 && !use_small_dense);
         if (dsp_multi_tc_attn) {
-            ndsp_bidir_attn_tc_split8_kernel<<<dim3(M, 8), 256, 0, c->stream>>>(
+            // Single-Kernel S=1 Fused MXFP8 D-Spark Attention (eliminates 172-344 MiB/step FP32 part_o + 3 combine launches!)
+            ndsp_bidir_attn_tc_s1_fused_kernel<<<M, 256, 0, c->stream>>>(
                 c->d_q_loc, c->d_dspark_win_kv + static_cast<size_t>(mid) * layer_stride,
-                c->d_kv_cur, c->d_dspark_meta,
-                c->d_mqa_split_o, c->d_mqa_split_m, c->d_mqa_split_l,
-                B, blk, nullptr, 0);
-            ntc_mqa16_split4_combine_kernel<<<dim3(16, M), 256, 0, c->stream>>>(
-                c->d_mqa_split_o, c->d_mqa_split_m, c->d_mqa_split_l, c->d_pos,
-                D.attn_sink, freqs, nullptr, M, c->rank * 16, c->d_o_fp8, c->d_o_sc);
+                c->d_kv_cur, c->d_dspark_meta, c->d_pos, D.attn_sink, freqs,
+                nullptr, c->d_o_fp8, c->d_o_sc, B, blk, c->rank * 16, nullptr, 0);
         } else {
             ndsp_bidir_attn_invrope_multi_kernel<<<dim3(16, M), 32, 0, c->stream>>>(
                 c->d_q_loc, c->d_dspark_win_kv + static_cast<size_t>(mid) * layer_stride,
@@ -8987,32 +9238,95 @@ static constexpr size_t kNrKvPageIdxBytes  = 64ULL * 128ULL;
 static constexpr size_t kNrKvPageScBytes   = 64ULL * 4ULL;
 static constexpr size_t kNrKvPagePackBytes = kNrKvPageCompBytes + kNrKvPageIdxBytes + kNrKvPageScBytes;
 
+// 1-Launch GPU Batched Snapshot Gather/Scatter Kernels (collapses 1,024 CUDA API calls/chunk -> 2 calls!)
+__global__ void nr_kv_pages_gather_kernel(
+    const uint8_t* __restrict__ comp_fp4,
+    const uint8_t* __restrict__ idxk_fp8,
+    const uint8_t* __restrict__ idxk_sc,
+    const int32_t* __restrict__ page_ids,
+    uint8_t* __restrict__ packed_out,
+    int n_pages
+) {
+    const int i = static_cast<int>(blockIdx.x);
+    if (i >= n_pages) return;
+    const int pg = page_ids[i];
+    const int tid = static_cast<int>(threadIdx.x); // 256 threads
+    uint8_t* dst = packed_out + static_cast<size_t>(i) * kNrKvPagePackBytes;
+    const uint4* c_src = reinterpret_cast<const uint4*>(comp_fp4 + static_cast<size_t>(pg) * kNrKvPageCompBytes);
+    uint4* c_dst = reinterpret_cast<uint4*>(dst);
+    for (int v = tid; v < static_cast<int>(kNrKvPageCompBytes / 16ULL); v += 256) c_dst[v] = c_src[v];
+    const uint4* k_src = reinterpret_cast<const uint4*>(idxk_fp8 + static_cast<size_t>(pg) * kNrKvPageIdxBytes);
+    uint4* k_dst = reinterpret_cast<uint4*>(dst + kNrKvPageCompBytes);
+    for (int v = tid; v < static_cast<int>(kNrKvPageIdxBytes / 16ULL); v += 256) k_dst[v] = k_src[v];
+    if (tid < static_cast<int>(kNrKvPageScBytes / 16ULL)) {
+        const uint4* s_src = reinterpret_cast<const uint4*>(idxk_sc + static_cast<size_t>(pg) * kNrKvPageScBytes);
+        uint4* s_dst = reinterpret_cast<uint4*>(dst + kNrKvPageCompBytes + kNrKvPageIdxBytes);
+        s_dst[tid] = s_src[tid];
+    }
+}
+
+__global__ void nr_kv_pages_scatter_kernel(
+    uint8_t* __restrict__ comp_fp4,
+    uint8_t* __restrict__ idxk_fp8,
+    uint8_t* __restrict__ idxk_sc,
+    uint8_t* __restrict__ idxk_pvalid,
+    const int32_t* __restrict__ page_ids,
+    const uint8_t* __restrict__ packed_in,
+    int n_pages
+) {
+    const int i = static_cast<int>(blockIdx.x);
+    if (i >= n_pages) return;
+    const int pg = page_ids[i];
+    const int tid = static_cast<int>(threadIdx.x); // 256 threads
+    const uint8_t* src = packed_in + static_cast<size_t>(i) * kNrKvPagePackBytes;
+    uint4* c_dst = reinterpret_cast<uint4*>(comp_fp4 + static_cast<size_t>(pg) * kNrKvPageCompBytes);
+    const uint4* c_src = reinterpret_cast<const uint4*>(src);
+    for (int v = tid; v < static_cast<int>(kNrKvPageCompBytes / 16ULL); v += 256) c_dst[v] = c_src[v];
+    uint4* k_dst = reinterpret_cast<uint4*>(idxk_fp8 + static_cast<size_t>(pg) * kNrKvPageIdxBytes);
+    const uint4* k_src = reinterpret_cast<const uint4*>(src + kNrKvPageCompBytes);
+    for (int v = tid; v < static_cast<int>(kNrKvPageIdxBytes / 16ULL); v += 256) k_dst[v] = k_src[v];
+    if (tid < static_cast<int>(kNrKvPageScBytes / 16ULL)) {
+        uint4* s_dst = reinterpret_cast<uint4*>(idxk_sc + static_cast<size_t>(pg) * kNrKvPageScBytes);
+        const uint4* s_src = reinterpret_cast<const uint4*>(src + kNrKvPageCompBytes + kNrKvPageIdxBytes);
+        s_dst[tid] = s_src[tid];
+    }
+    if (tid == 0 && idxk_pvalid != nullptr) idxk_pvalid[pg] = 0u;
+}
+
 extern "C" int nr_engine_export_kv_page_batch(
     void* handle, const int32_t* page_ids, int n_pages, uint8_t* out_buf
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || !page_ids || !out_buf || n_pages < 0) return -1;
     if (n_pages == 0) return 0;
+    int max_pg = -1;
     for (int i = 0; i < n_pages; ++i) {
         const int pg = page_ids[i];
         if (pg < 0 || pg >= c->max_kv_pages) return -2;
-        if (c->vmm_enabled) {
-            int vrc = nr_vmm_ensure_page(c, pg);
-            if (vrc != 0) return vrc;
-        }
+        if (pg > max_pg) max_pg = pg;
+    }
+    if (c->vmm_enabled && max_pg >= 0) {
+        int vrc = nr_vmm_ensure_page(c, max_pg);
+        if (vrc != 0) return vrc;
+    }
+    const size_t total_bytes = static_cast<size_t>(n_pages) * kNrKvPagePackBytes;
+    const size_t pid_bytes = ((static_cast<size_t>(n_pages) * 4ULL) + 255ULL) & ~255ULL;
+    if (c->d_lt_ws != nullptr && (pid_bytes + total_bytes) <= (64ULL << 20)) {
+        int32_t* d_pids = reinterpret_cast<int32_t*>(c->d_lt_ws);
+        uint8_t* d_pack = reinterpret_cast<uint8_t*>(c->d_lt_ws) + pid_bytes;
+        WENFENG_CHECK(cudaMemcpyAsync(d_pids, page_ids, static_cast<size_t>(n_pages) * 4ULL, cudaMemcpyHostToDevice, c->stream));
+        nr_kv_pages_gather_kernel<<<n_pages, 256, 0, c->stream>>>(
+            c->d_comp_fp4, reinterpret_cast<const uint8_t*>(c->d_idxk_fp8), c->d_idxk_sc, d_pids, d_pack, n_pages);
+        WENFENG_CHECK(cudaMemcpyAsync(out_buf, d_pack, total_bytes, cudaMemcpyDeviceToHost, c->stream));
+        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        return 0;
+    }
+    for (int i = 0; i < n_pages; ++i) {
+        const int pg = page_ids[i];
         uint8_t* dst = out_buf + static_cast<size_t>(i) * kNrKvPagePackBytes;
-        WENFENG_CHECK(cudaMemcpyAsync(
-            dst,
-            c->d_comp_fp4 + static_cast<size_t>(pg) * kNrKvPageCompBytes,
-            kNrKvPageCompBytes, cudaMemcpyDeviceToHost, c->stream));
-        WENFENG_CHECK(cudaMemcpyAsync(
-            dst + kNrKvPageCompBytes,
-            c->d_idxk_fp8 + static_cast<size_t>(pg) * kNrKvPageIdxBytes,
-            kNrKvPageIdxBytes, cudaMemcpyDeviceToHost, c->stream));
-        WENFENG_CHECK(cudaMemcpyAsync(
-            dst + kNrKvPageCompBytes + kNrKvPageIdxBytes,
-            c->d_idxk_sc + static_cast<size_t>(pg) * kNrKvPageScBytes,
-            kNrKvPageScBytes, cudaMemcpyDeviceToHost, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(dst, c->d_comp_fp4 + static_cast<size_t>(pg) * kNrKvPageCompBytes, kNrKvPageCompBytes, cudaMemcpyDeviceToHost, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(dst + kNrKvPageCompBytes, c->d_idxk_fp8 + static_cast<size_t>(pg) * kNrKvPageIdxBytes, kNrKvPageIdxBytes, cudaMemcpyDeviceToHost, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(dst + kNrKvPageCompBytes + kNrKvPageIdxBytes, c->d_idxk_sc + static_cast<size_t>(pg) * kNrKvPageScBytes, kNrKvPageScBytes, cudaMemcpyDeviceToHost, c->stream));
     }
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
     return 0;
@@ -9025,24 +9339,34 @@ extern "C" int nr_engine_import_kv_page_batch(
     if (!c || !page_ids || !in_buf || n_pages < 0) return -1;
     if (n_pages == 0) return 0;
     c->idxk_cache_slot = -1;
+    int max_pg = -1;
     for (int i = 0; i < n_pages; ++i) {
         const int pg = page_ids[i];
         if (pg < 0 || pg >= c->max_kv_pages) return -2;
-        if (c->vmm_enabled) {
-            int vrc = nr_vmm_ensure_page(c, pg);
-            if (vrc != 0) return vrc;
-        }
+        if (pg > max_pg) max_pg = pg;
+    }
+    if (c->vmm_enabled && max_pg >= 0) {
+        int vrc = nr_vmm_ensure_page(c, max_pg);
+        if (vrc != 0) return vrc;
+    }
+    const size_t total_bytes = static_cast<size_t>(n_pages) * kNrKvPagePackBytes;
+    const size_t pid_bytes = ((static_cast<size_t>(n_pages) * 4ULL) + 255ULL) & ~255ULL;
+    if (c->d_lt_ws != nullptr && (pid_bytes + total_bytes) <= (64ULL << 20)) {
+        int32_t* d_pids = reinterpret_cast<int32_t*>(c->d_lt_ws);
+        uint8_t* d_pack = reinterpret_cast<uint8_t*>(c->d_lt_ws) + pid_bytes;
+        WENFENG_CHECK(cudaMemcpyAsync(d_pids, page_ids, static_cast<size_t>(n_pages) * 4ULL, cudaMemcpyHostToDevice, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(d_pack, in_buf, total_bytes, cudaMemcpyHostToDevice, c->stream));
+        nr_kv_pages_scatter_kernel<<<n_pages, 256, 0, c->stream>>>(
+            c->d_comp_fp4, reinterpret_cast<uint8_t*>(c->d_idxk_fp8), c->d_idxk_sc, c->d_idxk_pvalid, d_pids, d_pack, n_pages);
+        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        return 0;
+    }
+    for (int i = 0; i < n_pages; ++i) {
+        const int pg = page_ids[i];
         const uint8_t* src = in_buf + static_cast<size_t>(i) * kNrKvPagePackBytes;
-        WENFENG_CHECK(cudaMemcpyAsync(
-            c->d_comp_fp4 + static_cast<size_t>(pg) * kNrKvPageCompBytes,
-            src, kNrKvPageCompBytes, cudaMemcpyHostToDevice, c->stream));
-        WENFENG_CHECK(cudaMemcpyAsync(
-            c->d_idxk_fp8 + static_cast<size_t>(pg) * kNrKvPageIdxBytes,
-            src + kNrKvPageCompBytes, kNrKvPageIdxBytes, cudaMemcpyHostToDevice, c->stream));
-        WENFENG_CHECK(cudaMemcpyAsync(
-            c->d_idxk_sc + static_cast<size_t>(pg) * kNrKvPageScBytes,
-            src + kNrKvPageCompBytes + kNrKvPageIdxBytes, kNrKvPageScBytes, cudaMemcpyHostToDevice, c->stream));
-        // Invalidate Quest/HISA page min/max bbox so it lazily rebuilds from imported idxk_fp8!
+        WENFENG_CHECK(cudaMemcpyAsync(c->d_comp_fp4 + static_cast<size_t>(pg) * kNrKvPageCompBytes, src, kNrKvPageCompBytes, cudaMemcpyHostToDevice, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(c->d_idxk_fp8 + static_cast<size_t>(pg) * kNrKvPageIdxBytes, src + kNrKvPageCompBytes, kNrKvPageIdxBytes, cudaMemcpyHostToDevice, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(c->d_idxk_sc + static_cast<size_t>(pg) * kNrKvPageScBytes, src + kNrKvPageCompBytes + kNrKvPageIdxBytes, kNrKvPageScBytes, cudaMemcpyHostToDevice, c->stream));
         WENFENG_CHECK(cudaMemsetAsync(c->d_idxk_pvalid + pg, 0, 1, c->stream));
     }
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));

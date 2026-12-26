@@ -86,12 +86,12 @@ fn rt_env() -> &'static RuntimeEnvCfg {
         cum_surv_tau_c1: std::env::var("WENFENG_C1_CUM_TAU")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.22),
+            .unwrap_or(0.07),
         c1_tree_max_m: std::env::var("WENFENG_C1_TREE_MAX_M")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(10)
-            .clamp(4, 12),
+            .unwrap_or(16)
+            .clamp(4, 16),
         chain2_on: std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0"),
         chain2_tau: std::env::var("WENFENG_CHAIN2_TAU")
             .ok()
@@ -102,11 +102,11 @@ fn rt_env() -> &'static RuntimeEnvCfg {
         chain2_r2_cum_tau: std::env::var("WENFENG_CHAIN2_R2_TAU")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.22),
+            .unwrap_or(0.18),
         tree_ev_tau: std::env::var("WENFENG_TREE_EV_TAU")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.10),
+            .unwrap_or(0.06),
         tree_c_on: std::env::var("WENFENG_TREE_C").as_deref() != Ok("0"),
         surv_min_j_c2: std::env::var("WENFENG_SURV_MIN_J_C2")
             .ok()
@@ -175,6 +175,7 @@ pub const CMD_OP_RECLAIM_MEMORY: u32 = 31;
 /// a silently broken ring into a prompt head-side bcast_cmd error (bounded fail-fast via
 /// exit_if_fatal_cluster_err) instead of an idle cluster that only fails on the next request.
 pub const CMD_OP_NOP: u32 = 32;
+pub const CMD_OP_APPEND_PT: u32 = 33;
 
 /// Exact 129,280-vocab FP64 NLL / Perplexity verification result (`POST /v1/nll`).
 #[derive(Debug, Clone)]
@@ -193,13 +194,16 @@ pub struct NllEvalResult {
     pub first_target_id: i32,
 }
 
-/// 100% Original Lossless 3-Branch Static-Mask Tree-DSpark Proposal (`M <= 12`).
-/// When `branch_b` and `branch_c` are empty, this is a standard linear / CHAIN2 proposal.
+/// 100% Original Lossless 5-Branch Static-Mask Tree-DSpark Proposal (`M <= 16`).
+/// Branches: `A` (Top-1 chain), `B` (Top-2 @ pos0), `C` (Top-2 @ pos1), `D` (Top-3 @ pos0), `E` (Top-2 @ pos2).
+/// When `branch_b..e` are all empty, this is a standard linear / CHAIN2 proposal.
 #[derive(Debug, Clone, Default)]
 pub struct TreeDraft {
     pub branch_a: Vec<i32>,
     pub branch_b: Vec<i32>,
     pub branch_c: Vec<i32>,
+    pub branch_d: Vec<i32>,
+    pub branch_e: Vec<i32>,
 }
 
 pub const KV_PAGE_PACK_BYTES: usize = 64 * (288 + 128 + 4); // 26,880 B/page (comp_fp4 + idxk_fp8 + idxk_sc)
@@ -582,10 +586,10 @@ enum EngramWorkerCmd {
         rids_l1: Vec<u64>,
         rids_l14: Vec<u64>,
         m: usize,
-        buf_l1: Vec<u16>,
-        buf_l14: Vec<u16>,
-        tx_l1: std::sync::mpsc::SyncSender<Result<Vec<u16>, String>>,
-        tx_l14: std::sync::mpsc::SyncSender<Result<Vec<u16>, String>>,
+        buf_l1: Vec<u8>,
+        buf_l14: Vec<u8>,
+        tx_l1: std::sync::mpsc::SyncSender<Result<Vec<u8>, String>>,
+        tx_l14: std::sync::mpsc::SyncSender<Result<Vec<u8>, String>>,
     },
     TakeReader(std::sync::mpsc::SyncSender<EngramUringReader>),
     PutReader(EngramUringReader),
@@ -609,22 +613,22 @@ impl PersistentEngramWorker {
             .spawn(move || {
                 let _ = wenfeng_fabric::pin_fast_cpu(19);
                 let mut rdr: Option<EngramUringReader> = Some(reader);
-                let mut warm_scratch = vec![0u16; ENGRAM_ROWS_PER_LAYER * 256];
+                let mut warm_scratch = vec![0u8; ENGRAM_ROWS_PER_LAYER * 264];
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         EngramWorkerCmd::WarmAnchor { rids_l1 } => {
                             if let Some(ref mut r) = rdr {
-                                let _ = r.fetch_batch_bf16(1, &rids_l1, 1, &mut warm_scratch);
+                                let _ = r.fetch_batch_raw264(1, &rids_l1, 1, &mut warm_scratch);
                             }
                         }
                         EngramWorkerCmd::DecodePair {
                             rids_l1, rids_l14, m, mut buf_l1, mut buf_l14, tx_l1, tx_l14,
                         } => {
-                            let n_eng = m * 6144;
+                            let n_raw = m * ENGRAM_ROWS_PER_LAYER * 264;
                             if let Some(ref mut r) = rdr {
-                                let r1 = r.fetch_batch_bf16(1, &rids_l1, m, &mut buf_l1[..n_eng]).map(|_| buf_l1);
+                                let r1 = r.fetch_batch_raw264(1, &rids_l1, m, &mut buf_l1[..n_raw]).map(|_| buf_l1);
                                 let _ = tx_l1.send(r1);
-                                let r14 = r.fetch_batch_bf16(14, &rids_l14, m, &mut buf_l14[..n_eng]).map(|_| buf_l14);
+                                let r14 = r.fetch_batch_raw264(14, &rids_l14, m, &mut buf_l14[..n_raw]).map(|_| buf_l14);
                                 let _ = tx_l14.send(r14);
                             } else {
                                 let _ = tx_l1.send(Err("engram reader borrowed".into()));
@@ -722,8 +726,14 @@ pub struct ResidentClusterEngine {
     pending_vis_rows: Vec<i32>,
     pending_vis_bf16: Vec<u16>,
     // Reusable host staging buffers (zero per-step heap churn or 67 MiB page-fault stalls!)
-    eng_bf16_buf: Vec<u16>,
-    eng_bf16_buf_l14: Vec<u16>,
+    eng_raw_buf: Vec<u8>,
+    eng_raw_buf_l14: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    pending_engram_pair: Option<(
+        usize,
+        std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+        std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    )>,
     eng_sp4_buf_l1: Vec<u8>,
     eng_sp4_buf_l14: Vec<u8>,
     eng_sp4_buf_next_l1: Vec<u8>,
@@ -1298,8 +1308,9 @@ impl ResidentClusterEngine {
                 ilv_layer_us_ewma_16k: 32_000,
                 pending_vis_rows: Vec::new(),
                 pending_vis_bf16: Vec::new(),
-                eng_bf16_buf: Vec::new(),
-                eng_bf16_buf_l14: Vec::new(),
+                eng_raw_buf: Vec::new(),
+                eng_raw_buf_l14: Vec::new(),
+                pending_engram_pair: None,
                 eng_sp4_buf_l1: Vec::new(),
                 eng_sp4_buf_l14: Vec::new(),
                 eng_sp4_buf_next_l1: Vec::new(),
@@ -1337,6 +1348,60 @@ impl ResidentClusterEngine {
                 last_lm_head_m: 1,
             })
         }
+    }
+
+    /// Fast-path delta page-table sync: when a slot grows by <=1 page per source (or <=2 for 1:1 src3),
+    /// broadcasts a single 40-byte `CMD_OP_APPEND_PT` with ZERO `cudaStreamSynchronize` across all 4 ranks!
+    /// Falls back automatically to full `sync_slot_page_tables_head` on initial bind or multi-page jumps.
+    pub fn sync_slot_page_tables_delta_head(
+        &mut self,
+        slot: i32,
+        prev_lens: [usize; NUM_KV_SOURCES],
+        tables: &[Vec<i32>; NUM_KV_SOURCES],
+    ) -> Result<(), String> {
+        let can_delta = prev_lens[0] > 0
+            && tables[0].len() >= prev_lens[0] && tables[0].len() <= prev_lens[0] + 1
+            && tables[1].len() >= prev_lens[1] && tables[1].len() <= prev_lens[1] + 1
+            && tables[2].len() >= prev_lens[2] && tables[2].len() <= prev_lens[2] + 1
+            && tables[3].len() >= prev_lens[3] && tables[3].len() <= prev_lens[3] + 2;
+        if !can_delta {
+            return self.sync_slot_page_tables_head(slot, tables);
+        }
+        let l0 = if tables[0].len() > prev_lens[0] { prev_lens[0] as i32 } else { -1 };
+        let p0 = if l0 >= 0 { tables[0][prev_lens[0]] } else { -1 };
+        let l1 = if tables[1].len() > prev_lens[1] { prev_lens[1] as i32 } else { -1 };
+        let p1 = if l1 >= 0 { tables[1][prev_lens[1]] } else { -1 };
+        let l2 = if tables[2].len() > prev_lens[2] { prev_lens[2] as i32 } else { -1 };
+        let p2 = if l2 >= 0 { tables[2][prev_lens[2]] } else { -1 };
+        let l3 = if tables[3].len() > prev_lens[3] { prev_lens[3] as i32 } else { -1 };
+        let p3 = if l3 >= 0 { tables[3][prev_lens[3]] } else { -1 };
+        let l3b = if tables[3].len() > prev_lens[3] + 1 { (prev_lens[3] + 1) as i32 } else { -1 };
+        let p3b = if l3b >= 0 { tables[3][prev_lens[3] + 1] } else { -1 };
+
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_APPEND_PT.to_le_bytes());
+        hdr[4..8].copy_from_slice(&slot.to_le_bytes());
+        hdr[8..12].copy_from_slice(&l0.to_le_bytes());
+        hdr[12..16].copy_from_slice(&p0.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd APPEND_PT hdr rc={e}"))?;
+        let mut body = [0u8; 32];
+        body[0..4].copy_from_slice(&l1.to_le_bytes());
+        body[4..8].copy_from_slice(&p1.to_le_bytes());
+        body[8..12].copy_from_slice(&l2.to_le_bytes());
+        body[12..16].copy_from_slice(&p2.to_le_bytes());
+        body[16..20].copy_from_slice(&l3.to_le_bytes());
+        body[20..24].copy_from_slice(&p3.to_le_bytes());
+        body[24..28].copy_from_slice(&l3b.to_le_bytes());
+        body[28..32].copy_from_slice(&p3b.to_le_bytes());
+        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd APPEND_PT body rc={e}"))?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_append_page_table_4src(
+                self.gpu, slot, l0, p0, l1, p1, l2, p2, l3, p3, l3b, p3b,
+            );
+            if rc != 0 { return Err(format!("append_page_table_4src rc={rc}")); }
+        }
+        Ok(())
     }
 
     /// Synchronizes a slot's 4-source GPU KV page tables across all 4 ranks (called by Rank 0).
@@ -1931,7 +1996,16 @@ impl ResidentClusterEngine {
             f.write_all(&csum.to_le_bytes()).map_err(|e| format!("write csum {tmp_path}: {e}"))?;
             written += 8;
             f.flush().map_err(|e| format!("flush {tmp_path}: {e}"))?;
-            f.get_ref().sync_all().map_err(|e| format!("fsync {tmp_path}: {e}"))?;
+            f.get_ref().sync_data().map_err(|e| format!("fdatasync {tmp_path}: {e}"))?;
+            // Drop Linux page-cache pages immediately after fdatasync so 1M snapshots NEVER pin 1.1+ GiB in GB10 UMA!
+            {
+                use std::os::unix::io::AsRawFd;
+                extern "C" {
+                    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+                }
+                const POSIX_FADV_DONTNEED: i32 = 4;
+                let _ = unsafe { posix_fadvise(f.get_ref().as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
+            }
             drop(f);
             std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("rename {final_path}: {e}"))?;
             if let Some(parent_dir) = std::path::Path::new(&final_path).parent() {
@@ -1939,19 +2013,10 @@ impl ResidentClusterEngine {
                     let _ = dir_f.sync_all();
                 }
             }
-            // Invalidate any stale L2/L3 entry for this snapshot name before repopulating
-            // so overwrites exceeding l2_cap_bytes (or read-back failures) never serve stale KV.
+            // Invalidate any stale L2/L3 entry for this snapshot name (do NOT re-read the whole snapshot back into UMA!)
             let key_toks: Vec<i32> = snap_name.bytes().map(|b| b as i32).collect();
             let key = PrefixHash128::from_tokens(&key_toks);
             let _ = self.tiered_kv.remove(key);
-            // Populate L2 1 MiB Paged Slab -> L3 O_DIRECT NVMe 3-tier cache if blob fits within L2 budget
-            let l2_cap_bytes = self.tiered_kv.telemetry().l2_capacity_pages * crate::kv_store::KV_SLAB_PAGE_BYTES;
-            if (written as usize) <= l2_cap_bytes {
-                if let Ok(blob) = std::fs::read(&final_path) {
-                    let tot_pages: usize = page_tables.iter().map(|v| v.len()).sum();
-                    let _ = self.tiered_kv.put(key, tot_pages, &blob);
-                }
-            }
             Ok(written)
         }
     }
@@ -2174,12 +2239,21 @@ impl ResidentClusterEngine {
             return Err(format!("invalid batch size {m}"));
         }
         let use_top64 = sample_cfgs.is_some() && lm_head_mode != LM_HEAD_SKIP;
+        let lm_valid_m = if spec_verify && lm_head_mode == LM_HEAD_ALL {
+            let mut v = m;
+            while v > 1 && slots[v - 1] == self.pad_slot {
+                v -= 1;
+            }
+            v
+        } else {
+            m
+        };
         let est_out_m = if lm_head_mode == LM_HEAD_LAST_ONLY {
             1usize
         } else if lm_head_mode == LM_HEAD_SLOT_ENDS {
             (0..m).filter(|&i| i + 1 == m || slots[i] != slots[i + 1]).count()
         } else {
-            m
+            lm_valid_m
         };
         let use_gpu_gumbel = use_top64
             && est_out_m >= 17
@@ -2385,13 +2459,61 @@ impl ResidentClusterEngine {
         }
     }
 
+    /// Pre-fires Rank 0's `io_uring` L1/L14 Engram reads for the upcoming verify batch BEFORE
+    /// `set_tree_meta_head` / `set_batch_plugins_head` / `CMD_OP_STEP` RDMA broadcast + `embed` + `L0`!
+    pub fn prefire_engram_decode_pair_head(&mut self, engram_toks4: &[[i32; 4]]) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.rank != 0 || self.engram_worker.is_none() || engram_toks4.is_empty() {
+                return;
+            }
+            if let Some((_, old_rx1, old_rx14)) = self.pending_engram_pair.take() {
+                if let Ok(Ok(b)) = old_rx1.recv() { self.eng_raw_buf = b; }
+                if let Ok(Ok(b)) = old_rx14.recv() { self.eng_raw_buf_l14 = b; }
+            }
+            let m = engram_toks4.len();
+            let n_eng_raw = m * ENGRAM_ROWS_PER_LAYER * 264;
+            let mut rids_l1_vec = vec![0u64; m * ENGRAM_ROWS_PER_LAYER];
+            let mut rids_l14_vec = vec![0u64; m * ENGRAM_ROWS_PER_LAYER];
+            for (mi, toks4) in engram_toks4.iter().enumerate() {
+                let r1 = self.engram_hash.row_ids(0, *toks4);
+                let r14 = self.engram_hash.row_ids(1, *toks4);
+                rids_l1_vec[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER].copy_from_slice(&r1);
+                rids_l14_vec[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER].copy_from_slice(&r14);
+            }
+            if self.eng_raw_buf.len() < n_eng_raw {
+                self.eng_raw_buf.resize(n_eng_raw, 0u8);
+            }
+            if self.eng_raw_buf_l14.len() < n_eng_raw {
+                self.eng_raw_buf_l14.resize(n_eng_raw, 0u8);
+            }
+            let b_l1 = std::mem::take(&mut self.eng_raw_buf);
+            let b_l14 = std::mem::take(&mut self.eng_raw_buf_l14);
+            let (tx_l1, rx_l1) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+            let (tx_l14, rx_l14) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+            let _ = self.engram_worker.as_ref().unwrap().tx.send(EngramWorkerCmd::DecodePair {
+                rids_l1: rids_l1_vec,
+                rids_l14: rids_l14_vec,
+                m,
+                buf_l1: b_l1,
+                buf_l14: b_l14,
+                tx_l1,
+                tx_l14,
+            });
+            self.pending_engram_pair = Some((m, rx_l1, rx_l14));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = engram_toks4;
+    }
+
     pub fn set_tree_meta_head(
         &mut self,
         a_end: i32,
         batch_p0: i32,
-        map_192: &[i8; 192],
-        parent_12: &[i8; 12],
-        br_12: &[i8; 12],
+        map_256: &[i8; 256],
+        parent_16: &[i8; 16],
+        br_16: &[i8; 16],
+        fork_depth_8: &[i8; 8],
     ) -> Result<(), String> {
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&CMD_OP_SET_TREE_META.to_le_bytes());
@@ -2399,17 +2521,18 @@ impl ResidentClusterEngine {
         hdr[8..12].copy_from_slice(&batch_p0.to_le_bytes());
         self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd SET_TREE_META hdr rc={e}"))?;
         if a_end > 0 {
-            let mut body = [0u8; 216];
-            for i in 0..192 { body[i] = map_192[i] as u8; }
-            for i in 0..12  { body[192 + i] = parent_12[i] as u8; }
-            for i in 0..12  { body[204 + i] = br_12[i] as u8; }
+            let mut body = [0u8; 296];
+            for i in 0..256 { body[i] = map_256[i] as u8; }
+            for i in 0..16  { body[256 + i] = parent_16[i] as u8; }
+            for i in 0..16  { body[272 + i] = br_16[i] as u8; }
+            for i in 0..8   { body[288 + i] = fork_depth_8[i] as u8; }
             self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd SET_TREE_META body rc={e}"))?;
         }
         self.tree_active = a_end > 0;
         #[cfg(target_os = "linux")]
         unsafe {
             let rc = wenfeng_kernels::nr_engine_set_tree_meta(
-                self.gpu, a_end, batch_p0, map_192.as_ptr(), parent_12.as_ptr(), br_12.as_ptr(),
+                self.gpu, a_end, batch_p0, map_256.as_ptr(), parent_16.as_ptr(), br_16.as_ptr(), fork_depth_8.as_ptr(),
             );
             if rc != 0 { return Err(format!("set_tree_meta rc={rc}")); }
         }
@@ -2424,7 +2547,7 @@ impl ResidentClusterEngine {
         a_end: i32,
         won_alt_branch: bool,
     ) -> Result<(), String> {
-        let n_keep = win_rows.len().clamp(1, 12) as i32;
+        let n_keep = win_rows.len().clamp(1, 16) as i32;
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&CMD_OP_TREE_COMMIT.to_le_bytes());
         hdr[4..8].copy_from_slice(&slot.to_le_bytes());
@@ -3267,6 +3390,31 @@ impl ResidentClusterEngine {
                         return Ok(aborted);
                     }
                 }
+                CMD_OP_APPEND_PT => {
+                    let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let l0 = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let p0 = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                    let mut body = [0u8; 32];
+                    self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv APPEND_PT rc={e}"))?;
+                    let l1 = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                    let p1 = i32::from_le_bytes(body[4..8].try_into().unwrap());
+                    let l2 = i32::from_le_bytes(body[8..12].try_into().unwrap());
+                    let p2 = i32::from_le_bytes(body[12..16].try_into().unwrap());
+                    let l3 = i32::from_le_bytes(body[16..20].try_into().unwrap());
+                    let p3 = i32::from_le_bytes(body[20..24].try_into().unwrap());
+                    let l3b = i32::from_le_bytes(body[24..28].try_into().unwrap());
+                    let p3b = i32::from_le_bytes(body[28..32].try_into().unwrap());
+                    if slot < 0 || slot > self.pad_slot {
+                        return Err(format!("worker CMD_OP_APPEND_PT invalid slot={slot}"));
+                    }
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let rc = wenfeng_kernels::nr_engine_append_page_table_4src(
+                            self.gpu, slot, l0, p0, l1, p1, l2, p2, l3, p3, l3b, p3b,
+                        );
+                        if rc != 0 { return Err(format!("worker append_page_table_4src rc={rc}")); }
+                    }
+                }
                 CMD_OP_SET_PT => {
                     let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
                     let src_idx = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
@@ -3325,12 +3473,21 @@ impl ResidentClusterEngine {
                         etoks.push(t4);
                     }
                     let worker_cfgs: Option<Vec<SlotSampleCfg>> = if use_gpu_gumbel {
+                        let lm_valid_m = if spec_verify && lm_head_mode == LM_HEAD_ALL {
+                            let mut v = m;
+                            while v > 1 && slots[v - 1] == self.pad_slot {
+                                v -= 1;
+                            }
+                            v
+                        } else {
+                            m
+                        };
                         let est_out_m = if lm_head_mode == LM_HEAD_LAST_ONLY {
                             1usize
                         } else if lm_head_mode == LM_HEAD_SLOT_ENDS {
                             (0..m).filter(|&i| i + 1 == m || slots[i] != slots[i + 1]).count()
                         } else {
-                            m
+                            lm_valid_m
                         };
                         let mut gbuf = vec![0u8; est_out_m * 12];
                         self.ring.bcast_cmd(&mut gbuf).map_err(|e| format!("worker recv STEP gumbel rc={e}"))?;
@@ -3395,21 +3552,23 @@ impl ResidentClusterEngine {
                 CMD_OP_SET_TREE_META => {
                     let a_end = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
                     let batch_p0 = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
-                    let mut map_192 = [0i8; 192];
-                    let mut parent_12 = [-1i8; 12];
-                    let mut br_12 = [0i8; 12];
+                    let mut map_256 = [0i8; 256];
+                    let mut parent_16 = [-1i8; 16];
+                    let mut br_16 = [0i8; 16];
+                    let mut fork_depth_8 = [0i8; 8];
                     if a_end > 0 {
-                        let mut body = [0u8; 216];
+                        let mut body = [0u8; 296];
                         self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv SET_TREE_META body rc={e}"))?;
-                        for i in 0..192 { map_192[i] = body[i] as i8; }
-                        for i in 0..12  { parent_12[i] = body[192 + i] as i8; }
-                        for i in 0..12  { br_12[i] = body[204 + i] as i8; }
+                        for i in 0..256 { map_256[i] = body[i] as i8; }
+                        for i in 0..16  { parent_16[i] = body[256 + i] as i8; }
+                        for i in 0..16  { br_16[i] = body[272 + i] as i8; }
+                        for i in 0..8   { fork_depth_8[i] = body[288 + i] as i8; }
                     }
                     self.tree_active = a_end > 0;
                     #[cfg(target_os = "linux")]
                     unsafe {
                         let rc = wenfeng_kernels::nr_engine_set_tree_meta(
-                            self.gpu, a_end, batch_p0, map_192.as_ptr(), parent_12.as_ptr(), br_12.as_ptr(),
+                            self.gpu, a_end, batch_p0, map_256.as_ptr(), parent_16.as_ptr(), br_16.as_ptr(), fork_depth_8.as_ptr(),
                         );
                         if rc != 0 { return Err(format!("worker set_tree_meta rc={rc}")); }
                     }
@@ -4062,7 +4221,7 @@ impl ResidentClusterEngine {
             let tree_on = rcfg.tree_dspark;
             if !tree_on || blk != DSPARK_BLOCK_SIZE {
                 let branch_a = self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed)?;
-                return Ok(TreeDraft { branch_a, branch_b: Vec::new(), branch_c: Vec::new() });
+                return Ok(TreeDraft { branch_a, ..Default::default() });
             }
             let t_dsp_beg = if self.rank == 0 && rcfg.dec_prof {
                 Some(Instant::now())
@@ -4078,12 +4237,12 @@ impl ResidentClusterEngine {
                 if sc != 0 { return Err(format!("dspark_tree sync rc={sc}")); }
             } else {
                 let branch_a = self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed)?;
-                return Ok(TreeDraft { branch_a, branch_b: Vec::new(), branch_c: Vec::new() });
+                return Ok(TreeDraft { branch_a, ..Default::default() });
             }
 
             let t_dsp_3l_end = if t_dsp_beg.is_some() { Some(Instant::now()) } else { None };
             let surv_min_j_c1: usize = rcfg.surv_min_j_c1;
-            let surv_tau_c1: f32 = rcfg.surv_tau_c1.unwrap_or(0.10);
+            let surv_tau_c1: f32 = rcfg.surv_tau_c1.unwrap_or(0.06);
             let cum_surv_tau_c1: f32 = rcfg.cum_surv_tau_c1;
             let c1_tree_max_m: usize = rcfg.c1_tree_max_m;
             let chain2_on = rcfg.chain2_on;
@@ -4097,11 +4256,18 @@ impl ResidentClusterEngine {
             let mut prev_tok = anchor_tok;
             let mut conf0 = 1.0f32;
             let mut conf1 = 1.0f32;
+            let mut conf2 = 1.0f32;
             let mut cum_surv = 1.0f32;
             let mut top2_id0 = -1i32;
             let mut delta0 = 100.0f32;
+            let mut top3_id0 = -1i32;
+            let mut delta0_3 = 100.0f32;
             let mut top2_id1 = -1i32;
             let mut delta1 = 100.0f32;
+            let mut top2_id2 = -1i32;
+            let mut delta2 = 100.0f32;
+            let mut send28 = [0u8; 28];
+            let mut recv112 = [0u8; 112];
             let mut send20 = [0u8; 20];
             let mut recv80 = [0u8; 80];
             let mut send12 = [0u8; 12];
@@ -4113,7 +4279,58 @@ impl ResidentClusterEngine {
                 } else {
                     0u64
                 };
-                if want_top2 && j <= 1 {
+                if want_top2 && j == 0 {
+                    let (mut id1, mut lg1, mut id2, mut lg2, mut id3, mut lg3, mut conf_p) =
+                        (0i32, 0.0f32, 0i32, f32::NEG_INFINITY, 0i32, f32::NEG_INFINITY, 1.0f32);
+                    let rc = unsafe {
+                        wenfeng_kernels::nr_engine_dspark_markov_step_top3_conf_sampled(
+                            self.gpu, blk as i32, 0, prev_tok, inv_temp, step_seed,
+                            &mut id1, &mut lg1, &mut id2, &mut lg2, &mut id3, &mut lg3, &mut conf_p,
+                        )
+                    };
+                    if rc != 0 { return Err(format!("dspark_markov_top3 j=0 rc={rc}")); }
+                    let g1 = self.dspark_local_to_global(id1);
+                    let g2 = self.dspark_local_to_global(id2);
+                    let g3 = self.dspark_local_to_global(id3);
+                    send28[0..4].copy_from_slice(&g1.to_le_bytes());
+                    send28[4..8].copy_from_slice(&lg1.to_le_bytes());
+                    send28[8..12].copy_from_slice(&g2.to_le_bytes());
+                    send28[12..16].copy_from_slice(&lg2.to_le_bytes());
+                    send28[16..20].copy_from_slice(&g3.to_le_bytes());
+                    send28[20..24].copy_from_slice(&lg3.to_le_bytes());
+                    send28[24..28].copy_from_slice(&conf_p.to_le_bytes());
+                    self.ring.allgather_bytes(&send28, &mut recv112).map_err(|e| format!("AG dspark_t3 j=0: {e}"))?;
+                    let mut b1_id = 0i32; let mut b1_lg = f32::NEG_INFINITY;
+                    let mut b2_id = -1i32; let mut b2_lg = f32::NEG_INFINITY;
+                    let mut b3_id = -1i32; let mut b3_lg = f32::NEG_INFINITY;
+                    for r in 0..4 {
+                        let base = r * 28;
+                        for k in 0..3 {
+                            let off = base + k * 8;
+                            let tid = i32::from_le_bytes(recv112[off..off + 4].try_into().unwrap());
+                            let lg = f32::from_le_bytes(recv112[off + 4..off + 8].try_into().unwrap());
+                            if lg > b1_lg || (lg == b1_lg && tid < b1_id) {
+                                b3_id = b2_id; b3_lg = b2_lg;
+                                b2_id = b1_id; b2_lg = b1_lg;
+                                b1_id = tid;   b1_lg = lg;
+                            } else if tid != b1_id && (lg > b2_lg || (lg == b2_lg && tid < b2_id)) {
+                                b3_id = b2_id; b3_lg = b2_lg;
+                                b2_id = tid;   b2_lg = lg;
+                            } else if tid != b1_id && tid != b2_id && (lg > b3_lg || (lg == b3_lg && tid < b3_id)) {
+                                b3_id = tid;   b3_lg = lg;
+                            }
+                        }
+                    }
+                    let r0_conf = f32::from_le_bytes(recv112[24..28].try_into().unwrap()).clamp(0.0, 1.0);
+                    cum_surv *= r0_conf;
+                    conf0 = r0_conf;
+                    top2_id0 = b2_id;
+                    delta0 = b1_lg - b2_lg;
+                    top3_id0 = b3_id;
+                    delta0_3 = b1_lg - b3_lg;
+                    branch_a.push(b1_id);
+                    prev_tok = b1_id;
+                } else if want_top2 && (j == 1 || j == 2) {
                     let (mut id1, mut lg1, mut id2, mut lg2, mut conf_p) = (0i32, 0.0f32, 0i32, f32::NEG_INFINITY, 1.0f32);
                     let rc = unsafe {
                         wenfeng_kernels::nr_engine_dspark_markov_step_top2_conf_sampled(
@@ -4150,14 +4367,14 @@ impl ResidentClusterEngine {
                     }
                     let r0_conf = f32::from_le_bytes(recv80[16..20].try_into().unwrap()).clamp(0.0, 1.0);
                     cum_surv *= r0_conf;
-                    if j == 0 {
-                        conf0 = r0_conf;
-                        top2_id0 = b2_id;
-                        delta0 = b1_lg - b2_lg;
-                    } else {
+                    if j == 1 {
                         conf1 = r0_conf;
                         top2_id1 = b2_id;
                         delta1 = b1_lg - b2_lg;
+                    } else {
+                        conf2 = r0_conf;
+                        top2_id2 = b2_id;
+                        delta2 = b1_lg - b2_lg;
                     }
                     if j >= surv_min_j_c1 && ((cum_surv_tau_c1 > 0.0 && cum_surv < cum_surv_tau_c1) || (surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1)) {
                         break;
@@ -4260,11 +4477,13 @@ impl ResidentClusterEngine {
                         }
                     }
                 }
-                return Ok(TreeDraft { branch_a, branch_b: Vec::new(), branch_c: Vec::new() });
+                return Ok(TreeDraft { branch_a, ..Default::default() });
             }
 
             let mut branch_b = Vec::with_capacity(3);
             let mut branch_c = Vec::with_capacity(2);
+            let mut branch_d = Vec::with_capacity(2);
+            let mut branch_e = Vec::with_capacity(2);
             let gpu_ptr = self.gpu;
             let my_rank = self.rank;
             let my_hot_base = self.dspark_hot_base_local;
@@ -4309,12 +4528,12 @@ impl ResidentClusterEngine {
                 && (1 + branch_a.len() + 1) <= c1_tree_max_m
             {
                 branch_b.push(top2_id0);
-                if blk >= 2 && p_b0 >= (tree_ev_tau * 1.4) && (1 + branch_a.len() + branch_b.len()) < c1_tree_max_m {
+                if blk >= 2 && p_b0 >= (tree_ev_tau * 1.25) && (1 + branch_a.len() + branch_b.len()) < c1_tree_max_m {
                     let (b1, c_b1) = run_markov_step_conf(1, top2_id0, &mut self.ring)?;
                     let p_b1 = p_b0 * c_b1;
                     if p_b1 >= tree_ev_tau && b1 != 1 && b1 != 2 {
                         branch_b.push(b1);
-                        if blk >= 3 && p_b1 >= (tree_ev_tau * 1.4) && (1 + branch_a.len() + branch_b.len()) < c1_tree_max_m {
+                        if blk >= 3 && p_b1 >= (tree_ev_tau * 1.25) && (1 + branch_a.len() + branch_b.len()) < c1_tree_max_m {
                             let (b2, c_b2) = run_markov_step_conf(2, b1, &mut self.ring)?;
                             if (p_b1 * c_b2) >= tree_ev_tau && b2 != 1 && b2 != 2 {
                                 branch_b.push(b2);
@@ -4328,10 +4547,39 @@ impl ResidentClusterEngine {
                 && p_c0 >= tree_ev_tau && (1 + branch_a.len() + branch_b.len() + 1) <= c1_tree_max_m
             {
                 branch_c.push(top2_id1);
-                if blk >= 3 && p_c0 >= (tree_ev_tau * 1.4) && (1 + branch_a.len() + branch_b.len() + branch_c.len()) < c1_tree_max_m {
+                if blk >= 3 && p_c0 >= (tree_ev_tau * 1.25) && (1 + branch_a.len() + branch_b.len() + branch_c.len()) < c1_tree_max_m {
                     let (c1, c_c1) = run_markov_step_conf(2, top2_id1, &mut self.ring)?;
                     if (p_c0 * c_c1) >= tree_ev_tau && c1 != 1 && c1 != 2 {
                         branch_c.push(c1);
+                    }
+                }
+            }
+            let p_d0 = (conf0 * (-delta0_3.max(0.0)).exp()).min((1.0 - conf0 - p_b0).max(0.0));
+            if tree_c_on && top3_id0 >= 0 && top3_id0 != 1 && top3_id0 != 2
+                && p_d0 >= tree_ev_tau && (1 + branch_a.len() + branch_b.len() + branch_c.len() + 1) <= c1_tree_max_m
+            {
+                branch_d.push(top3_id0);
+                if blk >= 2 && p_d0 >= (tree_ev_tau * 1.25)
+                    && (1 + branch_a.len() + branch_b.len() + branch_c.len() + branch_d.len()) < c1_tree_max_m
+                {
+                    let (d1, c_d1) = run_markov_step_conf(1, top3_id0, &mut self.ring)?;
+                    if (p_d0 * c_d1) >= tree_ev_tau && d1 != 1 && d1 != 2 {
+                        branch_d.push(d1);
+                    }
+                }
+            }
+            let p_e0 = conf0 * conf1 * (conf2 * (-delta2.max(0.0)).exp()).min(1.0 - conf2);
+            if tree_c_on && branch_a.len() >= 3 && top2_id2 >= 0 && top2_id2 != 1 && top2_id2 != 2
+                && p_e0 >= tree_ev_tau
+                && (1 + branch_a.len() + branch_b.len() + branch_c.len() + branch_d.len() + 1) <= c1_tree_max_m
+            {
+                branch_e.push(top2_id2);
+                if blk >= 4 && p_e0 >= (tree_ev_tau * 1.25)
+                    && (1 + branch_a.len() + branch_b.len() + branch_c.len() + branch_d.len() + branch_e.len()) < c1_tree_max_m
+                {
+                    let (e1, c_e1) = run_markov_step_conf(3, top2_id2, &mut self.ring)?;
+                    if (p_e0 * c_e1) >= tree_ev_tau && e1 != 1 && e1 != 2 {
+                        branch_e.push(e1);
                     }
                 }
             }
@@ -4342,12 +4590,12 @@ impl ResidentClusterEngine {
                     let ms_3l = t_dsp_3l_end.map(|t| t.duration_since(t0).as_secs_f64() * 1e3).unwrap_or(0.0);
                     let ms_tot = t0.elapsed().as_secs_f64() * 1e3;
                     eprintln!(
-                        "[DSPARK_PROF] n={} tot={:.2}ms (3L={:.2} mk={:.2}) len_a={} len_b={} len_c={} c0={:.2} c1={:.2} cum={:.2} d0={:.2}",
-                        dn, ms_tot, ms_3l, ms_tot - ms_3l, branch_a.len(), branch_b.len(), branch_c.len(), conf0, conf1, cum_surv, delta0
+                        "[DSPARK_PROF] n={} tot={:.2}ms (3L={:.2} mk={:.2}) len_a={} b={} c={} d={} e={} c0={:.2} c1={:.2} cum={:.2} d0={:.2}",
+                        dn, ms_tot, ms_3l, ms_tot - ms_3l, branch_a.len(), branch_b.len(), branch_c.len(), branch_d.len(), branch_e.len(), conf0, conf1, cum_surv, delta0
                     );
                 }
             }
-            Ok(TreeDraft { branch_a, branch_b, branch_c })
+            Ok(TreeDraft { branch_a, branch_b, branch_c, branch_d, branch_e })
         }
     }
 
@@ -4648,11 +4896,24 @@ impl ResidentClusterEngine {
             let ag4_max_m: usize = rcfg.ag4_max_m;
             let use_bf16 = if ag4_on && m >= 1 && m <= ag4_max_m { 2 } else { 1 };
             let rdma_ptr = self.ring.data_ptr();
-            let n_eng = m * 6144;
+            let n_eng_raw = m * ENGRAM_ROWS_PER_LAYER * 264;
             let use_rank0_worker = self.rank == 0 && self.engram_worker.is_some();
+            let prefired_pair = if use_rank0_worker {
+                match self.pending_engram_pair.take() {
+                    Some((pm, rx1, rx14)) if pm == m => Some((rx1, rx14)),
+                    Some((_, rx1, rx14)) => {
+                        if let Ok(Ok(b)) = rx1.recv() { self.eng_raw_buf = b; }
+                        if let Ok(Ok(b)) = rx14.recv() { self.eng_raw_buf_l14 = b; }
+                        None
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             let mut rids_l1_vec = Vec::new();
             let mut rids_l14_vec = Vec::new();
-            if use_rank0_worker {
+            if use_rank0_worker && prefired_pair.is_none() {
                 rids_l1_vec.resize(m * ENGRAM_ROWS_PER_LAYER, 0u64);
                 rids_l14_vec.resize(m * ENGRAM_ROWS_PER_LAYER, 0u64);
                 for (mi, toks4) in engram_toks4.iter().enumerate() {
@@ -4661,11 +4922,11 @@ impl ResidentClusterEngine {
                     rids_l1_vec[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER].copy_from_slice(&r1);
                     rids_l14_vec[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER].copy_from_slice(&r14);
                 }
-                if self.eng_bf16_buf.len() < n_eng {
-                    self.eng_bf16_buf.resize(n_eng, 0u16);
+                if self.eng_raw_buf.len() < n_eng_raw {
+                    self.eng_raw_buf.resize(n_eng_raw, 0u8);
                 }
-                if self.eng_bf16_buf_l14.len() < n_eng {
-                    self.eng_bf16_buf_l14.resize(n_eng, 0u16);
+                if self.eng_raw_buf_l14.len() < n_eng_raw {
+                    self.eng_raw_buf_l14.resize(n_eng_raw, 0u8);
                 }
             }
 
@@ -4674,11 +4935,14 @@ impl ResidentClusterEngine {
             let step_loop_res: Result<(), String> = {
                 let mut rx_l1_opt = None;
                 let mut rx_l14_opt = None;
-                if use_rank0_worker {
-                    let b_l1 = std::mem::take(&mut self.eng_bf16_buf);
-                    let b_l14 = std::mem::take(&mut self.eng_bf16_buf_l14);
-                    let (tx_l1, rx_l1) = std::sync::mpsc::sync_channel::<Result<Vec<u16>, String>>(1);
-                    let (tx_l14, rx_l14) = std::sync::mpsc::sync_channel::<Result<Vec<u16>, String>>(1);
+                if let Some((rx_l1, rx_l14)) = prefired_pair {
+                    rx_l1_opt = Some(rx_l1);
+                    rx_l14_opt = Some(rx_l14);
+                } else if use_rank0_worker {
+                    let b_l1 = std::mem::take(&mut self.eng_raw_buf);
+                    let b_l14 = std::mem::take(&mut self.eng_raw_buf_l14);
+                    let (tx_l1, rx_l1) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+                    let (tx_l14, rx_l14) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
                     let _ = self.engram_worker.as_ref().unwrap().tx.send(EngramWorkerCmd::DecodePair {
                         rids_l1: rids_l1_vec,
                         rids_l14: rids_l14_vec,
@@ -4698,8 +4962,8 @@ impl ResidentClusterEngine {
                 let tree_active = self.tree_active;
                 let vis_rows_ref = &vis_rows;
                 let vis_bf16_ref = &vis_bf16;
-                let mut ret_l1: Option<Vec<u16>> = None;
-                let mut ret_l14: Option<Vec<u16>> = None;
+                let mut ret_l1: Option<Vec<u8>> = None;
+                let mut ret_l14: Option<Vec<u8>> = None;
                 let res: Result<(), String> = (|| {
 
                     if spec_verify {
@@ -4859,27 +5123,26 @@ impl ResidentClusterEngine {
                     run_seg(0, 0, 1, ring)?;
                     let t_e1_beg = if dec_prof { Some(Instant::now()) } else { None };
 
-                    // L1 Engram (sync GPU first so L0 ffn_post finishes reading rdma_ptr before CPU overwrites it!)
+                    // L1 Engram: Rank 0 2-Hop Raw264 Broadcast + GPU Inline Dequant->MXFP8 (2x smaller payload, 4x less wire, 0 worker zero-fill!)
                     {
                         if let Some(rx_l1) = rx_l1_opt.take() {
                             let buf = rx_l1.recv().map_err(|_| "async engram L1 dropped".to_string())??;
                             unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); }
-                            unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), rdma_ptr as *mut u16, n_eng); }
+                            unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), rdma_ptr as *mut u8, n_eng_raw); }
                             ret_l1 = Some(buf);
                         } else {
                             unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); }
-                            unsafe { std::ptr::write_bytes(rdma_ptr as *mut u16, 0, n_eng); }
                         }
-                        ring.allreduce_inplace_bf16(n_eng).map_err(|e| format!("AR engram bf16 L1: {e}"))?;
+                        ring.bcast_from_rank_inplace(0, 0, n_eng_raw).map_err(|e| format!("BCAST engram raw264 L1: {e}"))?;
                         if m <= 64 {
-                            let rc = unsafe { wenfeng_kernels::nr_engine_engram_sharded_proj(gpu, 1, rdma_ptr as *const u16, m as i32) };
-                            if rc != 0 { return Err(format!("engram_sharded_proj L1 rc={rc}")); }
+                            let rc = unsafe { wenfeng_kernels::nr_engine_engram_sharded_proj_raw264(gpu, 1, rdma_ptr as *const u8, m as i32) };
+                            if rc != 0 { return Err(format!("engram_sharded_proj_raw264 L1 rc={rc}")); }
                             ring.allgather4_bf16(m * 6400, 0).map_err(|e| format!("AG4 engram L1: {e}"))?;
                             let rc2 = unsafe { wenfeng_kernels::nr_engine_engram_gate_add_4slot(gpu, 1, m as i32) };
                             if rc2 != 0 { return Err(format!("engram_gate_add_4slot L1 rc={rc2}")); }
                         } else {
-                            let rc = unsafe { wenfeng_kernels::nr_engine_engram_batch(gpu, 1, rdma_ptr as *const u16, m as i32) };
-                            if rc != 0 { return Err(format!("engram_batch L1 rc={rc}")); }
+                            let rc = unsafe { wenfeng_kernels::nr_engine_engram_batch_raw264(gpu, 1, rdma_ptr as *const u8, m as i32) };
+                            if rc != 0 { return Err(format!("engram_batch_raw264 L1 rc={rc}")); }
                         }
                     }
                     let t_s1_beg = if dec_prof { Some(Instant::now()) } else { None };
@@ -4888,27 +5151,26 @@ impl ResidentClusterEngine {
                     run_seg(1, 1, 14, ring)?;
                     let t_e14_beg = if dec_prof { Some(Instant::now()) } else { None };
 
-                    // L14 Engram (sync GPU first so L13 ffn_post finishes reading rdma_ptr before CPU overwrites it!)
+                    // L14 Engram: Rank 0 2-Hop Raw264 Broadcast + GPU Inline Dequant->MXFP8 (0-ULP identical!)
                     {
                         if let Some(rx_l14) = rx_l14_opt.take() {
                             let buf = rx_l14.recv().map_err(|_| "async engram L14 dropped".to_string())??;
                             unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); }
-                            unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), rdma_ptr as *mut u16, n_eng); }
+                            unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), rdma_ptr as *mut u8, n_eng_raw); }
                             ret_l14 = Some(buf);
                         } else {
                             unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); }
-                            unsafe { std::ptr::write_bytes(rdma_ptr as *mut u16, 0, n_eng); }
                         }
-                        ring.allreduce_inplace_bf16(n_eng).map_err(|e| format!("AR engram bf16 L14: {e}"))?;
+                        ring.bcast_from_rank_inplace(0, 0, n_eng_raw).map_err(|e| format!("BCAST engram raw264 L14: {e}"))?;
                         if m <= 64 {
-                            let rc = unsafe { wenfeng_kernels::nr_engine_engram_sharded_proj(gpu, 14, rdma_ptr as *const u16, m as i32) };
-                            if rc != 0 { return Err(format!("engram_sharded_proj L14 rc={rc}")); }
+                            let rc = unsafe { wenfeng_kernels::nr_engine_engram_sharded_proj_raw264(gpu, 14, rdma_ptr as *const u8, m as i32) };
+                            if rc != 0 { return Err(format!("engram_sharded_proj_raw264 L14 rc={rc}")); }
                             ring.allgather4_bf16(m * 6400, 0).map_err(|e| format!("AG4 engram L14: {e}"))?;
                             let rc2 = unsafe { wenfeng_kernels::nr_engine_engram_gate_add_4slot(gpu, 14, m as i32) };
                             if rc2 != 0 { return Err(format!("engram_gate_add_4slot L14 rc={rc2}")); }
                         } else {
-                            let rc = unsafe { wenfeng_kernels::nr_engine_engram_batch(gpu, 14, rdma_ptr as *const u16, m as i32) };
-                            if rc != 0 { return Err(format!("engram_batch L14 rc={rc}")); }
+                            let rc = unsafe { wenfeng_kernels::nr_engine_engram_batch_raw264(gpu, 14, rdma_ptr as *const u8, m as i32) };
+                            if rc != 0 { return Err(format!("engram_batch_raw264 L14 rc={rc}")); }
                         }
                     }
                     let t_s2_beg = if dec_prof { Some(Instant::now()) } else { None };
@@ -4934,13 +5196,13 @@ impl ResidentClusterEngine {
                     }
                     Ok(())
                 })();
-                if let Some(b) = ret_l1 { self.eng_bf16_buf = b; }
-                if let Some(b) = ret_l14 { self.eng_bf16_buf_l14 = b; }
+                if let Some(b) = ret_l1 { self.eng_raw_buf = b; }
+                if let Some(b) = ret_l14 { self.eng_raw_buf_l14 = b; }
                 if rx_l1_opt.is_some() {
-                    if let Ok(Ok(b)) = rx_l1_opt.unwrap().recv() { self.eng_bf16_buf = b; }
+                    if let Ok(Ok(b)) = rx_l1_opt.unwrap().recv() { self.eng_raw_buf = b; }
                 }
                 if rx_l14_opt.is_some() {
-                    if let Ok(Ok(b)) = rx_l14_opt.unwrap().recv() { self.eng_bf16_buf_l14 = b; }
+                    if let Ok(Ok(b)) = rx_l14_opt.unwrap().recv() { self.eng_raw_buf_l14 = b; }
                 }
                 res
             };
@@ -4959,6 +5221,16 @@ impl ResidentClusterEngine {
             if lm_head_mode == LM_HEAD_SKIP {
                 return Ok(Vec::new());
             }
+            // Skip trailing dummy SEG_BUCKETS pad rows (up to 31 rows) in Verify LM Head & AllGather!
+            let lm_valid_m = if spec_verify && lm_head_mode == LM_HEAD_ALL {
+                let mut v = m;
+                while v > 1 && slots[v - 1] == self.pad_slot {
+                    v -= 1;
+                }
+                v
+            } else {
+                m
+            };
             if use_top64 {
                 let cfgs = sample_cfgs.unwrap_or(&[]);
                 let est_out_m = if lm_head_mode == LM_HEAD_LAST_ONLY {
@@ -4966,7 +5238,7 @@ impl ResidentClusterEngine {
                 } else if lm_head_mode == LM_HEAD_SLOT_ENDS {
                     (0..m).filter(|&i| i + 1 == m || slots[i] != slots[i + 1]).count()
                 } else {
-                    m
+                    lm_valid_m
                 };
                 // Exact 1-Pass Full-Vocab (129,280) GPU Coupled Gumbel-Max for `top_p >= 1.0 && top_k == 0`!
                 // Eliminates 128x bitonic sort + 64x RDMA AllGather + CPU sort on c8/c16/c32_sampled (`KL = 0.0000000`)!
@@ -5002,12 +5274,13 @@ impl ResidentClusterEngine {
                         (om, ids, scs)
                     } else {
                         let last_only = if lm_head_mode == LM_HEAD_LAST_ONLY { 1 } else { 0 };
-                        let om = if last_only != 0 { 1 } else { m };
+                        let om = if last_only != 0 { 1 } else { lm_valid_m };
+                        let call_m = if last_only != 0 { m } else { lm_valid_m };
                         let mut ids = vec![0i32; om];
                         let mut scs = vec![0.0f32; om];
                         let rc = unsafe {
                             wenfeng_kernels::nr_engine_lm_head_gumbel_batch(
-                                self.gpu, m as i32, last_only,
+                                self.gpu, call_m as i32, last_only,
                                 inv_temps.as_ptr(), seeds.as_ptr(), ids.as_mut_ptr(), scs.as_mut_ptr(),
                             )
                         };
@@ -5023,7 +5296,7 @@ impl ResidentClusterEngine {
                     }
                     let mut recv_4x = vec![0u8; chunk_bytes * 4];
                     self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG head gumbel rc={e}"))?;
-                    let mut best_tokens = Vec::with_capacity(out_m);
+                    let mut best_tokens = Vec::with_capacity(if lm_head_mode == LM_HEAD_ALL { m } else { out_m });
                     for i in 0..out_m {
                         let mut best_id = -1i32;
                         let mut best_sc = f32::NEG_INFINITY;
@@ -5042,6 +5315,9 @@ impl ResidentClusterEngine {
                             }
                         }
                         best_tokens.push(if any_bad { -1 } else { best_id });
+                    }
+                    if lm_head_mode == LM_HEAD_ALL {
+                        best_tokens.resize(m, 0);
                     }
                     return Ok(best_tokens);
                 }
@@ -5067,12 +5343,13 @@ impl ResidentClusterEngine {
                     (om, ids, lgs)
                 } else {
                     let last_only = if lm_head_mode == LM_HEAD_LAST_ONLY { 1 } else { 0 };
-                    let om = if last_only != 0 { 1 } else { m };
+                    let om = if last_only != 0 { 1 } else { lm_valid_m };
+                    let call_m = if last_only != 0 { m } else { lm_valid_m };
                     let mut ids = vec![0i32; om * 64];
                     let mut lgs = vec![f32::NEG_INFINITY; om * 64];
                     let rc = unsafe {
                         wenfeng_kernels::nr_engine_lm_head_top64_batch(
-                            self.gpu, m as i32, last_only, ids.as_mut_ptr(), lgs.as_mut_ptr(),
+                            self.gpu, call_m as i32, last_only, ids.as_mut_ptr(), lgs.as_mut_ptr(),
                         )
                     };
                     if rc != 0 { return Err(format!("lm_head_top64_batch rc={rc}")); }
@@ -5087,7 +5364,7 @@ impl ResidentClusterEngine {
                 }
                 let mut recv_4x = vec![0u8; chunk_bytes * 4];
                 self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG head top64 rc={e}"))?;
-                let mut out_toks = Vec::with_capacity(out_m);
+                let mut out_toks = Vec::with_capacity(if lm_head_mode == LM_HEAD_ALL { m } else { out_m });
                 let cfgs = sample_cfgs.unwrap_or(&[]);
                 let mut cands = Vec::with_capacity(256);
                 for row in 0..out_m {
@@ -5104,6 +5381,9 @@ impl ResidentClusterEngine {
                     let cfg = cfgs.get(row).copied().unwrap_or_default();
                     let draft = spec_drafts.and_then(|ds| ds.get(row).copied()).unwrap_or(-1);
                     out_toks.push(sample_top256_spec_verify(&mut cands, cfg, draft));
+                }
+                if lm_head_mode == LM_HEAD_ALL {
+                    out_toks.resize(m, 0);
                 }
                 return Ok(out_toks);
             }
@@ -5129,12 +5409,13 @@ impl ResidentClusterEngine {
                 (om, ids, lgs)
             } else {
                 let last_only = if lm_head_mode == LM_HEAD_LAST_ONLY { 1 } else { 0 };
-                let om = if last_only != 0 { 1 } else { m };
+                let om = if last_only != 0 { 1 } else { lm_valid_m };
+                let call_m = if last_only != 0 { m } else { lm_valid_m };
                 let mut ids = vec![0i32; om];
                 let mut lgs = vec![0.0f32; om];
                 let rc = unsafe {
                     wenfeng_kernels::nr_engine_lm_head_batch(
-                        self.gpu, m as i32, last_only, ids.as_mut_ptr(), lgs.as_mut_ptr(),
+                        self.gpu, call_m as i32, last_only, ids.as_mut_ptr(), lgs.as_mut_ptr(),
                     )
                 };
                 if rc != 0 { return Err(format!("lm_head_batch rc={rc}")); }
@@ -5159,7 +5440,7 @@ impl ResidentClusterEngine {
                 }
             }
 
-            let mut best_tokens = Vec::with_capacity(out_m);
+            let mut best_tokens = Vec::with_capacity(if lm_head_mode == LM_HEAD_ALL { m } else { out_m });
             for i in 0..out_m {
                 let mut best_id = -1i32;
                 let mut best_lg = f32::NEG_INFINITY;
@@ -5178,6 +5459,9 @@ impl ResidentClusterEngine {
                     }
                 }
                 best_tokens.push(if any_bad { -1 } else { best_id });
+            }
+            if lm_head_mode == LM_HEAD_ALL {
+                best_tokens.resize(m, 0);
             }
             Ok(best_tokens)
         }
@@ -6158,6 +6442,15 @@ impl ResidentClusterEngine {
                     )
                 };
                 if rc != 0 { return Err(format!("ced dspark_seed_taps rc={rc}")); }
+            }
+            // Refresh outward-directed FP16 page bboxes for 64K..1M prompts (<0.3 ms once)
+            // so 100% lossless Exact Branch-and-Bound pruning activates immediately on decode!
+            if let Some(&last_pos) = positions.last() {
+                if last_pos >= 65_535 {
+                    let _ = unsafe {
+                        wenfeng_kernels::nr_engine_refresh_slot_page_bboxes(self.gpu, slots[0], last_pos + 1)
+                    };
+                }
             }
             self.last_lm_head_m = cur_m as i32;
             if lm_head_mode == LM_HEAD_SKIP {
