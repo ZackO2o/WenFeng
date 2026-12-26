@@ -959,8 +959,10 @@ fn parse_dsml_invoke_body(body: &str) -> String {
                 pos = content_start;
                 continue;
             }
-            let (val_end, next_pos) = find_matching_dsml_close(body, content_start, &["parameter", "param", "arg"])
-                .unwrap_or((body.len(), body.len()));
+            let Some((val_end, next_pos)) = find_matching_dsml_close(body, content_start, &["parameter", "param", "arg"]) else {
+                // Do not swallow the remaining parameters into an unclosed parameter value.
+                break;
+            };
             let raw_val = &body[content_start..val_end];
             if !pname.is_empty() {
                 let json_v = dsml_param_value_to_json(raw_val, string_attr.as_deref());
@@ -1035,15 +1037,14 @@ fn parse_dsml_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<P
                 pos = body_start;
                 continue;
             }
-            let (body_end, next_pos) =
+            let Some((body_end, next_pos)) =
                 find_matching_dsml_close(content, body_start, &["invoke", "call", "function"])
-                    .unwrap_or_else(|| {
-                        // Tolerate truncated final invoke before EOS or next invoke
-                        let end = find_next_dsml_tag(content, body_start, true)
-                            .map(|(s, _)| s)
-                            .unwrap_or(content.len());
-                        (end, end)
-                    });
+            else {
+                // Never emit a partially salvaged call from an unclosed/truncated invoke
+                // (e.g. {"file_path": ...} missing "content" at max_tokens).
+                last_dsml_end = content.len();
+                break;
+            };
             if name_allowed {
                 let args_json = parse_dsml_invoke_body(&content[body_start..body_end]);
                 calls.push(ParsedToolCall {
@@ -3130,10 +3131,10 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                 let _ = emit_openai_calls(stream, &rem_calls, &mut tool_parser.next_call_idx, &mut role_sent);
             }
         }
-        let fin_reason = if tool_calls_emitted {
-            "tool_calls"
-        } else if !hit_stop && comp_toks >= params.max_tokens {
+        let fin_reason = if !hit_stop && comp_toks >= params.max_tokens {
             "length"
+        } else if tool_calls_emitted {
+            "tool_calls"
         } else {
             "stop"
         };
@@ -3235,13 +3236,17 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     Some(ref s) if !s.trim().is_empty() => format!("\"{}\"", json_escape(s)),
                     _ => "null".to_string(),
                 };
+                let tc_finish = if !hit_stop && comp_toks >= params.max_tokens { "length" } else { "tool_calls" };
                 let resp = format!(
-                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_field},\"reasoning_content\":\"{}\",\"tool_calls\":{tc_json}}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
+                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_field},\"reasoning_content\":\"{}\",\"tool_calls\":{tc_json}}},\"finish_reason\":\"{tc_finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
                     unix_ts(), json_escape(&reasoning),
                     prompt_len, comp_toks, reasoning_toks, prompt_len + comp_toks as usize, cached_toks, reasoning_toks
                 );
                 return send_http(stream, "200 OK", "application/json", &resp);
             }
+            // No complete tool calls (e.g. truncated/malformed DSML): strip incomplete DSML markup so raw
+            // tags never leak into message.content; finish_reason below reports "length" on max_tokens.
+            content = strip_dsml_tool_blocks(&content);
         } else {
             // Suppress-mode zero-leak guard: strip any hallucinated DSML/<tool_call> blocks when no tools are active!
             content = strip_dsml_tool_blocks(&content);
@@ -6083,6 +6088,19 @@ mod tests {
         assert!(formatted.contains("\"name\":\"get_cluster_temp\""));
         assert!(formatted.contains("\"arguments\":\"{\\\"rank\\\":2}\""));
         assert_eq!(parsed.residual_content, None);
+    }
+
+    #[test]
+    fn test_parse_model_tool_calls_rejects_unclosed_truncated_invoke() {
+        let valid = vec!["write_file".to_string()];
+        let trunc = "<｜DSML｜ invoke name=\"write_file\"><｜DSML｜ parameter name=\"file_path\" string=\"true\">/tmp/a.svg</｜DSML｜ parameter><｜DSML｜ parameter name=\"content\" string=\"true\"><svg>";
+        assert!(parse_model_tool_calls(trunc, &valid).is_none(), "unclosed invoke must not produce partial tool calls");
+
+        let full = "<｜DSML｜ invoke name=\"write_file\"><｜DSML｜ parameter name=\"file_path\" string=\"true\">/tmp/a.svg</｜DSML｜ parameter><｜DSML｜ parameter name=\"content\" string=\"true\"><svg><rect/></svg></｜DSML｜ parameter></｜DSML｜ invoke>";
+        let p = parse_model_tool_calls(full, &valid).expect("complete invoke parses");
+        assert_eq!(p.calls.len(), 1);
+        let v = parse_json(&p.calls[0].arguments_json).expect("valid JSON");
+        assert_eq!(v.get("content").and_then(|x| x.as_str()), Some("<svg><rect/></svg>"));
     }
 
     #[test]

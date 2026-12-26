@@ -269,27 +269,31 @@ impl StreamToolParser {
                     continue;
                 }
             }
-            // 2b. Self-closing `<｜DSML｜ invoke name="..."/>` without a separate closing tag
+            // 2b. Self-closing `<｜DSML｜ invoke name="..."/>` without a separate closing tag.
+            // Only the first `>` after `invoke` can close the opening tag: a `/>` inside parameter bodies
+            // (e.g. SVG `<rect/>` or HTML `<meta/>`) must NOT be mistaken for a self-closing invoke.
             if let Some(inv_start) = self.tool_buf.find("invoke") {
-                if let Some(rel_sc) = self.tool_buf[inv_start..].find("/>") {
-                    let seg_end = inv_start + rel_sc + 2;
-                    let seg = self.tool_buf[..seg_end].to_string();
-                    if seg.contains("name=") {
-                        if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
-                            if !parsed.calls.is_empty() {
-                                if let Some(res) = parsed.residual_content {
-                                    emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
+                if let Some(gt_rel) = self.tool_buf[inv_start..].find('>') {
+                    let seg_end = inv_start + gt_rel + 1;
+                    if self.tool_buf[..seg_end].ends_with("/>") {
+                        let seg = self.tool_buf[..seg_end].to_string();
+                        if seg.contains("name=") {
+                            if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
+                                if !parsed.calls.is_empty() {
+                                    if let Some(res) = parsed.residual_content {
+                                        emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
+                                    }
+                                    if !self.suppress_mode {
+                                        emit_calls.extend(parsed.calls);
+                                    }
+                                    self.tool_buf.drain(..seg_end);
+                                    continue;
                                 }
-                                if !self.suppress_mode {
-                                    emit_calls.extend(parsed.calls);
-                                }
+                            }
+                            if self.suppress_mode {
                                 self.tool_buf.drain(..seg_end);
                                 continue;
                             }
-                        }
-                        if self.suppress_mode {
-                            self.tool_buf.drain(..seg_end);
-                            continue;
                         }
                     }
                 }
@@ -496,11 +500,16 @@ impl StreamToolParser {
                 }
                 emit_calls.extend(parsed.calls);
             } else {
-                // Not a real tool call (e.g., normal ```json code fence in prose) — emit untouched,
-                // while stripping any stray leading/standalone DSML closing wrapper tags!
-                let cleaned = strip_leading_dsml_closing_wrappers(&rem);
+                // Not a complete tool call (incomplete DSML tail at EOS, or normal ```json fence in prose).
+                // Never leak incomplete DSML/parameter closing tags into streamed content, while keeping
+                // non-DSML prose and code fences untouched.
+                let cleaned = if rem.contains("DSML") || rem.contains("<dsml:") || rem.contains("<tool_call") {
+                    crate::strip_dsml_tool_blocks(&rem)
+                } else {
+                    strip_leading_dsml_closing_wrappers(&rem).to_string()
+                };
                 if !cleaned.is_empty() {
-                    emit_text.push_str(cleaned);
+                    emit_text.push_str(&cleaned);
                 }
             }
         }
@@ -524,6 +533,85 @@ mod tests {
         let (tf, cf) = p.finish();
         assert!(tf.is_empty());
         assert!(cf.is_empty());
+    }
+
+    #[test]
+    fn test_stream_tool_parser_write_file_with_self_closing_svg_never_truncates_or_leaks() {
+        let file_path = "/home/user/.zcode/workspace/part_svg_a.html";
+        let svg = "<html><body><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 200\"><defs><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"red\"/></linearGradient></defs><rect x=\"10\" y=\"10\" width=\"80\" height=\"80\" fill=\"url(#g)\"/><circle cx=\"50\" cy=\"50\" r=\"20\"/><path d=\"M0 0 L10 10\"/></svg></body></html>";
+        let msg = format!(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">{file_path}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">{svg}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n"
+        );
+        let valid = vec!["write_file".to_string()];
+
+        let mut chunk_sets: Vec<Vec<String>> = Vec::new();
+        chunk_sets.push(vec![msg.clone()]);
+        chunk_sets.push(msg.chars().map(|c| c.to_string()).collect());
+        let mut irregular = Vec::new();
+        let chars: Vec<char> = msg.chars().collect();
+        let mut i = 0usize;
+        let sizes = [3usize, 17, 1, 29, 5, 43, 2, 11];
+        let mut si = 0usize;
+        while i < chars.len() {
+            let e = (i + sizes[si % sizes.len()]).min(chars.len());
+            irregular.push(chars[i..e].iter().collect::<String>());
+            i = e;
+            si += 1;
+        }
+        chunk_sets.push(irregular);
+
+        for chunks in chunk_sets {
+            let mut p = StreamToolParser::new(true, valid.clone());
+            let mut prose = String::new();
+            let mut calls = Vec::new();
+            for ch in &chunks {
+                let (t, c) = p.push_content(ch);
+                prose.push_str(&t);
+                calls.extend(c);
+            }
+            let (tf, cf) = p.finish();
+            prose.push_str(&tf);
+            calls.extend(cf);
+
+            assert!(!prose.contains("DSML") && !prose.contains("<rect") && !prose.contains("<circle"), "leaked content: {prose}");
+            assert_eq!(calls.len(), 1, "expected exactly 1 tool call");
+            assert_eq!(calls[0].name, "write_file");
+            let v = crate::parse_json(&calls[0].arguments_json).expect("arguments must be valid JSON");
+            assert_eq!(v.get("file_path").and_then(|x| x.as_str()), Some(file_path));
+            assert_eq!(v.get("content").and_then(|x| x.as_str()), Some(svg));
+        }
+    }
+
+    #[test]
+    fn test_stream_tool_parser_true_self_closing_invoke_still_works() {
+        let mut p = StreamToolParser::new(true, vec!["ping".to_string()]);
+        let (t1, c1) = p.push_content("<｜DSML｜ invoke name=\"ping\"/>");
+        let (t2, c2) = p.finish();
+        assert_eq!(t1.len() + t2.len(), 0);
+        let mut calls = c1;
+        calls.extend(c2);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "ping");
+    }
+
+    #[test]
+    fn test_stream_tool_parser_truncated_invoke_never_emits_partial_call_or_raw_dsml() {
+        let mut p = StreamToolParser::new(true, vec!["write_file".to_string()]);
+        let mut prose = String::new();
+        let mut calls = Vec::new();
+        for piece in [
+            "<｜DSML｜ invoke name=\"write_file\"><｜DSML｜ parameter name=\"file_path\" string=\"true\">/tmp/a.svg</｜DSML｜ parameter>",
+            "<｜DSML｜ parameter name=\"content\" string=\"true\"><svg><rect x=\"1\"",
+        ] {
+            let (t, c) = p.push_content(piece);
+            prose.push_str(&t);
+            calls.extend(c);
+        }
+        let (tf, cf) = p.finish();
+        prose.push_str(&tf);
+        calls.extend(cf);
+        assert!(calls.is_empty(), "truncated invoke must not emit partial tool calls");
+        assert!(!prose.contains("DSML") && !prose.contains("parameter"), "truncated DSML leaked: {prose}");
     }
 
     #[test]
