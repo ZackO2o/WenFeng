@@ -801,10 +801,18 @@ pub fn prepare_image(src: &ImageSource, vc: &VisionConfig) -> Result<PreparedIma
     };
     if let Some(key) = cache_key {
         if let Ok(mut guard) = prep_image_cache().lock() {
-            if guard.len() >= 64 {
-                guard.remove(0);
+            // Cap prep_image_cache by BOTH entry count (<= 64) AND total BF16 byte budget (<= 128 MiB)
+            // so heavy multi-image workloads never bloat Rank 0 UMA!
+            const MAX_PREP_CACHE_BYTES: usize = 128 * 1024 * 1024;
+            let new_bytes = prepared.patches_bf16.len() * 2;
+            let mut cur_bytes: usize = guard.iter().map(|(_, p)| p.patches_bf16.len() * 2).sum();
+            while !guard.is_empty() && (guard.len() >= 64 || cur_bytes + new_bytes > MAX_PREP_CACHE_BYTES) {
+                let evicted = guard.remove(0);
+                cur_bytes = cur_bytes.saturating_sub(evicted.1.patches_bf16.len() * 2);
             }
-            guard.push((key, prepared.clone()));
+            if new_bytes <= MAX_PREP_CACHE_BYTES {
+                guard.push((key, prepared.clone()));
+            }
         }
     }
     Ok(prepared)

@@ -70,17 +70,41 @@ impl JsonSchemaSpec {
         }
     }
 
+    /// Resolves local JSON Pointer `$ref` (`#/$defs/...` or `#/definitions/...`) against the root schema.
+    fn resolve_ref<'a>(root: &'a JsonVal, node: &'a JsonVal, depth: u8) -> &'a JsonVal {
+        if depth >= 8 {
+            return node;
+        }
+        let Some(ref_str) = node.get("$ref").and_then(|v| v.as_str()) else {
+            return node;
+        };
+        let Some(ptr) = ref_str.strip_prefix("#/") else {
+            return node;
+        };
+        let mut cur = root;
+        for seg in ptr.split('/') {
+            let decoded = seg.replace("~1", "/").replace("~0", "~");
+            match cur.get(&decoded) {
+                Some(next) => cur = next,
+                None => return node,
+            }
+        }
+        Self::resolve_ref(root, cur, depth + 1)
+    }
+
     /// Compiles a root-object JSON Schema `JsonVal` into a fast byte-level constraint table.
     /// Returns `None` if the schema is not a constrained object schema (falling back to generic JSON).
     pub fn from_json_val(schema: &JsonVal) -> Option<Self> {
-        let obj = schema.as_obj()?;
+        let resolved_root = Self::resolve_ref(schema, schema, 0);
+        let obj = resolved_root.as_obj()?;
         let props_obj = obj.get("properties").and_then(|v| v.as_obj())?;
         if props_obj.is_empty() || props_obj.len() > 64 {
             return None;
         }
         let mut props = Vec::with_capacity(props_obj.len());
         let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(props_obj.len());
-        for (k, pv) in props_obj {
+        for (k, raw_pv) in props_obj {
+            let pv = Self::resolve_ref(schema, raw_pv, 0);
             let mut allowed_types = Self::parse_type_mask(pv.get("type"));
             let mut str_enums = Vec::new();
             if let Some(en) = pv.get("enum").and_then(|v| v.as_arr()) {
@@ -100,9 +124,10 @@ impl JsonSchemaSpec {
                 }
             }
             if allowed_types == SCHEMA_TYPE_ANY {
-                if let Some(any_arr) = pv.get("anyOf").and_then(|v| v.as_arr()) {
+                if let Some(any_arr) = pv.get("anyOf").or_else(|| pv.get("oneOf")).and_then(|v| v.as_arr()) {
                     let mut m = 0u8;
-                    for sub in any_arr {
+                    for raw_sub in any_arr {
+                        let sub = Self::resolve_ref(schema, raw_sub, 0);
                         m |= Self::parse_type_mask(sub.get("type"));
                     }
                     if m != 0 {
@@ -613,6 +638,10 @@ impl JsonGrammarFsm {
                         if self.at_root_obj() {
                             if let Some(ref sc) = self.schema {
                                 if let Some(pidx) = sc.find_prop(&self.cur_key_buf) {
+                                    // Reject duplicate root property keys cleanly
+                                    if (self.seen_req_mask & (1u64 << pidx)) != 0 {
+                                        return false;
+                                    }
                                     self.active_prop = Some(pidx);
                                     self.seen_req_mask |= 1u64 << pidx;
                                 } else if !sc.additional_properties {
@@ -790,7 +819,8 @@ impl JsonGrammarFsm {
                     false
                 }
             }
-            Phase::Done => is_ws,
+            // Forbid unbounded trailing edge-padding whitespace after root close: force TOK_EOS!
+            Phase::Done => false,
         }
     }
 
@@ -1143,5 +1173,40 @@ mod tests {
         assert_eq!((m1[0] >> 3) & 1, 1);
         fsm.advance_committed(3, &vocab);
         assert!(fsm.is_complete());
+    }
+
+    #[test]
+    fn test_compiled_json_schema_resolves_local_defs_ref_and_rejects_dup_keys_and_padding() {
+        let schema_json = crate::json::parse_json(
+            r##"{
+                "$defs": {
+                    "Role": {"type": "string", "enum": ["admin", "user"]}
+                },
+                "type": "object",
+                "properties": {
+                    "role": {"$ref": "#/$defs/Role"},
+                    "ok": {"type": "boolean"}
+                },
+                "required": ["role", "ok"],
+                "additionalProperties": false
+            }"##,
+        )
+        .unwrap();
+        let spec = Arc::new(JsonSchemaSpec::from_json_val(&schema_json).expect("$ref schema must compile"));
+        let pieces = ["<s>", "</s>", "{", "}", "\"role\"", "\"ok\"", ":", ",", "\"admin\"", "\"bad\"", "true", "   "];
+        let vocab = JsonVocabTable::from_pieces(&pieces);
+        let mut fsm = JsonGrammarFsm::with_schema(spec, false);
+        for tok in [2, 4, 6, 8, 7] {
+            fsm.advance_committed(tok, &vocab);
+        }
+        // Duplicate key "role" must be rejected!
+        assert!(fsm.try_step_token(4, &vocab).is_none());
+        for tok in [5, 6, 10, 3] {
+            fsm.advance_committed(tok, &vocab);
+        }
+        assert!(fsm.is_complete());
+        // Trailing edge whitespace padding must be rejected; only EOS allowed!
+        assert!(fsm.try_step_token(11, &vocab).is_none());
+        assert!(fsm.try_step_token(TOK_EOS, &vocab).is_some());
     }
 }

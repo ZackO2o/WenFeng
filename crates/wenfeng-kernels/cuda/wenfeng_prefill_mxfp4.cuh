@@ -392,14 +392,19 @@ static cublasLtMatmulDesc_t np4_lt_get_immutable_desc(
         idx = (idx + 1) & (kDescCap - 1);
     }
     if (n_used >= (kDescCap * 3) / 4) {
-        // Safe full-flush only after stream sync so no in-flight matmul references any destroyed desc!
-        cudaStreamSynchronize(stream);
-        for (int i = 0; i < kDescCap; ++i) {
-            if (tbl[i].used && tbl[i].desc) cublasLtMatmulDescDestroy(tbl[i].desc);
-            tbl[i] = Np4LtDescEntry{};
+        // Safe full-flush only outside CUDA Graph capture so we never invalidate an active capture!
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusActive) {
+            if (n_used >= kDescCap - 1) return nullptr;
+        } else {
+            cudaStreamSynchronize(stream);
+            for (int i = 0; i < kDescCap; ++i) {
+                if (tbl[i].used && tbl[i].desc) cublasLtMatmulDescDestroy(tbl[i].desc);
+                tbl[i] = Np4LtDescEntry{};
+            }
+            n_used = 0;
+            idx = static_cast<int>(h & (kDescCap - 1));
         }
-        n_used = 0;
-        idx = static_cast<int>(h & (kDescCap - 1));
     }
     cublasLtMatmulDesc_t desc = nullptr;
     if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
@@ -460,6 +465,10 @@ static Np4LtCacheEntry* np4_lt_find_or_create(
     if (n_entries < kLtCacheCap) {
         slot = n_entries++;
     } else {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusActive) {
+            return nullptr;
+        }
         cudaStreamSynchronize(stream);
         slot = evict_cursor;
         evict_cursor = (evict_cursor + 1) % kLtCacheCap;
@@ -2126,6 +2135,7 @@ void np4_idx_q8_quest_mxfp4_top512_kernel(
 // 2) 3-CTA/SM 100%-SMEM Candidate-Block MXFP4 Top-512 Scorer (8x faster @ 128K, 64x @ 1M!)
 // ============================================================================
 __device__ __forceinline__ uint32_t np4_f32_to_ordered_u32(float v) {
+    if (isnan(v)) return 0u;
     uint32_t u = __float_as_uint(v);
     uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
     return u ^ mask;
@@ -2963,7 +2973,9 @@ __global__ void np4_engram_unpack_raw272_to_mxfp8_kernel(
 }
 
 __device__ __forceinline__ uint8_t np4_ue8m0_from_amax_fp8(float amax) {
-    float raw = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
+    // Branchless NaN/+Inf preserving clamp: NaN/+Inf keep exponent 0xFF (255u) without extra registers!
+    float clamped = (amax >= 1e-4f) ? amax : ((amax == amax) ? 1e-4f : amax);
+    float raw = clamped * (1.0f / 448.0f);
     uint32_t bits = __float_as_uint(raw);
     uint32_t exp  = (bits >> 23) & 0xFFu;
     if ((bits & 0x7FFFFFu) != 0u && exp < 254u) exp += 1u;
@@ -5263,7 +5275,14 @@ __global__ void np4_qnorm_quant_swz_kernel(
         const float amax = fmaxf(am16, __shfl_xor_sync(0xFFFFFFFFu, am16, 16));
         const uint8_t sc = np4_ue8m0_from_amax_fp8(amax);
         const float inv_s = __uint_as_float(((sc >= 254u) ? 1u : (254u - static_cast<uint32_t>(sc))) << 23);
-        dst_q[col] = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
+        const float sv = v * inv_s;
+        __nv_fp8_e4m3 q_el;
+        if (isfinite(sv)) {
+            q_el = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sv)));
+        } else {
+            q_el.__x = 0x7Fu;
+        }
+        dst_q[col] = q_el;
         if (lane == 0) {
             if (swz_sc) qa_sc[swz_row + static_cast<size_t>(b >> 2) * 512ULL + (b & 3)] = sc;
             else        qa_sc[static_cast<size_t>(m) * 40ULL + b] = sc;
@@ -10595,7 +10614,7 @@ void np4_idx_paged_grouped_splitk_mxfp8_kernel(
         int max_cl = 0;
         #pragma unroll
         for (int q = 0; q < 16; ++q) max_cl = max(max_cl, S.smCLen[q]);
-        if (max_cl <= 512) continue;
+        if (max_cl <= 512) { __syncthreads(); continue; }
 
         const int n_pages = (max_cl + 63) >> 6;
         const int p_per   = (n_pages + n_splits - 1) / n_splits;
@@ -10611,6 +10630,7 @@ void np4_idx_paged_grouped_splitk_mxfp8_kernel(
                 part_i[base + tid]       = -1;
                 part_i[base + tid + 256] = -1;
             }
+            __syncthreads();
             continue;
         }
 
@@ -10950,13 +10970,13 @@ void np4_idx_paged_grouped_score_mxfp8_kernel(
         int max_cl = 0;
         #pragma unroll
         for (int q = 0; q < 16; ++q) max_cl = max(max_cl, S.smCLen[q]);
-        if (max_cl <= 512) continue;
+        if (max_cl <= 512) { __syncthreads(); continue; }
 
         const int n_pages = (max_cl + 63) >> 6;
         const int p_per   = (n_pages + n_splits - 1) / n_splits;
         const int p_beg   = sub * p_per;
         const int p_end   = min(n_pages, p_beg + p_per);
-        if (p_beg >= p_end) continue;
+        if (p_beg >= p_end) { __syncthreads(); continue; }
 
     for (int b = wid; b < q_len * 128; b += 8) {
         const int ql = b >> 7;
@@ -11105,6 +11125,7 @@ void np4_idx_paged_grouped_score_mxfp8_kernel(
 }
 
 __device__ __forceinline__ uint32_t np4_f32_to_radix_key(float f) {
+    if (isnan(f)) return 0u;
     uint32_t u = __float_as_uint(f);
     uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
     return u ^ mask;

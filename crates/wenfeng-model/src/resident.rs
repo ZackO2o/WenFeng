@@ -1467,9 +1467,16 @@ impl PagedKvPool {
         self.lru_tick += 1;
         let tick = self.lru_tick;
 
-        let mut parent_h = kv_salt;
-        let mut hashes: Vec<(u64, u64, [i32; PREFIX_BLOCK_TOKENS], u64)> = Vec::with_capacity(total_blocks);
-        for b in 0..total_blocks {
+        // O(new_blocks) incremental prefix hashing: resume from last pinned block hash instead of
+        // re-hashing all 0..already_pinned blocks on 220K+ multi-turn resumes!
+        let new_blocks = total_blocks - already_pinned;
+        let mut parent_h = if already_pinned > 0 {
+            *self.slot_pinned_prefixes[slot].last().unwrap_or(&kv_salt)
+        } else {
+            kv_salt
+        };
+        let mut hashes: Vec<(u64, u64, [i32; PREFIX_BLOCK_TOKENS], u64)> = Vec::with_capacity(new_blocks);
+        for b in already_pinned..total_blocks {
             let mut chunk = [0i32; PREFIX_BLOCK_TOKENS];
             chunk.copy_from_slice(&prompt_tokens[b * PREFIX_BLOCK_TOKENS..(b + 1) * PREFIX_BLOCK_TOKENS]);
             let mm_h = block_mm_hash(b, image_spans);
@@ -1478,7 +1485,6 @@ impl PagedKvPool {
             parent_h = h;
         }
 
-        let new_blocks = total_blocks - already_pinned;
         if self.slot_pages[slot][0].len() < new_blocks
             || self.slot_pages[slot][1].len() < new_blocks
             || self.slot_pages[slot][2].len() < new_blocks
@@ -1491,7 +1497,7 @@ impl PagedKvPool {
         let mut pt_swapped = false;
         let mut committed_k = 0usize;
         for k in 0..new_blocks {
-            let (h, p_hash, chunk, mm_h) = hashes[already_pinned + k];
+            let (h, p_hash, chunk, mm_h) = hashes[k];
             if let Some(existing_matches) = self.prefix_cache.get(&h).map(|e| !e.tainted && e.tokens == chunk && e.mm_hash == mm_h) {
                 if !existing_matches {
                     // Ultra-rare 64-bit hash collision: stop safely without touching remaining pages.

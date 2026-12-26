@@ -177,12 +177,14 @@ fn enforce_gb10_clock_cap(role: &str) {
         return;
     };
     let _ = std::process::Command::new("nvidia-smi")
+        .env("LC_ALL", "C")
         .args(["-pm", "1"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
     let range = format!("{min_mhz},{max_mhz}");
     match std::process::Command::new("nvidia-smi")
+        .env("LC_ALL", "C")
         .args(["-lgc", &range])
         .output()
     {
@@ -281,13 +283,45 @@ fn cmd_probe(gid_index: i32) -> ExitCode {
     if reps.is_empty() { eprintln!("No HCAs detected."); return ExitCode::FAILURE; }
     for r in &reps {
         let lat = if r.loopback_post_us >= 0.0 { format!("{:.2} us", r.loopback_post_us) } else { "n/a".into() };
+        let deg = if r.active != 0 && r.link_speed_gbps < 100 { " [WARN: DEGRADED <100G!]" } else { "" };
         println!(
-            "  {:14} | active={} | MTU={:4}B | link={:3}Gbps | lockless_TD={} | max_inline={:3}B | loopback={}",
-            r.name(), r.active, r.mtu_bytes, r.link_speed_gbps, r.td_supported, r.max_inline_data, lat
+            "  {:14} | active={} | MTU={:4}B | link={:3}Gbps | lockless_TD={} | max_inline={:3}B | loopback={}{}",
+            r.name(), r.active, r.mtu_bytes, r.link_speed_gbps, r.td_supported, r.max_inline_data, lat, deg
         );
     }
     if let Some(hint) = wenfeng_fabric::suggest_cli_topology(&reps) {
         println!("  Topology hint: {hint}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // DGX Spark / GB10 Pitfall Self-Diagnostics (kernel 7.0.0-1019 4K, NVMe CSTS/state, GPU clock/temp, cpuidle)
+        if let Ok(rel) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+            let rel = rel.trim();
+            extern "C" { fn getpagesize() -> i32; }
+            let ps = unsafe { getpagesize() };
+            println!("  Host kernel    : {rel} (pagesize={ps}B)");
+            if rel.starts_with("7.0.0-1019") && ps == 4096 {
+                eprintln!("  [WARN] Kernel {rel} with 4 KiB pages is known to hit ibv_reg_mr_iova2 ENOMEM & TCP csum bugs — prefer 64k kernel or 6.17!");
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir("/sys/class/nvme") {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("nvme");
+                let st = std::fs::read_to_string(p.join("state")).unwrap_or_default();
+                let model = std::fs::read_to_string(p.join("model")).unwrap_or_default();
+                let fw = std::fs::read_to_string(p.join("firmware_rev")).unwrap_or_default();
+                let st_t = st.trim();
+                let warn = if st_t != "live" { " [WARN: NOT LIVE!]" } else { "" };
+                println!("  NVMe {name:6}    : state={st_t} model={} fw={}{warn}", model.trim(), fw.trim());
+            }
+        }
+        let tele = wenfeng_serve::scheduler::probe_gpu_telemetry_once();
+        if let (Some(t), Some(c)) = (tele.gpu_temp_c, tele.gpu_clock_mhz) {
+            let clk_w = if c <= 900 { " [WARN: LOW/STUCK CLOCK <=900 MHz!]" } else { "" };
+            let tmp_w = if t >= 83.0 { " [WARN: HIGH TEMP >=83C!]" } else { "" };
+            println!("  GPU telemetry  : {} | temp={:.0}C{tmp_w} | clk={} MHz{clk_w}", tele.gpu_name, t, c);
+        }
     }
     ExitCode::SUCCESS
 }

@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.14.1</h1>
+<h1 align="center">WenFeng v1.15.0</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -13,29 +13,29 @@
 
 <p align="center">
   <strong>Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Direct Hugging Face Safetensors Inference Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% True Native <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong>Information-Theoretic Context Guard &amp; <code>&gt;1M</code> Fail-Closed Distill &middot; <code>201.4 tok/s</code> @ <code>150K</code> 1M-PLD Recall &middot; Swarm CoW Fanout &middot; <code>17,508 tok/s</code> SP4 Peak &middot; TRUE <code>1M</code> in <code>73.87 s</code> &middot; <code>393.5 tok/s</code> <code>C=32</code></strong> &middot; <code>271/271</code> 0-Spill &middot; <code>165/165</code> Tests</em>
+  <em>100% True Native <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>414.0 tok/s</code> <code>C=32</code> Record &middot; 25-Group Production Pitfall Hardening &middot; Chunked Multi-Image RDMA &middot; <code>17,508 tok/s</code> SP4 Peak &middot; TRUE <code>1M</code> in <code>73.87 s</code></strong> &middot; <code>271/271</code> 0-Spill &middot; <code>173/173</code> Tests</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.14.1-10b981?style=flat-square" alt="Release v1.14.1" />
+  <img src="https://img.shields.io/badge/release-v1.15.0-10b981?style=flat-square" alt="Release v1.15.0" />
   <img src="https://img.shields.io/badge/Context_Intel-3--Regime_Gate_%C2%B7_128B_Bloom_%C2%B7_HMAC--SHA256-06b6d4?style=flat-square" alt="Context Intel" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR_LDGSTS-0ea5e9?style=flat-square" alt="271/271 0-Spill 0-Odd-UR LDGSTS" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill 17,508 tok/s" />
   <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_in_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold 73.87s" />
-  <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse 393.5 tok/s" />
-  <img src="https://img.shields.io/badge/Tests-165%2F165_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="165/165 Tests PASS" />
+  <img src="https://img.shields.io/badge/C%3D32_Diverse-414.0_tok%2Fs_(32%2F32_Distinct)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse 414.0 tok/s" />
+  <img src="https://img.shields.io/badge/Tests-173%2F173_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="173/173 Tests PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="0 Crates" />
   <img src="https://img.shields.io/badge/ClockGuard-%3C%3D2200_MHz_Safe-8b5cf6?style=flat-square" alt="ClockGuard 2200 MHz" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0 License" />
 </p>
 
-![WenFeng v1.14.1 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
+![WenFeng v1.15.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
 
 ---
 
 ## At a Glance — What These Numbers Mean in Plain English
 
-You don't need to be a CUDA engineer to understand what WenFeng v1.14.1 delivers on **4&times; NVIDIA DGX Spark (GB10)** running the unmodified **552B `DeepSeek-V4.1-Flash-1214`** model:
+You don't need to be a CUDA engineer to understand what WenFeng v1.15.0 delivers on **4&times; NVIDIA DGX Spark (GB10)** running the unmodified **552B `DeepSeek-V4.1-Flash-1214`** model:
 
 | Everyday Scenario | Real-Silicon Result (`--mode lossless`) | What It Feels Like |
 |---|---:|---|
@@ -44,10 +44,30 @@ You don't need to be a CUDA engineer to understand what WenFeng v1.14.1 delivers
 | **🧬 Long-context live LoRA serving (`311K` cold `NearCyber` `wq_b` LoRA)** | **`15,065 tok/s`** (`20.63 s`, `100%` NIAH) + **`7/7`** concurrent model aliases | Serves 6 hot-loaded LoRA/GLP models alongside base 552B simultaneously at >15K tok/s cold prefill with zero accuracy loss. |
 | **🤖 Autonomous coding agents (`3.5K` system+tools prefix + tool calls)** | **`98.2%` cache hit** + **`174.6 tok/s`** file edits + **`0/7`** DSML leaks | Every new Agent turn skips ~96–98% of system+tools prefill, emits clean parallel tool calls, and cancels mid-`<think>` disconnects in `0.225 s`. |
 | **⚡ Follow-up question on cached context (`32K` / `256K`)** | **`0.028 s`** (`1.28M tok/s`) / **`0.028 s`** (`8.59M tok/s`) | Instantaneous multi-turn coding &amp; chat — cached context resumes in 28 ms with bit-identical `T=0` output (`match=true`). |
-| **✍️ Serving 1 user vs 32 simultaneous diverse users (`C=32`)** | **`121.0`** (Math) · **`117.3`** (Code) · **`393.5 tok/s`** (`C=32`, `372.3 @ T=1.0`) | New all-time `C=32` record (`393.5 tok/s`, `32/32` PASS, **`1 ms` TTFT spread** `0.544s/0.545s`) powered by 2-barrier Ring4 A2A + 3-bit RAM Engram scales. |
+| **✍️ Serving 1 user vs 32 simultaneous diverse users (`C=32`)** | **`121.0`** (Math) · **`117.3`** (Code) · **`414.0 tok/s`** (`C=32`, `291.1` @ `C=16`) | New all-time lossless `C=32` record (**`414.0 tok/s`**, `32/32` distinct PASS) powered by non-stalling decode scheduling, condvar-parked Ring4 reducer pool, and 2-barrier Ring4 A2A. |
 | **🛡️ Memory headroom &amp; 8-tenant production storm (`14/14` PASS)** | **`+3.78 GiB`** reclaimed UMA (`22.82 GiB` Rank 0 free) · **`14.22 s`** storm · **`0` new Xids** | 3-bit differential UE8M0 Engram scales halve scale RAM (`5.72 → 2.86 GiB`) with `0` scale NVMe IOPS and `0 B` swap growth under full multi-tenant load. |
 
 ---
+
+## What's New in WenFeng v1.15.0 (25-Group Production Pitfall Zero-Out, `414.0 tok/s` `C=32` Record, Chunked Multi-Image RDMA &amp; PR #24/#25 Integration)
+
+**100% original zero-crate pure-Rust + CUDA `sm_121a` root-cause hardening** with **zero math degradation (`ΔNLL = 0.00000000`, `271/271` 0-Spill &amp; 0-Odd-UR `LDGSTS`)**, certified live across all 4 GB10 nodes on `0912` (**`173/173` unit tests PASS**, **`7/7` live pitfall proofs PASS**, **`3/3` adversarial probes PASS**, **`414.0 tok/s` `C=32` &amp; `291.1 tok/s` `C=16` new records**, **`0` new Xids**, **`0 B` swap growth**):
+
+1. **🛠️ Streaming DSML, 6-Path Truncation Safety &amp; `tool_choice="none"` Prefix Preservation (`tool_stream.rs`, `lib.rs`, `tokenizer.rs`, `grammar.rs` — incorporates PR #25 by `@DCH126-coder` + cross-protocol hardening)**:
+   - **Zero SVG/HTML `/>` Truncation**: Self-closing `<invoke/>` detection now inspects only the first `>` of the opening tag (verified live: streaming `write_file` with `<rect/>` / `<circle/>` returns 100% intact SVG, `0` leaks).
+   - **Zero Partial Tool Salvage Across All 6 Paths**: Unclosed `<invoke>` / `<parameter>` / legacy calls at `max_tokens` are never salvaged, raw DSML is scrubbed, and OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, and `/v1/responses` (stream &amp; non-stream) all prioritize `loop_detected` → `length`/`max_tokens`/`incomplete` → `tool_calls`/`tool_use`.
+   - **Spaced-ASCII DSML + Literal Tool-Arg Re-Tokenization Protection + `$ref`/`$defs` JSON Schema**: Normalizes `< | DSML | ...>`, enforces `valid_tool_names` across JSON/legacy parsers, encodes DSML parameter bodies via `encode_literal` (preventing next-turn `TOK_DSML` injection), keeps `## Tools` intact on `tool_choice="none"` (**`2,304/2,402 = 95.9%` cached**, up from `0%`), resolves local `#/$defs` `$ref` schemas, rejects duplicate keys &amp; trailing edge whitespace padding, and keeps 5 s SSE keepalives alive during long buffered DSML &amp; `/v1/responses` `<think>`.
+2. **🖼️ Chunked Multi-Image RDMA (`> 64 MiB` Safe), Pre-Image Prefix Caching &amp; `ThinkingGuard` Upgrade (`resident_engine.rs`, `gpu_worker.rs`, `vision.rs`, `wenfeng-guard`)**:
+   - Chunks `CMD_OP_VISION_INJECT` to `<= 4,096` rows (~42 MiB) per broadcast so **8–40+ full-res images (`> 64 MiB`) never overflow `bcast_bytes`**; enables pre-image pure-text SWA split + vision `commit_tail_prefix` + `128 MiB` byte cap on `prep_image_cache`.
+   - Unlocks `reasoning_effort="max"` to full `reserve_budget` (removing the 9,216 ceiling), raises `<think>` loop detection to catastrophic-only `32-gram × 12` (`>= 384` repeated tokens — 0 false cuts on SVG/CSS planning), adds `chat_template_kwargs.thinking_mode`, gates `TOKEN_THINK_END` on `in_think`, propagates `GuardTrigger::LoopDetected` in speculative paths, and enforces `400` on unsupported non-default logit penalties while treating `top_k == 1` as greedy.
+3. **⚡ Scheduler / KV / CUDA / RoCE / GB10 Hardware Self-Healing (`wenfeng_lora_glp.cuh`, `wenfeng_prefill_mxfp4.cuh`, `wenfeng_resident_fwd.cu`, `ring4_collective.c`, `scheduler.rs`, `main.rs`, `scripts/`)**:
+   - **New `414.0 tok/s` `C=32` &amp; `291.1 tok/s` `C=16` Records**: Caps non-interleaved joining prefill to `2048` &amp; `short_streak_cap=1` while decode is active, parks 11 `reduce_worker_main` threads on a condvar when idle (0 ns hot-path cost, eliminates 110K wakeups/s), enables SWA snaps in `batched_short_prefill`, makes `commit_computed_prefix` `O(new_blocks)`, and mixes `kv_salt` into `spec_alias_salt()`.
+   - **Zero Silent 0-Token `200 OK` &amp; Zero Page-Table UAF**: `Disconnected` returns `aborted=true`, SSE emits explicit error frames on abort, `pt_swapped`/`save_swa_snap_head` errors are strictly checked, and `d_dspark_win_kv` is zeroed on `pos==0`.
+   - **CUDA Numerical &amp; Graph Capture Hardening**: Fixes inverted `isfinite(acc)` in LoRA Stage-B + FP16 sum clamping, protects GLP `nr_glp_steer_h4_kernel` against BOS (`pos==0`) and `|h[2455]|` sink channels + outer-tag DSML shield, adds branchless NaN-safe UE8M0 quantization (`271/271` 0-Spill preserved!), L20 radix `isnan` + persistent indexer `__syncthreads()`, RAII `NrStreamCaptureGuard` + capture-safe cuBLASLt cache flush, and `mhc_stream` sync + `CUresult` check in `nr_engine_vmm_shrink`.
+   - **GB10 Self-Diagnostics**: Runtime stuck-clock (`<= 900 MHz`) auto-relock + `>= 85°C` thermal guard, cgroup v2 `memory.max` in `MemGuard`, CX-7 `< 100 Gbps` degraded-link warnings + `MADV_NOHUGEPAGE`, NVMe `state` / kernel `7.0.0-1019` 4K-page checks in `wenfeng probe` &amp; `hw_tune.sh`, and `LC_ALL=C` across scripts/`nvidia-smi`.
+
+<details>
+<summary>Previous Release Highlights (WenFeng v1.14.1 — Information-Theoretic Context Guard, Trust-Region LoRA Auditor, 1M Speculative Recall &amp; HMAC Multi-Tenant Isolation)</summary>
 
 ## What's New in WenFeng v1.14.1 (Audit-Hardened Context Guard, Fail-Closed Multi-Tenant HMAC, Full-1M `201.4 tok/s` PLD Recall &amp; Zero-Panic Plugin Guards)
 
@@ -73,6 +93,8 @@ You don't need to be a CUDA engineer to understand what WenFeng v1.14.1 delivers
    - Fixed `/v1/state/fanout` unaligned `< 128`-token tail preservation so trailing diff hunks and suffixes between Radix-aligned snapshots and branch prompts are preserved 100% verbatim without duplicate BOS tokens.
 5. **🧰 Upgraded Sidecar Swarm (`--strip-noise`, `--distill-bytes`, `--diff-patch`), Late-Layer LoRA Trainer &amp; `--suite adversarial` (`tools/wenfeng-swarm/`, `tools/wenfeng-lora-trainer/`, `bench.rs`)**:
    - Added **Append-Only Diff** (`--diff-patch`) and zero-eviction `STATE_HANDOFF.md` anchor merging to [`wenfeng_swarm.py`](tools/wenfeng-swarm/wenfeng_swarm.py), standalone [`tools/wenfeng-lora-trainer/train_late_lora.py`](tools/wenfeng-lora-trainer/train_late_lora.py) for single-GB10 anti-collapse `L21–39` SWA-Fork LoRA training, and pure-Rust `wenfeng bench --suite adversarial` (`1-Char Flip + 50% Noise Flood + Policy Polarity Flip`, **`3/3 PASS`** live on `0912`).
+
+</details>
 
 <details>
 <summary>Previous Release Highlights (WenFeng v1.13.0 — Swarm-Native Lossless Engine + Decoupled Sidecar Suite)</summary>
@@ -590,6 +612,18 @@ All **31** WenFeng maintainers, collaborators, and community contributors (all c
   <a href="https://github.com/DCH126-coder"><img src="https://avatars.githubusercontent.com/u/371752278?s=64" width="44" title="DCH126-coder" alt="DCH126-coder" /></a>
   <a href="https://github.com/a181463454-art"><img src="https://avatars.githubusercontent.com/u/371763990?s=64" width="44" title="a181463454-art" alt="a181463454-art" /></a>
 </p>
+
+---
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=ZackO2o%2FWenFeng&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=ZackO2o/WenFeng&type=date&legend=top-left" />
+  </picture>
+</a>
 
 ---
 

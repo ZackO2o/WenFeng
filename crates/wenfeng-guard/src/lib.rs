@@ -114,10 +114,10 @@ impl RequestThinkingGuard {
                             raw_high
                         }
                     } else {
-                        // reasoning_effort="max": 2x default, monotonically >= high
-                        cfg.max_thinking_tokens
-                            .saturating_mul(2)
-                            .max(low_cap.saturating_mul(3) / 2)
+                        // reasoning_effort="max": allow full natural reasoning up to the
+                        // answer-reserve budget rather than a 9,216-token ceiling that cuts complex
+                        // SVG/HTML planning mid-thought. Still bounded by answer reserve (never unlimited).
+                        reserve_budget
                     };
                     if cap > 0 && cap < max_tokens {
                         budget = if budget > 0 { budget.min(cap) } else { cap };
@@ -166,10 +166,12 @@ impl RequestThinkingGuard {
     }
 
     /// Filters a committed token in lockstep.
-    /// - Inside `<think>`: if thinking budget is hit or a 3x `loop_ngram` loop is detected,
-    /// rewrites `tok` to `</think>` (`128822`) so the model immediately transitions to a clean answer.
+    /// - Inside `<think>`: enforces the thinking budget (`BudgetReached`) and a catastrophic-only
+    ///   zero-false-positive loop breaker (`32-gram` repeated `>= 12` times = `>= 384` identical tokens)
+    ///   so legitimate SVG/CSS/HTML planning boilerplate is NEVER force-cut mid-tag while genuine
+    ///   runaway infinite thinking loops under `reasoning_effort="max"` are still caught cleanly.
     /// - Outside `<think>` (answer phase): high-threshold zero-false-positive catastrophic loop breaker
-    /// (requires an exact 24-token span repeated >= 5 times within the last 512 tokens -> emits `EOS`).
+    ///   (requires an exact 24-token span repeated >= 5 times within the last 512 tokens -> emits `EOS`).
     pub fn filter_token(&mut self, tok: &mut i32) -> GuardTrigger {
         if !self.in_thinking {
             if *tok == TOKEN_EOS || self.loop_ngram == 0 {
@@ -222,64 +224,41 @@ impl RequestThinkingGuard {
             return GuardTrigger::BudgetReached;
         }
         if self.loop_ngram >= 8 {
+            // Catastrophic-only think-phase loop guard: requires an exact 32-token span repeated
+            // >= 12 times (>= 384 repeated tokens within the last 2048 tokens) before emitting
+            // `</think>`. Eliminates false cuts on repetitive SVG/CSS/HTML planning boilerplate
+            // while still bounding runaway infinite loops under `reasoning_effort="max"`.
+            const THINK_NGRAM: usize = 32;
+            const THINK_MIN_PRIOR_HITS: usize = 11; // 11 prior + current tail = 12 exact repeats (>= 384 tok)
             if self.hist.len() >= 4096 {
                 self.hist.drain(0..2048);
             }
             self.hist.push(*tok);
-            let n = self.loop_ngram;
             let sz = self.hist.len();
-            if sz >= n * 3 {
-                let tail = &self.hist[sz - n..sz];
+            if sz >= THINK_NGRAM * (THINK_MIN_PRIOR_HITS + 1) {
+                let tail = &self.hist[sz - THINK_NGRAM..sz];
                 let t0 = tail[0];
-                let tlast = tail[n - 1];
-                let scan_start = sz.saturating_sub(1024 + n);
-                let scan_end = sz - n;
+                let tlast = tail[THINK_NGRAM - 1];
+                let scan_start = sz.saturating_sub(2048 + THINK_NGRAM);
+                let scan_end = sz - THINK_NGRAM;
                 let mut hits = 0usize;
                 let mut i = scan_start;
                 while i < scan_end {
                     if self.hist[i] == t0
-                        && self.hist[i + n - 1] == tlast
-                        && &self.hist[i..i + n] == tail
+                        && self.hist[i + THINK_NGRAM - 1] == tlast
+                        && &self.hist[i..i + THINK_NGRAM] == tail
                     {
                         hits += 1;
-                        if hits >= 2 {
+                        if hits >= THINK_MIN_PRIOR_HITS {
                             *tok = TOKEN_THINK_END;
                             self.in_thinking = false;
                             self.hist.clear();
                             return GuardTrigger::LoopDetected;
                         }
-                        i += n;
+                        i += THINK_NGRAM;
                         continue;
                     }
                     i += 1;
-                }
-            }
-            // Fuzzy Thinking-Spiral Detector (<30% unique 3-grams over trailing 192 <think> tokens).
-            // Catches paraphrased/oscillating reasoning loops that evade verbatim 16-gram checks; 0 false positives!
-            const FUZZY_WIN: usize = 192;
-            if sz >= FUZZY_WIN && (self.thinking_tokens & 31) == 0 {
-                let win = &self.hist[sz - FUZZY_WIN..sz];
-                let mut trigrams = [0u64; FUZZY_WIN - 2];
-                for k in 0..(FUZZY_WIN - 2) {
-                    let a = (win[k] as u32) as u64;
-                    let b = (win[k + 1] as u32) as u64;
-                    let c = (win[k + 2] as u32) as u64;
-                    trigrams[k] = a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        ^ b.rotate_left(21).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-                        ^ c.rotate_left(42).wrapping_mul(0x94D0_49BB_1331_11EB);
-                }
-                trigrams.sort_unstable();
-                let mut unique = 1usize;
-                for k in 1..trigrams.len() {
-                    if trigrams[k] != trigrams[k - 1] {
-                        unique += 1;
-                    }
-                }
-                if unique * 100 < 30 * trigrams.len() {
-                    *tok = TOKEN_THINK_END;
-                    self.in_thinking = false;
-                    self.hist.clear();
-                    return GuardTrigger::LoopDetected;
                 }
             }
         }
@@ -304,6 +283,17 @@ mod tests {
         assert_eq!(g.filter_token(&mut tok), GuardTrigger::BudgetReached);
         assert_eq!(tok, TOKEN_THINK_END);
         assert!(!g.in_thinking());
+    }
+
+    #[test]
+    fn test_max_effort_budget_uses_full_answer_reserve_not_9216_cap() {
+        let cfg = ThinkingGuardConfig::default();
+        let g_max = RequestThinkingGuard::new(true, 20_000, 100, None, &cfg);
+        assert!(g_max.effective_budget() > 15_000, "max effort must not be capped at 9216, got {}", g_max.effective_budget());
+        let g_high = RequestThinkingGuard::new(true, 20_000, 75, None, &cfg);
+        assert!(g_max.effective_budget() >= g_high.effective_budget());
+        let g_big = RequestThinkingGuard::new(true, 100_000, 100, None, &cfg);
+        assert!(g_big.effective_budget() < 100_000 && g_big.effective_budget() > 50_000);
     }
 
     #[test]
@@ -348,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn test_loop_breaker_catches_3x_ngram() {
+    fn test_think_phase_code_boilerplate_not_forced_cut() {
         let cfg = ThinkingGuardConfig {
             max_thinking_tokens: 4096,
             loop_ngram: 16,
@@ -356,8 +346,28 @@ mod tests {
         };
         let mut g = RequestThinkingGuard::new(true, 8192, 50, None, &cfg);
         let phrase: Vec<i32> = (1000..1016).collect();
+        for _rep in 0..20 {
+            for &t in &phrase {
+                let mut tok = t;
+                assert_eq!(g.filter_token(&mut tok), GuardTrigger::None);
+                assert_eq!(tok, t);
+            }
+        }
+        assert!(g.in_thinking());
+        assert_eq!(g.thinking_tokens(), 320);
+    }
+
+    #[test]
+    fn test_think_phase_catastrophic_32x12_loop_caught() {
+        let cfg = ThinkingGuardConfig {
+            max_thinking_tokens: 4096,
+            loop_ngram: 16,
+            ..Default::default()
+        };
+        let mut g = RequestThinkingGuard::new(true, 20_000, 100, None, &cfg);
+        let phrase: Vec<i32> = (2000..2032).collect();
         let mut triggered = GuardTrigger::None;
-        for _rep in 0..4 {
+        for _rep in 0..14 {
             for &t in &phrase {
                 let mut tok = t;
                 let r = g.filter_token(&mut tok);
@@ -372,7 +382,8 @@ mod tests {
             }
         }
         assert_eq!(triggered, GuardTrigger::LoopDetected);
-        assert_eq!(g.thinking_tokens(), 48); // Caught immediately on 3rd repeat!
+        assert!(!g.in_thinking());
+        assert_eq!(g.thinking_tokens(), 384);
     }
 
     #[test]
@@ -433,13 +444,12 @@ mod tests {
     }
 
     #[test]
-    fn test_fuzzy_thinking_spiral_detector() {
+    fn test_think_phase_motif_repetition_keeps_thinking_until_budget() {
         let cfg = ThinkingGuardConfig {
             max_thinking_tokens: 4096,
             loop_ngram: 16,
             ..Default::default()
         };
-        // 1. Normal varied reasoning (~98% unique 3-grams) must NEVER trigger!
         let mut g_ok = RequestThinkingGuard::new(true, 8192, 50, None, &cfg);
         for step in 0..320i32 {
             let mut tok = 500 + step * 7;
@@ -447,27 +457,25 @@ mod tests {
         }
         assert!(g_ok.in_thinking());
 
-        // 2. Paraphrased thinking spiral (alternating variations with NO exact 16-gram repeat,
-        // but <30% unique 3-grams over 192 tokens) MUST be caught and emit </think>!
-        let mut g_spiral = RequestThinkingGuard::new(true, 8192, 50, None, &cfg);
-        let mut triggered = GuardTrigger::None;
+        let mut g_rep = RequestThinkingGuard::new(true, 8192, 50, Some(200), &cfg);
         let motifs: [&[i32]; 4] = [
             &[10, 11, 12, 13, 14, 15, 16],
             &[10, 11, 12, 13, 14, 17, 18],
             &[10, 11, 12, 13, 15, 16, 19],
             &[10, 11, 12, 13, 14, 16, 20],
         ];
-        for step in 0..400usize {
+        let mut budget_hits = 0usize;
+        for step in 0..200usize {
             let pat = motifs[(step / 7 + (step * 3) % 4) % 4];
             let mut tok = pat[step % pat.len()];
-            let r = g_spiral.filter_token(&mut tok);
-            if r != GuardTrigger::None {
-                triggered = r;
+            if g_rep.filter_token(&mut tok) == GuardTrigger::BudgetReached {
+                budget_hits += 1;
                 assert_eq!(tok, TOKEN_THINK_END);
-                break;
+            } else {
+                assert_eq!(tok, pat[step % pat.len()]);
             }
         }
-        assert_eq!(triggered, GuardTrigger::LoopDetected);
-        assert!(!g_spiral.in_thinking());
+        assert_eq!(budget_hits, 1);
+        assert!(!g_rep.in_thinking());
     }
 }

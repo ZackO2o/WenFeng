@@ -148,7 +148,8 @@ void nr_lora_stage_a_bf16_kernel(
     __syncthreads();
     if (tid == 0) {
         const float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]) + (sm[4] + sm[5]) + (sm[6] + sm[7]);
-        z_out[static_cast<size_t>(m) * kNMaxLoraRank + r] = tot * (ptrs.scale[aid] * req_sc);
+        const float v = tot * (ptrs.scale[aid] * req_sc);
+        z_out[static_cast<size_t>(m) * kNMaxLoraRank + r] = isfinite(v) ? fmaxf(-65504.0f, fminf(65504.0f, v)) : 0.0f;
     }
 }
 
@@ -214,7 +215,8 @@ void nr_lora_stage_a_sh_swiglu_bf16_kernel(
     __syncthreads();
     if (tid == 0) {
         const float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]) + (sm[4] + sm[5]) + (sm[6] + sm[7]);
-        z_out[static_cast<size_t>(m) * kNMaxLoraRank + r] = tot * (ptrs.scale[aid] * req_sc);
+        const float v = tot * (ptrs.scale[aid] * req_sc);
+        z_out[static_cast<size_t>(m) * kNMaxLoraRank + r] = isfinite(v) ? fmaxf(-65504.0f, fminf(65504.0f, v)) : 0.0f;
     }
 }
 
@@ -266,7 +268,8 @@ void nr_lora_stage_a_mxfp8_kernel(
     __syncthreads();
     if (tid == 0) {
         const float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]) + (sm[4] + sm[5]) + (sm[6] + sm[7]);
-        z_out[static_cast<size_t>(m) * kNMaxLoraRank + r] = tot * (ptrs.scale[aid] * req_sc);
+        const float v = tot * (ptrs.scale[aid] * req_sc);
+        z_out[static_cast<size_t>(m) * kNMaxLoraRank + r] = isfinite(v) ? fmaxf(-65504.0f, fminf(65504.0f, v)) : 0.0f;
     }
 }
 
@@ -310,18 +313,18 @@ void nr_lora_stage_b_add_bf16_kernel(
     for (int r = 0; r < rank; ++r) {
         acc = fmaf(sm_z[r], __bfloat162float(__ldg(B_base + static_cast<size_t>(r) * N + n)), acc);
     }
-    // Guard against runaway LoRA delta overflow (clamp finite delta to safe FP16/BF16 dynamic range)
-    if (isfinite(acc)) {
-        acc = fmaxf(-65504.0f, fminf(65504.0f, acc));
-    }
+    // Guard against runaway LoRA delta overflow (non-finite -> 0.0f; finite clamped to safe FP16/BF16 range!)
+    acc = isfinite(acc) ? fmaxf(-65504.0f, fminf(65504.0f, acc)) : 0.0f;
     const size_t ld = static_cast<size_t>(y_ld > 0 ? y_ld : N);
     const size_t y_idx = static_cast<size_t>(m) * ld + static_cast<size_t>(y_col_off + n);
     if (y_bf16) {
         __nv_bfloat16* dst = y_bf16 + y_idx;
-        *dst = __float2bfloat16(__bfloat162float(*dst) + acc);
+        const float sum = __bfloat162float(*dst) + acc;
+        *dst = __float2bfloat16(isfinite(sum) ? sum : __bfloat162float(*dst));
     } else if (y_f16) {
         __half* dst = y_f16 + y_idx;
-        *dst = __float2half(__half2float(*dst) + acc);
+        const float sum = __half2float(*dst) + acc;
+        *dst = __float2half(isfinite(sum) ? fmaxf(-65504.0f, fminf(65504.0f, sum)) : __half2float(*dst));
     } else if (y_f32) {
         y_f32[y_idx] += acc;
     }
@@ -489,7 +492,9 @@ void wf_lora_tile32_stage_a_kernel(
                         #pragma unroll
                         for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
                         if (lane == 0) {
-                            z_out[static_cast<size_t>(gm) * kNMaxLoraRank + (r0 + r)] = v * tot_sc;
+                            const float zv = v * tot_sc;
+                            z_out[static_cast<size_t>(gm) * kNMaxLoraRank + (r0 + r)] =
+                                isfinite(zv) ? fmaxf(-65504.0f, fminf(65504.0f, zv)) : 0.0f;
                         }
                     }
                 }
@@ -592,18 +597,24 @@ void wf_lora_tile32_stage_b_add_kernel(
                     a1 = fmaf(z, b_reg[r].y, a1);
                 }
             }
-            if (isfinite(a0)) a0 = fmaxf(-65504.0f, fminf(65504.0f, a0));
-            if (isfinite(a1)) a1 = fmaxf(-65504.0f, fminf(65504.0f, a1));
+            a0 = isfinite(a0) ? fmaxf(-65504.0f, fminf(65504.0f, a0)) : 0.0f;
+            a1 = isfinite(a1) ? fmaxf(-65504.0f, fminf(65504.0f, a1)) : 0.0f;
 
             const size_t y_idx = static_cast<size_t>(m0 + lm) * ld + static_cast<size_t>(y_col_off + n0);
             if (y_bf16) {
                 __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(y_bf16 + y_idx);
                 float2 cur = __bfloat1622float2(*dst);
-                *dst = __float22bfloat162_rn(make_float2(cur.x + a0, cur.y + a1));
+                const float s0 = cur.x + a0, s1 = cur.y + a1;
+                *dst = __float22bfloat162_rn(make_float2(
+                    isfinite(s0) ? s0 : cur.x,
+                    isfinite(s1) ? s1 : cur.y));
             } else if (y_f16) {
                 __half2* dst = reinterpret_cast<__half2*>(y_f16 + y_idx);
                 float2 cur = __half22float2(*dst);
-                *dst = __float22half2_rn(make_float2(cur.x + a0, cur.y + a1));
+                const float s0 = cur.x + a0, s1 = cur.y + a1;
+                *dst = __float22half2_rn(make_float2(
+                    isfinite(s0) ? fmaxf(-65504.0f, fminf(65504.0f, s0)) : cur.x,
+                    isfinite(s1) ? fmaxf(-65504.0f, fminf(65504.0f, s1)) : cur.y));
             }
         }
         __syncthreads();
@@ -633,18 +644,20 @@ void nr_glp_steer_h4_kernel(
     __nv_bfloat16* __restrict__ h4,           // [M, 4, 5120]
     const int32_t* __restrict__ row_gid,      // [M]
     const float* __restrict__ row_alpha,      // [M] (0.0f when DSML/JSON shield active!)
+    const int32_t* __restrict__ positions,    // [M] (optional: skip BOS pos == 0!)
     NrGlpLayerPtrs ptrs,
     int M
 ) {
     const int s = static_cast<int>(blockIdx.x); // 0..3 stream
     const int m = static_cast<int>(blockIdx.y);
     if (m >= M || s >= 4) return;
+    if (positions && __ldg(positions + m) == 0) return; // Never steer BOS sink token!
     const int gid = row_gid ? __ldg(row_gid + m) : 0;
     if (gid <= 0 || gid >= kNMaxGlpProfiles || !ptrs.W[gid] || !ptrs.V[gid]) return;
     const int rank = ptrs.rank[gid];
     if (rank <= 0) return;
     const float alpha = (row_alpha ? __ldg(row_alpha + m) : 1.0f) * ptrs.layer_scale[gid];
-    if (alpha == 0.0f) return;
+    if (!isfinite(alpha) || alpha == 0.0f) return;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5, lane = tid & 31;
@@ -657,6 +670,7 @@ void nr_glp_steer_h4_kernel(
     const int relu_mode = ptrs.relu_mode[gid];
 
     // Step 1: compute probe coefficients phi(W_j . h_s - b_j) for j = 0..rank-1
+    // Guard against massive residual sink outlier channels (e.g. |h[2455]| ~ 70k-98k) dominating the dot product!
     for (int j = 0; j < rank; ++j) {
         const uint4* w8 = reinterpret_cast<const uint4*>(ptrs.W[gid] + static_cast<size_t>(j) * kNH);
         float dot = 0.0f;
@@ -669,7 +683,9 @@ void nr_glp_steer_h4_kernel(
             for (int q = 0; q < 4; ++q) {
                 float2 fh = __bfloat1622float2(ph[q]);
                 float2 fw = __bfloat1622float2(pw[q]);
-                dot = fmaf(fh.x, fw.x, fmaf(fh.y, fw.y, dot));
+                const float hx = (isfinite(fh.x) && fabsf(fh.x) <= 1024.0f) ? fh.x : 0.0f;
+                const float hy = (isfinite(fh.y) && fabsf(fh.y) <= 1024.0f) ? fh.y : 0.0f;
+                dot = fmaf(hx, fw.x, fmaf(hy, fw.y, dot));
             }
         }
         #pragma unroll
@@ -684,7 +700,8 @@ void nr_glp_steer_h4_kernel(
                 const float tau = ptrs.tau[gid] ? ptrs.tau[gid][j] : 0.0f;
                 x = fmaxf(0.0f, x - tau);
             }
-            sm_coeff[j] = alpha * x;
+            const float cj = alpha * x;
+            sm_coeff[j] = isfinite(cj) ? fmaxf(-65504.0f, fminf(65504.0f, cj)) : 0.0f;
         }
         __syncthreads();
     }

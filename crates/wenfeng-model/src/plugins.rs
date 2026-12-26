@@ -785,6 +785,9 @@ pub fn load_glp_safetensors(
             if v.len() != rank {
                 return Err(format!("invalid GLP bias length {} for {bk} (expected {rank})", v.len()));
             }
+            if v.iter().any(|x| !x.is_finite()) {
+                return Err(format!("non-finite NaN/Inf detected in GLP bias tensor {bk}"));
+            }
             v
         } else {
             vec![0.0f32; rank]
@@ -796,6 +799,9 @@ pub fn load_glp_safetensors(
             if v.len() != rank {
                 return Err(format!("invalid GLP tau length {} for {tk} (expected {rank})", v.len()));
             }
+            if v.iter().any(|x| !x.is_finite()) {
+                return Err(format!("non-finite NaN/Inf detected in GLP tau tensor {tk}"));
+            }
             (v, true)
         } else {
             (vec![0.0f32; rank], false)
@@ -803,7 +809,11 @@ pub fn load_glp_safetensors(
         let layer_scale = if let Some(ak) = raw.alpha {
             let (raw_a, ma) = idx.read_raw(&ak)?;
             let vals = raw_tensor_to_f32(&raw_a, &ma.dtype)?;
-            vals.first().copied().unwrap_or(1.0)
+            let sc = vals.first().copied().unwrap_or(1.0);
+            if !sc.is_finite() {
+                return Err(format!("non-finite NaN/Inf detected in GLP alpha tensor {ak}"));
+            }
+            sc
         } else {
             1.0
         };

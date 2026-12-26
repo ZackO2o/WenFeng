@@ -240,7 +240,14 @@ __global__ void nr_swa_kv_stage_batch_kernel(
     cur_sc[static_cast<size_t>(m) * 16 + b] = s;
     #pragma unroll
     for (int j = 0; j < 32; ++j) {
-        dst_q[j] = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, __bfloat162float(src[j]) * inv_s)));
+        const float sv = __bfloat162float(src[j]) * inv_s;
+        __nv_fp8_e4m3 qv;
+        if (isfinite(sv)) {
+            qv = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sv)));
+        } else {
+            qv.__x = 0x7Fu;
+        }
+        dst_q[j] = qv;
     }
     nr_pdl_launch_dependents();
 }
@@ -297,7 +304,14 @@ void nr_qnorm_quant_mxfp8_batch_kernel(
         for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
         const uint8_t s = nr_ue8m0_from_amax_fp8(amax);
         const float inv_s = nr_ue8m0_inv(s);
-        qm[d] = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, nv * inv_s)));
+        const float sv = nv * inv_s;
+        __nv_fp8_e4m3 qv;
+        if (isfinite(sv)) {
+            qv = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sv)));
+        } else {
+            qv.__x = 0x7Fu;
+        }
+        qm[d] = qv;
         if (lane == 0) sm[blk] = s;
     }
     nr_pdl_launch_dependents();
@@ -379,8 +393,13 @@ void nr_kv_norm_rope_swa_stage_batch_kernel(
     }
     const uint8_t s0 = nr_ue8m0_from_amax_fp8(am0);
     const uint8_t s1 = nr_ue8m0_from_amax_fp8(am1);
-    qm[d0] = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, nv0 * nr_ue8m0_inv(s0))));
-    qm[d1] = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, nv1 * nr_ue8m0_inv(s1))));
+    const float sv0 = nv0 * nr_ue8m0_inv(s0);
+    const float sv1 = nv1 * nr_ue8m0_inv(s1);
+    __nv_fp8_e4m3 q0, q1;
+    if (isfinite(sv0)) q0 = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sv0))); else q0.__x = 0x7Fu;
+    if (isfinite(sv1)) q1 = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sv1))); else q1.__x = 0x7Fu;
+    qm[d0] = q0;
+    qm[d1] = q1;
     if (lane == 0) {
         sm[blk0] = s0;
         sm[blk1] = s1;

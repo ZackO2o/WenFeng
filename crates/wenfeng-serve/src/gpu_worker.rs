@@ -54,13 +54,22 @@ impl GlpShieldVocab {
                 || s.contains("tool▁calls▁begin")
                 || s.contains("<dsml:")
             {
-                if s.contains("</") || s.contains("end｜") {
+                // Only treat OUTER closing wrapper tags (`calls>`, `function_calls>`, `tool_calls_end`,
+                // `</tool_call>`) as closing the GLP DSML shield — NEVER drop the shield mid-call on
+                // inner `</｜DSML｜parameter>` or `</｜DSML｜invoke>` tags!
+                if s.contains("tool▁calls▁end")
+                    || s.contains("</tool_call")
+                    || ((s.contains("</") || s.contains("end｜"))
+                        && (s.contains("calls") || s.contains("function_calls")))
+                {
                     f |= SHIELD_FLAG_CLOSE;
-                } else {
+                } else if !s.contains("</") {
                     f |= SHIELD_FLAG_OPEN;
                 }
             }
-            if s.contains("</tool_call") || s.contains("</dsml:") || s.contains("tool▁calls▁end") {
+            if s.contains("</tool_call") || s.contains("tool▁calls▁end")
+                || (s.contains("</dsml:") && (s.contains("calls") || s.contains("function_calls")))
+            {
                 f |= SHIELD_FLAG_CLOSE;
             }
             if s.contains('{') {
@@ -2188,12 +2197,27 @@ pub fn spawn_gpu_coordinator(
                             let prev_cur = j.prefill_cursor;
                             j.prefill_cursor = j.prompt_len;
                             if j.prefix_target > 0 && prev_cur < j.prefix_target {
-                                let (_, pt_swapped) =
-                                    j.lease.commit_computed_prefix_ex(&j.history[..j.prompt_len], j.prefix_target, false);
+                                // Save SWA-128 snapshot when prompt_len == prefix_target + 1 (exact 128-tok boundary!)
+                                // so `129..1024t` batched short prefills achieve 100% prefix cache hit on follow-ups!
+                                let save_snap = j.prompt_len == j.prefix_target + 1;
+                                let (snap_opt, pt_swapped) =
+                                    j.lease.commit_computed_prefix_ex(&j.history[..j.prompt_len], j.prefix_target, save_snap);
                                 if pt_swapped {
                                     let pt = j.lease.snapshot_page_tables();
-                                    let _ = engine.sync_slot_page_tables_head(j.slot_id, &pt);
+                                    if let Err(e) = engine.sync_slot_page_tables_head(j.slot_id, &pt) {
+                                        eprintln!("[WenFeng GPU] batched_short_prefill pt_swapped sync FAILED: {e}");
+                                        exit_if_fatal_cluster_err("batched_short_prefill_pt_swapped", &e);
+                                        let _ = j.out_tx.send(GpuTokenEvent::Error);
+                                        to_remove.push(idx);
+                                        continue;
+                                    }
                                     j.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                                }
+                                if let Some(sid) = snap_opt {
+                                    if let Err(e) = engine.save_swa_snap_head(j.slot_id, sid) {
+                                        eprintln!("[WenFeng GPU] batched_short_prefill save_swa_snap FAILED: {e}");
+                                        exit_if_fatal_cluster_err("batched_short_prefill_save_swa_snap", &e);
+                                    }
                                 }
                             } else if j.vision_spans.is_empty() && j.prompt_len > 16 && j.prompt_len <= PREFIX_BLOCK_TOKENS {
                                 let target_short = (j.prompt_len - 1) & !1;
@@ -2327,12 +2351,14 @@ pub fn spawn_gpu_coordinator(
                     && !job_has_plugins
                     && rem_total >= sp4_interleave_min_rem;
                 let pchunk = if in_swa_bridge {
-                    base_chunk
+                    if has_ready_decode { base_chunk.min(2048) } else { base_chunk }
                 } else if want_sp4_interleave {
                     base_chunk.min(sp4_interleave_chunk)
                 } else if has_ready_decode {
-                    let ic = base_chunk.min(interactive_chunk);
-                    if rem_total <= ic + 1024 {
+                    // When non-interleaved (129..8191t, plugins, JSON-FSM), bound prefill slice to <= 2048
+                    // so joining prefills never pause active decode streams for a full 40L 8K+ pass!
+                    let ic = base_chunk.min(interactive_chunk).min(2048);
+                    if rem_total <= ic + 512 {
                         base_chunk.min(rem_total)
                     } else {
                         ic
@@ -2368,9 +2394,9 @@ pub fn spawn_gpu_coordinator(
                 // and save a 0-ULP SWA-128 snapshot so sequential Agent turns AND concurrent bursts get
                 // ~95-100% prefix cache reuse even below 5,760 tokens!
                 let mut hit_mid_swa_split = false;
+                let first_vis_start = job.vision_spans.iter().map(|s| s.0).min().unwrap_or(usize::MAX);
                 if !in_swa_bridge
                     && !job.prefill_only_state
-                    && job.vision_spans.is_empty()
                     && (start & 3) == 0
                 {
                     let mut best_split: Option<usize> = None;
@@ -2383,7 +2409,9 @@ pub fn spawn_gpu_coordinator(
                     .into_iter()
                     .flatten()
                     {
-                        if cand > start && cand < job.prefix_target && cand < end && cand - start >= PREFIX_BLOCK_TOKENS {
+                        // Allow pre-image text prefix split even on multimodal requests (as long as
+                        // `cand <= first_vis_start`, preserving 100% pre-image KV cache on image swaps!)
+                        if cand > start && cand < job.prefix_target && cand < end && cand <= first_vis_start && cand - start >= PREFIX_BLOCK_TOKENS {
                             best_split = Some(best_split.map_or(cand, |b| b.min(cand)));
                         }
                     }
@@ -2607,9 +2635,13 @@ pub fn spawn_gpu_coordinator(
                         job.prefill_cursor = end;
                         job.last_prefill_progress = Instant::now();
                         job.reattach_checked = true;
+                        let mut pt_sync_failed = false;
                         if hit_fork_snap {
                             if let Some(fork_sid) = job.lease.attach_fork_swa_snap(job.fork_snap_pos) {
-                                let _ = engine.save_swa_snap_head(job.slot_id, fork_sid);
+                                if let Err(e) = engine.save_swa_snap_head(job.slot_id, fork_sid) {
+                                    eprintln!("[WenFeng GPU] fork save_swa_snap FAILED: {e}");
+                                    exit_if_fatal_cluster_err("prefill_fork_save_swa_snap", &e);
+                                }
                             }
                             job.readonly_kv_end = 0;
                             job.fork_snap_pos = 0;
@@ -2618,19 +2650,29 @@ pub fn spawn_gpu_coordinator(
                                 job.lease.commit_computed_prefix(&job.history[..job.prompt_len], job.prefix_target);
                             if pt_swapped {
                                 let pt = job.lease.snapshot_page_tables();
-                                let _ = engine.sync_slot_page_tables_head(job.slot_id, &pt);
-                                job.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                                if let Err(e) = engine.sync_slot_page_tables_head(job.slot_id, &pt) {
+                                    eprintln!("[WenFeng GPU] prefill ckpt pt_swapped sync FAILED: {e}");
+                                    exit_if_fatal_cluster_err("prefill_ckpt_pt_swapped", &e);
+                                    pt_sync_failed = true;
+                                } else {
+                                    job.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                                }
                             }
-                            if let Some(snap_id) = snap_opt {
-                                let _ = engine.save_swa_snap_head(job.slot_id, snap_id);
-                            } else if crossed_ckpt {
-                                let _ = engine.set_inline_swa_snap_head(job.slot_id, -1, 0);
+                            if !pt_sync_failed {
+                                if let Some(snap_id) = snap_opt {
+                                    if let Err(e) = engine.save_swa_snap_head(job.slot_id, snap_id) {
+                                        eprintln!("[WenFeng GPU] prefill ckpt save_swa_snap FAILED: {e}");
+                                        exit_if_fatal_cluster_err("prefill_ckpt_save_swa_snap", &e);
+                                    }
+                                } else if crossed_ckpt {
+                                    let _ = engine.set_inline_swa_snap_head(job.slot_id, -1, 0);
+                                }
                             }
                             // Capture 0-ULP exact even-tail sub-block snapshot when crossing `prefix_target`
-                            // at an even `end < prompt_len` (0 SWA-128 wraparound, turns M=53..127 warm replays into M=1..4!).
-                            if crossed_ckpt
+                            // at an even `end < prompt_len` (now also enabled for vision prompts via mm_hash!).
+                            if !pt_sync_failed
+                                && crossed_ckpt
                                 && !job.prefill_only_state
-                                && job.vision_spans.is_empty()
                                 && end > job.prefix_target
                                 && (end & 1) == 0
                                 && end < job.prompt_len
@@ -2654,11 +2696,21 @@ pub fn spawn_gpu_coordinator(
                                 job.lease.commit_computed_prefix(&job.history[..job.prompt_len], end);
                             if pt_swapped {
                                 let pt = job.lease.snapshot_page_tables();
-                                let _ = engine.sync_slot_page_tables_head(job.slot_id, &pt);
-                                job.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                                if let Err(e) = engine.sync_slot_page_tables_head(job.slot_id, &pt) {
+                                    eprintln!("[WenFeng GPU] prefill mid_split pt_swapped sync FAILED: {e}");
+                                    exit_if_fatal_cluster_err("prefill_mid_split_pt_swapped", &e);
+                                    pt_sync_failed = true;
+                                } else {
+                                    job.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                                }
                             }
-                            if let Some(snap_id) = snap_opt {
-                                let _ = engine.save_swa_snap_head(job.slot_id, snap_id);
+                            if !pt_sync_failed {
+                                if let Some(snap_id) = snap_opt {
+                                    if let Err(e) = engine.save_swa_snap_head(job.slot_id, snap_id) {
+                                        eprintln!("[WenFeng GPU] prefill mid_split save_swa_snap FAILED: {e}");
+                                        exit_if_fatal_cluster_err("prefill_mid_split_save_swa_snap", &e);
+                                    }
+                                }
                             }
                         } else if !in_swa_bridge && end >= PREFIX_BLOCK_TOKENS && (end % PREFIX_BLOCK_TOKENS) == 0 && end < job.prefix_target {
                             // Partial-Chunk CSA2 Commit: publish L0..L20 CSA2 blocks immediately after each 24K chunk
@@ -2667,8 +2719,13 @@ pub fn spawn_gpu_coordinator(
                                 job.lease.commit_computed_prefix_ex(&job.history[..job.prompt_len], end, false);
                             if pt_swapped {
                                 let pt = job.lease.snapshot_page_tables();
-                                let _ = engine.sync_slot_page_tables_head(job.slot_id, &pt);
-                                job.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                                if let Err(e) = engine.sync_slot_page_tables_head(job.slot_id, &pt) {
+                                    eprintln!("[WenFeng GPU] prefill partial pt_swapped sync FAILED: {e}");
+                                    exit_if_fatal_cluster_err("prefill_partial_pt_swapped", &e);
+                                    pt_sync_failed = true;
+                                } else {
+                                    job.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+                                }
                             }
                         } else if !in_swa_bridge
                             && !is_last_chunk
@@ -2692,6 +2749,11 @@ pub fn spawn_gpu_coordinator(
                                 );
                             }
                         }
+                        if pt_sync_failed {
+                            let _ = job.out_tx.send(GpuTokenEvent::Error);
+                            active.remove(pidx);
+                            continue;
+                        }
                         if is_last_chunk {
                             let had_vision = !job.vision_spans.is_empty();
                             if !had_vision && job.prefix_target == 0 && job.prompt_len > 16 && job.prompt_len <= PREFIX_BLOCK_TOKENS {
@@ -2708,8 +2770,7 @@ pub fn spawn_gpu_coordinator(
                                         );
                                     }
                                 }
-                            } else if !had_vision
-                                && !job.prefill_only_state
+                            } else if !job.prefill_only_state
                                 && job.prefix_target > 0
                                 && (job.prompt_len & 1) == 1
                                 && job.prompt_len > job.prefix_target + 2
@@ -2800,7 +2861,7 @@ pub fn spawn_gpu_coordinator(
                         && j.fork_snap_pos == 0
                         && j.prefill_cursor == j.bridge_start_pos
                 });
-            let short_streak_cap = if has_ready_decode { 4 } else { 8 };
+            let short_streak_cap = if has_ready_decode { 1 } else { 8 };
             if !defer_solo_pack
                 && starved_pidx.is_none()
                 && (has_short_pending_prefill || has_fresh_pending_prefill)
@@ -2899,7 +2960,9 @@ pub fn spawn_gpu_coordinator(
                 // 100% Lossless 3-Layer D-Spark MTP Speculative Decode for BOTH T=0.0 (Argmax)
                 // AND T>0.0 / Mixed Batches (Exact Leviathan Rejection Sampling over TP4 Top-256 logits)!
                 let b_dec = dec_indices.len();
-                let all_greedy = dec_indices.iter().all(|&idx| active[idx].sample_cfg.temperature <= 0.0);
+                let all_greedy = dec_indices.iter().all(|&idx| {
+                    active[idx].sample_cfg.temperature <= 0.0 || active[idx].sample_cfg.top_k == 1
+                });
                 let can_spec = engine.dspark_enabled()
                     && b_dec <= 64
                     && if b_dec == 1 {
@@ -2960,7 +3023,7 @@ pub fn spawn_gpu_coordinator(
                                 // 0-ms O(1) 20K Longest-Suffix PLD (n=8,6,4) + Two-Tier SpecMem {8,5}
                                 // Stays within slot_cap <= 11 (M <= 12 512B-burst GEMV -> 100% T=0 bit-exact!).
                                 let asalt = active[idx].alias_salt();
-                                let use_shared_pld = !active[idx].plugin.has_active();
+                                let use_shared_pld = !active[idx].plugin.has_active() && active[idx].plugin.kv_salt == 0;
                                 let pld_hit = {
                                     let job_ref = &mut active[idx];
                                     job_ref.pld.match_longest(&job_ref.history, &[], 4, ngram_cap)
@@ -3151,6 +3214,7 @@ pub fn spawn_gpu_coordinator(
                                                 let mut emitted = Vec::with_capacity(6);
                                                 let mut win_rows: Vec<i32> = Vec::with_capacity(6);
                                                 let mut finished = false;
+                                                let mut loop_hit = false;
                                                 let mut corrupt_raw: Option<i32> = None;
                                                 let mut won_alt = false;
                                                 let mut cur_row = 0usize;
@@ -3162,9 +3226,12 @@ pub fn spawn_gpu_coordinator(
                                                         break;
                                                     }
                                                     let mut tok = raw_y;
-                                                    j.lease.filter_committed_token(&mut tok, &metrics);
+                                                    let trig = j.lease.filter_committed_token(&mut tok, &metrics);
                                                     win_rows.push(cur_row as i32);
                                                     if !j.ignore_eos && tok == TOKEN_EOS {
+                                                        if j.loop_guard && trig == GuardTrigger::LoopDetected {
+                                                            loop_hit = true;
+                                                        }
                                                         finished = true;
                                                         break;
                                                     }
@@ -3234,7 +3301,8 @@ pub fn spawn_gpu_coordinator(
                                                 if bad_tok {
                                                     finished = true;
                                                 } else if finished && !send_closed {
-                                                    let _ = j.out_tx.send(GpuTokenEvent::Done);
+                                                    let ev = if loop_hit { GpuTokenEvent::LoopDetected } else { GpuTokenEvent::Done };
+                                                    let _ = j.out_tx.send(ev);
                                                 }
                                                 if send_closed {
                                                     finished = true;
@@ -3313,7 +3381,7 @@ pub fn spawn_gpu_coordinator(
                                     if !used_ngram_skip && drafts.len() < ngram_cap && drafts.len() >= 2 {
                                         let extra_cap = ngram_cap - drafts.len();
                                         let asalt = active[idx].alias_salt();
-                                        let use_shared_pld = !active[idx].plugin.has_active();
+                                        let use_shared_pld = !active[idx].plugin.has_active() && active[idx].plugin.kv_salt == 0;
                                         let pld_ext = {
                                             let job_ref = &mut active[idx];
                                             job_ref.pld.match_longest(&job_ref.history, &drafts, 4, extra_cap)
@@ -3391,6 +3459,7 @@ pub fn spawn_gpu_coordinator(
                                             let j = &mut active[idx];
                                             let mut emitted = Vec::with_capacity(verify_len);
                                             let mut finished = false;
+                                            let mut loop_hit = false;
                                             let mut corrupt_raw: Option<i32> = None;
                                             for k in 0..verify_len {
                                                 let raw_y = target_toks[k];
@@ -3400,8 +3469,11 @@ pub fn spawn_gpu_coordinator(
                                                     break;
                                                 }
                                                 let mut tok = raw_y;
-                                                j.lease.filter_committed_token(&mut tok, &metrics);
+                                                let trig = j.lease.filter_committed_token(&mut tok, &metrics);
                                                 if !j.ignore_eos && tok == TOKEN_EOS {
+                                                    if j.loop_guard && trig == GuardTrigger::LoopDetected {
+                                                        loop_hit = true;
+                                                    }
                                                     finished = true;
                                                     break;
                                                 }
@@ -3438,7 +3510,8 @@ pub fn spawn_gpu_coordinator(
                                             if bad_tok {
                                                 finished = true;
                                             } else if finished && !send_closed {
-                                                let _ = j.out_tx.send(GpuTokenEvent::Done);
+                                                let ev = if loop_hit { GpuTokenEvent::LoopDetected } else { GpuTokenEvent::Done };
+                                                let _ = j.out_tx.send(ev);
                                             }
                                             if send_closed {
                                                 finished = true;
@@ -3659,7 +3732,7 @@ pub fn spawn_gpu_coordinator(
                             }
                             if sc >= 4 && active[idx].ngram_skip_cooldown == 0 && active[idx].history.len() >= 10 {
                                 let asalt = active[idx].alias_salt();
-                                let use_shared_pld = !active[idx].plugin.has_active();
+                                let use_shared_pld = !active[idx].plugin.has_active() && active[idx].plugin.kv_salt == 0;
                                 let pld_hit = {
                                     let job_ref = &mut active[idx];
                                     job_ref.pld.match_longest(&job_ref.history, &[], 4, sc)
@@ -3776,7 +3849,7 @@ pub fn spawn_gpu_coordinator(
                                     if b_dec >= 2 && !used_pre[bi] && drafts.len() < sc && drafts.len() >= 2 {
                                         let extra_cap = sc - drafts.len();
                                         let asalt = active[idx].alias_salt();
-                                        let use_shared_pld = !active[idx].plugin.has_active();
+                                        let use_shared_pld = !active[idx].plugin.has_active() && active[idx].plugin.kv_salt == 0;
                                         let pld_ext = {
                                             let job_ref = &mut active[idx];
                                             job_ref.pld.match_longest(&job_ref.history, drafts, 4, extra_cap)
@@ -3896,6 +3969,7 @@ pub fn spawn_gpu_coordinator(
                                         let mut b_n_keep = Vec::with_capacity(b_dec);
                                         let mut per_slot_emitted: Vec<Vec<i32>> = Vec::with_capacity(b_dec);
                                         let mut per_slot_finished: Vec<bool> = Vec::with_capacity(b_dec);
+                                        let mut per_slot_loop: Vec<bool> = Vec::with_capacity(b_dec);
                                         let mut per_slot_corrupt: Vec<Option<i32>> = Vec::with_capacity(b_dec);
                                         let mut row_off = 0usize;
                                         for (bi, &idx) in dec_indices.iter().enumerate() {
@@ -3904,6 +3978,7 @@ pub fn spawn_gpu_coordinator(
                                             let j = &mut active[idx];
                                             let mut emitted = Vec::with_capacity(vl);
                                             let mut finished = false;
+                                            let mut loop_hit = false;
                                             let mut corrupt_raw: Option<i32> = None;
                                             for k in 0..vl {
                                                 let raw_y = target_toks[row_off + k];
@@ -3913,8 +3988,11 @@ pub fn spawn_gpu_coordinator(
                                                     break;
                                                 }
                                                 let mut tok = raw_y;
-                                                j.lease.filter_committed_token(&mut tok, &metrics);
+                                                let trig = j.lease.filter_committed_token(&mut tok, &metrics);
                                                 if !j.ignore_eos && tok == TOKEN_EOS {
+                                                    if j.loop_guard && trig == GuardTrigger::LoopDetected {
+                                                        loop_hit = true;
+                                                    }
                                                     finished = true;
                                                     break;
                                                 }
@@ -3932,6 +4010,7 @@ pub fn spawn_gpu_coordinator(
                                             b_n_keep.push(emitted.len().max(1) as i32);
                                             per_slot_emitted.push(emitted);
                                             per_slot_finished.push(finished);
+                                            per_slot_loop.push(loop_hit);
                                             per_slot_corrupt.push(corrupt_raw);
                                         }
                                         // Dispatch async GPU commit BEFORE CPU wakes HTTP SSE threads & updates SpecMem!
@@ -3942,6 +4021,7 @@ pub fn spawn_gpu_coordinator(
                                             let k_draft = all_drafts[bi].len();
                                             let emitted = &per_slot_emitted[bi];
                                             let mut finished = per_slot_finished[bi];
+                                            let loop_hit = per_slot_loop[bi];
                                             let j = &mut active[idx];
                                             let mut send_closed = false;
                                             let mut bad_tok = false;
@@ -3963,7 +4043,8 @@ pub fn spawn_gpu_coordinator(
                                             if bad_tok {
                                                 finished = true;
                                             } else if finished && !send_closed {
-                                                let _ = j.out_tx.send(GpuTokenEvent::Done);
+                                                let ev = if loop_hit { GpuTokenEvent::LoopDetected } else { GpuTokenEvent::Done };
+                                                let _ = j.out_tx.send(ev);
                                             }
                                             if send_closed {
                                                 finished = true;

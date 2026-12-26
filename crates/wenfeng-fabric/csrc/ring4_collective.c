@@ -280,9 +280,35 @@ static int init_rail(
         r->owns_device_res = 1;
 
         struct ibv_port_attr pattr;
-        if (ibv_query_port(r->ctx, 1, &pattr) == 0 &&
-            pattr.active_mtu >= IBV_MTU_256 && pattr.active_mtu <= IBV_MTU_4096) {
-            r->active_mtu = pattr.active_mtu;
+        if (ibv_query_port(r->ctx, 1, &pattr) == 0) {
+            if (pattr.active_mtu >= IBV_MTU_256 && pattr.active_mtu <= IBV_MTU_4096) {
+                r->active_mtu = pattr.active_mtu;
+            } else {
+                r->active_mtu = IBV_MTU_4096;
+            }
+            /* Guard against DGX Spark CX-7 cable re-enum degraded-link pitfall (~13 Gbps instead of 200 Gbps) */
+            double lane_gbps = 0.0;
+            switch (pattr.active_speed) {
+                case 1: lane_gbps = 2.5; break;
+                case 2: lane_gbps = 5.0; break;
+                case 4: case 8: lane_gbps = 10.0; break;
+                case 16: lane_gbps = 14.0625; break;
+                case 32: lane_gbps = 25.78125; break;
+                case 64: lane_gbps = 53.125; break;
+                case 128: lane_gbps = 106.25; break;
+                default: lane_gbps = 50.0; break;
+            }
+            int lanes = (pattr.active_width == 1) ? 1 : (pattr.active_width == 2) ? 4 :
+                        (pattr.active_width == 4) ? 8 : (pattr.active_width == 8) ? 12 : 2;
+            double link_gbps = lane_gbps * (double)lanes;
+            if (pattr.state != IBV_PORT_ACTIVE) {
+                fprintf(stderr, "[WenFeng Ring4] WARNING: dev='%s' port=1 state=%d (not ACTIVE!)\n",
+                        dev_name, (int)pattr.state);
+            } else if (link_gbps < 90.0) {
+                fprintf(stderr,
+                        "[WenFeng Ring4] WARNING: dev='%s' port=1 DEGRADED LINK %.1f Gbps (width=%u speed=%u; expected 200 Gbps — check cable/re-enum QoS reset!)\n",
+                        dev_name, link_gbps, (unsigned)pattr.active_width, (unsigned)pattr.active_speed);
+            }
         } else {
             r->active_mtu = IBV_MTU_4096;
         }
@@ -294,10 +320,14 @@ static int init_rail(
             return -4;
         }
 
+#ifdef MADV_NOHUGEPAGE
+        /* Mitigate Linux 7.0.0-1019-nvidia 4K-page ibv_reg_mr_iova2 ENOMEM on THP slabs */
+        (void)madvise(slab, slab_bytes, MADV_NOHUGEPAGE);
+#endif
         r->mr = ibv_reg_mr(r->base_pd, slab, slab_bytes,
                            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
         if (!r->mr) {
-            fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_reg_mr('%s', %zu MiB) failed (errno=%d) — run 'ulimit -l unlimited' on all 4 nodes!\n",
+            fprintf(stderr, "[WenFeng Ring4] ERROR: ibv_reg_mr('%s', %zu MiB) failed (errno=%d) — run 'ulimit -l unlimited' on all 4 nodes (on kernel 7.0.0-1019 4K pages, switch to 6.17 or 64k kernel)!\n",
                     dev_name, slab_bytes >> 20, errno);
             return -5;
         }
@@ -787,13 +817,19 @@ typedef struct {
     volatile int stop;
     volatile uint64_t gen;
     volatile uint32_t done_cnt;
+    volatile int sleepers;
+    pthread_mutex_t wake_mu;
+    pthread_cond_t wake_cv;
     uint8_t* d0; const uint8_t* s0; size_t n0;
     uint8_t* d1; const uint8_t* s1; size_t n1;
     const uint16_t* c0; const uint16_t* c1; const uint16_t* c2; const uint16_t* c3;
     int is_bf16;
 } ReducePool;
 
-static ReducePool g_red_pool = {0};
+static ReducePool g_red_pool = {
+    .wake_mu = PTHREAD_MUTEX_INITIALIZER,
+    .wake_cv = PTHREAD_COND_INITIALIZER,
+};
 static int g_red_pool_sessions = 0;
 static pthread_mutex_t g_red_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -841,10 +877,22 @@ static void* reduce_worker_main(void* arg) {
     while (!__atomic_load_n(&g_red_pool.stop, __ATOMIC_ACQUIRE)) {
         uint64_t g = __atomic_load_n(&g_red_pool.gen, __ATOMIC_ACQUIRE);
         if (g == my_gen) {
-            for (int sp = 0; sp < 65536 && g == my_gen; ++sp) {
+            /* Short hot spin (~40 us) during active W2 bands, then park on condvar (0% idle CPU!) */
+            for (int sp = 0; sp < 4096 && g == my_gen; ++sp) {
                 g = __atomic_load_n(&g_red_pool.gen, __ATOMIC_ACQUIRE);
             }
-            if (g == my_gen) { usleep(100); continue; }
+            if (g == my_gen) {
+                pthread_mutex_lock(&g_red_pool.wake_mu);
+                __atomic_add_fetch(&g_red_pool.sleepers, 1, __ATOMIC_SEQ_CST);
+                while ((g = __atomic_load_n(&g_red_pool.gen, __ATOMIC_SEQ_CST)) == my_gen &&
+                       !__atomic_load_n(&g_red_pool.stop, __ATOMIC_SEQ_CST)) {
+                    pthread_cond_wait(&g_red_pool.wake_cv, &g_red_pool.wake_mu);
+                }
+                __atomic_sub_fetch(&g_red_pool.sleepers, 1, __ATOMIC_SEQ_CST);
+                pthread_mutex_unlock(&g_red_pool.wake_mu);
+                if (__atomic_load_n(&g_red_pool.stop, __ATOMIC_ACQUIRE)) break;
+                if (g == my_gen) continue;
+            }
         }
         if (__atomic_load_n(&g_red_pool.stop, __ATOMIC_ACQUIRE)) break;
         my_gen = g;
@@ -852,6 +900,15 @@ static void* reduce_worker_main(void* arg) {
         __atomic_add_fetch(&g_red_pool.done_cnt, 1u, __ATOMIC_RELEASE);
     }
     return NULL;
+}
+
+static inline void reduce_pool_kick(void) {
+    __atomic_add_fetch(&g_red_pool.gen, 1ULL, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_red_pool.sleepers, __ATOMIC_SEQ_CST) > 0) {
+        pthread_mutex_lock(&g_red_pool.wake_mu);
+        pthread_cond_broadcast(&g_red_pool.wake_cv);
+        pthread_mutex_unlock(&g_red_pool.wake_mu);
+    }
 }
 
 static void reduce_pool_ensure(void) {
@@ -872,8 +929,11 @@ static void reduce_pool_shutdown_if_unused(void) {
     pthread_mutex_lock(&g_red_pool_mu);
     if (g_red_pool_sessions > 0) g_red_pool_sessions--;
     if (g_red_pool_sessions == 0 && __atomic_load_n(&g_red_pool.started, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&g_red_pool.stop, 1, __ATOMIC_RELEASE);
-        __atomic_add_fetch(&g_red_pool.gen, 1ULL, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&g_red_pool.wake_mu);
+        __atomic_store_n(&g_red_pool.stop, 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&g_red_pool.gen, 1ULL, __ATOMIC_SEQ_CST);
+        pthread_cond_broadcast(&g_red_pool.wake_cv);
+        pthread_mutex_unlock(&g_red_pool.wake_mu);
         for (int i = 0; i < RED_WORKERS; ++i) {
             pthread_join(g_red_pool.th[i], NULL);
         }
@@ -904,7 +964,7 @@ static void reduce_dual_parallel(
     g_red_pool.d1 = d1; g_red_pool.s1 = s1; g_red_pool.n1 = n1;
     g_red_pool.is_bf16 = is_bf16;
     __atomic_store_n(&g_red_pool.done_cnt, 0u, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_red_pool.gen, 1ULL, __ATOMIC_RELEASE);
+    reduce_pool_kick();
     reduce_pool_exec_slice(0);
     while (__atomic_load_n(&g_red_pool.done_cnt, __ATOMIC_ACQUIRE) < (uint32_t)RED_WORKERS) {}
 }
@@ -922,7 +982,7 @@ static void reduce4_bf16_canon_parallel(
     g_red_pool.c0 = p0; g_red_pool.c1 = p1; g_red_pool.c2 = p2; g_red_pool.c3 = p3;
     g_red_pool.is_bf16 = 2;
     __atomic_store_n(&g_red_pool.done_cnt, 0u, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_red_pool.gen, 1ULL, __ATOMIC_RELEASE);
+    reduce_pool_kick();
     reduce_pool_exec_slice(0);
     while (__atomic_load_n(&g_red_pool.done_cnt, __ATOMIC_ACQUIRE) < (uint32_t)RED_WORKERS) {}
 }

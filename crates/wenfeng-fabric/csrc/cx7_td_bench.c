@@ -137,7 +137,9 @@ int wenfeng_cx7_probe_hcas(WenfengHcaReport* out, int max_out, int gid_index) {
                 if (qp && rep->active) {
                     int eff_gid = gid_index;
                     if (eff_gid < 0) {
-                        for (int gi = 0; gi < 16; ++gi) {
+                        int max_gid = (pattr.gid_tbl_len > 0 && pattr.gid_tbl_len < 128) ? pattr.gid_tbl_len : 32;
+                        int ll_fallback = -1;
+                        for (int gi = 0; gi < max_gid; ++gi) {
                             char gpath[256];
                             snprintf(gpath, sizeof(gpath),
                                      "/sys/class/infiniband/%s/ports/1/gid_attrs/types/%d",
@@ -155,10 +157,16 @@ int wenfeng_cx7_probe_hcas(WenfengHcaReport* out, int max_out, int gid_index) {
                             for (int b = 0; b < 10; ++b) if (tg.raw[b] != 0) { v4 = 0; break; }
                             if (v4 && tg.raw[10] == 0xff && tg.raw[11] == 0xff &&
                                 (tg.raw[12] | tg.raw[13] | tg.raw[14] | tg.raw[15]) != 0) {
+                                /* Prefer routable IPv4 over 169.254.x.x link-local */
+                                if (tg.raw[12] == 169 && tg.raw[13] == 254) {
+                                    if (ll_fallback < 0) ll_fallback = gi;
+                                    continue;
+                                }
                                 eff_gid = gi;
                                 break;
                             }
                         }
+                        if (eff_gid < 0 && ll_fallback >= 0) eff_gid = ll_fallback;
                     }
                     union ibv_gid gid;
                     if (eff_gid >= 0 && ibv_query_gid(ctx, 1, eff_gid, &gid) == 0) {

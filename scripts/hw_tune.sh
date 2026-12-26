@@ -8,6 +8,7 @@
 #              or set WENFENG_HW_TUNE_MTU=<val|keep>. Default preserves existing interface MTU
 #              so MTU-1500 switched fabrics (auto path_mtu=1024) are never broken silently.
 set -euo pipefail
+export LC_ALL=C LC_NUMERIC=C
 
 CLOCK_RANGE="2200,2200"
 MTU_SPEC="${WENFENG_HW_TUNE_MTU:-keep}"
@@ -71,10 +72,34 @@ if [[ -f /sys/kernel/mm/transparent_hugepage/enabled ]]; then
 fi
 
 # 2. Disable NVMe APST deep sleep (eliminates 8.5 ms wakeup cliffs on L3 KV / Engram reads)
+#    and verify NVMe controller state == live (catches MZALC4T0HBL1 / NXHB202Q CSTS=0x3 drops!)
 if command -v nvme >/dev/null 2>&1; then
   for dev in /dev/nvme0 /dev/nvme1; do
     [[ -e "$dev" ]] && nvme set-feature "$dev" -f 0x0c -v 0 >/dev/null 2>&1 || true
   done
+fi
+for nv in /sys/class/nvme/nvme*; do
+  [[ -d "$nv" ]] || continue
+  st=$(cat "$nv/state" 2>/dev/null || echo "unknown")
+  mdl=$(cat "$nv/model" 2>/dev/null | xargs || echo "?")
+  fw=$(cat "$nv/firmware_rev" 2>/dev/null | xargs || echo "?")
+  echo "[WenFeng hw-tune] $(basename "$nv"): state=$st model=$mdl fw=$fw"
+  [[ "$st" != "live" ]] && echo "[WenFeng hw-tune] WARNING: $(basename "$nv") is NOT live ($st)!" >&2
+done
+
+# 2b. Optional deep cpuidle disable (mitigates GB10 SBSA Generic Watchdog hard resets under load)
+if [[ "${WENFENG_DISABLE_DEEP_CPUIDLE:-0}" == "1" ]]; then
+  for stf in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do
+    [[ -w "$stf" ]] && echo 1 > "$stf" 2>/dev/null || true
+  done
+  echo "[WenFeng hw-tune] Deep cpuidle states (state1+) disabled (WENFENG_DISABLE_DEEP_CPUIDLE=1)"
+fi
+
+# 2c. Kernel 7.0.0-1019 4K-page warning (known ibv_reg_mr_iova2 ENOMEM & TCP csum regression)
+KREL="$(uname -r 2>/dev/null || true)"
+PSZ="$(getconf PAGESIZE 2>/dev/null || echo 0)"
+if [[ "$KREL" == 7.0.0-1019* && "$PSZ" == "4096" ]]; then
+  echo "[WenFeng hw-tune] WARNING: kernel $KREL (4 KiB pages) has known RoCE ENOMEM & TCP csum regressions — switch to 64k kernel or 6.17!" >&2
 fi
 
 # 3. Unlock ConnectX-7 PCIe MaxReadReq to 4096B & verify PCIe Gen5 x4 link integrity

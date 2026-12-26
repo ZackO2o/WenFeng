@@ -251,7 +251,13 @@ __global__ void nr_quant_bf16_to_mxfp8_f16_batch_kernel(
         for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
         const uint8_t s = nr_ue8m0_from_amax_fp8(amax);
         const float inv_s = nr_ue8m0_inv(s);
-        const __nv_fp8_e4m3 qv = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
+        const float sv = v * inv_s;
+        __nv_fp8_e4m3 qv;
+        if (isfinite(sv)) {
+            qv = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sv)));
+        } else {
+            qv.__x = 0x7Fu;
+        }
         if (dst_s && lane == 0) dst_s[blk] = s;
         if (dst_q) dst_q[base] = qv;
         if (dst_f16) dst_f16[base] = __float2half(static_cast<float>(qv) * nr_ue8m0_to_f32(s));

@@ -1460,7 +1460,41 @@ impl BpeTokenizer {
                     });
                     if let Some(ref dsml) = am.dsml_calls {
                         if !dsml.is_empty() {
-                            ids.extend(self.encode_assistant_text(dsml, true));
+                            // Encode structural DSML tags (`<｜DSML｜ ...>` / `</｜DSML｜ ...>`) with
+                            // `TOK_DSML`, while encoding parameter bodies literally so quoted `"｜DSML｜"`
+                            // inside tool string arguments NEVER re-tokenizes as a control token!
+                            let mut cur = 0usize;
+                            while cur < dsml.len() {
+                                let next_open = dsml[cur..].find("<｜DSML｜").map(|r| cur + r);
+                                let next_close = dsml[cur..].find("</｜DSML｜").map(|r| cur + r);
+                                let tag_start = match (next_open, next_close) {
+                                    (Some(a), Some(b)) => Some(a.min(b)),
+                                    (Some(a), None) | (None, Some(a)) => Some(a),
+                                    (None, None) => None,
+                                };
+                                let Some(ts) = tag_start else {
+                                    ids.extend(self.encode_literal(&dsml[cur..]));
+                                    break;
+                                };
+                                if ts > cur {
+                                    ids.extend(self.encode_literal(&dsml[cur..ts]));
+                                }
+                                // Check whether this is a genuine structural DSML tag header
+                                let tag_end = dsml[ts..].find('>').map(|r| ts + r + 1).unwrap_or(dsml.len());
+                                let hdr = &dsml[ts..tag_end];
+                                let is_struct = hdr.starts_with("<｜DSML｜ calls>")
+                                    || hdr.starts_with("</｜DSML｜ calls>")
+                                    || hdr.starts_with("<｜DSML｜ invoke ")
+                                    || hdr.starts_with("</｜DSML｜ invoke>")
+                                    || hdr.starts_with("<｜DSML｜ parameter ")
+                                    || hdr.starts_with("</｜DSML｜ parameter>");
+                                if is_struct {
+                                    ids.extend(self.encode_assistant_text(hdr, true));
+                                } else {
+                                    ids.extend(self.encode_literal(hdr));
+                                }
+                                cur = tag_end;
+                            }
                         }
                     }
                     ids.push(TOK_EOS);
@@ -1481,7 +1515,15 @@ impl BpeTokenizer {
                 || (matches!(m, MergedMsg::System(_)) && idx > 0);
             if is_trigger_role && (is_last || next_is_assistant) {
                 ids.push(TOK_ASSISTANT);
-                if thinking && (!effective_drop || (idx as isize) >= last_user) {
+                let next_has_reasoning = if next_is_assistant {
+                    match &merged[idx + 1] {
+                        MergedMsg::Assistant(am) => !am.reasoning_content.as_deref().unwrap_or("").is_empty(),
+                        _ => false,
+                    }
+                } else {
+                    true
+                };
+                if thinking && (is_last || ((!effective_drop || (idx as isize) >= last_user) && next_has_reasoning)) {
                     ids.push(TOK_THINK_START);
                     think_open = true;
                 } else {

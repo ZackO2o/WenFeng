@@ -42,10 +42,18 @@ impl PluginBinding {
 
     #[inline]
     pub fn spec_alias_salt(&self) -> u64 {
-        if !self.has_active() {
-            0
+        let plugin_part = if !self.has_active() {
+            0u64
         } else {
             (((self.lora_id as u64) & 0xFF) << 8) | ((self.glp_id as u64) & 0xFF)
+        };
+        // Mix `kv_salt` (`cache_salt`/`prompt_cache_key`) into SpecMem/PLD isolation salt so
+        // distinct tenants NEVER share cross-tenant n-gram draft history!
+        if self.kv_salt != 0 {
+            let mixed = plugin_part ^ self.kv_salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            if mixed == 0 { 1 } else { mixed }
+        } else {
+            plugin_part
         }
     }
 }
@@ -691,6 +699,7 @@ impl Default for GpuTelemetry {
 pub fn probe_gpu_telemetry_once() -> GpuTelemetry {
     let mut out = GpuTelemetry::default();
     if let Ok(o) = std::process::Command::new("nvidia-smi")
+        .env("LC_ALL", "C")
         .args(["--query-gpu=name,temperature.gpu,clocks.gr", "--format=csv,noheader,nounits"])
         .output()
     {
@@ -2243,7 +2252,22 @@ impl BatchScheduler {
                 swap_free_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
             }
         }
-        (avail_kb / 1024, swap_tot_kb.saturating_sub(swap_free_kb) / 1024)
+        let host_avail_mib = avail_kb / 1024;
+        // Also respect cgroup v2 memory limits if running inside a container (mitigates GB10 cgroup blindspot!)
+        let eff_avail_mib = if let (Ok(max_s), Ok(cur_s)) = (
+            std::fs::read_to_string("/sys/fs/cgroup/memory.max"),
+            std::fs::read_to_string("/sys/fs/cgroup/memory.current"),
+        ) {
+            if let (Ok(max_b), Ok(cur_b)) = (max_s.trim().parse::<u64>(), cur_s.trim().parse::<u64>()) {
+                let cg_avail_mib = max_b.saturating_sub(cur_b) / (1024 * 1024);
+                host_avail_mib.min(cg_avail_mib)
+            } else {
+                host_avail_mib
+            }
+        } else {
+            host_avail_mib
+        };
+        (eff_avail_mib, swap_tot_kb.saturating_sub(swap_free_kb) / 1024)
     }
 
     /// Generates a deterministic token stream in `dry_verify` mode to exercise every protocol,

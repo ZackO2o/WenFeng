@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.14.1</h1>
+<h1 align="center">WenFeng v1.15.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,29 +13,29 @@
 
 <p align="center">
   <strong>零依赖纯 Rust + Blackwell <code>sm_121a</code> 原生直读 Hugging Face Safetensors 推理引擎 · 专为 4&times; NVIDIA DGX Spark (GB10) 打造</strong><br/>
-  <em>100% 真原生无损 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong>信息论上下文哨兵 &amp; 超 <code>1M</code> 熔断蒸馏 &middot; <code>150K</code> 实测 <code>201.4 tok/s</code> 长程投机 &middot; 蜂群 CoW 分叉 &middot; 32K 峰值 <code>17,508 tok/s</code> &middot; 真 <code>1M</code> 仅 <code>73.87 秒</code> &middot; <code>C=32</code> <code>393.5 tok/s</code></strong> &middot; <code>271/271</code> 零溢出 &middot; <code>165/165</code> 单测</em>
+  <em>100% 真原生无损 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>C=32</code> 新纪录 <code>414.0 tok/s</code> &middot; 25 组生产坑全面治本清零 &middot; 多图分块 RDMA &middot; 32K 峰值 <code>17,508 tok/s</code> &middot; 真 <code>1M</code> 仅 <code>73.87 秒</code></strong> &middot; <code>271/271</code> 零溢出 &middot; <code>173/173</code> 单测</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.14.1-10b981?style=flat-square" alt="Release v1.14.1" />
+  <img src="https://img.shields.io/badge/release-v1.15.0-10b981?style=flat-square" alt="Release v1.15.0" />
   <img src="https://img.shields.io/badge/信息论哨兵-3区段降噪_%C2%B7_128B熔断_%C2%B7_HMAC隔离-06b6d4?style=flat-square" alt="信息论哨兵" />
   <img src="https://img.shields.io/badge/SASS_双门控-271%2F271_零溢出_%C2%B7_0_奇号UR-0ea5e9?style=flat-square" alt="271/271 零溢出" />
   <img src="https://img.shields.io/badge/无损Prefill-17%2C508峰值_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="无损 Prefill" />
   <img src="https://img.shields.io/badge/真1M冷态-103.1万_tok_73.87秒_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="真 1M 冷态" />
-  <img src="https://img.shields.io/badge/C%3D32并发-393.5_tok%2Fs_(T%3D1.0_372.3)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 并发" />
-  <img src="https://img.shields.io/badge/单测-165%2F165_PASS_%C2%B7_0_告警-3b82f6?style=flat-square" alt="165/165 PASS" />
+  <img src="https://img.shields.io/badge/C%3D32并发-414.0_tok%2Fs_(32%2F32)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 并发 414.0 tok/s" />
+  <img src="https://img.shields.io/badge/单测-173%2F173_PASS_%C2%B7_0_告警-3b82f6?style=flat-square" alt="173/173 PASS" />
   <img src="https://img.shields.io/badge/零依赖-0_Crates_%C2%B7_内核无Python-6366f1?style=flat-square" alt="零依赖" />
   <img src="https://img.shields.io/badge/锁频保护-%3C%3D2200_MHz-8b5cf6?style=flat-square" alt="ClockGuard 2200 MHz" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.14.1 实机基准数据](assets/wenfeng_benchmarks.png)
+![WenFeng v1.15.0 实机基准数据](assets/wenfeng_benchmarks.png)
 
 ---
 
 ## 一眼看懂：这些数据在真实使用中意味着什么？
 
-不需要懂 CUDA 汇编，你也能立刻看懂 **WenFeng v1.14.1** 在 **4 台 NVIDIA DGX Spark (GB10)** 上运行 **官方原版 552B `DeepSeek-V4.1-Flash-1214`** 的真实体验：
+不需要懂 CUDA 汇编，你也能立刻看懂 **WenFeng v1.15.0** 在 **4 台 NVIDIA DGX Spark (GB10)** 上运行 **官方原版 552B `DeepSeek-V4.1-Flash-1214`** 的真实体验：
 
 | 日常真实场景 | 实机实测成绩（`--mode lossless` 全无损） | 普通人直观体感 |
 |---|---:|---|
@@ -44,12 +44,29 @@
 | **🧬 超长文热插拔 LoRA（`311K` 冷态 `NearCyber` `wq_b` LoRA）** | **`15,065 tok/s`**（`20.63 秒`，100% 召回）+ **`7/7`** 多模型并发 | 6 个 LoRA/GLP 模型与原版 552B 同集群并发服务，311K 长文冷读仍稳定突破 15,000 tok/s。 |
 | **🤖 AI 编程 Agent（共享系统+工具前缀 + 工具调用）** | **`98.2%` 缓存命中** + 改代码 **`174.6 tok/s`** + **`0/7`** DSML 泄漏 | Agent 新轮次直接跳过 96–98% 系统提示重算，精准输出并行工具调用，断连 `0.225 秒` 秒级释放算力。 |
 | **⚡ 多轮追问同一份长文档（`32K` / `256K` 缓存复用）** | **`0.028 秒`**（`128万 tok/s`） / **`0.028 秒`**（`859万 tok/s`） | 上下文命中后 28 毫秒瞬时出字，`T=0` 冷/热输出逐比特完全一致（`match=true`）。 |
-| **✍️ 单人写作 vs 32 人同时并发对话（`C=32` 新纪录）** | 单流 **`121.0`**（数学）· **`117.3`**（代码）· **`393.5 tok/s`**（`C=32`，`T=1.0` **`372.3`**） | 刷新全无损 `C=32` 历史纪录（`393.5 tok/s`，`32/32` 全过，首字抖动仅 **`1 ms`** `0.544s/0.545s`）。 |
+| **✍️ 单人写作 vs 32 人同时并发对话（`C=32` 历史新纪录）** | 单流 **`121.0`**（数学）· **`117.3`**（代码）· **`414.0 tok/s`**（`C=32`，`C=16` **`291.1`**） | 突破全无损 `C=32` **`414.0 tok/s`** 历史新纪录（`32/32` 全异构通过），由非阻塞 Decode 调度 + 空闲休眠 Ring4 归约池 + 2-Barrier A2A 驱动。 |
 | **🛡️ 内存红利与 8 租户并发生产风暴（`14/14` 全过）** | **释放 `+3.78 GiB` UMA**（Rank 0 空闲 **`22.82 GiB`**）· 14 路风暴 **`14.22 秒`** · **`0` 新 Xid** | 3-bit 差分 Engram 缩放表让内存占用直接减半（`5.72 → 2.86 GiB`），零缩放表 NVMe IOPS、零 Swap 增长。 |
 
 ---
 
-## WenFeng v1.14.1 更新亮点（全量安全/边界深度加固、150K 实测 `201.4 tok/s` 全 1M 投机与全接口哨兵对齐）
+## WenFeng v1.15.0 更新亮点（25 组生产坑全面治本清零、`C=32` `414.0 tok/s` 新纪录、多图分块 RDMA 与 PR #24/#25 整合）
+
+**100% 原创零外部 crate 纯 Rust + CUDA `sm_121a` 治本加固**，**零精度退化（`ΔNLL = 0.00000000`、`271/271` 零溢出 + 零奇号 UR `LDGSTS`）**。在 `0912`（`4× GB10`，`<= 2,200 MHz` ClockGuard）实机认证：**`173/173` 单测零告警全过**、**`7/7` 现场坑点实证实绿**、**`3/3` 对抗长文全过**、**`C=32` 冲至 `414.0 tok/s`（`C=16` `291.1 tok/s`）**、**`0` 新增 Xid**、**`0 B` Swap 增长**：
+
+1. **🛠️ 流式 DSML 防截断、全 6 路径 `max_tokens` 截断安全与 `tool_choice="none"` 前缀保活（融合 `@DCH126-coder` PR #25 并补全跨协议）**：
+   - 修复流式 `write_file` 写 SVG/HTML `<rect/>` 被误判自闭合截断；未闭合 `<invoke>`/`<parameter>` 绝不强捞残缺调用；OpenAI `/v1/chat/completions`、Anthropic `/v1/messages`、`/v1/responses` 全 6 路径统一按 `loop_detected` → `length`/`max_tokens`/`incomplete` → `tool_calls`/`tool_use` 报错并剥离残余/空格 DSML。
+   - `tool_choice="none"` 完整保留系统提示中的 `## Tools` 块（实测缓存命中 **`2,304/2,402 = 95.9%`**，此前 `0%`）；DSML 参数体改走 `encode_literal` 防次轮重分词成 `TOK_DSML`；JSON Schema 支持 `#/$defs` 局部 `$ref`、禁重键与禁尾空白填充；长 DSML 缓冲与 `/v1/responses` `<think>` 保持 5 秒 SSE 心跳不断连。
+2. **🖼️ 多图 `> 64 MiB` 分块 RDMA 广播、图前文本前缀复用与 `ThinkingGuard` 升级**：
+   - `CMD_OP_VISION_INJECT` 按 `<= 4,096` 行（~42 MiB）分块广播，彻底消灭 7–40+ 大图溢出 64 MiB 触发整集群 `exit(2)` 的致命崩群坑；放开图前纯文本 SWA 切分与视觉偶尾快照、`prep_image_cache` 限 128 MiB。
+   - `reasoning_effort="max"` 解锁至全额 `reserve_budget`（取消 9,216 封顶），思考期循环检测升至灾难级 `32-gram × 12`（`>= 384` 连续重复，零误杀 SVG/CSS 规划），支持 `chat_template_kwargs.thinking_mode`、修复重复 `</think>` 冲刷 `tool_buf`、投机路径透传 `LoopDetected`、非默认惩罚参数返 `400` 且 `top_k=1` 走贪心草稿。
+3. **⚡ 调度 / KV / CUDA / RoCE / GB10 硬件自愈护栏**：
+   - 非插桩并发 Prefill 限 `2048` + `short_streak_cap=1`、Ring4 11 线程归约池空闲期改 condvar 休眠（消除每秒 11 万次空转唤醒）、`batched_short_prefill` 开 SWA 快照、`commit_computed_prefix` 改增量哈希、`spec_alias_salt` 混入 `kv_salt` 彻底隔离多租户投机记忆——实测 **`C=32` 飙至 `414.0 tok/s`、`C=16` 升至 `291.1 tok/s`**！
+   - 彻底消灭 `Disconnected` 与 SSE 静默 0-Token `200 OK`、严检 `pt_swapped`/`save_swa_snap_head` 防页表 UAF、`pos==0` 清零 `d_dspark_win_kv`。
+   - 修复 LoRA Stage-B 反向 `isfinite` 钳制与 FP16 溢出、GLP 跳过 BOS/`|h[2455]|` 并收紧外层 DSML 护盾、无分支 NaN 安全 UE8M0 量化（保持 `271/271` 零溢出）、L20 索引器 `isnan` + `__syncthreads()`、RAII `NrStreamCaptureGuard` 与捕获安全 cuBLASLt 缓存；新增 GB10 运行时 `<= 900 MHz` 锁频卡死自动重锁、`>= 85°C` 温控告警、cgroup v2 内存上限、CX-7 `< 100 Gbps` 降速告警、`MADV_NOHUGEPAGE`、`probe` / `hw_tune.sh` NVMe/内核/`cpuidle`/`LC_ALL=C` 体检（并融合 `@volvo007` PR #24 Star History）。
+
+---
+
+## WenFeng v1.14.1 历史亮点（全量安全/边界深度加固、150K 实测 `201.4 tok/s` 全 1M 投机与全接口哨兵对齐）
 
 **100% 原创纯 Rust 零外部 crate 引擎代码**（`context_intel.rs`、`plugins.rs`、`resident.rs`、`gpu_worker.rs`、`swarm_ctrl.rs`、`lib.rs`、`bench.rs`），**零 CUDA 数值改动（`ΔNLL = 0.00000000`、`271/271` 零溢出 + 零奇号 UR `LDGSTS`）**。在 `0912`（`4× GB10`，`<= 2,200 MHz` ClockGuard）实机认证：**`165/165` 单测全过**、**`6/6` 审计加固实机全绿**、**`3/3` 对抗长文回归全过**、**`0` 新增 Xid**、**`0 B` Swap 增长**：
 

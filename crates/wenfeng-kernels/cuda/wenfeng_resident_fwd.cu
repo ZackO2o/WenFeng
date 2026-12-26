@@ -68,7 +68,8 @@ __device__ __forceinline__ float nr_ue8m0_to_f32(uint8_t e) {
     return (e == 255u) ? 0.0f : __uint_as_float(static_cast<uint32_t>(e) << 23);
 }
 __device__ __forceinline__ uint8_t nr_ue8m0_from_amax_fp8(float amax) {
-    float raw = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
+    float clamped = (amax >= 1e-4f) ? amax : ((amax == amax) ? 1e-4f : amax);
+    float raw = clamped * (1.0f / 448.0f);
     uint32_t bits = __float_as_uint(raw);
     uint32_t exp  = (bits >> 23) & 0xFFu;
     if ((bits & 0x7FFFFFu) != 0u && exp < 254u) exp += 1u;
@@ -540,7 +541,7 @@ static inline bool nr_has_lora_target_sp4(const NrEngineCtx* c, int layer_id, in
     return false;
 }
 
-static inline void nr_maybe_apply_glp_ptr(NrEngineCtx* c, int layer_id, __nv_bfloat16* h4_ptr, int M, cudaStream_t stream) {
+static inline void nr_maybe_apply_glp_ptr(NrEngineCtx* c, int layer_id, __nv_bfloat16* h4_ptr, const int32_t* pos_ptr, int M, cudaStream_t stream) {
     if (layer_id == 20 && c->skip_next_glp_l20) {
         c->skip_next_glp_l20 = 0;
         return;
@@ -565,11 +566,40 @@ static inline void nr_maybe_apply_glp_ptr(NrEngineCtx* c, int layer_id, __nv_bfl
     }
     if (!any) return;
     nr_glp_steer_h4_kernel<<<dim3(4, M), 256, 0, stream>>>(
-        h4_ptr, c->d_row_glp_id, c->d_row_glp_alpha, ptrs, M);
+        h4_ptr, c->d_row_glp_id, c->d_row_glp_alpha, pos_ptr, ptrs, M);
 }
 
 static inline void nr_maybe_apply_glp(NrEngineCtx* c, int layer_id, int M, cudaStream_t stream) {
-    nr_maybe_apply_glp_ptr(c, layer_id, c->d_h4, M, stream);
+    nr_maybe_apply_glp_ptr(c, layer_id, c->d_h4, c->d_pos, M, stream);
+}
+
+// RAII guard: guarantees an active CUDA Stream Capture is cleanly terminated on any early error return!
+struct NrStreamCaptureGuard {
+    cudaStream_t stream;
+    bool active;
+    NrStreamCaptureGuard(cudaStream_t s, bool a) : stream(s), active(a) {}
+    void disarm() { active = false; }
+    ~NrStreamCaptureGuard() {
+        if (active) {
+            cudaGraph_t gr = nullptr;
+            if (cudaStreamEndCapture(stream, &gr) == cudaSuccess && gr != nullptr) {
+                cudaGraphDestroy(gr);
+            } else {
+                cudaGetLastError();
+            }
+        }
+    }
+};
+
+// Zero per-slot D-Spark 128-token rolling window KV on fresh prompt start (pos == 0)
+// so stale MTP draft state from a previous session never leaks into SWA snapshots!
+static inline void nr_zero_dspark_win_for_slot(NrEngineCtx* c, int slot) {
+    if (!c || !c->d_dspark_win_kv || slot < 0 || slot >= c->max_slots) return;
+    const size_t win_slot_elems = 128ULL * kNHeadD;
+    for (int m = 0; m < kNDsparkLayers; ++m) {
+        __nv_bfloat16* dst = c->d_dspark_win_kv + (static_cast<size_t>(m) * c->max_slots + slot) * win_slot_elems;
+        (void)cudaMemsetAsync(dst, 0, win_slot_elems * 2, c->stream);
+    }
 }
 
 static inline void nr_maybe_apply_lora_sp4_bf16(
@@ -2373,6 +2403,12 @@ extern "C" int nr_engine_layer_attn_batch(
             cudaGetLastError();
         }
     }
+    NrStreamCaptureGuard cap_guard(c->stream, capturing);
+    if (!capturing && layer_id == 0) {
+        for (int m = 0; m < M; ++m) {
+            if (h_pos[m] == 0) nr_zero_dspark_win_for_slot(c, h_slots[m]);
+        }
+    }
     // 0a. Optional GLP v1-v4 hc_fold_pre_engram activation steering (0-ULP skip when inactive!)
     nr_maybe_apply_glp(c, layer_id, M, c->stream);
     // 1. Pre-mix + attn_norm + unified MXFP8 (use_bf16 == 3 fuses prev-layer FFN 4-way RDMA post-update!)
@@ -2985,14 +3021,22 @@ extern "C" int nr_engine_layer_attn_batch(
         cudaStreamWaitEvent(c->stream, c->ev_mhc_done, 0);
     }
     if (capturing && graph_slot) {
+        cap_guard.disarm();
         cudaGraph_t gr = nullptr;
-        if (cudaStreamEndCapture(c->stream, &gr) == cudaSuccess && gr != nullptr) {
-            if (cudaGraphInstantiate(graph_slot, gr, nullptr, nullptr, 0) == cudaSuccess) {
-                WENFENG_CHECK(cudaGraphLaunch(*graph_slot, c->stream));
-            }
+        cudaError_t end_rc = cudaStreamEndCapture(c->stream, &gr);
+        if (end_rc == cudaSuccess && gr != nullptr) {
+            cudaError_t inst_rc = cudaGraphInstantiate(graph_slot, gr, nullptr, nullptr, 0);
             cudaGraphDestroy(gr);
+            if (inst_rc == cudaSuccess) {
+                WENFENG_CHECK(cudaGraphLaunch(*graph_slot, c->stream));
+            } else {
+                std::fprintf(stderr, "[WenFeng CUDA] attn graph instantiate failed (L=%d M=%d rc=%d)\n", layer_id, M, static_cast<int>(inst_rc));
+                return -91;
+            }
         } else {
-            cudaGetLastError();
+            if (gr) cudaGraphDestroy(gr);
+            std::fprintf(stderr, "[WenFeng CUDA] attn graph capture failed (L=%d M=%d rc=%d)\n", layer_id, M, static_cast<int>(end_rc));
+            return -90;
         }
     }
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
@@ -3027,6 +3071,7 @@ extern "C" int nr_engine_layer_ffn_batch(
             cudaGetLastError();
         }
     }
+    NrStreamCaptureGuard cap_guard(c->stream, capturing);
     // 1+2. Attn mHC post-update + FFN pre-mix + ffn_norm + MXFP8 (FUSED single kernel when use_bf16==2!)
     const bool use_prefill_moe_mxfp4 = (M > 256 && c->prefill_mxfp4 && use_bf16);
     const bool use_prefill_moe_fp8   = (M > 256 && !c->prefill_mxfp4 && use_bf16);
@@ -3529,14 +3574,22 @@ extern "C" int nr_engine_layer_ffn_batch(
         cudaStreamWaitEvent(c->stream, c->ev_mhc_done, 0);
     }
     if (capturing && graph_slot) {
+        cap_guard.disarm();
         cudaGraph_t gr = nullptr;
-        if (cudaStreamEndCapture(c->stream, &gr) == cudaSuccess && gr != nullptr) {
-            if (cudaGraphInstantiate(graph_slot, gr, nullptr, nullptr, 0) == cudaSuccess) {
-                WENFENG_CHECK(cudaGraphLaunch(*graph_slot, c->stream));
-            }
+        cudaError_t end_rc = cudaStreamEndCapture(c->stream, &gr);
+        if (end_rc == cudaSuccess && gr != nullptr) {
+            cudaError_t inst_rc = cudaGraphInstantiate(graph_slot, gr, nullptr, nullptr, 0);
             cudaGraphDestroy(gr);
+            if (inst_rc == cudaSuccess) {
+                WENFENG_CHECK(cudaGraphLaunch(*graph_slot, c->stream));
+            } else {
+                std::fprintf(stderr, "[WenFeng CUDA] ffn graph instantiate failed (L=%d M=%d rc=%d)\n", layer_id, M, static_cast<int>(inst_rc));
+                return -91;
+            }
         } else {
-            cudaGetLastError();
+            if (gr) cudaGraphDestroy(gr);
+            std::fprintf(stderr, "[WenFeng CUDA] ffn graph capture failed (L=%d M=%d rc=%d)\n", layer_id, M, static_cast<int>(end_rc));
+            return -90;
         }
     }
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
@@ -7468,6 +7521,9 @@ extern "C" int nr_engine_sp4_embed_batch(
     c->sp4_contig = contig;
     c->sp4_local_comp = 0;
     c->dev_band_zeroed_bytes = 0;
+    if (M_full > 0 && h_pos_all[0] == 0) {
+        nr_zero_dspark_win_for_slot(c, h_slots_all[0]);
+    }
     WENFENG_CHECK(cudaMemcpyAsync(c->d_slots, h_slots_all, static_cast<size_t>(M_full) * 4, cudaMemcpyHostToDevice, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(c->d_pos, h_pos_all, static_cast<size_t>(M_full) * 4, cudaMemcpyHostToDevice, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(c->d_tok_ids, h_toks_all + m_off, static_cast<size_t>(M_sp) * 4, cudaMemcpyHostToDevice, c->stream));
@@ -7500,7 +7556,7 @@ extern "C" int nr_engine_sp4_layer_attn_kv(
 
     // 0a. Optional GLP v1-v4 hc_fold_pre_engram activation steering on finalized SP4 d_h4!
     // (Caller enforces fuse_prev_ffn_post==0 when plugins are active so h4_p is always finalized.)
-    nr_maybe_apply_glp_ptr(c, layer_id, h4_p, M_sp, c->stream);
+    nr_maybe_apply_glp_ptr(c, layer_id, h4_p, c->d_pos + m_off, M_sp, c->stream);
 
     // 1. + 1-Pass Fused mHC + Direct NVFP4 Quant (+ CED_STOP@L20 Zero-Dead-Work Fast-Path!)
     const int ratio = nr_compress_ratio_for_layer(layer_id);
@@ -9099,9 +9155,10 @@ extern "C" int nr_engine_vmm_shrink(void* handle, int max_live_page, int tight) 
     const size_t keep_chunks = std::max<size_t>(1ULL, active_chunks + (tight ? 0ULL : 1ULL));
     if (c->vmm_comp_h.size() <= keep_chunks) return 0;
 
-    // Ensure all queued GPU work on main/copy streams finishes before unmapping physical backing pages.
+    // Ensure all queued GPU work on main/copy/mhc streams finishes before unmapping physical backing pages.
     if (cudaStreamSynchronize(c->stream) != cudaSuccess ||
-        cudaStreamSynchronize(c->copy_stream) != cudaSuccess) {
+        cudaStreamSynchronize(c->copy_stream) != cudaSuccess ||
+        cudaStreamSynchronize(c->mhc_stream) != cudaSuccess) {
         return -2;
     }
 
@@ -9116,14 +9173,11 @@ extern "C" int nr_engine_vmm_shrink(void* handle, int max_live_page, int tight) 
         const CUdeviceptr pc = reinterpret_cast<CUdeviceptr>(c->d_comp_fp4) + idx * b_comp;
         const CUdeviceptr pk = reinterpret_cast<CUdeviceptr>(c->d_idxk_fp8) + idx * b_idxk;
         const CUdeviceptr ps = reinterpret_cast<CUdeviceptr>(c->d_idxk_sc)  + idx * b_idxs;
-        (void)api.p_unmap(pc, b_comp);
-        (void)api.p_release(c->vmm_comp_h.back());
+        if (api.p_unmap(pc, b_comp) != CUDA_SUCCESS || api.p_release(c->vmm_comp_h.back()) != CUDA_SUCCESS) break;
         c->vmm_comp_h.pop_back();
-        (void)api.p_unmap(pk, b_idxk);
-        (void)api.p_release(c->vmm_idxk_h.back());
+        if (api.p_unmap(pk, b_idxk) != CUDA_SUCCESS || api.p_release(c->vmm_idxk_h.back()) != CUDA_SUCCESS) break;
         c->vmm_idxk_h.pop_back();
-        (void)api.p_unmap(ps, b_idxs);
-        (void)api.p_release(c->vmm_idxs_h.back());
+        if (api.p_unmap(ps, b_idxs) != CUDA_SUCCESS || api.p_release(c->vmm_idxs_h.back()) != CUDA_SUCCESS) break;
         c->vmm_idxs_h.pop_back();
         c->vmm_mapped_pages -= c->vmm_chunk_pages;
         c->total_gpu_bytes = (c->total_gpu_bytes >= chunk_bytes) ? (c->total_gpu_bytes - chunk_bytes) : 0ULL;

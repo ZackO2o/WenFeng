@@ -773,8 +773,8 @@ fn extract_xml_attr(header: &str, attr_name: &str) -> Option<String> {
     None
 }
 
-const DSML_OPEN_PREFIXES: [&str; 3] = ["<｜DSML｜", "<|DSML|", "<dsml:"];
-const DSML_CLOSE_PREFIXES: [&str; 3] = ["</｜DSML｜", "</|DSML|", "</dsml:"];
+const DSML_OPEN_PREFIXES: [&str; 5] = ["<｜DSML｜", "<|DSML|", "< | DSML |", "< ｜ DSML ｜", "<dsml:"];
+const DSML_CLOSE_PREFIXES: [&str; 5] = ["</｜DSML｜", "</|DSML|", "</ | DSML |", "</ ｜ DSML ｜", "</dsml:"];
 
 fn find_next_dsml_tag(s: &str, from: usize, close: bool) -> Option<(usize, usize)> {
     let prefixes = if close { &DSML_CLOSE_PREFIXES } else { &DSML_OPEN_PREFIXES };
@@ -792,12 +792,33 @@ fn find_next_dsml_tag(s: &str, from: usize, close: bool) -> Option<(usize, usize
 
 fn find_matching_dsml_close(s: &str, from: usize, tag_aliases: &[&str]) -> Option<(usize, usize)> {
     let mut pos = from;
-    while let Some((c_start, after_pfx)) = find_next_dsml_tag(s, pos, true) {
+    let mut depth = 0usize;
+    while pos < s.len() {
+        let next_open = find_next_dsml_tag(s, pos, false);
+        let next_close = find_next_dsml_tag(s, pos, true);
+        let (is_close, t_start, after_pfx) = match (next_open, next_close) {
+            (Some((os, oa)), Some((cs, ca))) => {
+                if os < cs { (false, os, oa) } else { (true, cs, ca) }
+            }
+            (Some((os, oa)), None) => (false, os, oa),
+            (None, Some((cs, ca))) => (true, cs, ca),
+            (None, None) => break,
+        };
         let Some(gt_rel) = s[after_pfx..].find('>') else { break; };
         let tag_end = after_pfx + gt_rel + 1;
-        let tname = s[after_pfx..after_pfx + gt_rel].trim().to_ascii_lowercase();
+        let hdr = s[after_pfx..after_pfx + gt_rel].trim();
+        let word_end = hdr.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(hdr.len());
+        let tname = hdr[..word_end].to_ascii_lowercase();
         if tag_aliases.iter().any(|a| *a == tname) {
-            return Some((c_start, tag_end));
+            if !is_close {
+                if !hdr.ends_with('/') {
+                    depth += 1;
+                }
+            } else if depth == 0 {
+                return Some((t_start, tag_end));
+            } else {
+                depth -= 1;
+            }
         }
         pos = tag_end;
     }
@@ -1017,8 +1038,10 @@ fn parse_dsml_invoke_body(body: &str) -> String {
                 pos = content_start;
                 continue;
             }
-            let (val_end, next_pos) = find_matching_dsml_close(body, content_start, &["parameter", "param", "arg"])
-                .unwrap_or((body.len(), body.len()));
+            let Some((val_end, next_pos)) = find_matching_dsml_close(body, content_start, &["parameter", "param", "arg"]) else {
+                // Never swallow remaining parameters or truncated content into an unclosed parameter!
+                break;
+            };
             let raw_val = &body[content_start..val_end];
             if !pname.is_empty() {
                 let json_v = dsml_param_value_to_json(raw_val, string_attr.as_deref());
@@ -1093,15 +1116,13 @@ fn parse_dsml_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<P
                 pos = body_start;
                 continue;
             }
-            let (body_end, next_pos) =
+            let Some((body_end, next_pos)) =
                 find_matching_dsml_close(content, body_start, &["invoke", "call", "function"])
-                    .unwrap_or_else(|| {
-                        // Tolerate truncated final invoke before EOS or next invoke
-                        let end = find_next_dsml_tag(content, body_start, true)
-                            .map(|(s, _)| s)
-                            .unwrap_or(content.len());
-                        (end, end)
-                    });
+            else {
+                // Never salvage a partially truncated invoke (e.g. {"file_path": ...} missing "content" at max_tokens)!
+                last_dsml_end = content.len();
+                break;
+            };
             if name_allowed {
                 let args_json = parse_dsml_invoke_body(&content[body_start..body_end]);
                 calls.push(ParsedToolCall {
@@ -1152,7 +1173,7 @@ fn parse_dsml_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<P
     })
 }
 
-fn parse_legacy_deepseek_tool_calls(content: &str) -> Option<ParsedToolOutput> {
+fn parse_legacy_deepseek_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<ParsedToolOutput> {
     let call_begins = ["<｜tool▁call▁begin｜>", "<|tool_call_begin|>"];
     let call_ends = ["<｜tool▁call▁end｜>", "<|tool_call_end|>"];
     let seps = ["<｜tool▁sep｜>", "<|tool_sep|>"];
@@ -1187,7 +1208,10 @@ fn parse_legacy_deepseek_tool_calls(content: &str) -> Option<ParsedToolOutput> {
                 }
             }
         }
-        let (body_end, next_pos) = end_match.unwrap_or((content.len(), content.len()));
+        let Some((body_end, next_pos)) = end_match else {
+            // Never salvage an unclosed/truncated legacy tool call!
+            break;
+        };
         let blk = &content[body_start..body_end];
         let mut sep_after = None;
         for sp in &seps {
@@ -1200,6 +1224,8 @@ fn parse_legacy_deepseek_tool_calls(content: &str) -> Option<ParsedToolOutput> {
             let nl = after_sep.find('\n').unwrap_or(after_sep.len());
             let name = after_sep[..nl].trim();
             let rest = after_sep[nl..].trim();
+            let name_allowed = !name.is_empty()
+                && (valid_tool_names.is_empty() || valid_tool_names.iter().any(|n| n == name));
             let args_json = if let (Some(a), Some(b)) = (rest.find('{'), rest.rfind('}')) {
                 if b >= a && parse_json(&rest[a..=b]).is_ok() {
                     rest[a..=b].to_string()
@@ -1209,7 +1235,7 @@ fn parse_legacy_deepseek_tool_calls(content: &str) -> Option<ParsedToolOutput> {
             } else {
                 "{}".to_string()
             };
-            if !name.is_empty() {
+            if name_allowed {
                 calls.push(ParsedToolCall {
                     name: name.to_string(),
                     arguments_json: args_json,
@@ -1270,7 +1296,7 @@ fn extract_calls_from_json_val(val: &JsonVal, valid_tool_names: &[String], out: 
 
     if let Some(arr) = val.get("tool_calls").and_then(|v| v.as_arr()) {
         for item in arr {
-            push_item(item, false);
+            push_item(item, !valid_tool_names.is_empty());
         }
     } else if val.get("name").and_then(|v| v.as_str()).is_some()
         && (val.get("arguments").is_some()
@@ -1387,7 +1413,7 @@ pub(crate) fn parse_model_tool_calls(content: &str, valid_tool_names: &[String])
     if let Some(dsml) = parse_dsml_tool_calls(content, valid_tool_names) {
         return Some(dsml);
     }
-    if let Some(leg) = parse_legacy_deepseek_tool_calls(content) {
+    if let Some(leg) = parse_legacy_deepseek_tool_calls(content, valid_tool_names) {
         return Some(leg);
     }
     parse_json_tool_calls(content, valid_tool_names)
@@ -1651,23 +1677,19 @@ fn configure_tools_for_request(
     messages: &mut Vec<ChatMessage>,
 ) -> (bool, Vec<String>) {
     let tc_mode = parse_tool_choice(val);
-    if tc_mode == ToolChoiceMode::None {
-        inject_system_note(
-            messages,
-            "Tool calling is disabled for this turn (tool_choice=\"none\"). Do NOT call any tools or output any tool_calls JSON or DSML tags; answer the user directly in plain text.",
-        );
-        return (false, Vec::new());
-    }
-    let Some(tools_val) = val.get("tools") else {
-        return (false, Vec::new());
-    };
-    let Some(arr) = tools_val.as_arr() else {
+    let tools_arr = val.get("tools").and_then(|v| v.as_arr()).filter(|a| !a.is_empty());
+    let Some(arr) = tools_arr else {
+        if tc_mode == ToolChoiceMode::None {
+            inject_system_note(
+                messages,
+                "Tool calling is disabled for this turn (tool_choice=\"none\"). Do NOT call any tools or output any tool_calls JSON or DSML tags; answer the user directly in plain text.",
+            );
+        }
         return (false, Vec::new());
     };
-    if arr.is_empty() {
-        return (false, Vec::new());
-    }
     let valid_names = extract_tool_names(arr);
+    // Always render the exact same `## Tools` schemas in the system prompt even when
+    // `tool_choice == "none"`, preserving 100% of the system+tools KV prefix cache across turns!
     // Exact Official DeepSeek-V4.1-Flash-1214 `chat_template.jinja` `## Tools` + `<｜DSML｜ calls>` schema format,
     // supporting tool/function `namespace` (string or `{name, description}` dict), Anthropic `input_schema` -> `parameters`,
     // and Python `json.dumps` formatting:
@@ -1729,6 +1751,17 @@ fn configure_tools_for_request(
     let footer_special_start = (header.len() + schemas.len() + 2).min(tool_sys.len());
     let ranges = vec![(0, header.len()), (footer_special_start, tool_sys.len())];
     inject_system_note_ex_ranges(messages, &tool_sys, &ranges, true);
+    if tc_mode == ToolChoiceMode::None {
+        // Keep the leading system+tools prefix 100% byte-identical for KV cache reuse; append the
+        // per-turn no-tool reminder to the trailing user message (if present) and forbid tool calls.
+        let note = "\n\n[Tool calling is disabled for this turn (tool_choice=\"none\"). Do NOT invoke any tools or output DSML tags; answer directly in plain text.]";
+        if let Some(last_u) = messages.iter_mut().rev().find(|m| m.role == "user") {
+            last_u.content.push_str(note);
+        } else {
+            inject_system_note(messages, note.trim());
+        }
+        return (false, Vec::new());
+    }
     (true, valid_names)
 }
 
@@ -2144,6 +2177,18 @@ fn validate_sampling_request_ex(
             }
         }
     }
+    for (pk, def_v) in [("presence_penalty", 0.0f64), ("frequency_penalty", 0.0f64), ("repetition_penalty", 1.0f64)] {
+        if let Some(pv) = val.get(pk) {
+            if !matches!(pv, JsonVal::Null) {
+                let Some(v) = pv.as_f64() else {
+                    return Err((pk, "penalty parameter must be a finite number"));
+                };
+                if !v.is_finite() || (v - def_v).abs() > 1e-6 {
+                    return Err((pk, "non-default logit penalties are unsupported in lossless mode (pass default 0.0 / 1.0 or omit)"));
+                }
+            }
+        }
+    }
     // For Anthropic `/v1/messages` (`require_max_tokens=true`), require explicit `max_tokens` (do not allow
     // OpenAI-only aliases to bypass it). For OpenAI endpoints, pick the first non-null alias so
     // `{"max_tokens": null, "max_output_tokens": 64}` validates against the real limit.
@@ -2231,8 +2276,20 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
         .map(|s| s.to_ascii_lowercase());
     let explicit_thinking = val
         .get("chat_template_kwargs")
-        .and_then(|k| k.get("thinking").or_else(|| k.get("enable_thinking")))
-        .and_then(|v| v.as_bool())
+        .and_then(|k| {
+            k.get("thinking")
+                .or_else(|| k.get("enable_thinking"))
+                .or_else(|| k.get("thinking_mode"))
+        })
+        .and_then(|v| {
+            v.as_bool().or_else(|| {
+                v.as_str().and_then(|s| match s.to_ascii_lowercase().as_str() {
+                    "thinking" | "enabled" | "on" | "true" | "1" => Some(true),
+                    "none" | "disabled" | "off" | "false" | "0" => Some(false),
+                    _ => None,
+                })
+            })
+        })
         .or_else(|| {
             val.get("thinking").and_then(|t| {
                 t.as_bool().or_else(|| {
@@ -2672,6 +2729,14 @@ where
                             return (comp_toks, true);
                         }
                     }
+                    // Periodic SSE keepalive even while tokens arrive (prevents client/proxy idle
+                    // timeouts during long buffered DSML write_file calls or `/v1/responses` `<think>`).
+                    if last_keepalive.elapsed() >= Duration::from_secs(5) {
+                        last_keepalive = Instant::now();
+                        if !on_idle() {
+                            return (comp_toks, true);
+                        }
+                    }
                     comp_toks += 1;
                     state.sched.metrics.tokens_generated.fetch_add(1, Ordering::Relaxed);
                     if !on_tok(tok) {
@@ -2700,7 +2765,7 @@ where
                         }
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return (comp_toks, true),
             }
         }
         state.events.publish(
@@ -2715,7 +2780,7 @@ where
     } else {
         for step in 0..params.max_tokens {
             if lease.reserve(prompt_ids.len() + step as usize + 1).is_err() {
-                break;
+                return (comp_toks, true);
             }
             let mut tok = BatchScheduler::dry_verify_step_token(step, params.thinking, loop_test);
             let trig = lease.filter_committed_token(&mut tok, &state.sched.metrics);
@@ -3239,7 +3304,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             sys_prefix_split_pos,
             loop_test,
             |tok| {
-                if tok == TOKEN_THINK_END {
+                if tok == TOKEN_THINK_END && in_think {
                     let raw_tail = think_dec.finish();
                     let (t_emit, calls) = tool_parser.push_reasoning(&raw_tail);
                     let mut combined = t_emit;
@@ -3317,13 +3382,18 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         );
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
+            if aborted && !hit_stop && !io_failed.get() {
+                let _ = write_sse_data(stream, "{\"error\":{\"message\":\"inference aborted (KV/resource limit)\",\"type\":\"server_error\"}}");
+                let _ = write_sse_data(stream, "[DONE]");
+            }
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let hit_length = !hit_stop && comp_toks >= params.max_tokens;
         if in_think {
             let raw_tail = think_dec.finish();
             let (t1, c1) = tool_parser.push_reasoning(&raw_tail);
-            let (t2, c2) = tool_parser.finish();
+            let (t2, c2) = tool_parser.finish_with_length(hit_length);
             let tail = format!("{t1}{t2}");
             if !tail.is_empty() {
                 let _ = emit_openai_text(stream, "reasoning_content", &tail, &mut role_sent);
@@ -3350,7 +3420,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             }
             let flt_tail = stop_flt.finish();
             let (p1, c1) = tool_parser.push_content(&flt_tail);
-            let (p2, c2) = tool_parser.finish();
+            let (p2, c2) = tool_parser.finish_with_length(hit_length);
             let rem_prose = format!("{p1}{p2}");
             if !rem_prose.is_empty() {
                 let _ = emit_openai_text(stream, "content", &rem_prose, &mut role_sent);
@@ -3363,12 +3433,12 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             }
         }
         let loop_detected = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
-        let fin_reason = if tool_calls_emitted {
-            "tool_calls"
-        } else if loop_detected {
+        let fin_reason = if loop_detected {
             "loop_detected"
         } else if !hit_stop && comp_toks >= params.max_tokens {
             "length"
+        } else if tool_calls_emitted {
+            "tool_calls"
         } else {
             "stop"
         };
@@ -3412,7 +3482,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                 if want_audit {
                     gen_tokens_for_audit.push(tok);
                 }
-                if tok == TOKEN_THINK_END {
+                if tok == TOKEN_THINK_END && in_think {
                     reasoning.push_str(&think_dec.finish());
                     in_think = false;
                     return true;
@@ -3458,7 +3528,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             let mut final_content: Option<String> = Some(content.clone());
             if !reasoning.is_empty() {
                 if let Some(rp) = parse_dsml_tool_calls(&reasoning, &valid_tool_names)
-                    .or_else(|| parse_legacy_deepseek_tool_calls(&reasoning))
+                    .or_else(|| parse_legacy_deepseek_tool_calls(&reasoning, &valid_tool_names))
                 {
                     reasoning = rp.residual_content.unwrap_or_default();
                     all_calls.extend(rp.calls);
@@ -3476,13 +3546,24 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     Some(ref s) if !s.trim().is_empty() => format!("\"{}\"", json_escape(s)),
                     _ => "null".to_string(),
                 };
+                let loop_det = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
+                let tc_finish = if loop_det {
+                    "loop_detected"
+                } else if !hit_stop && comp_toks >= params.max_tokens {
+                    "length"
+                } else {
+                    "tool_calls"
+                };
                 let resp = format!(
-                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_field},\"reasoning_content\":\"{}\",\"tool_calls\":{tc_json}}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
+                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_field},\"reasoning_content\":\"{}\",\"tool_calls\":{tc_json}}},\"finish_reason\":\"{tc_finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
                     unix_ts(), json_escape(&reasoning),
                     prompt_len, comp_toks, reasoning_toks, prompt_len + comp_toks as usize, cached_toks, reasoning_toks
                 );
                 return send_http(stream, "200 OK", "application/json", &resp);
             }
+            // No complete valid tool calls (e.g., truncated or rejected DSML): scrub raw DSML tags!
+            content = strip_dsml_tool_blocks(&content);
+            reasoning = strip_dsml_tool_blocks(&reasoning);
         } else {
             // Suppress-mode zero-leak guard: strip any hallucinated DSML/<tool_call> blocks when no tools are active!
             content = strip_dsml_tool_blocks(&content);
@@ -3797,6 +3878,10 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
         );
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
+            if aborted && !hit_stop && !io_failed.get() {
+                let _ = write_sse_data(stream, "{\"error\":{\"message\":\"inference aborted (KV/resource limit)\",\"type\":\"server_error\"}}");
+                let _ = write_sse_data(stream, "[DONE]");
+            }
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
@@ -4174,7 +4259,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             sys_prefix_split_pos,
             false,
             |tok| {
-                if tok == TOKEN_THINK_END {
+                if tok == TOKEN_THINK_END && in_think {
                     let raw_tail = think_dec.finish();
                     let (t_emit, calls) = tool_parser.push_reasoning(&raw_tail);
                     let mut combined = t_emit;
@@ -4318,13 +4403,17 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         );
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
+            if aborted && !hit_stop && !io_failed.get() {
+                let _ = write_anthropic_sse(stream, "error", "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"inference aborted (KV/resource limit)\"}}");
+            }
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let hit_length = !hit_stop && comp_toks >= params.max_tokens;
         if in_think {
             let raw_tail = think_dec.finish();
             let (t1, c1) = tool_parser.push_reasoning(&raw_tail);
-            let (t2, c2) = tool_parser.finish();
+            let (t2, c2) = tool_parser.finish_with_length(hit_length);
             let think_tail = format!("{t1}{t2}");
             let mut think_calls = c1;
             think_calls.extend(c2);
@@ -4377,7 +4466,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             }
             let flt_tail = stop_flt.finish();
             let (p1, c1) = tool_parser.push_content(&flt_tail);
-            let (p2, c2) = tool_parser.finish();
+            let (p2, c2) = tool_parser.finish_with_length(hit_length);
             let rem_prose = format!("{p1}{p2}");
             if !rem_prose.is_empty() {
                 if !block_open {
@@ -4400,12 +4489,12 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
             }
         }
-        let stop_reason = if emitted_tool_use {
-            "tool_use"
-        } else if hit_stop {
+        let stop_reason = if hit_stop {
             "stop_sequence"
         } else if comp_toks >= params.max_tokens {
             "max_tokens"
+        } else if emitted_tool_use {
+            "tool_use"
         } else {
             "end_turn"
         };
@@ -4438,7 +4527,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             sys_prefix_split_pos,
             false,
             |tok| {
-                if tok == TOKEN_THINK_END {
+                if tok == TOKEN_THINK_END && in_think {
                     think_text.push_str(&think_dec.finish());
                     in_think = false;
                     return true;
@@ -4481,10 +4570,12 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         let mut all_calls: Vec<ParsedToolCall> = Vec::new();
         if has_tools && !think_text.is_empty() {
             if let Some(rp) = parse_dsml_tool_calls(&think_text, &valid_tool_names)
-                .or_else(|| parse_legacy_deepseek_tool_calls(&think_text))
+                .or_else(|| parse_legacy_deepseek_tool_calls(&think_text, &valid_tool_names))
             {
                 think_text = rp.residual_content.unwrap_or_default();
                 all_calls.extend(rp.calls);
+            } else {
+                think_text = strip_dsml_tool_blocks(&think_text);
             }
         } else if !has_tools {
             think_text = strip_dsml_tool_blocks(&think_text);
@@ -4510,23 +4601,28 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 }
             }
             all_calls.extend(parsed.calls.clone());
-        } else if !out_text.is_empty() || all_calls.is_empty() {
-            blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(&out_text)));
-        }
-        let stop_reason = if !all_calls.is_empty() {
-            for (idx, c) in all_calls.iter().enumerate() {
-                let tid = format!("{toolu_prefix}_{idx}");
-                let obj_args = ensure_json_object_args(&c.arguments_json);
-                blocks.push(format!(
-                    "{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"{}\",\"input\":{obj_args}}}",
-                    json_escape(&tid), json_escape(&c.name)
-                ));
+        } else {
+            if has_tools {
+                out_text = strip_dsml_tool_blocks(&out_text);
             }
-            "tool_use"
-        } else if hit_stop {
+            if !out_text.is_empty() || all_calls.is_empty() {
+                blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(&out_text)));
+            }
+        }
+        for (idx, c) in all_calls.iter().enumerate() {
+            let tid = format!("{toolu_prefix}_{idx}");
+            let obj_args = ensure_json_object_args(&c.arguments_json);
+            blocks.push(format!(
+                "{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"{}\",\"input\":{obj_args}}}",
+                json_escape(&tid), json_escape(&c.name)
+            ));
+        }
+        let stop_reason = if hit_stop {
             "stop_sequence"
         } else if comp_toks >= params.max_tokens {
             "max_tokens"
+        } else if !all_calls.is_empty() {
+            "tool_use"
         } else {
             "end_turn"
         };
@@ -4866,7 +4962,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             sys_prefix_split_pos,
             false,
             |tok| {
-                if tok == TOKEN_THINK_END {
+                if tok == TOKEN_THINK_END && in_think {
                     let raw_tail = think_dec.finish();
                     let (t_emit, calls) = tool_parser.push_reasoning(&raw_tail);
                     think_text.push_str(&t_emit);
@@ -4970,9 +5066,13 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         );
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
+            if aborted && !hit_stop && !io_failed.get() {
+                let _ = write_anthropic_sse(stream, "error", "{\"type\":\"error\",\"message\":\"inference aborted (KV/resource limit)\"}");
+            }
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let hit_length = !hit_stop && comp_toks >= params.max_tokens;
         let ensure_msg_idx = |msg_idx: &mut Option<usize>, next_idx: &mut usize, s: &mut TcpStream| -> usize {
             if let Some(i) = *msg_idx {
                 return i;
@@ -4989,7 +5089,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         if in_think {
             let raw_t = think_dec.finish();
             let (t1, c1) = tool_parser.push_reasoning(&raw_t);
-            let (t2, c2) = tool_parser.finish();
+            let (t2, c2) = tool_parser.finish_with_length(hit_length);
             think_text.push_str(&t1);
             think_text.push_str(&t2);
             let mut all_c = c1;
@@ -5007,7 +5107,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             }
             tail.push_str(&stop_flt.finish());
             let (p1, c1) = tool_parser.push_content(&tail);
-            let (p2, c2) = tool_parser.finish();
+            let (p2, c2) = tool_parser.finish_with_length(hit_length);
             let rem = format!("{p1}{p2}");
             if !rem.is_empty() {
                 let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, stream);
@@ -5060,7 +5160,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         ordered_items.sort_by_key(|(oidx, _)| *oidx);
         let out_items: Vec<String> = ordered_items.into_iter().map(|(_, s)| s).collect();
         let (status_str, incomplete_details) =
-            if !hit_stop && comp_toks >= params.max_tokens && emitted_calls.is_empty() {
+            if !hit_stop && comp_toks >= params.max_tokens {
                 ("incomplete", "{\"reason\":\"max_output_tokens\"}")
             } else {
                 ("completed", "null")
@@ -5153,10 +5253,12 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     if has_tools {
         if !think_text.is_empty() {
             if let Some(rp) = parse_dsml_tool_calls(&think_text, &valid_tool_names)
-                .or_else(|| parse_legacy_deepseek_tool_calls(&think_text))
+                .or_else(|| parse_legacy_deepseek_tool_calls(&think_text, &valid_tool_names))
             {
                 think_text = rp.residual_content.unwrap_or_default();
                 stored_calls.extend(rp.calls);
+            } else {
+                think_text = strip_dsml_tool_blocks(&think_text);
             }
         }
         if let Some(parsed) = parse_model_tool_calls(&out_text, &valid_tool_names) {
@@ -5168,7 +5270,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 .to_string();
             stored_calls.extend(parsed.calls);
         } else {
-            final_txt = out_text;
+            final_txt = strip_dsml_tool_blocks(&out_text);
         }
         if !final_txt.is_empty() || stored_calls.is_empty() {
             out_items.push(format!(
@@ -5191,7 +5293,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         ));
     }
     let (status_str, incomplete_details) =
-        if !hit_stop && comp_toks >= params.max_tokens && stored_calls.is_empty() {
+        if !hit_stop && comp_toks >= params.max_tokens {
             ("incomplete", "{\"reason\":\"max_output_tokens\"}")
         } else {
             ("completed", "null")
@@ -7488,14 +7590,57 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     let gpu_telemetry = Arc::new(std::sync::Mutex::new(probe_gpu_telemetry_once()));
     {
         let gt_bg = Arc::clone(&gpu_telemetry);
-        let _ = thread::Builder::new().name("wenfeng-telemetry".into()).spawn(move || loop {
-            thread::sleep(Duration::from_secs(2));
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let snap = probe_gpu_telemetry_once();
-                if let Ok(mut g) = gt_bg.lock() {
-                    *g = snap;
-                }
-            }));
+        let metrics_bg = Arc::clone(&sched.metrics);
+        let _ = thread::Builder::new().name("wenfeng-telemetry".into()).spawn(move || {
+            let mut stuck_clk_streak = 0u32;
+            let mut last_relock = Instant::now() - Duration::from_secs(60);
+            loop {
+                thread::sleep(Duration::from_secs(2));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let snap = probe_gpu_telemetry_once();
+                    let tot = metrics_bg.requests_total.load(Ordering::Relaxed);
+                    let fin = metrics_bg
+                        .requests_completed
+                        .load(Ordering::Relaxed)
+                        .saturating_add(metrics_bg.requests_aborted.load(Ordering::Relaxed));
+                    let active_now = tot.saturating_sub(fin);
+                    // Detect GB10 EC-mailbox stuck GPU clock bug (500-850 MHz under active load) & auto-relock!
+                    if active_now > 0 {
+                        if let Some(clk) = snap.gpu_clock_mhz {
+                            if clk > 0 && clk <= 900 {
+                                stuck_clk_streak = stuck_clk_streak.saturating_add(1);
+                                if stuck_clk_streak >= 3 && last_relock.elapsed() >= Duration::from_secs(30) {
+                                    last_relock = Instant::now();
+                                    let max_c = std::env::var("WENFENG_GPU_MAX_CLK_MHZ")
+                                        .ok()
+                                        .and_then(|s| s.parse::<u32>().ok())
+                                        .unwrap_or(2200)
+                                        .clamp(300, 2200);
+                                    eprintln!("[WenFeng ClockGuard] WARN: GPU clock stuck at {clk} MHz under load — re-applying -lgc {max_c},{max_c}");
+                                    let _ = std::process::Command::new("nvidia-smi")
+                                        .env("LC_ALL", "C")
+                                        .args(["-lgc", &format!("{max_c},{max_c}")])
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null())
+                                        .status();
+                                }
+                            } else {
+                                stuck_clk_streak = 0;
+                            }
+                        }
+                    } else {
+                        stuck_clk_streak = 0;
+                    }
+                    if let Some(temp) = snap.gpu_temp_c {
+                        if temp >= 85.0 {
+                            eprintln!("[WenFeng ThermalGuard] WARN: GPU temperature {:.1}C >= 85C — check GB10 airflow/fan curve!", temp);
+                        }
+                    }
+                    if let Ok(mut g) = gt_bg.lock() {
+                        *g = snap;
+                    }
+                }));
+            }
         });
     }
 
@@ -7720,7 +7865,8 @@ mod tests {
         let mut msgs = vec![ChatMessage::text("user", "hi")];
         let (has_t, _) = configure_tools_for_request(&v_none, &mut msgs);
         assert!(!has_t);
-        assert!(msgs[0].content.contains("tool_choice=\"none\""));
+        assert!(msgs[0].role == "system" && msgs[0].content.contains("## Tools") && msgs[0].content.contains("f1"));
+        assert!(msgs[1].role == "user" && msgs[1].content.contains("tool_choice=\"none\""));
 
         let v_fn = parse_json(r#"{"tool_choice":{"type":"function","function":{"name":"run_pwsh"}}}"#).unwrap();
         assert_eq!(parse_tool_choice(&v_fn), ToolChoiceMode::Function("run_pwsh".into()));
@@ -8294,6 +8440,27 @@ mod tests {
         .to_string();
         assert!(msg.contains("1048576") && msg.contains("524288"));
         assert!(msg.contains("WENFENG_MAX_STATE_PIN_TOKENS"));
+    }
+
+    #[test]
+    fn test_parse_model_tool_calls_rejects_unclosed_truncated_invoke_and_keeps_tool_choice_none_prefix() {
+        let valid = vec!["write_file".to_string()];
+        let trunc = "<｜DSML｜ invoke name=\"write_file\"><｜DSML｜ parameter name=\"file_path\" string=\"true\">/tmp/a.svg</｜DSML｜ parameter><｜DSML｜ parameter name=\"content\" string=\"true\"><svg>";
+        assert!(parse_model_tool_calls(trunc, &valid).is_none(), "unclosed invoke must not produce partial tool calls");
+
+        let full = "<｜DSML｜ invoke name=\"write_file\"><｜DSML｜ parameter name=\"file_path\" string=\"true\">/tmp/a.svg</｜DSML｜ parameter><｜DSML｜ parameter name=\"content\" string=\"true\"><svg><rect/></svg></｜DSML｜ parameter></｜DSML｜ invoke>";
+        let p = parse_model_tool_calls(full, &valid).expect("complete invoke parses");
+        assert_eq!(p.calls.len(), 1);
+        let v = parse_json(&p.calls[0].arguments_json).expect("valid JSON");
+        assert_eq!(v.get("content").and_then(|x| x.as_str()), Some("<svg><rect/></svg>"));
+
+        // Verify tool_choice="none" preserves `## Tools` in system prompt for 100% KV cache hit!
+        let req = parse_json(r#"{"tool_choice":"none","tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]}"#).unwrap();
+        let mut msgs = vec![ChatMessage::text("system", "You are helpful."), ChatMessage::text("user", "hi")];
+        let (has_tools, names) = configure_tools_for_request(&req, &mut msgs);
+        assert!(!has_tools && names.is_empty());
+        assert!(msgs[0].content.contains("## Tools") && msgs[0].content.contains("read_file"));
+        assert!(msgs[1].content.contains("tool_choice=\"none\""));
     }
 
     #[test]

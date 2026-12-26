@@ -656,6 +656,31 @@ impl PersistentEngramWorker {
 }
 
 #[cfg(target_os = "linux")]
+struct BorrowedEngramReader<'a> {
+    worker: &'a PersistentEngramWorker,
+    reader: Option<EngramUringReader>,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> BorrowedEngramReader<'a> {
+    fn new(worker: &'a PersistentEngramWorker) -> Self {
+        Self { worker, reader: Some(worker.take_reader()) }
+    }
+    fn get_mut(&mut self) -> &mut EngramUringReader {
+        self.reader.as_mut().expect("borrowed engram reader present")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> Drop for BorrowedEngramReader<'a> {
+    fn drop(&mut self) {
+        if let Some(r) = self.reader.take() {
+            self.worker.put_reader(r);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl Drop for PersistentEngramWorker {
     fn drop(&mut self) {
         let _ = self.tx.send(EngramWorkerCmd::Shutdown);
@@ -1474,28 +1499,38 @@ impl ResidentClusterEngine {
                 embeds_bf16.len()
             ));
         }
-        let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&CMD_OP_VISION_INJECT.to_le_bytes());
-        hdr[4..8].copy_from_slice(&(n_vis as i32).to_le_bytes());
-        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd VISION_INJECT hdr rc={e}"))?;
+        // Chunk vision broadcasts to <= 4,096 rows (~41.96 MiB << 64 MiB ring4 bcast_bytes ceiling!)
+        // so 7..40+ full-res images in a single 32K prefill chunk NEVER overflow RDMA bcast_bytes.
+        const MAX_VIS_CHUNK_ROWS: usize = 4096;
+        let mut off = 0usize;
+        while off < n_vis {
+            let chunk_n = (n_vis - off).min(MAX_VIS_CHUNK_ROWS);
+            let append_flag: i32 = if off == 0 { 0 } else { 1 };
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&CMD_OP_VISION_INJECT.to_le_bytes());
+            hdr[4..8].copy_from_slice(&(chunk_n as i32).to_le_bytes());
+            hdr[8..12].copy_from_slice(&append_flag.to_le_bytes());
+            self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd VISION_INJECT hdr rc={e}"))?;
 
-        let rows_bytes = n_vis * 4;
-        let emb_bytes = n_vis * HIDDEN_SIZE * 2;
-        let mut payload = vec![0u8; rows_bytes + emb_bytes];
-        for (i, &r) in rows.iter().enumerate() {
-            payload[i * 4..(i + 1) * 4].copy_from_slice(&r.to_le_bytes());
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                embeds_bf16.as_ptr() as *const u8,
-                payload.as_mut_ptr().add(rows_bytes),
-                emb_bytes,
-            );
-        }
-        if payload.len() > 65_536 {
-            self.ring.bcast_bytes(&mut payload).map_err(|e| format!("bcast_bytes VISION_INJECT body rc={e}"))?;
-        } else {
-            self.ring.bcast_cmd(&mut payload).map_err(|e| format!("bcast_cmd VISION_INJECT body rc={e}"))?;
+            let rows_bytes = chunk_n * 4;
+            let emb_bytes = chunk_n * HIDDEN_SIZE * 2;
+            let mut payload = vec![0u8; rows_bytes + emb_bytes];
+            for (i, &r) in rows[off..off + chunk_n].iter().enumerate() {
+                payload[i * 4..(i + 1) * 4].copy_from_slice(&r.to_le_bytes());
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    embeds_bf16[off * HIDDEN_SIZE..].as_ptr() as *const u8,
+                    payload.as_mut_ptr().add(rows_bytes),
+                    emb_bytes,
+                );
+            }
+            if payload.len() > 65_536 {
+                self.ring.bcast_bytes(&mut payload).map_err(|e| format!("bcast_bytes VISION_INJECT body rc={e}"))?;
+            } else {
+                self.ring.bcast_cmd(&mut payload).map_err(|e| format!("bcast_cmd VISION_INJECT body rc={e}"))?;
+            }
+            off += chunk_n;
         }
         self.pending_vis_rows.clear();
         self.pending_vis_rows.extend_from_slice(rows);
@@ -3406,6 +3441,7 @@ impl ResidentClusterEngine {
                 }
                 CMD_OP_VISION_INJECT => {
                     let n_vis = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
+                    let append = i32::from_le_bytes(hdr[8..12].try_into().unwrap()) != 0;
                     if n_vis > 0 {
                         let rows_bytes = n_vis * 4;
                         let emb_bytes = n_vis * HIDDEN_SIZE * 2;
@@ -3415,16 +3451,20 @@ impl ResidentClusterEngine {
                         } else {
                             self.ring.bcast_cmd(&mut payload).map_err(|e| format!("worker recv VISION_INJECT rc={e}"))?;
                         }
-                        self.pending_vis_rows.clear();
+                        if !append {
+                            self.pending_vis_rows.clear();
+                            self.pending_vis_bf16.clear();
+                        }
+                        let old_emb_len = self.pending_vis_bf16.len();
                         self.pending_vis_rows.reserve(n_vis);
                         for i in 0..n_vis {
                             self.pending_vis_rows.push(i32::from_le_bytes(payload[i * 4..(i + 1) * 4].try_into().unwrap()));
                         }
-                        self.pending_vis_bf16.resize(n_vis * HIDDEN_SIZE, 0u16);
+                        self.pending_vis_bf16.resize(old_emb_len + n_vis * HIDDEN_SIZE, 0u16);
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 payload.as_ptr().add(rows_bytes),
-                                self.pending_vis_bf16.as_mut_ptr() as *mut u8,
+                                self.pending_vis_bf16.as_mut_ptr().add(old_emb_len) as *mut u8,
                                 emb_bytes,
                             );
                         }
@@ -5218,10 +5258,8 @@ impl ResidentClusterEngine {
                         }
                         let br = if lid == 1 { &mut b1 } else { &mut b14 };
                         let c = if let Some(ref w) = self.engram_worker {
-                            let mut rdr = w.take_reader();
-                            let res = rdr.fetch_sp4_packed(lid as u32, &rids, m, br, eng_alloc_stride);
-                            w.put_reader(rdr);
-                            res?
+                            let mut rdr = BorrowedEngramReader::new(w);
+                            rdr.get_mut().fetch_sp4_packed(lid as u32, &rids, m, br, eng_alloc_stride)?
                         } else if let Some(ref mut rdr) = self.engram_reader {
                             rdr.fetch_sp4_packed(lid as u32, &rids, m, br, eng_alloc_stride)?
                         } else {
@@ -5412,9 +5450,9 @@ impl ResidentClusterEngine {
             ret_b14 = Some(b14);
             Ok(())
         } else {
-        let mut borrowed_rdr = self.engram_worker.as_ref().map(|w| w.take_reader());
+        let mut borrowed_rdr = self.engram_worker.as_ref().map(BorrowedEngramReader::new);
         let engram_reader: &mut EngramUringReader = match borrowed_rdr.as_mut() {
-            Some(r) => r,
+            Some(r) => r.get_mut(),
             None => self.engram_reader.as_mut().unwrap(),
         };
         let engram_hash = &self.engram_hash;
@@ -5703,9 +5741,7 @@ impl ResidentClusterEngine {
             }
             Ok(())
         });
-        if let (Some(ref w), Some(r)) = (&self.engram_worker, borrowed_rdr) {
-            w.put_reader(r);
-        }
+        drop(borrowed_rdr);
         scope_res
         };
         if let Some(b) = ret_b1 { self.eng_sp4_buf_l1 = b; }

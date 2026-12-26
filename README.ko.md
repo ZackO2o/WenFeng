@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.14.1</h1>
+<h1 align="center">WenFeng v1.15.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,18 +17,18 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.14.1-10b981?style=flat-square" alt="Release v1.14.1" />
+  <img src="https://img.shields.io/badge/release-v1.15.0-10b981?style=flat-square" alt="Release v1.15.0" />
   <img src="https://img.shields.io/badge/Context_Intel-3--Regime_%C2%B7_128B_Bloom_%C2%B7_HMAC--SHA256-06b6d4?style=flat-square" alt="Context Intel" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="271/271 0-Spill" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold" />
-  <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse" />
-  <img src="https://img.shields.io/badge/Tests-165%2F165_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="165/165 PASS" />
+  <img src="https://img.shields.io/badge/C%3D32_Diverse-414.0_tok%2Fs_(32%2F32)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse 414.0 tok/s" />
+  <img src="https://img.shields.io/badge/Tests-173%2F173_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="173/173 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.14.1 실측 벤치마크](assets/wenfeng_benchmarks.png)
+![WenFeng v1.15.0 실측 벤치마크](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -44,6 +44,16 @@ CUDA 전문가가 아니어도 **4대의 NVIDIA DGX Spark (GB10)** 에서 **순�
 | **⚡ 캐시된 문맥에 이어서 질문 (`32K` / `256K`)** | **`0.028초`** (`128만 tok/s`) / **`0.028초`** (`859만 tok/s`) | 28 ms 만에 즉시 재개되며 `T=0` 콜드/웜 출력이 비트 단위로 동일합니다 (`match=true`). |
 | **✍️ 단일 vs 32명 동시 다양한 대화 (`C=32` 역대 최고 기록)** | 단일 **`121.0`** (수학) · **`117.3`** (코드) · **`393.5 tok/s`** (`C=32`, `372.3 @ T=1.0`) | 2-Barrier Ring4 A2A 와 3-bit Engram 으로 `C=32` **`393.5 tok/s`** 신기록 달성 (`32/32`, TTFT 편차 `1 ms`). |
 | **🛡️ UMA 메모리 여유 &amp; 8테넌트 프로덕션 폭주 (`14/14` 통과)** | **`+3.78 GiB`** UMA 확보 (Rank 0 여유 **`22.82 GiB`**) · **`14.22초`** 전 통과 · 신규 Xid **`0`** | 3-bit 차분 Engram 스케일로 RAM 절반 절감 (`5.72 → 2.86 GiB`), 스케일 NVMe IOPS `0` · Swap 증가 `0 B`. |
+
+---
+
+## WenFeng v1.15.0 주요 혁신 (25개 프로덕션 피트폴 근본 치유 · `C=32` `414.0 tok/s` 신기록 · 멀티이미지 청크 RDMA · PR #24/#25 통합)
+
+**100% 오리지널 순수 Rust + CUDA `sm_121a`** 로 `ΔNLL = 0.00000000` · `271/271` 0-Spill SASS 를 유지하면서 **`173/173` 단위 테스트** · **`7/7` 실측 피트폴 검증** · **`3/3` 적대적 장문 프로브** 전 통과 (**`C=32` `414.0 tok/s` / `C=16` `291.1 tok/s` 신기록** · `tool_choice="none"` 캐시 **`95.9%`** · 12장 `>80 MiB` 멀티이미지 RDMA 무중단 · 신규 Xid `0` · Swap 증가 `0 B`):
+
+- **🛠️ 스트리밍 DSML SVG `/>` 절단 수정 + 전 6경로 `max_tokens` 안전성 + `$ref`/`$defs` JSON Schema + SSE 5s Keepalive** (PR #25 통합 + Anthropic/Responses 보완).
+- **🖼️ 멀티이미지 `<=4096`행 청크 RDMA · 이미지 전 프리픽스 캐시 · `ThinkingGuard` `max -> reserve_budget` & 재난급 `32×12` 루프 가드**.
+- **⚡ 논블로킹 디코드 스케줄링 · Ring4 11스레드 Condvar 휴면 · LoRA Stage-B / GLP BOS & `2455` / Graph Capture / GB10 자가진단 (`<=900 MHz` 재잠금 · 85°C · cgroup v2 · CX-7 · NVMe)**.
 
 ---
 

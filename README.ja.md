@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="172" />
 </p>
 
-<h1 align="center">WenFeng v1.14.1</h1>
+<h1 align="center">WenFeng v1.15.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,22 +17,22 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.14.1-10b981?style=flat-square" alt="Release v1.14.1" />
+  <img src="https://img.shields.io/badge/release-v1.15.0-10b981?style=flat-square" alt="Release v1.15.0" />
   <img src="https://img.shields.io/badge/Context_Intel-3--Regime_%C2%B7_128B_Bloom_%C2%B7_HMAC--SHA256-06b6d4?style=flat-square" alt="Context Intel" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="271/271 0-Spill" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-17%2C508_Peak_%C2%B7_15%2C878_201K_%C2%B7_ΔNLL%3D0.000000-059669?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/TRUE_1M_Cold-1%2C031%2C584_tok_73.87s_(13%2C965_tok%2Fs)-14b8a6?style=flat-square" alt="TRUE 1M Cold" />
-  <img src="https://img.shields.io/badge/C%3D32_Diverse-393.5_tok%2Fs_(372.3_@_T%3D1.0)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse" />
-  <img src="https://img.shields.io/badge/Tests-165%2F165_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="165/165 PASS" />
+  <img src="https://img.shields.io/badge/C%3D32_Diverse-414.0_tok%2Fs_(32%2F32)_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32 Diverse 414.0 tok/s" />
+  <img src="https://img.shields.io/badge/Tests-173%2F173_PASS_%C2%B7_0_Warnings-3b82f6?style=flat-square" alt="173/173 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.14.1 実機ベンチマーク](assets/wenfeng_benchmarks.png)
+![WenFeng v1.15.0 実機ベンチマーク](assets/wenfeng_benchmarks.png)
 
 ---
 
-## ひと目でわかる WenFeng v1.14.1（専門知識なしで直感的に理解）
+## ひと目でわかる WenFeng v1.15.0（専門知識なしで直感的に理解）
 
 **4 台の NVIDIA DGX Spark (GB10)** 上で、未改変・無量子化の **552B `DeepSeek-V4.1-Flash-1214`** を動かしたときの実機体感です：
 
@@ -44,6 +44,16 @@
 | **⚡ キャッシュ済み文脈への追質問（`32K` / `256K`）** | **`0.028 秒`**（`128万 tok/s`） / **`0.028 秒`**（`859万 tok/s`） | 28 ミリ秒で即座に再開、`T=0` では冷/温ともにビット完全一致（`match=true`）。 |
 | **✍️ 単流 vs 32 並列多様な対話（`C=32` 過去最高記録）** | 単流 **`121.0`**（数式）・**`117.3`**（コード）・**`393.5 tok/s`**（`C=32`, `372.3 @ T=1.0`） | 2-Barrier Ring4 A2A と 3-bit Engram により `C=32` を **`393.5 tok/s`** へ更新（`32/32`・TTFT ばらつき `1 ms`）。 |
 | **🛡️ 空き UMA 拡大 &amp; 8 テナント同時ストーム（`14/14` 全合格）** | **`+3.78 GiB`** UMA 解放（Rank 0 空き **`22.82 GiB`**）· **`14.22 秒`** 全合格 · 新規 Xid **`0`** | 3-bit 差分 Engram スケールで RAM を半減（`5.72 → 2.86 GiB`）、NVMe スケール IOPS `0`・Swap 増加 `0 B`。 |
+
+---
+
+## v1.15.0 の主な進化（25 項目実運用ピットフォール根治・`C=32` `414.0 tok/s` 過去最高更新・マルチ画像分割 RDMA・PR #24/#25 統合）
+
+**100% オリジナル Pure Rust + CUDA `sm_121a`** で `ΔNLL = 0.00000000`・`271/271` 0-Spill SASS を維持したまま **`173/173` 単体テスト**・**`7/7` 実機ピットフォール検証**・**`3/3` 敵対的長文プローブ** 全合格（**`C=32` `414.0 tok/s` / `C=16` `291.1 tok/s` 新記録**・`tool_choice="none"` キャッシュ **`95.9%`**・12 枚 `>80 MiB` マルチ画像 RDMA 無停止・新規 Xid `0`・Swap 増加 `0 B`）：
+
+- **🛠️ ストリーミング DSML SVG `/>` 切断修正 + 全 6 経路 `max_tokens` 安全性 + `$ref`/`$defs` JSON Schema + SSE 5s Keepalive**（PR #25 統合＋Anthropic/Responses 補完）。
+- **🖼️ マルチ画像 `<=4096` 行分割 RDMA・画像前プレフィックス保護・`ThinkingGuard` `max -> reserve_budget` & 災害級 `32×12` ループガード**。
+- **⚡ 非ブロッキング Decode 調整・Ring4 11 スレッド Condvar 休眠・LoRA Stage-B / GLP BOS & `2455` / Graph Capture / GB10 自己診断 (`<=900 MHz` 再ロック・85°C・cgroup v2・CX-7・NVMe)**。
 
 ---
 
