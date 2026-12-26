@@ -1285,7 +1285,8 @@ static int engram_hf_read_rows_uring(
         }
         int rc0 = engram_run_weight_slice(r, 0);
         if (rc0 != 0) rc = rc0;
-        for (int q = 1; q < n_active; ++q) {
+        /* Broadcast wakes all 1..n_queues-1 workers and each updates w_done_epoch[q] = ep; join all before returning. */
+        for (int q = 1; q < r->n_queues; ++q) {
             while (__atomic_load_n(&r->w_done_epoch[q], __ATOMIC_ACQUIRE) < ep) {
                 engram_cpu_relax();
             }

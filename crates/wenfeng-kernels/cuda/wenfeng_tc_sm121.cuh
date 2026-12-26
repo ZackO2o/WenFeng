@@ -6355,8 +6355,12 @@ __global__ void ntc_csa2_compress_write_batch_kernel(
     const int c_idx = pos / ratio;
     const int rope_pos = c_idx * ratio;
     if (tid < 32) {
+        constexpr double kTwoPi    = 6.283185307179586476925286766559;
+        constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+        double ang = static_cast<double>(rope_pos) * static_cast<double>(freqs32[tid]);
+        ang -= rint(ang * kInvTwoPi) * kTwoPi;
         float sn, cs;
-        sincosf(static_cast<float>(rope_pos) * freqs32[tid], &sn, &cs);
+        nr_exact_sincos_f32(static_cast<float>(ang), sn, cs);
         int l0 = 448 + 2 * tid;
         float lx0 = sm_lat[l0], lx1 = sm_lat[l0 + 1];
         sm_lat[l0]     = __bfloat162float(__float2bfloat16(lx0 * cs - lx1 * sn));

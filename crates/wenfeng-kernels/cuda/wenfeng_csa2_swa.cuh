@@ -206,8 +206,12 @@ __global__ void nr_tail64_rope_batch_kernel(
     const int pair = static_cast<int>(threadIdx.x); // 0..31
     if (m >= M || h >= n_heads || pair >= 32) return;
     __nv_bfloat16* row = x + (static_cast<size_t>(m) * n_heads + h) * head_dim + (head_dim - 64) + 2 * pair;
+    constexpr double kTwoPi    = 6.283185307179586476925286766559;
+    constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+    double ang = static_cast<double>(positions[m]) * static_cast<double>(freqs32[pair]);
+    ang -= rint(ang * kInvTwoPi) * kTwoPi;
     float sn, cs;
-    sincosf(static_cast<float>(positions[m]) * freqs32[pair], &sn, &cs);
+    nr_exact_sincos_f32(static_cast<float>(ang), sn, cs);
     nr_pdl_wait();
     float x0 = __bfloat162float(row[0]), x1 = __bfloat162float(row[1]);
     row[0] = __float2bfloat16(x0 * cs - x1 * sn);
@@ -321,7 +325,7 @@ void nr_kv_norm_rope_swa_stage_batch_kernel(
     uint8_t* sm = cur_sc + static_cast<size_t>(m) * 16ULL;
 
     __shared__ double sm_sq[8];
-    const float pos_f = static_cast<float>(positions[m]);
+    const double pos_d = static_cast<double>(positions[m]);
     nr_pdl_wait();
     const int blk0 = wid * 2;
     const int blk1 = blk0 + 1;
@@ -349,9 +353,15 @@ void nr_kv_norm_rope_swa_stage_batch_kernel(
     if (wid == 7) {
         const int pair0 = lane >> 1;        // 0..15 for dims 448..479
         const int pair1 = 16 + (lane >> 1); // 16..31 for dims 480..511
+        constexpr double kTwoPi    = 6.283185307179586476925286766559;
+        constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+        double ang0 = pos_d * static_cast<double>(freqs32[pair0]);
+        double ang1 = pos_d * static_cast<double>(freqs32[pair1]);
+        ang0 -= rint(ang0 * kInvTwoPi) * kTwoPi;
+        ang1 -= rint(ang1 * kInvTwoPi) * kTwoPi;
         float sn0, cs0, sn1, cs1;
-        sincosf(pos_f * freqs32[pair0], &sn0, &cs0);
-        sincosf(pos_f * freqs32[pair1], &sn1, &cs1);
+        nr_exact_sincos_f32(static_cast<float>(ang0), sn0, cs0);
+        nr_exact_sincos_f32(static_cast<float>(ang1), sn1, cs1);
         const float oth0 = __shfl_xor_sync(0xFFFFFFFFu, nv0, 1);
         const float oth1 = __shfl_xor_sync(0xFFFFFFFFu, nv1, 1);
         const bool is_odd = (lane & 1) != 0;
