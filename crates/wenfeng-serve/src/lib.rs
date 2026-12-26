@@ -476,6 +476,24 @@ fn unix_ts() -> u64 {
 }
 
 fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
+    send_http_inner(stream, status, content_type, body, None)
+}
+
+/// `send_http` variant emitting `x-should-retry: false` (OpenAI/Anthropic SDK
+/// convention): clients that honor the header will not retry the request even
+/// though the status is 5xx. Used for deterministic tool-parse failures where
+/// a retry would only re-sample the same broken generation.
+fn send_http_no_retry(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
+    send_http_inner(stream, status, content_type, body, Some("x-should-retry: false"))
+}
+
+fn send_http_inner(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+    extra_header: Option<&str>,
+) -> std::io::Result<()> {
     if status.starts_with('5') {
         CONN_KEEP_ALIVE.with(|c| c.set(false));
     }
@@ -487,18 +505,19 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &st
     };
     let cors = cors_headers();
     let is_head = CONN_IS_HEAD.with(|c| c.get());
+    let extra = extra_header.map(|h| format!("{h}\r\n")).unwrap_or_default();
     let resp = if status.starts_with("204") {
         // RFC 9110 §8.6 / §15.3.5: 204 No Content must not include Content-Length or message body.
         format!("HTTP/1.1 {status}\r\n{conn_hdr}\r\n{cors}\r\n")
     } else if is_head {
         // RFC 9110 §9.3.2: HEAD responses MUST omit the message body on all statuses (including 401/404).
         format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{conn_hdr}\r\n{cors}\r\n",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}{conn_hdr}\r\n{cors}\r\n",
             body.len()
         )
     } else {
         format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{conn_hdr}\r\n{cors}\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}{conn_hdr}\r\n{cors}\r\n{body}",
             body.len()
         )
     };
@@ -903,7 +922,7 @@ fn extract_xml_attr(header: &str, attr_name: &str) -> Option<String> {
 const DSML_OPEN_PREFIXES: [&str; 5] = ["<｜DSML｜", "<|DSML|", "< | DSML |", "< ｜ DSML ｜", "<dsml:"];
 const DSML_CLOSE_PREFIXES: [&str; 5] = ["</｜DSML｜", "</|DSML|", "</ | DSML |", "</ ｜ DSML ｜", "</dsml:"];
 
-fn find_next_dsml_tag(s: &str, from: usize, close: bool) -> Option<(usize, usize)> {
+pub(crate) fn find_next_dsml_tag(s: &str, from: usize, close: bool) -> Option<(usize, usize)> {
     let prefixes = if close { &DSML_CLOSE_PREFIXES } else { &DSML_OPEN_PREFIXES };
     let mut best: Option<(usize, usize)> = None;
     for p in prefixes {
@@ -1137,48 +1156,772 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
     }
 }
 
-fn parse_dsml_invoke_body(body: &str) -> String {
-    let mut params: Vec<(String, String)> = Vec::new();
-    let mut pos = 0usize;
-    while let Some((_t_start, after_pfx)) = find_next_dsml_tag(body, pos, false) {
-        let Some(gt_rel) = body[after_pfx..].find('>') else { break; };
-        let header_end = after_pfx + gt_rel;
-        let header_raw = &body[after_pfx..header_end];
-        let trimmed_hdr = header_raw.trim();
-        let tag_word_end = trimmed_hdr
-            .find(|c: char| c.is_whitespace() || c == '/')
-            .unwrap_or(trimmed_hdr.len());
-        let tag_word = trimmed_hdr[..tag_word_end].to_ascii_lowercase();
-        let self_closing = trimmed_hdr.ends_with('/');
-        let content_start = header_end + 1;
-        if matches!(tag_word.as_str(), "parameter" | "param" | "arg") {
-            let pname = extract_xml_attr(trimmed_hdr, "name").unwrap_or_default();
-            let string_attr = extract_xml_attr(trimmed_hdr, "string");
-            if self_closing {
-                if !pname.is_empty() {
-                    let v = if string_attr.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("false")) {
-                        "null".to_string()
-                    } else {
-                        "\"\"".to_string()
-                    };
-                    params.push((pname, v));
-                }
-                pos = content_start;
+// ===================== Scope-aware DSML block scanner =====================
+//
+// DSML has no escape syntax, so a parameter value may contain text that is
+// byte-identical to structural tags (heredocs, tokenizer examples, ...). The
+// old parsing treated every tag-shaped substring as structure, which truncated
+// values at literal closing tags, silently dropped parameters, and leaked the
+// remainder as prose. This module implements one scope-aware grammar shared by
+// the streaming parser and the non-streaming parsers:
+//
+//  R1  Inside an invoke body only these tags occupy structural positions:
+//      a `parameter` open tag, an `invoke`-family close tag, and a
+//      `calls`-family close tag (defensive container end). Every other
+//      tag-shaped span is value text.
+//  R2  A parameter value ends at a `close parameter` candidate that passes a
+//      structural-successor lookahead (next structural token after skipping
+//      whitespace is a `parameter` open, an `invoke`-family close, or a
+//      `calls`-family close, or end-of-text). Candidates failing lookahead are
+//      literal value text.
+//  R2a Depth counting: every `parameter`-shaped open tag inside a value bumps
+//      a depth counter; a close candidate with depth > 0 is literal.
+//  R2b Fallback: if the depth channel reaches the end of the value without an
+//      accepted terminator, a pure-lookahead channel (ignoring open-tag depth)
+//      re-runs over the value; the first candidate passing lookahead terminates
+//      it and everything before it is kept byte-exact.
+//  R2c Streaming "end of text" = current buffer end: a candidate whose
+//      lookahead cannot be resolved yet stays pending until the next chunk.
+//  R3  An invoke block is accepted only when its `invoke` close appears at a
+//      structural position; a missing close, an unterminated value, or a
+//      non-empty body yielding zero parameters is an explicit failure.
+
+/// Explicit tool-parse failure. `code` is a stable machine-readable kind,
+/// `detail` a human-readable one-liner. Surfaced to clients through each
+/// protocol's standard error envelope (see `TOOL_PARSE_ERROR_CODE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolParseFailure {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+impl ToolParseFailure {
+    pub(crate) fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self { code, detail: detail.into() }
+    }
+}
+
+// Failure kinds (F-numbers per the port plan):
+pub(crate) const FAIL_PARAM_UNTERMINATED: &str = "dsml_param_unterminated"; // F2: R2 dual-channel failure
+pub(crate) const FAIL_INVOKE_UNCLOSED: &str = "dsml_invoke_unclosed"; // F3: invoke close missing at end of text
+pub(crate) const FAIL_BODY_NO_PARAMS: &str = "dsml_body_no_params"; // F1: non-empty body, zero parameters
+pub(crate) const FAIL_MALFORMED_STRUCTURE: &str = "dsml_malformed_structure"; // F4: other structural damage / cap
+
+/// Single wire code surfaced to clients when a tool-call parse fails.
+pub(crate) const TOOL_PARSE_ERROR_CODE: &str = "tool_parse_error";
+
+/// Three-state result of the unified tool-call parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ToolParseOutcome {
+    Parsed { output: ParsedToolOutput },
+    Failed { failure: ToolParseFailure },
+    None,
+}
+
+/// Result of a one-shot DSML block scan from a known block start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DsmlBlockScan {
+    Complete {
+        block_end: usize,
+        calls: Vec<ParsedToolCall>,
+        hybrid_inner: Option<(usize, usize)>,
+    },
+    Incomplete,
+    Ambiguous { failure: ToolParseFailure },
+}
+
+/// Whether "end of text" means the end of the whole string (non-streaming /
+/// EOS re-scan) or merely the current buffer end (streaming, more chunks may
+/// follow — R2c keeps ambiguous candidates pending instead of resolving them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DsmlScanMode {
+    Eof,
+    BufferEnd,
+}
+
+/// Incremental feed result of `DsmlScanner`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DsmlStep {
+    /// Nothing final yet; more input required (the only legal waiting state is
+    /// a pending R2c candidate or an unresolved tag header).
+    Wait,
+    /// Bytes `[..drain_to]` are final and may be drained; `calls` are newly
+    /// completed calls; `block_done` signals the whole block finished.
+    Step { drain_to: usize, calls: Vec<ParsedToolCall>, block_done: bool },
+    /// Definitive structural failure (only possible in `Eof` mode).
+    Failed { failure: ToolParseFailure },
+}
+
+const DSML_INVOKE_ALIASES: [&str; 3] = ["invoke", "call", "function"];
+const DSML_CONTAINER_ALIASES: [&str; 3] = ["function_calls", "calls", "tool_calls"];
+const DSML_PARAM_ALIASES: [&str; 3] = ["parameter", "param", "arg"];
+
+pub(crate) fn is_invoke_alias(w: &str) -> bool {
+    DSML_INVOKE_ALIASES.contains(&w)
+}
+pub(crate) fn is_container_alias(w: &str) -> bool {
+    DSML_CONTAINER_ALIASES.contains(&w)
+}
+pub(crate) fn is_param_alias(w: &str) -> bool {
+    DSML_PARAM_ALIASES.contains(&w)
+}
+
+/// A parsed DSML tag at a known offset.
+#[derive(Debug, Clone)]
+pub(crate) struct DsmlTag {
+    /// Offset just after the tag's closing `>`.
+    header_end: usize,
+    /// Trimmed header text (between the tag-name prefix and `>`).
+    header: String,
+    word: String,
+    self_closing: bool,
+    is_close: bool,
+}
+
+/// Parses a DSML tag exactly at `pos` (must start with a DSML open/close
+/// prefix). Returns `None` when `pos` is not a DSML tag or the tag header has
+/// no `>` yet.
+pub(crate) fn dsml_tag_at(s: &str, pos: usize) -> Option<DsmlTag> {
+    let (is_close, pfx_len) = if let Some(p) = DSML_CLOSE_PREFIXES.iter().find(|p| s[pos..].starts_with(**p)) {
+        (true, p.len())
+    } else if let Some(p) = DSML_OPEN_PREFIXES.iter().find(|p| s[pos..].starts_with(**p)) {
+        (false, p.len())
+    } else {
+        return None;
+    };
+    let after = pos + pfx_len;
+    let gt_rel = s[after..].find('>')?;
+    let hdr = s[after..after + gt_rel].trim();
+    let word_end = hdr.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(hdr.len());
+    Some(DsmlTag {
+        header_end: after + gt_rel + 1,
+        header: hdr.to_string(),
+        word: hdr[..word_end].to_ascii_lowercase(),
+        self_closing: hdr.ends_with('/'),
+        is_close,
+    })
+}
+
+/// Earliest DSML tag (open or close) at/after `from`.
+pub(crate) fn find_next_dsml_tag_any(s: &str, from: usize) -> Option<usize> {
+    let o = find_next_dsml_tag(s, from, false).map(|(i, _)| i);
+    let c = find_next_dsml_tag(s, from, true).map(|(i, _)| i);
+    match (o, c) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// R2 structural-successor lookahead result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lookahead {
+    /// Next structural token is a `parameter` open, `invoke`-family close, or
+    /// `calls`-family close (or end-of-text in `Eof` mode): the close
+    /// parameter candidate is a true terminator.
+    Accept,
+    /// Next token is plain text / any other tag: the candidate is literal.
+    Reject,
+    /// Buffer end reached before a structural token (streaming only): wait.
+    NeedMore,
+}
+
+pub(crate) fn structural_lookahead(s: &str, after: usize, mode: DsmlScanMode) -> Lookahead {
+    let mut p = after;
+    while p < s.len() && s.as_bytes()[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    if p >= s.len() {
+        return if mode == DsmlScanMode::Eof { Lookahead::Accept } else { Lookahead::NeedMore };
+    }
+    match dsml_tag_at(s, p) {
+        Some(t) if t.is_close && (is_invoke_alias(&t.word) || is_container_alias(&t.word)) => Lookahead::Accept,
+        Some(t) if !t.is_close && is_param_alias(&t.word) => Lookahead::Accept,
+        Some(_) => Lookahead::Reject,
+        // Not a complete tag here: a DSML prefix without `>` may still resolve
+        // on the next chunk (streaming); at Eof it is junk.
+        None => {
+            let starts_dsml = DSML_OPEN_PREFIXES.iter().any(|pfx| s[p..].starts_with(*pfx))
+                || DSML_CLOSE_PREFIXES.iter().any(|pfx| s[p..].starts_with(*pfx));
+            if starts_dsml && mode == DsmlScanMode::BufferEnd {
+                Lookahead::NeedMore
+            } else {
+                Lookahead::Reject
+            }
+        }
+    }
+}
+
+/// R2b pure-lookahead channel over a closed value region: ignores open-tag
+/// depth; the first close-parameter candidate whose structural lookahead
+/// passes terminates the value. Returns `(value_end, after_candidate)` or
+/// `None` when no candidate can be accepted.
+fn r2b_scan_value(s: &str, from: usize) -> Option<(usize, usize)> {
+    let mut pos = from;
+    while let Some(ts) = find_next_dsml_tag_any(s, pos) {
+        let t = dsml_tag_at(s, ts)?;
+        if t.is_close && is_param_alias(&t.word) {
+            if structural_lookahead(s, t.header_end, DsmlScanMode::Eof) == Lookahead::Accept {
+                return Some((ts, t.header_end));
+            }
+        }
+        pos = t.header_end;
+    }
+    None
+}
+
+/// One-shot R2 value scan (Eof semantics): returns the value end offset (the
+/// start of the accepted close-parameter candidate) or `Err` when neither the
+/// depth channel nor the R2b fallback finds a terminator.
+fn scan_param_value_one(s: &str, from: usize) -> Result<usize, ()> {
+    // R2a primary channel.
+    let mut depth = 0usize;
+    let mut pos = from;
+    while let Some(ts) = find_next_dsml_tag_any(s, pos) {
+        let Some(t) = dsml_tag_at(s, ts) else { break };
+        if !t.is_close && is_param_alias(&t.word) {
+            depth += 1;
+            pos = t.header_end;
+            continue;
+        }
+        if t.is_close && is_param_alias(&t.word) {
+            if depth > 0 {
+                depth -= 1;
+                pos = t.header_end;
                 continue;
             }
-            let Some((val_end, next_pos)) = find_matching_dsml_close(body, content_start, &["parameter", "param", "arg"]) else {
-                // Never swallow remaining parameters or truncated content into an unclosed parameter!
-                break;
-            };
-            let raw_val = &body[content_start..val_end];
-            if !pname.is_empty() {
-                let json_v = dsml_param_value_to_json(raw_val, string_attr.as_deref());
-                params.push((pname, json_v));
+            if structural_lookahead(s, t.header_end, DsmlScanMode::Eof) == Lookahead::Accept {
+                return Ok(ts);
             }
-            pos = next_pos;
-        } else {
-            pos = content_start;
+            pos = t.header_end;
+            continue;
         }
+        pos = t.header_end;
+    }
+    // R2b fallback channel.
+    r2b_scan_value(s, from).map(|(ve, _)| ve).ok_or(())
+}
+
+/// True when `s[start..]` (after optional whitespace) begins with a DSML
+/// invoke/container open tag — i.e. a real block start worth scanning.
+pub(crate) fn dsml_block_startable(s: &str, start: usize) -> bool {
+    let mut p = start;
+    while p < s.len() && s.as_bytes()[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    match dsml_tag_at(s, p) {
+        Some(t) if !t.is_close && (is_invoke_alias(&t.word) || is_container_alias(&t.word)) => true,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DsmlPhase {
+    BlockStart,
+    InvokeBody,
+    ParamValue,
+    ContainerBody,
+}
+
+/// Incremental, O(N) DSML block scanner (streaming integration). Mirrors the
+/// one-shot rules above exactly; the chunk-invariance fuzz test pins the
+/// equivalence: any chunking of a block yields the same calls as a whole-block
+/// scan. All offsets are absolute into the fed buffer; after the caller drains
+/// `k` leading bytes it must call `rebase(k)`.
+#[derive(Debug, Clone)]
+pub(crate) struct DsmlScanner {
+    phase: DsmlPhase,
+    in_container: bool,
+    fname: String,
+    body_start: usize,
+    container_body_start: usize,
+    value_start: usize,
+    param_depth: usize,
+    cursor: usize,
+    /// R2c: close-parameter candidate awaiting lookahead resolution
+    /// `(tag_start, header_end)`.
+    pending_candidate: Option<(usize, usize)>,
+    /// Tag header currently awaiting its `>` (`(tag_start, after_prefix)`) —
+    /// the streaming equivalent of the old `self_close_checked` gate.
+    hdr_pending: Option<(usize, usize)>,
+    hybrid_inner: Option<(usize, usize)>,
+}
+
+impl DsmlScanner {
+    pub fn new() -> Self {
+        Self {
+            phase: DsmlPhase::BlockStart,
+            in_container: false,
+            fname: String::new(),
+            body_start: 0,
+            container_body_start: 0,
+            value_start: 0,
+            param_depth: 0,
+            cursor: 0,
+            pending_candidate: None,
+            hdr_pending: None,
+            hybrid_inner: None,
+        }
+    }
+
+    /// Shift all absolute offsets after the caller drained `k` leading bytes.
+    pub(crate) fn rebase(&mut self, k: usize) {
+        self.cursor = self.cursor.saturating_sub(k);
+        self.body_start = self.body_start.saturating_sub(k);
+        self.container_body_start = self.container_body_start.saturating_sub(k);
+        self.value_start = self.value_start.saturating_sub(k);
+        if let Some((a, b)) = self.pending_candidate.as_mut() {
+            *a = a.saturating_sub(k);
+            *b = b.saturating_sub(k);
+        }
+        if let Some((a, b)) = self.hdr_pending.as_mut() {
+            *a = a.saturating_sub(k);
+            *b = b.saturating_sub(k);
+        }
+        if let Some((a, b)) = self.hybrid_inner.as_mut() {
+            *a = a.saturating_sub(k);
+            *b = b.saturating_sub(k);
+        }
+    }
+
+    /// R2c pending candidate position (observability + the "only waiting
+    /// state" invariant asserted by tests).
+    #[cfg(test)]
+    pub(crate) fn pending_candidate(&self) -> Option<usize> {
+        self.pending_candidate.map(|(a, _)| a)
+    }
+
+    /// Hybrid JSON body span inside a completed calls container (for the
+    /// JSON-in-calls fallback), if any.
+    pub(crate) fn hybrid_inner(&self) -> Option<(usize, usize)> {
+        self.hybrid_inner
+    }
+
+    /// Bytes accumulated while waiting for a tag header's `>` (header-cap
+    /// guard), if any.
+    pub(crate) fn hdr_pending_bytes(&self) -> Option<usize> {
+        self.hdr_pending.map(|(start, after)| self.cursor.saturating_sub(after).max(self.cursor.saturating_sub(start)))
+    }
+
+    fn fail(&self, code: &'static str, detail: impl Into<String>) -> DsmlStep {
+        DsmlStep::Failed { failure: ToolParseFailure::new(code, detail) }
+    }
+
+    /// Feed the buffer (absolute offsets). `mode` selects Eof vs BufferEnd
+    /// semantics (R2c).
+    pub(crate) fn feed(&mut self, s: &str, mode: DsmlScanMode) -> DsmlStep {
+        // Resolve a pending R2c candidate first.
+        if let Some((_ts, he)) = self.pending_candidate {
+            match structural_lookahead(s, he, mode) {
+                Lookahead::NeedMore => return DsmlStep::Wait,
+                Lookahead::Accept => {
+                    // Value terminated at the candidate; resume structural scan.
+                    self.pending_candidate = None;
+                    self.param_depth = 0;
+                    self.phase = DsmlPhase::InvokeBody;
+                    self.cursor = he;
+                }
+                Lookahead::Reject => {
+                    // Literal value text; keep scanning for the next candidate.
+                    self.pending_candidate = None;
+                    self.cursor = he;
+                }
+            }
+        }
+        loop {
+            match self.phase {
+                DsmlPhase::BlockStart => {
+                    // Skip leading whitespace, then require an invoke/container
+                    // open tag (caller pre-checks with `dsml_block_startable`).
+                    while self.cursor < s.len() && s.as_bytes()[self.cursor].is_ascii_whitespace() {
+                        self.cursor += 1;
+                    }
+                    let t = match self.parse_tag_at_cursor(s, mode) {
+                        Ok(Some(t)) => t,
+                        // Not a DSML tag here despite the startability
+                        // pre-check: wait rather than spin (defensive).
+                        Ok(None) => return DsmlStep::Wait,
+                        Err(step) => return step,
+                    };
+                    if t.is_close || (!is_invoke_alias(&t.word) && !is_container_alias(&t.word)) {
+                        return self.fail(FAIL_MALFORMED_STRUCTURE, "DSML block does not start with an invoke/calls tag");
+                    }
+                    let name_attr = extract_xml_attr(&t.header, "name")
+                        .or_else(|| extract_xml_attr(&t.header, "function"))
+                        .unwrap_or_default();
+                    if is_container_alias(&t.word) {
+                        self.in_container = true;
+                        self.container_body_start = t.header_end;
+                        self.cursor = t.header_end;
+                        self.phase = DsmlPhase::ContainerBody;
+                        let _ = name_attr;
+                        continue;
+                    }
+                    // Invoke open tag.
+                    self.in_container = false;
+                    self.fname = name_attr;
+                    self.body_start = t.header_end;
+                    self.cursor = t.header_end;
+                    if t.self_closing {
+                        // Self-closing invoke: a complete zero-argument call.
+                        let call = ParsedToolCall { name: self.fname.clone(), arguments_json: "{}".to_string() };
+                        let block_done = !self.in_container;
+                        self.phase = if self.in_container { DsmlPhase::ContainerBody } else { DsmlPhase::BlockStart };
+                        return DsmlStep::Step { drain_to: t.header_end, calls: vec![call], block_done };
+                    }
+                    self.phase = DsmlPhase::InvokeBody;
+                    continue;
+                }
+                DsmlPhase::InvokeBody => {
+                    let Some(ts) = find_next_dsml_tag_any(s, self.cursor) else {
+                        return if mode == DsmlScanMode::Eof {
+                            self.fail(FAIL_INVOKE_UNCLOSED, "invoke block ended without a closing invoke tag")
+                        } else {
+                            DsmlStep::Wait
+                        };
+                    };
+                    let Some(t) = dsml_tag_at(s, ts) else {
+                        // Tag header incomplete: wait for `>` (cap guards runaway).
+                        self.hdr_pending = Some((ts, ts));
+                        return if mode == DsmlScanMode::Eof {
+                            self.fail(FAIL_INVOKE_UNCLOSED, "DSML tag header never closed at end of text")
+                        } else {
+                            DsmlStep::Wait
+                        };
+                    };
+                    self.hdr_pending = None;
+                    self.cursor = t.header_end;
+                    if t.is_close && (is_invoke_alias(&t.word) || (is_container_alias(&t.word) && !self.in_container)) {
+                        // R3: invoke close at a structural position -> complete.
+                        let body = &s[self.body_start..ts];
+                        return match parse_dsml_invoke_body(body) {
+                            Ok(args_json) => {
+                                let call = ParsedToolCall { name: self.fname.clone(), arguments_json: args_json };
+                                if self.in_container {
+                                    self.phase = DsmlPhase::ContainerBody;
+                                    DsmlStep::Step { drain_to: t.header_end, calls: vec![call], block_done: false }
+                                } else {
+                                    DsmlStep::Step { drain_to: t.header_end, calls: vec![call], block_done: true }
+                                }
+                            }
+                            Err(failure) => DsmlStep::Failed { failure },
+                        };
+                    }
+                    if t.is_close && is_container_alias(&t.word) && self.in_container {
+                        // Defensive container end while inside an invoke body:
+                        // accept the invoke as complete and end the block.
+                        let body = &s[self.body_start..ts];
+                        return match parse_dsml_invoke_body(body) {
+                            Ok(args_json) => {
+                                let call = ParsedToolCall { name: self.fname.clone(), arguments_json: args_json };
+                                DsmlStep::Step { drain_to: t.header_end, calls: vec![call], block_done: true }
+                            }
+                            Err(failure) => DsmlStep::Failed { failure },
+                        };
+                    }
+                    if !t.is_close && is_param_alias(&t.word) {
+                        if t.self_closing {
+                            continue; // zero-value parameter; body parser handles semantics
+                        }
+                        // Enter value scan (R2).
+                        self.value_start = t.header_end;
+                        self.param_depth = 0;
+                        self.phase = DsmlPhase::ParamValue;
+                        continue;
+                    }
+                    // Any other tag in structural position is ignorable junk (R1).
+                    continue;
+                }
+                DsmlPhase::ParamValue => {
+                    let Some(ts) = find_next_dsml_tag_any(s, self.cursor) else {
+                        return if mode == DsmlScanMode::Eof {
+                            // R2b rescue over the whole remainder, else F2.
+                            match r2b_scan_value(s, self.value_start) {
+                                Some((ve, _)) => {
+                                    self.param_depth = 0;
+                                    self.phase = DsmlPhase::InvokeBody;
+                                    self.cursor = ve;
+                                    continue;
+                                }
+                                None => self.fail(
+                                    FAIL_PARAM_UNTERMINATED,
+                                    "parameter value never terminated at end of text",
+                                ),
+                            }
+                        } else {
+                            DsmlStep::Wait
+                        };
+                    };
+                    let Some(t) = dsml_tag_at(s, ts) else {
+                        self.hdr_pending = Some((ts, ts));
+                        return if mode == DsmlScanMode::Eof {
+                            match r2b_scan_value(s, self.value_start) {
+                                Some((ve, _)) => {
+                                    self.param_depth = 0;
+                                    self.phase = DsmlPhase::InvokeBody;
+                                    self.cursor = ve;
+                                    continue;
+                                }
+                                None => self.fail(
+                                    FAIL_PARAM_UNTERMINATED,
+                                    "parameter value never terminated at end of text",
+                                ),
+                            }
+                        } else {
+                            DsmlStep::Wait
+                        };
+                    };
+                    self.hdr_pending = None;
+                    if !t.is_close && is_param_alias(&t.word) {
+                        // R2a: literal (or structural) open tag inside the value.
+                        self.param_depth += 1;
+                        self.cursor = t.header_end;
+                        continue;
+                    }
+                    if t.is_close && is_param_alias(&t.word) {
+                        if self.param_depth > 0 {
+                            // R2a: matching literal close inside the value.
+                            self.param_depth -= 1;
+                            self.cursor = t.header_end;
+                            continue;
+                        }
+                        // R2 candidate: structural-successor lookahead.
+                        match structural_lookahead(s, t.header_end, mode) {
+                            Lookahead::NeedMore => {
+                                // R2c: the only legal waiting state.
+                                self.pending_candidate = Some((ts, t.header_end));
+                                return DsmlStep::Wait;
+                            }
+                            Lookahead::Accept => {
+                                self.param_depth = 0;
+                                self.phase = DsmlPhase::InvokeBody;
+                                self.cursor = t.header_end;
+                                continue;
+                            }
+                            Lookahead::Reject => {
+                                // Literal close tag inside the value (R2).
+                                self.cursor = t.header_end;
+                                continue;
+                            }
+                        }
+                    }
+                    // R1: an invoke/calls close inside an unresolved parameter
+                    // value is value text (a literal), NOT a structural close —
+                    // balanced DSML examples inside values must survive byte-for-byte
+                    // (760/765 shape). R2b rescue still runs at end-of-text (Eof
+                    // mode) when the depth channel never found a terminator.
+                    // Other tags inside a value are literal text.
+                    self.cursor = t.header_end;
+                    continue;
+                }
+                DsmlPhase::ContainerBody => {
+                    while self.cursor < s.len() && s.as_bytes()[self.cursor].is_ascii_whitespace() {
+                        self.cursor += 1;
+                    }
+                    let Some(ts) = find_next_dsml_tag_any(s, self.cursor) else {
+                        return if mode == DsmlScanMode::Eof {
+                            // Lenient: a container whose close tag never arrived
+                            // still yields whatever complete invokes it held
+                            // (plus a hybrid JSON body), matching the legacy
+                            // parser's tolerance.
+                            self.hybrid_inner = Some((self.container_body_start, s.len()));
+                            DsmlStep::Step { drain_to: s.len(), calls: vec![], block_done: true }
+                        } else {
+                            DsmlStep::Wait
+                        };
+                    };
+                    self.cursor = ts;
+                    let Some(t) = dsml_tag_at(s, ts) else {
+                        self.hdr_pending = Some((ts, ts));
+                        return if mode == DsmlScanMode::Eof {
+                            self.hybrid_inner = Some((self.container_body_start, s.len()));
+                            DsmlStep::Step { drain_to: s.len(), calls: vec![], block_done: true }
+                        } else {
+                            DsmlStep::Wait
+                        };
+                    };
+                    self.hdr_pending = None;
+                    self.cursor = t.header_end;
+                    if t.is_close && is_container_alias(&t.word) {
+                        // Container complete.
+                        let inner = (self.container_body_start, ts);
+                        return DsmlStep::Step { drain_to: t.header_end, calls: vec![], block_done: true }
+                            .with_hybrid(self, inner);
+                    }
+                    if !t.is_close && is_invoke_alias(&t.word) {
+                        // Nested invoke inside the container.
+                        let name_attr = extract_xml_attr(&t.header, "name")
+                            .or_else(|| extract_xml_attr(&t.header, "function"))
+                            .unwrap_or_default();
+                        self.fname = name_attr;
+                        self.body_start = t.header_end;
+                        if t.self_closing {
+                            let call = ParsedToolCall { name: self.fname.clone(), arguments_json: "{}".to_string() };
+                            return DsmlStep::Step { drain_to: t.header_end, calls: vec![call], block_done: false };
+                        }
+                        self.phase = DsmlPhase::InvokeBody;
+                        continue;
+                    }
+                    // Junk inside the container (stray closes, parameter opens,
+                    // unknown tags): skip and keep scanning.
+                    continue;
+                }
+            }
+        }
+    }
+
+    /// Parse a tag at the cursor, handling the incomplete-header wait state.
+    /// Returns `Ok(None)` when the caller should `continue` (Wait already
+    /// returned), `Ok(Some(tag))` on success.
+    fn parse_tag_at_cursor(&self, s: &str, _mode: DsmlScanMode) -> Result<Option<DsmlTag>, DsmlStep> {
+        // Cursor points at a non-whitespace byte; a DSML tag may still lack `>`.
+        let is_dsml_prefix = DSML_OPEN_PREFIXES.iter().any(|p| s[self.cursor..].starts_with(*p))
+            || DSML_CLOSE_PREFIXES.iter().any(|p| s[self.cursor..].starts_with(*p));
+        if !is_dsml_prefix {
+            return Ok(None); // not a DSML tag here (caller pre-checked startability)
+        }
+        match dsml_tag_at(s, self.cursor) {
+            Some(t) => Ok(Some(t)),
+            None => Err(DsmlStep::Wait), // header awaiting `>`; cap guards it
+        }
+    }
+}
+
+impl DsmlStep {
+    fn with_hybrid(self, sc: &mut DsmlScanner, inner: (usize, usize)) -> DsmlStep {
+        sc.hybrid_inner = Some(inner);
+        self
+    }
+}
+
+/// One-shot scope-aware scan of a DSML block starting at `start`.
+pub(crate) fn scan_dsml_block(s: &str, start: usize, mode: DsmlScanMode) -> DsmlBlockScan {
+    let mut sc = DsmlScanner::new();
+    sc.cursor = start;
+    let mut all_calls: Vec<ParsedToolCall> = Vec::new();
+    loop {
+        match sc.feed(s, mode) {
+            DsmlStep::Wait => return DsmlBlockScan::Incomplete,
+            DsmlStep::Failed { failure } => return DsmlBlockScan::Ambiguous { failure },
+            DsmlStep::Step { drain_to, calls, block_done } => {
+                all_calls.extend(calls);
+                if block_done {
+                    return DsmlBlockScan::Complete {
+                        block_end: drain_to,
+                        calls: all_calls,
+                        hybrid_inner: sc.hybrid_inner.take(),
+                    };
+                }
+                // Mid-block (container invoke boundary): continue in place.
+            }
+        }
+    }
+}
+
+/// True when a parsed call's tool name may execute (empty allow-list = all).
+pub(crate) fn dsml_name_allowed(name: &str, valid_tool_names: &[String]) -> bool {
+    !name.is_empty() && (valid_tool_names.is_empty() || valid_tool_names.iter().any(|n| n == name))
+}
+
+/// Split a canonical DSML block string into `(start, end, is_structural)` regions
+/// for the tokenizer: structural tags (calls/invoke/parameter open and close at
+/// structural positions, R2-lookahead-resolved) become `true` and encode as the
+/// DSML special token; everything else — including look-alike literals inside
+/// parameter values — becomes `false` and stays literal BPE. Non-convergent
+/// input (a tag header that never closes) degrades the remainder to literal;
+/// this never panics.
+pub(crate) fn dsml_token_regions(s: &str) -> Vec<(usize, usize, bool)> {
+    let mut regions: Vec<(usize, usize, bool)> = Vec::new();
+    let mut lit_start = 0usize;
+    let mut cur = 0usize;
+    let mut in_value = false;
+    let mut depth = 0usize;
+    loop {
+        let Some(ts) = find_next_dsml_tag_any(s, cur) else { break };
+        let Some(t) = dsml_tag_at(s, ts) else { break }; // header never closes: degrade
+        let structural;
+        let mut closes_value = false;
+        if !in_value {
+            structural = true;
+            if !t.is_close && is_param_alias(&t.word) && !t.self_closing {
+                in_value = true;
+                depth = 0;
+            }
+        } else if !t.is_close && is_param_alias(&t.word) {
+            depth += 1; // literal open inside a value (R2a)
+            structural = false;
+        } else if t.is_close && is_param_alias(&t.word) {
+            if depth > 0 {
+                depth -= 1; // literal matching close inside a value (R2a)
+                structural = false;
+            } else {
+                match structural_lookahead(s, t.header_end, DsmlScanMode::Eof) {
+                    Lookahead::Accept => {
+                        structural = true; // the value's true terminator
+                        closes_value = true;
+                    }
+                    _ => structural = false, // literal close inside a value (R2)
+                }
+            }
+        } else {
+            structural = false; // any other tag inside a value is literal text
+        }
+        if structural {
+            if ts > lit_start {
+                regions.push((lit_start, ts, false));
+            }
+            regions.push((ts, t.header_end, true));
+            lit_start = t.header_end;
+            if closes_value {
+                in_value = false;
+                depth = 0;
+            }
+        }
+        cur = t.header_end;
+    }
+    if lit_start < s.len() {
+        regions.push((lit_start, s.len(), false));
+    }
+    regions
+}
+
+fn parse_dsml_invoke_body(body: &str) -> Result<String, ToolParseFailure> {
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut pos = 0usize;
+    while let Some(ts) = find_next_dsml_tag_any(body, pos) {
+        let Some(t) = dsml_tag_at(body, ts) else { break };
+        pos = t.header_end;
+        if t.is_close || !is_param_alias(&t.word) {
+            continue; // stray close / junk open tag: ignore (structure pre-validated)
+        }
+        let pname = extract_xml_attr(&t.header, "name").unwrap_or_default();
+        let string_attr = extract_xml_attr(&t.header, "string");
+        if t.self_closing {
+            if !pname.is_empty() {
+                let v = if string_attr.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("false")) {
+                    "null".to_string()
+                } else {
+                    "\"\"".to_string()
+                };
+                params.push((pname, v));
+            }
+            continue;
+        }
+        // R2 value scan over the body slice.
+        let value_end = match scan_param_value_one(body, t.header_end) {
+            Ok(ve) => ve,
+            Err(()) => {
+                return Err(ToolParseFailure::new(
+                    FAIL_PARAM_UNTERMINATED,
+                    "parameter value has no valid terminator",
+                ));
+            }
+        };
+        let raw_val = &body[t.header_end..value_end];
+        if !pname.is_empty() {
+            let json_v = dsml_param_value_to_json(raw_val, string_attr.as_deref());
+            params.push((pname, json_v));
+        }
+        pos = value_end;
     }
     if !params.is_empty() {
         let mut obj = String::from("{");
@@ -1192,102 +1935,88 @@ fn parse_dsml_invoke_body(body: &str) -> String {
             obj.push_str(&v);
         }
         obj.push('}');
-        return obj;
+        return Ok(obj);
     }
-    // Fallback: direct JSON body inside <invoke>...</invoke>
+    // Zero parameters: `{}` is valid ONLY for a truly empty body.
     let trimmed = body.trim();
-    let candidate = if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
-        after_lang.strip_suffix("```").unwrap_or(after_lang).trim()
-    } else {
-        trimmed
-    };
-    if candidate.starts_with('{') {
-        if let Ok(parsed) = parse_json(candidate) {
-            return parsed.to_json_string();
+    if trimmed.is_empty() {
+        return Ok("{}".to_string());
+    }
+    // JSON fallback only when the body contains no DSML tags at all.
+    let has_dsml = find_next_dsml_tag(body, 0, false).is_some() || find_next_dsml_tag(body, 0, true).is_some();
+    if !has_dsml {
+        let candidate = if let Some(rest) = trimmed.strip_prefix("```") {
+            let after_lang = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
+            after_lang.strip_suffix("```").unwrap_or(after_lang).trim()
+        } else {
+            trimmed
+        };
+        if candidate.starts_with('{') {
+            if let Ok(parsed) = parse_json(candidate) {
+                return Ok(parsed.to_json_string());
+            }
         }
     }
-    "{}".to_string()
+    Err(ToolParseFailure::new(
+        FAIL_BODY_NO_PARAMS,
+        format!("invoke body ({} byte(s)) produced no parameters", body.trim().len()),
+    ))
 }
 
-fn parse_dsml_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<ParsedToolOutput> {
-    let (first_dsml, _) = find_next_dsml_tag(content, 0, false)?;
+/// Scope-aware DSML tool-call parsing (three-state). Replaces the legacy
+/// substring/depth heuristics: literal closing tags inside parameter values no
+/// longer truncate blocks, and malformed structures fail explicitly instead of
+/// degrading to `{}` / dropped parameters.
+fn parse_dsml_tool_calls_ex(content: &str, valid_tool_names: &[String]) -> ToolParseOutcome {
+    let Some((first_dsml, _)) = find_next_dsml_tag(content, 0, false) else {
+        return ToolParseOutcome::None;
+    };
     let mut calls: Vec<ParsedToolCall> = Vec::new();
+    let mut hybrid_spans: Vec<(usize, usize)> = Vec::new();
+    let mut last_block_end = first_dsml;
     let mut pos = first_dsml;
-    let mut last_dsml_end = first_dsml;
-    let mut container_inner_spans: Vec<(usize, usize)> = Vec::new();
-
-    while let Some((_tag_start, after_pfx)) = find_next_dsml_tag(content, pos, false) {
-        let Some(gt_rel) = content[after_pfx..].find('>') else { break; };
-        let header_end = after_pfx + gt_rel;
-        let header_raw = &content[after_pfx..header_end];
-        let trimmed_hdr = header_raw.trim();
-        let tag_word_end = trimmed_hdr
-            .find(|c: char| c.is_whitespace() || c == '/')
-            .unwrap_or(trimmed_hdr.len());
-        let tag_word = trimmed_hdr[..tag_word_end].to_ascii_lowercase();
-        let self_closing = trimmed_hdr.ends_with('/');
-        let body_start = header_end + 1;
-
-        if matches!(tag_word.as_str(), "invoke" | "call" | "function") {
-            let fname = extract_xml_attr(trimmed_hdr, "name")
-                .or_else(|| extract_xml_attr(trimmed_hdr, "function"))
-                .unwrap_or_default();
-            let name_allowed = !fname.is_empty()
-                && (valid_tool_names.is_empty() || valid_tool_names.iter().any(|n| n == &fname));
-            if self_closing {
-                if name_allowed {
-                    calls.push(ParsedToolCall {
-                        name: fname,
-                        arguments_json: "{}".to_string(),
-                    });
+    loop {
+        // Next block start at/after `pos` (skip text between blocks).
+        let Some((tag_start, _)) = find_next_dsml_tag(content, pos, false) else { break };
+        if !dsml_block_startable(content, tag_start) {
+            // Not an invoke/calls open (e.g. stray parameter tag): skip past it.
+            match dsml_tag_at(content, tag_start) {
+                Some(t) => pos = t.header_end,
+                None => break,
+            }
+            continue;
+        }
+        match scan_dsml_block(content, tag_start, DsmlScanMode::Eof) {
+            DsmlBlockScan::Complete { block_end, calls: cs, hybrid_inner } => {
+                for c in cs {
+                    if dsml_name_allowed(&c.name, valid_tool_names) {
+                        calls.push(c);
+                    }
                 }
-                last_dsml_end = last_dsml_end.max(body_start);
-                pos = body_start;
-                continue;
+                if let Some(h) = hybrid_inner {
+                    hybrid_spans.push(h);
+                }
+                last_block_end = last_block_end.max(block_end);
+                pos = block_end;
             }
-            let Some((body_end, next_pos)) =
-                find_matching_dsml_close(content, body_start, &["invoke", "call", "function"])
-            else {
-                // Never salvage a partially truncated invoke (e.g. {"file_path": ...} missing "content" at max_tokens)!
-                last_dsml_end = content.len();
-                break;
-            };
-            if name_allowed {
-                let args_json = parse_dsml_invoke_body(&content[body_start..body_end]);
-                calls.push(ParsedToolCall {
-                    name: fname,
-                    arguments_json: args_json,
-                });
-            }
-            last_dsml_end = last_dsml_end.max(next_pos);
-            pos = next_pos;
-        } else if matches!(tag_word.as_str(), "function_calls" | "calls" | "tool_calls") {
-            let (c_end, c_next) =
-                find_matching_dsml_close(content, body_start, &["function_calls", "calls", "tool_calls"])
-                    .unwrap_or((content.len(), content.len()));
-            container_inner_spans.push((body_start, c_end));
-            last_dsml_end = last_dsml_end.max(c_next);
-            pos = body_start;
-        } else {
-            pos = body_start;
+            DsmlBlockScan::Ambiguous { failure } => return ToolParseOutcome::Failed { failure },
+            DsmlBlockScan::Incomplete => break,
         }
     }
-
-    // Hybrid fallback: model wrapped JSON tool_calls inside `<｜DSML｜ calls> ... </｜DSML｜ calls>`!
+    // Hybrid fallback: model wrapped JSON tool_calls inside a calls container.
     if calls.is_empty() {
-        for (s, e) in container_inner_spans {
+        for (s, e) in hybrid_spans {
             if let Some(parsed) = parse_json_tool_calls(&content[s..e], valid_tool_names) {
                 calls.extend(parsed.calls);
             }
         }
     }
     if calls.is_empty() {
-        return None;
+        return ToolParseOutcome::None;
     }
     let lead = content[..first_dsml].trim();
-    let tail = if last_dsml_end < content.len() {
-        strip_leading_dsml_closing_wrappers(&content[last_dsml_end..]).trim()
+    let tail = if last_block_end < content.len() {
+        strip_leading_dsml_closing_wrappers(&content[last_block_end..]).trim()
     } else {
         ""
     };
@@ -1297,10 +2026,17 @@ fn parse_dsml_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<P
         (true, false) => Some(tail.to_string()),
         (false, false) => Some(format!("{lead}\n{tail}")),
     };
-    Some(ParsedToolOutput {
-        calls,
-        residual_content,
-    })
+    ToolParseOutcome::Parsed {
+        output: ParsedToolOutput { calls, residual_content },
+    }
+}
+
+/// Legacy two-state wrapper (kept for existing callers/tests).
+fn parse_dsml_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<ParsedToolOutput> {
+    match parse_dsml_tool_calls_ex(content, valid_tool_names) {
+        ToolParseOutcome::Parsed { output } => Some(output),
+        _ => None,
+    }
 }
 
 fn parse_legacy_deepseek_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<ParsedToolOutput> {
@@ -1484,7 +2220,7 @@ pub(crate) fn find_top_level_json_objects(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-fn parse_json_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<ParsedToolOutput> {
+pub(crate) fn parse_json_tool_calls(content: &str, valid_tool_names: &[String]) -> Option<ParsedToolOutput> {
     let mut calls = Vec::new();
     let mut first_span_start: Option<usize> = None;
     for (s, e) in find_top_level_json_objects(content) {
@@ -1549,6 +2285,60 @@ pub(crate) fn parse_model_tool_calls(content: &str, valid_tool_names: &[String])
         return Some(leg);
     }
     parse_json_tool_calls(content, valid_tool_names)
+}
+
+/// Three-state unified tool-call parser: like `parse_model_tool_calls`, but a
+/// malformed DSML structure surfaces as `Failed` (explicit tool-parse failure)
+/// instead of silently degrading. Dispatch order is unchanged: xml -> dsml ->
+/// legacy -> json.
+pub(crate) fn parse_model_tool_calls_ex(content: &str, valid_tool_names: &[String]) -> ToolParseOutcome {
+    if let Some(xml) = parse_xml_tool_call_tags(content, valid_tool_names) {
+        return ToolParseOutcome::Parsed { output: xml };
+    }
+    match parse_dsml_tool_calls_ex(content, valid_tool_names) {
+        ToolParseOutcome::None => {}
+        other => return other,
+    }
+    if let Some(leg) = parse_legacy_deepseek_tool_calls(content, valid_tool_names) {
+        return ToolParseOutcome::Parsed { output: leg };
+    }
+    match parse_json_tool_calls(content, valid_tool_names) {
+        Some(output) => ToolParseOutcome::Parsed { output },
+        None => ToolParseOutcome::None,
+    }
+}
+
+/// Single-point human-readable detail for a tool-parse failure (used by every
+/// protocol's error envelope, so wording changes touch one place).
+fn tool_parse_error_message(f: &ToolParseFailure) -> String {
+    format!("tool-call parse failed ({}): {}", f.code, f.detail)
+}
+
+/// OpenAI-compatible error envelope body for a tool-parse failure.
+fn openai_tool_error_body(f: &ToolParseFailure) -> String {
+    format!(
+        "{{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\",\"code\":\"{}\"}}}}",
+        json_escape(&tool_parse_error_message(f)),
+        TOOL_PARSE_ERROR_CODE
+    )
+}
+
+/// Anthropic messages error body for a tool-parse failure.
+fn anthropic_tool_error_body(f: &ToolParseFailure) -> String {
+    format!(
+        "{{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"{}\",\"code\":\"{}\"}}}}",
+        json_escape(&tool_parse_error_message(f)),
+        TOOL_PARSE_ERROR_CODE
+    )
+}
+
+/// Responses-API error body for a tool-parse failure.
+fn responses_tool_error_body(f: &ToolParseFailure) -> String {
+    format!(
+        "{{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\",\"code\":\"{}\"}}}}",
+        json_escape(&tool_parse_error_message(f)),
+        TOOL_PARSE_ERROR_CODE
+    )
 }
 
 fn format_openai_tool_calls(calls: &[ParsedToolCall], call_prefix: &str, include_index: bool) -> String {
@@ -3734,6 +4524,20 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                 wire_ok = emit_openai_calls(stream, &rem_calls, &mut tool_parser.next_call_idx, &mut role_sent);
             }
         }
+        // Explicit tool-parse failure: a single standard OpenAI SSE error frame,
+        // then a clean chunked close — no finish_reason chunk and no [DONE] (the
+        // SDK throws on the error frame; zero non-standard finish_reason values).
+        if let Some(f) = tool_parser.take_parse_error() {
+            eprintln!("[WenFeng] req={req_id} tool-parse failure: {}", tool_parse_error_message(&f));
+            if wire_ok {
+                wire_ok = write_sse_data(stream, &openai_tool_error_body(&f)).is_ok();
+            }
+            if wire_ok {
+                let _ = finish_sse(stream);
+            }
+            state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         let loop_detected = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
         // Strict OpenAI finish_reason enum: NEVER emit non-standard "loop_detected" (which breaks
         // coding-agent SDKs!). Tool calls take priority; loop_detected is recorded in events/metrics/logs.
@@ -3850,11 +4654,23 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     all_calls.extend(rp.calls);
                 }
             }
-            if let Some(parsed) = parse_model_tool_calls(&content, &valid_tool_names) {
-                final_content = parsed
-                    .residual_content
-                    .map(|s| strip_leading_dsml_closing_wrappers(&s).to_string());
-                all_calls.extend(parsed.calls);
+            match parse_model_tool_calls_ex(&content, &valid_tool_names) {
+                ToolParseOutcome::Parsed { output: parsed } => {
+                    final_content = parsed
+                        .residual_content
+                        .map(|s| strip_leading_dsml_closing_wrappers(&s).to_string());
+                    all_calls.extend(parsed.calls);
+                }
+                ToolParseOutcome::Failed { failure } => {
+                    eprintln!("[WenFeng] req={req_id} tool-parse failure: {}", tool_parse_error_message(&failure));
+                    return send_http_no_retry(
+                        stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        &openai_tool_error_body(&failure),
+                    );
+                }
+                ToolParseOutcome::None => {}
             }
             if !all_calls.is_empty() {
                 let tc_json = format_openai_tool_calls(&all_calls, &call_prefix, false);
@@ -4813,6 +5629,18 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
             }
         }
+        // Explicit tool-parse failure: standard anthropic `event: error` (same
+        // wire shape as the existing inference-abort precedent), then clean close.
+        if let Some(f) = tool_parser.take_parse_error() {
+            eprintln!("[WenFeng] req={msg_id} tool-parse failure: {}", tool_parse_error_message(&f));
+            if block_open {
+                let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
+            }
+            let _ = write_anthropic_sse(stream, "error", &anthropic_tool_error_body(&f));
+            let _ = finish_sse(stream);
+            state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         let stop_reason = if hit_stop {
             "stop_sequence"
         } else if emitted_tool_use {
@@ -4915,11 +5743,29 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 json_escape(&think_text)
             ));
         }
+        let mut tool_parse_failure: Option<ToolParseFailure> = None;
         let parsed_tools = if has_tools {
-            parse_model_tool_calls(&out_text, &valid_tool_names)
+            match parse_model_tool_calls_ex(&out_text, &valid_tool_names) {
+                ToolParseOutcome::Parsed { output } => Some(output),
+                ToolParseOutcome::Failed { failure } => {
+                    tool_parse_failure = Some(failure);
+                    None
+                }
+                ToolParseOutcome::None => None,
+            }
         } else {
             None
         };
+        if let Some(f) = tool_parse_failure {
+            eprintln!("[WenFeng] req={msg_id} tool-parse failure: {}", tool_parse_error_message(&f));
+            state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+            return send_http_no_retry(
+                stream,
+                "500 Internal Server Error",
+                "application/json",
+                &anthropic_tool_error_body(&f),
+            );
+        }
         if let Some(ref parsed) = parsed_tools {
             if let Some(ref pre_txt) = parsed.residual_content {
                 let pre_clean = strip_leading_dsml_closing_wrappers(pre_txt);
@@ -5498,6 +6344,20 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 let _ = emit_resp_calls(stream, all_c, &mut tool_parser.next_call_idx, &mut next_output_idx, &mut seq_no, &mut emitted_calls);
             }
         }
+        // Explicit tool-parse failure: standard `response.failed` event (same
+        // family as the existing `response.incomplete`), then clean close.
+        if let Some(f) = tool_parser.take_parse_error() {
+            eprintln!("[WenFeng] req={resp_id} tool-parse failure: {}", tool_parse_error_message(&f));
+            let s_f = next_seq(&mut seq_no);
+            let fail_ev = format!(
+                "{{\"type\":\"response.failed\",\"sequence_number\":{s_f},\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"failed\",\"error\":{{\"code\":\"{}\",\"message\":\"{}\"}},\"model\":\"{model}\",\"output\":[],\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{}}}}}}}",
+                unix_ts(), TOOL_PARSE_ERROR_CODE, json_escape(&tool_parse_error_message(&f)), prompt_len + comp_toks as usize
+            );
+            let _ = write_anthropic_sse(stream, "response.failed", &fail_ev);
+            let _ = finish_sse(stream);
+            state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         if msg_output_idx.is_some() || emitted_calls.is_empty() {
             let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, &mut seq_no, stream);
             let s_tdn = next_seq(&mut seq_no);
@@ -5640,16 +6500,33 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 think_text = strip_dsml_tool_blocks(&think_text);
             }
         }
-        if let Some(parsed) = parse_model_tool_calls(&out_text, &valid_tool_names) {
-            final_txt = parsed
-                .residual_content
-                .as_deref()
-                .map(strip_leading_dsml_closing_wrappers)
-                .unwrap_or("")
-                .to_string();
-            stored_calls.extend(parsed.calls);
-        } else {
-            final_txt = strip_dsml_tool_blocks(&out_text);
+        let mut tool_parse_failure: Option<ToolParseFailure> = None;
+        match parse_model_tool_calls_ex(&out_text, &valid_tool_names) {
+            ToolParseOutcome::Parsed { output: parsed } => {
+                final_txt = parsed
+                    .residual_content
+                    .as_deref()
+                    .map(strip_leading_dsml_closing_wrappers)
+                    .unwrap_or("")
+                    .to_string();
+                stored_calls.extend(parsed.calls);
+            }
+            ToolParseOutcome::Failed { failure } => {
+                tool_parse_failure = Some(failure);
+                final_txt = String::new();
+            }
+            ToolParseOutcome::None => {
+                final_txt = strip_dsml_tool_blocks(&out_text);
+            }
+        }
+        if let Some(f) = tool_parse_failure {
+            eprintln!("[WenFeng] tool-parse failure: {}", tool_parse_error_message(&f));
+            return send_http_no_retry(
+                stream,
+                "500 Internal Server Error",
+                "application/json",
+                &responses_tool_error_body(&f),
+            );
         }
         if !final_txt.is_empty() || stored_calls.is_empty() {
             out_items.push(format!(
@@ -9269,6 +10146,64 @@ mod tests {
         .to_string();
         assert!(msg.contains("1048576") && msg.contains("524288"));
         assert!(msg.contains("WENFENG_MAX_STATE_PIN_TOKENS"));
+    }
+
+    #[test]
+    fn test_dsml_scanner_r2c_pending_candidate_only_waiting_state() {
+        use crate::{DsmlScanMode, DsmlScanner, DsmlStep};
+        let cp_close = format!("<{}｜DSML｜ parameter>", "/");
+        let inv_close = format!("<{}｜DSML｜ invoke>", "/");
+        let msg = format!("<｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"x\" string=\"true\">v{cp_close}");
+        let mut sc = DsmlScanner::new();
+        // Buffer ends exactly at the close-parameter candidate: R2c keeps it
+        // pending (the only legal waiting state) instead of guessing.
+        match sc.feed(&msg, DsmlScanMode::BufferEnd) {
+            DsmlStep::Wait => assert!(
+                sc.pending_candidate().is_some(),
+                "R2c candidate must be pending at buffer end"
+            ),
+            other => panic!("expected Wait, got {other:?}"),
+        }
+        // The structural successor arrives: the candidate resolves and the block
+        // completes with the full value intact.
+        let full = format!("{msg}{inv_close}");
+        match sc.feed(&full, DsmlScanMode::BufferEnd) {
+            DsmlStep::Step { calls, block_done, .. } => {
+                assert!(block_done);
+                assert_eq!(calls.len(), 1);
+            }
+            other => panic!("expected Step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_tool_parse_error_wire_envelopes_and_no_retry_header() {
+        let f = ToolParseFailure::new(FAIL_BODY_NO_PARAMS, "test detail");
+        // OpenAI envelope shape (chat streaming error frame + non-streaming 500 body).
+        let body = openai_tool_error_body(&f);
+        assert!(body.contains("\"code\":\"tool_parse_error\""));
+        assert!(body.contains("server_error"));
+        assert!(body.contains(&tool_parse_error_message(&f)));
+        let val = parse_json(&body).expect("valid JSON envelope");
+        assert!(val.get("error").is_some());
+        // Anthropic + responses envelopes carry the same wire code.
+        assert!(anthropic_tool_error_body(&f).contains("\"code\":\"tool_parse_error\""));
+        assert!(responses_tool_error_body(&f).contains("\"code\":\"tool_parse_error\""));
+        // x-should-retry: false header emission over a real socket.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = send_http_no_retry(&mut stream, "500 Internal Server Error", "application/json", "{}");
+        });
+        let mut conn = std::net::TcpStream::connect(addr).expect("connect");
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        conn.read_to_end(&mut buf).unwrap();
+        handle.join().unwrap();
+        let raw = String::from_utf8_lossy(&buf);
+        assert!(raw.starts_with("HTTP/1.1 500"), "status line: {raw}");
+        assert!(raw.contains("x-should-retry: false"), "no-retry header missing: {raw}");
     }
 
     #[test]
