@@ -455,6 +455,7 @@ impl StreamToolParser {
                                 self.buffering_tools = false;
                                 self.scan_pos = 0;
                                 self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                                return;
                             }
                             continue;
                         }
@@ -473,12 +474,14 @@ impl StreamToolParser {
             }
             let scan_slice = &self.tool_buf[win_start..];
 
-            // 1. Complete `<tool_call>...</tool_call>` block
+            // 1. Complete `<tool_call>...</tool_call>` block (exits buffering immediately so
+            //    subsequent prose streams with 0 delay in both tool and suppress/no-tools modes)
             if let Some(rel) = scan_slice.find("</tool_call>") {
                 let close_rel = win_start + rel;
                 if self.tool_buf[..close_rel].contains("<tool_call>") {
                     let seg_end = close_rel + "</tool_call>".len();
                     let seg = self.tool_buf[..seg_end].to_string();
+                    let mut handled = false;
                     if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
                         if !parsed.calls.is_empty() {
                             if let Some(res) = parsed.residual_content {
@@ -487,21 +490,85 @@ impl StreamToolParser {
                             if !self.suppress_mode {
                                 emit_calls.extend(parsed.calls);
                             }
-                            self.tool_buf.drain(..seg_end);
-                            self.scan_pos = 0;
-                            self.dsml_gate = 0;
-                            continue;
+                            handled = true;
                         }
                     }
-                    if self.suppress_mode {
+                    if !handled {
+                        // Suppress mode or invalid/unoffered `<tool_call>` block: strip the tag
+                        // span while preserving any leading prose before `<tool_call>`.
                         if let Some(tc_pos) = seg.find("<tool_call>") {
                             emit_text.push_str(&seg[..tc_pos]);
                         }
-                        self.tool_buf.drain(..seg_end);
-                        self.scan_pos = 0;
-                        self.dsml_gate = 0;
-                        continue;
                     }
+                    self.tool_buf.drain(..seg_end);
+                    self.scan_pos = 0;
+                    self.dsml_gate = 0;
+                    if self.tool_buf.is_empty() {
+                        self.buffering_tools = false;
+                        self.eat_one_leading_nl = true;
+                        break;
+                    }
+                    if find_earliest_trigger(&self.tool_buf, watch_json).is_none()
+                        && self.next_dsml_block_start().is_none()
+                    {
+                        let mut rest = std::mem::take(&mut self.tool_buf);
+                        if let Some(r) = rest.strip_prefix("\r\n") {
+                            rest = r.to_string();
+                        } else if let Some(r) = rest.strip_prefix('\n') {
+                            rest = r.to_string();
+                        }
+                        self.buffering_tools = false;
+                        self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                        return;
+                    }
+                    continue;
+                }
+            }
+            // 1b. Complete legacy `<｜tool▁calls▁begin｜>...<｜tool▁calls▁end｜>` block
+            if let Some(rel) = scan_slice.find("<｜tool▁calls▁end｜>") {
+                let close_rel = win_start + rel;
+                if self.tool_buf[..close_rel].contains("<｜tool▁calls▁begin｜>") {
+                    let seg_end = close_rel + "<｜tool▁calls▁end｜>".len();
+                    let seg = self.tool_buf[..seg_end].to_string();
+                    let mut handled = false;
+                    if !self.suppress_mode {
+                        if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
+                            if !parsed.calls.is_empty() {
+                                if let Some(res) = parsed.residual_content {
+                                    emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
+                                }
+                                emit_calls.extend(parsed.calls);
+                                handled = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(tc_pos) = seg.find("<｜tool▁calls▁begin｜>") {
+                            emit_text.push_str(&seg[..tc_pos]);
+                        }
+                    }
+                    self.tool_buf.drain(..seg_end);
+                    self.scan_pos = 0;
+                    self.dsml_gate = 0;
+                    if self.tool_buf.is_empty() {
+                        self.buffering_tools = false;
+                        self.eat_one_leading_nl = true;
+                        break;
+                    }
+                    if find_earliest_trigger(&self.tool_buf, watch_json).is_none()
+                        && self.next_dsml_block_start().is_none()
+                    {
+                        let mut rest = std::mem::take(&mut self.tool_buf);
+                        if let Some(r) = rest.strip_prefix("\r\n") {
+                            rest = r.to_string();
+                        } else if let Some(r) = rest.strip_prefix('\n') {
+                            rest = r.to_string();
+                        }
+                        self.buffering_tools = false;
+                        self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                        return;
+                    }
+                    continue;
                 }
             }
             // 2. Scope-aware DSML block start gate: activate the incremental
@@ -1451,5 +1518,39 @@ mod tests {
         assert!(!out.contains("tool▁calls▁begin"), "legacy deepseek tag leaked into reasoning: {out}");
         assert!(out.contains("{\"ok\": true}"), "benign ```json block inside reasoning must be preserved: {out}");
         assert!(out.contains("Step 1") && out.contains("middle") && out.contains("end"), "prose lost: {out}");
+    }
+
+    #[test]
+    fn test_tool_call_xml_and_legacy_post_block_prose_streams_immediately() {
+        // 1. Suppress (no-tools) mode: `<tool_call>...</tool_call>` followed by incremental prose
+        //    must NEVER freeze prose in `tool_buf` until `finish()`.
+        let mut sp = StreamToolParser::new_suppress();
+        let (t0, c0) = sp.push_content("<tool_call>{\"name\":\"ping\"}</tool_call>");
+        assert!(t0.is_empty() && c0.is_empty());
+        let (t1, c1) = sp.push_content("\nTCP uses ");
+        let (t2, c2) = sp.push_content("a three-way handshake.");
+        assert!(c1.is_empty() && c2.is_empty());
+        assert_eq!(t1, "TCP uses ", "post-<tool_call> prose must stream immediately on chunk 1");
+        assert_eq!(t2, "a three-way handshake.", "post-<tool_call> prose must stream immediately on chunk 2");
+        let (tf, cf) = sp.finish();
+        assert!(tf.is_empty() && cf.is_empty());
+
+        // 2. Normal tool mode: valid `<tool_call>` + immediate prose, plus unoffered `<tool_call>` + immediate prose
+        let mut p = StreamToolParser::new(true, vec!["ping".to_string()]);
+        let (_a0, ca0) = p.push_content("<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>");
+        assert_eq!(ca0.len(), 1);
+        let (a1, _) = p.push_content("\nDone!");
+        assert_eq!(a1, "Done!", "normal-mode prose after <tool_call> must stream immediately");
+        let (_b0, cb0) = p.push_content("<tool_call>{\"name\":\"unknown\",\"arguments\":{}}</tool_call>");
+        assert!(cb0.is_empty());
+        let (b1, _) = p.push_content("\nStill streaming!");
+        assert_eq!(b1, "Still streaming!", "prose after rejected <tool_call> must stream immediately");
+
+        // 3. Legacy `<｜tool▁calls▁begin｜>...<｜tool▁calls▁end｜>` in suppress mode + immediate prose
+        let mut sl = StreamToolParser::new_suppress();
+        let (l0, lc0) = sl.push_content("<｜tool▁calls▁begin｜>payload<｜tool▁calls▁end｜>");
+        assert!(l0.is_empty() && lc0.is_empty());
+        let (l1, _) = sl.push_content("\nAfter legacy.");
+        assert_eq!(l1, "After legacy.", "prose after legacy tool block must stream immediately");
     }
 }

@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
 </p>
 
-<h1 align="center">WenFeng v1.18.2</h1>
+<h1 align="center">WenFeng v1.18.3</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,16 +13,16 @@
 
 <p align="center">
   <strong>ゼロ依存 Pure Rust + Blackwell <code>sm_121a</code> Hugging Face Safetensors 直接推論エンジン（4&times; NVIDIA DGX Spark / GB10 向け）</strong><br/>
-  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>15.5K</code> 冷態 Prefill（TRUE <code>1M</code> <code>13.7K</code> / <code>71.3s</code>）&middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code>（<code>T=1.0</code>）&middot; Prose <code>92.8</code> 冷 / <code>231.0</code> 温 · Code <code>112.0</code> / <code>105.5</code>（<code>T=1.0</code>）</strong> &middot; <code>285/285</code> 0-Spill &middot; <code>216/216</code> テスト</em>
+  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>15.5K</code> 冷態 Prefill（TRUE <code>1M</code> <code>13.7K</code> / <code>71.3s</code>）&middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code>（<code>T=1.0</code>）&middot; Prose <code>92.8</code> 冷 / <code>231.0</code> 温 · Code <code>112.0</code> / <code>105.5</code>（<code>T=1.0</code>）</strong> &middot; <code>285/285</code> 0-Spill &middot; <code>217/217</code> テスト</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.18.2-10b981?style=flat-square" alt="Release v1.18.2" />
+  <img src="https://img.shields.io/badge/release-v1.18.3-10b981?style=flat-square" alt="Release v1.18.3" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-15%2C475_Peak_%C2%B7_1M_13%2C698-14b8a6?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/Lossless_C1-Prose_92.8_%C2%B7_Code_112.0_%C2%B7_Math_115.1-059669?style=flat-square" alt="Lossless C=1" />
   <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-285%2F285_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="285/285 0-Spill" />
-  <img src="https://img.shields.io/badge/Tests-216%2F216_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="216/216 PASS" />
+  <img src="https://img.shields.io/badge/Tests-217%2F217_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="217/217 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
@@ -60,7 +60,7 @@
 # 1. 公式重みを Rank 0 のみにダウンロード（Worker は 0 GiB）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. ゼロ警告ビルド・216/216 単体テスト・285/285 SASS 監査
+# 2. ゼロ警告ビルド・217/217 単体テスト・285/285 SASS 監査
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
