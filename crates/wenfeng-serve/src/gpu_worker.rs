@@ -3759,6 +3759,7 @@ pub fn spawn_gpu_coordinator(
                                                     }
                                                     if j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > len_a) {
                                                         metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                                                        metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
                                                         eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping tree-spec generation", j.slot_id, j.history.len());
                                                         let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                                                         j.log_spec_stats(spec_stats_on);
@@ -3975,6 +3976,7 @@ pub fn spawn_gpu_coordinator(
                                                 }
                                                 if j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
                                                     metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                                                    metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
                                                     eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping spec generation", j.slot_id, j.history.len());
                                                     let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                                                     j.log_spec_stats(spec_stats_on);
@@ -4568,6 +4570,7 @@ pub fn spawn_gpu_coordinator(
                                                 }
                                                 if j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
                                                     metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                                                    metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
                                                     eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping multi-spec generation", j.slot_id, j.history.len());
                                                     let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                                                     j.log_spec_stats(spec_stats_on);
@@ -4666,6 +4669,8 @@ pub fn spawn_gpu_coordinator(
                                 if j.decoded >= j.max_tokens || hit_loop {
                                     if hit_loop {
                                         metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                                        metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
+                                        eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping decode", j.slot_id, j.history.len());
                                         let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                                     } else {
                                         let _ = j.out_tx.send(GpuTokenEvent::Done);
@@ -4852,6 +4857,8 @@ fn run_batched_masked_decode_step(
                     if j.decoded >= j.max_tokens || hit_loop {
                         if hit_loop {
                             metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                            metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
+                            eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping batched-masked decode", j.slot_id, j.history.len());
                             let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                         } else {
                             let _ = j.out_tx.send(GpuTokenEvent::Done);
@@ -5210,6 +5217,8 @@ fn run_interleave_boundary_step(
                 let full_wide = emitted.len() > k_draft;
                 if j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), full_wide) {
                     metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                    metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping interleave spec generation", j.slot_id, j.history.len());
                     finished = true;
                 }
             }
@@ -5283,6 +5292,8 @@ fn run_interleave_boundary_step(
                 {
                     if j.decoded < j.max_tokens {
                         metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                        metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping interleave decode", j.slot_id, j.history.len());
                     }
                     let _ = j.out_tx.send(GpuTokenEvent::Done);
                     finished.push(idx);
