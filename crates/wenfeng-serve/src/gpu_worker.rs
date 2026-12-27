@@ -99,7 +99,7 @@ const INTERACTIVE_PREFILL_CHUNK: usize = 16384;
 const INTERACTIVE_DECODE_BURST: usize = 2;
 const MAX_SPEC_EXTEND_K: usize = 15; // C=1: D-Spark blk=5 (3.08ms) + SpecMem/SelfHist/Corpus up to K=15 (M<=16: 1-pass m16 TC + CUDA Graph!)
 const MAX_SPEC_MULTI_K: usize = 15; // C>=2: D-Spark (blk=5/7) + 4-Way LFU SpecMem/Corpus -> verify_len <= 16 (B<=5 capped at 7 -> M<=40 BINV=1!)
-const SPECMEM_SETS: usize = 1 << 15; // 32,768 sets x 4 ways x 4 orders {3,5,8,12} = 524,288 entries (~32 MiB RAM, zero C=8/C=32 collision!)
+const SPECMEM_SETS: usize = 1 << 15; // 32,768 sets x 4 ways x 3 orders {5,8,12} = 393,216 entries (~24 MiB RAM, zero C=8/C=32 collision!)
 const SPECMEM_MASK: usize = SPECMEM_SETS - 1;
 const SPECMEM_TOKS: usize = 12;
 
@@ -503,7 +503,7 @@ impl SpecMem {
         self.record_range(alias_salt, seq, begin, last);
     }
 
-    /// Longest-match-first multi-order `{12, 8, 5, 3}` continuation chaining up to `max_out` tokens!
+    /// Longest-match-first multi-order `{12, 8, 5}` continuation chaining up to `max_out` tokens!
     fn propose_chain_tracked_cfg(
         &self,
         alias_salt: u64,
@@ -1435,6 +1435,31 @@ pub(crate) fn acc_ema_to_p_q16(acc_ema: f32, decoded: u32) -> u32 {
     (p * 65_536.0) as u32
 }
 
+/// Computes the optimal lossless D-Spark proposal `inv_temp` for a slot's `SlotSampleCfg` (Issue #40 #4).
+/// - For `T <= 0` or `top_k == 1` (exact greedy), returns `0.0`.
+/// - For full-vocab sampling (`top_p >= 0.9999 && top_k == 0`), returns exact `1.0 / T` for 0-KL Coupled Gumbel-Max.
+/// - For truncated nucleus/top-k sampling (`top_p < 1.0 || top_k > 0`), sharpens the draft proposal
+///   into the target's truncated support (target verification always draws from the exact target distribution,
+///   preserving strict KL=0 losslessness while boosting draft hit rate).
+#[inline]
+pub(crate) fn draft_inv_temp_for_cfg(cfg: SlotSampleCfg) -> f32 {
+    if cfg.temperature <= 0.0 || cfg.top_k == 1 {
+        return 0.0f32;
+    }
+    if (cfg.top_k > 0 && cfg.top_k <= 2) || (cfg.top_p.is_finite() && cfg.top_p <= 0.15) {
+        return 0.0f32;
+    }
+    let mut scale = 1.0f32;
+    if cfg.top_p.is_finite() && cfg.top_p < 0.9999 {
+        scale = scale.min(cfg.top_p.clamp(0.35, 1.0));
+    }
+    if cfg.top_k > 2 && cfg.top_k <= 32 {
+        let k_scale = ((cfg.top_k as f32).ln() / 64.0f32.ln()).clamp(0.45, 0.95);
+        scale = scale.min(k_scale);
+    }
+    1.0f32 / (cfg.temperature * scale).clamp(1e-4, 4.0)
+}
+
 /// Applies a prefix reattach result and synchronizes updated GPU page tables, optional exact-tail
 /// KV pages, and optional SWA snapshot. Returns `Err` if reattach or GPU sync fails so the caller
 /// handles it cleanly without keeping a dangling page-table alias.
@@ -2006,7 +2031,7 @@ pub fn spawn_gpu_coordinator(
         let sm_ext_min_ord: usize = std::env::var("WENFENG_SM_EXT_ORD")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| if v <= 3 { 3 } else if v <= 5 { 5 } else { 8 })
+            .map(|v| if v <= 5 { 5 } else { 8 })
             .unwrap_or(5);
         let straggler_sync_on: bool = std::env::var("WENFENG_STRAGGLER_SYNC").as_deref() == Ok("1");
         let c8_sync_on: bool = std::env::var("WENFENG_C8_SYNC").as_deref() == Ok("1");
@@ -3301,11 +3326,7 @@ pub fn spawn_gpu_coordinator(
                             } else {
                                 DSPARK_BLOCK_SIZE
                             };
-                            let draft_inv_temp = if active[idx].sample_cfg.temperature > 0.0 && active[idx].sample_cfg.top_k != 1 {
-                                1.0f32 / active[idx].sample_cfg.temperature.clamp(1e-4, 4.0)
-                            } else {
-                                0.0f32
-                            };
+                            let draft_inv_temp = draft_inv_temp_for_cfg(active[idx].sample_cfg);
                             let draft_base_seed = active[idx].sample_cfg.seed;
                             let allow_sm = true;
                             let t_dsp0 = if spec_stats_on { Some(Instant::now()) } else { None };
@@ -3320,17 +3341,22 @@ pub fn spawn_gpu_coordinator(
                                 // Stays within slot_cap <= 11 (M <= 12 512B-burst GEMV -> 100% T=0 bit-exact!).
                                 let asalt = active[idx].alias_salt();
                                 let use_shared_pld = !active[idx].plugin.has_active() && active[idx].plugin.kv_salt == 0;
+                                // Filter local PLD hit (>= 4) BEFORE falling back to shared_pld so a short 1..3-token
+                                // local tail match never shadows a longer valid SharedBatchPld hit (Issue #40 #1).
                                 let pld_hit = {
                                     let job_ref = &mut active[idx];
                                     job_ref.pld.match_longest(&job_ref.history, &[], 4, ngram_cap)
-                                }.or_else(|| {
+                                }
+                                .filter(|e| e.len() >= 4)
+                                .or_else(|| {
                                     if use_shared_pld {
                                         shared_pld.match_longest(&active[idx].history, &[], 6, ngram_cap)
+                                            .filter(|e| e.len() >= 4)
                                     } else {
                                         None
                                     }
                                 });
-                                if let Some(ext) = pld_hit.filter(|e| e.len() >= 4) {
+                                if let Some(ext) = pld_hit {
                                     used_ngram_skip = true;
                                     Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: ext, ..Default::default() })
                                 } else {
@@ -4116,20 +4142,27 @@ pub fn spawn_gpu_coordinator(
                                 pre_drafts[bi] = Some(Vec::new());
                                 continue;
                             }
-                            if sc >= 4 && active[idx].ngram_skip_cooldown == 0 && active[idx].history.len() >= 10 {
+                            // Issue #40 #2: Decouple pre-draft PLD/SpecMem recall gate from c4_long_cap's
+                            // K=3 prose cap so long-context C=4 batches still get 0-ms PLD/SpecMem hits!
+                            let min_pre_len = if c4_long_cap { 3usize } else { 4usize };
+                            if sc >= min_pre_len && active[idx].ngram_skip_cooldown == 0 && active[idx].history.len() >= 10 {
                                 let asalt = active[idx].alias_salt();
                                 let use_shared_pld = !active[idx].plugin.has_active() && active[idx].plugin.kv_salt == 0;
+                                // Issue #40 #1: Filter local PLD hit BEFORE falling back to shared_pld!
                                 let pld_hit = {
                                     let job_ref = &mut active[idx];
                                     job_ref.pld.match_longest(&job_ref.history, &[], 4, sc)
-                                }.or_else(|| {
+                                }
+                                .filter(|e| e.len() >= min_pre_len)
+                                .or_else(|| {
                                     if use_shared_pld {
                                         shared_pld.match_longest(&active[idx].history, &[], 4, sc)
+                                            .filter(|e| e.len() >= min_pre_len)
                                     } else {
                                         None
                                     }
                                 });
-                                if let Some(ext) = pld_hit.filter(|e| e.len() >= 4) {
+                                if let Some(ext) = pld_hit {
                                     pre_drafts[bi] = Some(ext);
                                     continue;
                                 }
@@ -4137,13 +4170,13 @@ pub fn spawn_gpu_coordinator(
                                 // Two-Tier Per-Alias SpecMem on both greedy & T>0 slots
                                 {
                                     let (sm_hi, sm_hi_k) = spec_mem.propose_chain_tracked_cfg(asalt, h, &[], sc, 8, sm_hits8, sm_hits5);
-                                    if sm_hi.len() >= 4 {
+                                    if sm_hi.len() >= min_pre_len {
                                         pre_drafts[bi] = Some(sm_hi);
                                         sm_feedbacks[bi] = sm_hi_k;
                                         continue;
                                     }
                                     let (sm_lo, sm_lo_k) = spec_mem.propose_chain_tracked_cfg(asalt, h, &[], sc.min(8), 5, sm_hits8, sm_hits5);
-                                    if sm_lo.len() >= 4 {
+                                    if sm_lo.len() >= min_pre_len {
                                         pre_drafts[bi] = Some(sm_lo);
                                         sm_feedbacks[bi] = sm_lo_k;
                                         continue;
@@ -4192,11 +4225,7 @@ pub fn spawn_gpu_coordinator(
                             let mut n_base_seeds = Vec::with_capacity(neural_bi.len());
                             for &bi in &neural_bi {
                                 let cfg = active[dec_indices[bi]].sample_cfg;
-                                n_inv_temps.push(if cfg.temperature > 0.0 && cfg.top_k != 1 {
-                                    1.0f32 / cfg.temperature.clamp(1e-4, 4.0)
-                                } else {
-                                    0.0f32
-                                });
+                                n_inv_temps.push(draft_inv_temp_for_cfg(cfg));
                                 n_base_seeds.push(cfg.seed);
                             }
                             engine.dspark_draft_multi_head_k_sampled_steps(
@@ -5064,11 +5093,7 @@ fn run_interleave_boundary_step(
             b_anchor_toks.push(j.pending_next_tok);
             b_anchor_pos.push((bp as i32) - 1);
             b_base_pos.push(bp as i32);
-            b_inv_temps.push(if j.sample_cfg.temperature > 0.0 && j.sample_cfg.top_k != 1 {
-                1.0f32 / j.sample_cfg.temperature.clamp(1e-4, 4.0)
-            } else {
-                0.0f32
-            });
+            b_inv_temps.push(draft_inv_temp_for_cfg(j.sample_cfg));
             b_base_seeds.push(j.sample_cfg.seed);
         }
         let all_drafts = if all_greedy {
@@ -6358,5 +6383,30 @@ mod fatal_tests {
         hist.extend_from_slice(&pat7);
         let hit = pld.match_longest(&hist, &[], 5, 10);
         assert_eq!(hit.as_deref(), Some(&cont10[..]), "WF-CopySAM must recall exact arbitrary-length suffix continuation");
+    }
+
+    #[test]
+    fn test_draft_inv_temp_for_cfg_truncation_sharpening() {
+        use super::draft_inv_temp_for_cfg;
+        use wenfeng_model::resident_engine::SlotSampleCfg;
+        assert_eq!(draft_inv_temp_for_cfg(SlotSampleCfg::default()), 0.0);
+        assert_eq!(
+            draft_inv_temp_for_cfg(SlotSampleCfg { temperature: 1.0, top_p: 1.0, top_k: 1, seed: 0 }),
+            0.0
+        );
+        assert_eq!(
+            draft_inv_temp_for_cfg(SlotSampleCfg { temperature: 1.0, top_p: 0.1, top_k: 0, seed: 0 }),
+            0.0
+        );
+        assert_eq!(
+            draft_inv_temp_for_cfg(SlotSampleCfg { temperature: 1.0, top_p: 1.0, top_k: 2, seed: 0 }),
+            0.0
+        );
+        let full = draft_inv_temp_for_cfg(SlotSampleCfg { temperature: 0.8, top_p: 1.0, top_k: 0, seed: 0 });
+        assert!((full - 1.25).abs() < 1e-5, "full-vocab inv_temp must equal 1/T, got {full}");
+        let sharp_p = draft_inv_temp_for_cfg(SlotSampleCfg { temperature: 1.0, top_p: 0.5, top_k: 0, seed: 0 });
+        assert!(sharp_p > 1.5 && sharp_p.is_finite(), "top_p=0.5 must sharpen proposal: {sharp_p}");
+        let sharp_k = draft_inv_temp_for_cfg(SlotSampleCfg { temperature: 1.0, top_p: 1.0, top_k: 8, seed: 0 });
+        assert!(sharp_k > 1.5 && sharp_k.is_finite(), "top_k=8 must sharpen proposal: {sharp_k}");
     }
 }

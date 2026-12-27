@@ -7,7 +7,12 @@
 //! - Switches into local tool-buffer mode ONLY when a real tool tag begins, and emits
 //! structured tool calls incrementally as each call completes.
 
-use crate::{find_top_level_json_objects, parse_model_tool_calls, ParsedToolCall};
+use crate::{
+    dsml_block_startable, dsml_name_allowed, dsml_tag_at, find_next_dsml_tag,
+    find_top_level_json_objects, parse_json_tool_calls, parse_model_tool_calls,
+    parse_model_tool_calls_ex, strip_dsml_tool_blocks, DsmlScanMode, DsmlScanner, DsmlStep,
+    FAIL_MALFORMED_STRUCTURE, ParsedToolCall, ToolParseFailure, ToolParseOutcome,
+};
 
 const TRIGGERS_BASE: &[&str] = &[
     "<tool_call>",
@@ -44,26 +49,67 @@ const TRIGGERS_WITH_JSON: &[&str] = &[
     "{ \"tool_calls\"",
 ];
 
-const DSML_INVOKE_CLOSES: &[&str] = &[
-    "</｜DSML｜invoke>",
+const TRIGGERS_REASONING: &[&str] = &[
+    "<tool_call>",
+    "<｜DSML｜",
+    "<|DSML|",
+    "< | DSML |",
+    "< ｜ DSML ｜",
+    "<dsml:",
+    "<｜tool▁calls▁begin｜>",
+    "<｜tool▁call▁begin｜>",
+    "<|tool_calls_begin|>",
+    "<|tool_call_begin|>",
+    "</｜DSML｜",
+    "</|DSML|",
+    "</ | DSML |",
+    "</ ｜ DSML ｜",
+    "</dsml:",
+    "<｜tool▁calls▁end｜>",
+    "<｜tool▁call▁end｜>",
+    "<|tool_calls_end|>",
+    "<|tool_call_end|>",
+    "```json",
+    "{\"tool_calls\"",
+    "{ \"tool_calls\"",
+];
+
+const REASONING_CLOSES: &[&str] = &[
+    "</tool_call>",
+    "</｜DSML｜ calls>",
+    "</｜DSML｜calls>",
+    "</｜DSML｜function_calls>",
+    "</｜DSML｜ function_calls>",
     "</｜DSML｜ invoke>",
-    "</｜DSML｜call>",
+    "</｜DSML｜invoke>",
     "</｜DSML｜ call>",
-    "</｜DSML｜function>",
+    "</｜DSML｜call>",
     "</｜DSML｜ function>",
-    "</|DSML|invoke>",
+    "</｜DSML｜function>",
+    "</|DSML| calls>",
+    "</|DSML|calls>",
+    "</|DSML|function_calls>",
+    "</|DSML| function_calls>",
     "</|DSML| invoke>",
-    "</|DSML|call>",
+    "</|DSML|invoke>",
     "</|DSML| call>",
-    "</|DSML|function>",
+    "</|DSML|call>",
     "</|DSML| function>",
+    "</|DSML|function>",
+    "</ | DSML | calls>",
+    "</ | DSML | function_calls>",
     "</ | DSML | invoke>",
-    "</ | DSML | call>",
+    "</ ｜ DSML ｜ calls>",
     "</ ｜ DSML ｜ invoke>",
+    "</dsml:function_calls>",
+    "</dsml:calls>",
     "</dsml:invoke>",
-    "</dsml: invoke>",
     "</dsml:call>",
     "</dsml:function>",
+    "<｜tool▁calls▁end｜>",
+    "<｜tool▁call▁end｜>",
+    "<|tool_calls_end|>",
+    "<|tool_call_end|>",
 ];
 
 pub(crate) const DSML_CLOSING_WRAPPERS: &[&str] = &[
@@ -156,19 +202,20 @@ fn triggers(watch_json: bool) -> &'static [&'static str] {
     }
 }
 
+fn find_earliest_trigger_in(s: &str, trigs: &[&str]) -> Option<usize> {
+    trigs.iter().filter_map(|t| s.find(t)).min()
+}
+
 fn find_earliest_trigger(s: &str, watch_json: bool) -> Option<usize> {
-    triggers(watch_json)
-        .iter()
-        .filter_map(|t| s.find(t))
-        .min()
+    find_earliest_trigger_in(s, triggers(watch_json))
 }
 
 /// Returns the length (in bytes) of the longest non-empty suffix of `s` that is a strict prefix
-/// of any tool trigger string, guaranteed to land on a valid UTF-8 char boundary.
-fn longest_trigger_suffix(s: &str, watch_json: bool) -> usize {
+/// of any trigger string in `trigs`, guaranteed to land on a valid UTF-8 char boundary.
+fn longest_trigger_suffix_in(s: &str, trigs: &[&str]) -> usize {
     let mut best = 0usize;
     let sb = s.as_bytes();
-    for trig in triggers(watch_json) {
+    for trig in trigs {
         let tb = trig.as_bytes();
         let max_k = sb.len().min(tb.len().saturating_sub(1));
         for k in (best + 1..=max_k).rev() {
@@ -182,6 +229,57 @@ fn longest_trigger_suffix(s: &str, watch_json: bool) -> usize {
     best
 }
 
+fn longest_trigger_suffix(s: &str, watch_json: bool) -> usize {
+    longest_trigger_suffix_in(s, triggers(watch_json))
+}
+
+/// Scrubs reasoning residue (`strip_dsml_tool_blocks` + strip any trailing partial reasoning trigger
+/// so fragments like `<｜DS` never leak at `</think>` or EOS).
+fn scrub_reasoning_tail(s: &str) -> String {
+    let cleaned = strip_dsml_tool_blocks(s);
+    let keep = longest_trigger_suffix_in(&cleaned, TRIGGERS_REASONING);
+    let end = cleaned.len().saturating_sub(keep);
+    if end < cleaned.len() && cleaned.is_char_boundary(end) {
+        cleaned[..end].to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Finds the end offset (exclusive) of a complete strip-only block starting at byte 0 of `s`
+/// inside `<think>`. Returns `(end, is_benign_json)` so normal ` ```json ` blocks without
+/// `"tool_calls"` are preserved in reasoning while tool-call markup is stripped verbatim.
+fn reasoning_block_end(s: &str) -> Option<(usize, bool)> {
+    if s.starts_with("```json") {
+        let end = find_closed_json_fence(s)?;
+        let inner = &s[..end];
+        let is_tool_json = inner.contains("\"tool_calls\"");
+        return Some((end, !is_tool_json));
+    }
+    if s.starts_with("{\"tool_calls\"") || s.starts_with("{ \"tool_calls\"") {
+        return find_top_level_json_objects(s)
+            .first()
+            .and_then(|&(st, en)| if st == 0 { Some((en, false)) } else { None });
+    }
+    // Check self-closing DSML tag at byte 0 (e.g. `<｜DSML｜ invoke name="x"/>`)
+    if let Some(t) = dsml_tag_at(s, 0) {
+        if t.self_closing || t.is_close {
+            return Some((t.header_end, false));
+        }
+    }
+    // Check earliest closing tag by (start_pos, end_pos) comparator (fixed min-by-start!)
+    let mut best: Option<(usize, usize)> = None;
+    for &tag in REASONING_CLOSES {
+        if let Some(p) = s.find(tag) {
+            let end = p + tag.len();
+            if best.map_or(true, |(bs, _)| p < bs) {
+                best = Some((p, end));
+            }
+        }
+    }
+    best.map(|(_, end)| (end, false))
+}
+
 /// Upper bounds preventing malformed or looping tool markup from holding an SSE stream silent indefinitely.
 const MAX_TOOL_HEADER_BUFFER_BYTES: usize = 16 * 1024;
 const MAX_TOOL_BLOCK_BUFFER_BYTES: usize = 256 * 1024;
@@ -193,13 +291,20 @@ pub struct StreamToolParser {
     suppress_mode: bool,
     valid_names: Vec<String>,
     buffering_tools: bool,
+    reasoning_buffering: bool,
+    in_reasoning_region: bool,
     eat_one_leading_nl: bool,
     pending: String,
     tool_buf: String,
     /// O(N) watermark tracking the furthest byte offset already scanned for closing tool tags.
     scan_pos: usize,
-    /// Tracks whether we already checked the first `>` after `invoke` for self-closing `/>`.
-    self_close_checked: bool,
+    /// O(N) watermark for the DSML block-start gate (see `next_dsml_block_start`).
+    dsml_gate: usize,
+    /// Active scope-aware DSML block scan (None = no block in progress).
+    dsml_scan: Option<DsmlScanner>,
+    /// First explicit tool-parse failure (set once; drained by the protocol
+    /// layer via `take_parse_error`).
+    parse_error: Option<ToolParseFailure>,
     pub next_call_idx: usize,
 }
 
@@ -210,11 +315,15 @@ impl StreamToolParser {
             suppress_mode: false,
             valid_names,
             buffering_tools: false,
+            reasoning_buffering: false,
+            in_reasoning_region: false,
             eat_one_leading_nl: false,
             pending: String::new(),
             tool_buf: String::new(),
             scan_pos: 0,
-            self_close_checked: false,
+            dsml_gate: 0,
+            dsml_scan: None,
+            parse_error: None,
             next_call_idx: 0,
         }
     }
@@ -228,11 +337,15 @@ impl StreamToolParser {
             suppress_mode: true,
             valid_names: Vec::new(),
             buffering_tools: false,
+            reasoning_buffering: false,
+            in_reasoning_region: false,
             eat_one_leading_nl: false,
             pending: String::new(),
             tool_buf: String::new(),
             scan_pos: 0,
-            self_close_checked: false,
+            dsml_gate: 0,
+            dsml_scan: None,
+            parse_error: None,
             next_call_idx: 0,
         }
     }
@@ -244,6 +357,114 @@ impl StreamToolParser {
         watch_json: bool,
     ) {
         loop {
+            // Active scope-aware DSML block scan owns the buffer until the block
+            // completes (R1/R2/R2a/R2b/R2c/R3 via `DsmlScanner`); literal close
+            // tags inside parameter values never truncate the block, and malformed
+            // structures fail explicitly instead of leaking or silently degrading.
+            if let Some(mut sc) = self.dsml_scan.take() {
+                let block_over = self.tool_buf.len() > MAX_TOOL_BLOCK_BUFFER_BYTES;
+                let hdr_over = sc
+                    .hdr_pending_bytes(self.tool_buf.len())
+                    .map_or(false, |b| b > MAX_TOOL_HEADER_BUFFER_BYTES);
+                match sc.feed_allowed(&self.tool_buf, DsmlScanMode::BufferEnd, &self.valid_names) {
+                    DsmlStep::Failed { failure } => {
+                        // Definitive structural damage: drop the whole block (never
+                        // leak raw markup) and surface the failure once.
+                        self.tool_buf.clear();
+                        if !self.suppress_mode {
+                            self.set_parse_error(failure);
+                        }
+                        self.scan_pos = 0;
+                        self.dsml_gate = 0;
+                        self.buffering_tools = false;
+                        return;
+                    }
+                    DsmlStep::Wait if block_over || hdr_over => {
+                        // Cap guard: release the buffered block sanitized so SSE
+                        // streams never freeze; surface the failure once.
+                        let raw = std::mem::take(&mut self.tool_buf);
+                        let cleaned = strip_dsml_tool_blocks(&raw);
+                        if !cleaned.is_empty() {
+                            emit_text.push_str(&cleaned);
+                        }
+                        if !self.suppress_mode {
+                            self.set_parse_error(ToolParseFailure::new(
+                                FAIL_MALFORMED_STRUCTURE,
+                                "DSML block exceeded the silent-buffer cap without closing",
+                            ));
+                        }
+                        self.scan_pos = 0;
+                        self.dsml_gate = 0;
+                        self.buffering_tools = false;
+                        return;
+                    }
+                    DsmlStep::Wait => {
+                        // The only legal waiting state: a pending R2c candidate or
+                        // an unresolved tag header. Wait for the next chunk.
+                        self.dsml_scan = Some(sc);
+                        break;
+                    }
+                    DsmlStep::Step { drain_to, calls, block_done } => {
+                        if !self.suppress_mode {
+                            let allowed: Vec<ParsedToolCall> = calls
+                                .into_iter()
+                                .filter(|c| dsml_name_allowed(&c.name, &self.valid_names))
+                                .collect();
+                            if !allowed.is_empty() {
+                                emit_calls.extend(allowed);
+                            } else if let Some((hs, he)) = sc.hybrid_inner() {
+                                // Hybrid JSON body inside a completed calls container:
+                                // try it when no structural call survived (mirrors the
+                                // one-shot parser's fallback).
+                                if hs < he && he <= self.tool_buf.len() {
+                                    if let Some(parsed) =
+                                        parse_json_tool_calls(&self.tool_buf[hs..he], &self.valid_names)
+                                    {
+                                        emit_calls.extend(parsed.calls);
+                                    }
+                                }
+                            }
+                        }
+                        let k = drain_to.min(self.tool_buf.len());
+                        self.tool_buf.drain(..k);
+                        sc.rebase(k);
+                        self.scan_pos = 0;
+                        if block_done {
+                            self.dsml_scan = None;
+                            self.dsml_gate = 0;
+                            if self.tool_buf.is_empty() {
+                                self.buffering_tools = false;
+                                self.eat_one_leading_nl = true;
+                                break;
+                            }
+                            // Residual after the block: if it cannot start a new
+                            // block or a JSON fence, flush it as plain prose with
+                            // zero delay — mirrors the old path-3 wrapper-release
+                            // semantics (including eating one newline directly
+                            // after the block close). Otherwise loop on so paths
+                            // 3/4/5 and the next block gate get their chance.
+                            if find_earliest_trigger(&self.tool_buf, watch_json).is_none()
+                                && self.next_dsml_block_start().is_none()
+                            {
+                                let mut rest = std::mem::take(&mut self.tool_buf);
+                                if let Some(r) = rest.strip_prefix("\r\n") {
+                                    rest = r.to_string();
+                                } else if let Some(r) = rest.strip_prefix('\n') {
+                                    rest = r.to_string();
+                                }
+                                self.buffering_tools = false;
+                                self.scan_pos = 0;
+                                self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                            }
+                            continue;
+                        }
+                        // Container mid-block (invoke boundary): keep feeding the
+                        // same scanner.
+                        self.dsml_scan = Some(sc);
+                        continue;
+                    }
+                }
+            }
             // O(N) scan window start: advance past already-scanned prefix while retaining enough
             // overlap (`MAX_CLOSE_TAG_BYTES`) to catch any closing tag split across chunks.
             let mut win_start = self.scan_pos.saturating_sub(MAX_CLOSE_TAG_BYTES).min(self.tool_buf.len());
@@ -268,7 +489,7 @@ impl StreamToolParser {
                             }
                             self.tool_buf.drain(..seg_end);
                             self.scan_pos = 0;
-                            self.self_close_checked = false;
+                            self.dsml_gate = 0;
                             continue;
                         }
                     }
@@ -278,100 +499,25 @@ impl StreamToolParser {
                         }
                         self.tool_buf.drain(..seg_end);
                         self.scan_pos = 0;
-                        self.self_close_checked = false;
+                        self.dsml_gate = 0;
                         continue;
                     }
                 }
             }
-            // 2. Complete DSML `<...invoke/call/function ...>...</...invoke/call/function>` block
-            let dsml_close = DSML_INVOKE_CLOSES
-                .iter()
-                .filter_map(|t| scan_slice.find(t).map(|p| (win_start + p, t.len())))
-                .min_by_key(|&(p, _)| p);
-            if let Some((close_rel, clen)) = dsml_close {
-                let prefix = &self.tool_buf[..close_rel];
-                if prefix.contains("invoke") || prefix.contains("call") || prefix.contains("function") {
-                    let seg_end = close_rel + clen;
-                    let seg = self.tool_buf[..seg_end].to_string();
-                    if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
-                        if !parsed.calls.is_empty() {
-                            if let Some(res) = parsed.residual_content {
-                                emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
-                            }
-                            if !self.suppress_mode {
-                                emit_calls.extend(parsed.calls);
-                            }
-                            self.tool_buf.drain(..seg_end);
-                            self.scan_pos = 0;
-                            self.self_close_checked = false;
-                            continue;
-                        }
-                    }
-                    // Complete DSML invoke/call/function block rejected (e.g., unknown tool name or malformed args):
-                    // drop the DSML markup cleanly instead of stalling up to 256 KiB!
-                    if let Some(inv_pos) = seg.find("<｜DSML｜")
-                        .or_else(|| seg.find("< ｜ DSML ｜"))
-                        .or_else(|| seg.find("<|DSML|"))
-                        .or_else(|| seg.find("< | DSML |"))
-                        .or_else(|| seg.find("<dsml:"))
-                    {
-                        let pre = strip_leading_dsml_closing_wrappers(&seg[..inv_pos]);
-                        if !pre.is_empty() {
-                            emit_text.push_str(pre);
-                        }
-                    }
-                    self.tool_buf.drain(..seg_end);
-                    self.scan_pos = 0;
-                    self.self_close_checked = false;
-                    continue;
+            // 2. Scope-aware DSML block start gate: activate the incremental
+            // scanner at the first startable invoke/calls open tag. Self-closing
+            // invokes (PR #25 path 2b) are handled by the scanner itself; the old
+            // `self_close_checked` gate is absorbed into the scanner's pending
+            // header state. Text before the block streams out immediately.
+            if let Some(pos) = self.next_dsml_block_start() {
+                let pre = strip_leading_dsml_closing_wrappers(&self.tool_buf[..pos]);
+                if !pre.is_empty() {
+                    emit_text.push_str(pre);
                 }
-            }
-            // 2b. Self-closing `<｜DSML｜ invoke name="..."/>` without a separate closing tag.
-            // Only the first `>` after `invoke` can close the opening tag: once seen without `/>`,
-            // mark `self_close_checked = true` so subsequent tokens never rescan the header!
-            if !self.self_close_checked {
-                if let Some(inv_start) = self.tool_buf.find("invoke") {
-                    if let Some(gt_rel) = self.tool_buf[inv_start..].find('>') {
-                        let seg_end = inv_start + gt_rel + 1;
-                        self.self_close_checked = true;
-                        if self.tool_buf[..seg_end].ends_with("/>") {
-                            let seg = self.tool_buf[..seg_end].to_string();
-                            if seg.contains("name=") {
-                                if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
-                                    if !parsed.calls.is_empty() {
-                                        if let Some(res) = parsed.residual_content {
-                                            emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
-                                        }
-                                        if !self.suppress_mode {
-                                            emit_calls.extend(parsed.calls);
-                                        }
-                                        self.tool_buf.drain(..seg_end);
-                                        self.scan_pos = 0;
-                                        self.self_close_checked = false;
-                                        continue;
-                                    }
-                                }
-                                // Rejected self-closing invoke (unoffered tool name or suppress mode):
-                                // strip the DSML tag cleanly instead of stranding it until finish()!
-                                if let Some(inv_pos) = seg.find("<｜DSML｜")
-                                    .or_else(|| seg.find("< ｜ DSML ｜"))
-                                    .or_else(|| seg.find("<|DSML|"))
-                                    .or_else(|| seg.find("< | DSML |"))
-                                    .or_else(|| seg.find("<dsml:"))
-                                {
-                                    let pre = strip_leading_dsml_closing_wrappers(&seg[..inv_pos]);
-                                    if !pre.is_empty() {
-                                        emit_text.push_str(pre);
-                                    }
-                                }
-                                self.tool_buf.drain(..seg_end);
-                                self.scan_pos = 0;
-                                self.self_close_checked = false;
-                                continue;
-                            }
-                        }
-                    }
-                }
+                self.tool_buf.drain(..pos);
+                self.scan_pos = 0;
+                self.dsml_scan = Some(DsmlScanner::new());
+                continue;
             }
             // 3. Stray or post-invoke closing DSML wrapper (`</｜DSML｜ calls>`, `</dsml:function_calls>`, etc.):
             // strip the wrapper (+ optional single newline) and immediately return to 0-delay prose streaming!
@@ -392,7 +538,7 @@ impl StreamToolParser {
                 }
                 self.tool_buf.drain(..drain_end);
                 self.scan_pos = 0;
-                self.self_close_checked = false;
+                self.dsml_gate = 0;
                 self.buffering_tools = false;
                 if !self.tool_buf.is_empty() {
                     let rest = std::mem::take(&mut self.tool_buf);
@@ -430,7 +576,7 @@ impl StreamToolParser {
                     }
                     self.tool_buf.drain(..seg_end);
                     self.scan_pos = 0;
-                    self.self_close_checked = false;
+                    self.dsml_gate = 0;
                     self.buffering_tools = false;
                     if !self.tool_buf.is_empty() {
                         let rest = std::mem::take(&mut self.tool_buf);
@@ -441,8 +587,7 @@ impl StreamToolParser {
             }
             // 5. Silent-buffer runaway cap: if buffered markup exceeds limits without closing cleanly,
             // release buffered text and return to 0-delay streaming so SSE streams never appear frozen.
-            let has_known_open = self.self_close_checked
-                || self.tool_buf.contains("invoke")
+            let has_known_open = self.tool_buf.contains("invoke")
                 || self.tool_buf.contains("call")
                 || self.tool_buf.contains("function")
                 || self.tool_buf.contains("<tool_call>")
@@ -451,16 +596,23 @@ impl StreamToolParser {
             let over_block_cap = self.tool_buf.len() > MAX_TOOL_BLOCK_BUFFER_BYTES;
             if over_header_cap || over_block_cap {
                 let raw = std::mem::take(&mut self.tool_buf);
-                if self.suppress_mode {
-                    let cleaned = crate::strip_dsml_tool_blocks(&raw);
-                    if !cleaned.is_empty() {
-                        emit_text.push_str(&cleaned);
-                    }
-                } else {
-                    emit_text.push_str(strip_leading_dsml_closing_wrappers(&raw));
+                // Sanitize instead of releasing raw markup, and surface the
+                // failure once (deliberate semantic upgrade over the old
+                // release-raw behavior).
+                let cleaned = strip_dsml_tool_blocks(&raw);
+                if !cleaned.is_empty() {
+                    emit_text.push_str(&cleaned);
+                }
+                if !self.suppress_mode
+                    && (raw.contains("DSML") || raw.contains("<dsml:") || raw.contains("<tool_call"))
+                {
+                    self.set_parse_error(ToolParseFailure::new(
+                        FAIL_MALFORMED_STRUCTURE,
+                        "tool markup exceeded the silent-buffer cap without closing",
+                    ));
                 }
                 self.scan_pos = 0;
-                self.self_close_checked = false;
+                self.dsml_gate = 0;
                 self.buffering_tools = false;
                 return;
             }
@@ -498,7 +650,7 @@ impl StreamToolParser {
             self.tool_buf.push_str(&self.pending[pos..]);
             self.pending.clear();
             self.scan_pos = 0;
-            self.self_close_checked = false;
+            self.dsml_gate = 0;
             self.buffering_tools = true;
             self.drain_complete_xml_calls(emit_text, emit_calls, watch_json);
         } else {
@@ -515,6 +667,10 @@ impl StreamToolParser {
     pub fn push_content(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
         let mut emit_text = String::new();
         let mut emit_calls = Vec::new();
+        if self.reasoning_buffering || self.in_reasoning_region {
+            // Defensively clear any leftover reasoning-only state before answer mode begins.
+            let _ = self.flush_reasoning_boundary();
+        }
         if delta.is_empty() {
             return (emit_text, emit_calls);
         }
@@ -527,45 +683,122 @@ impl StreamToolParser {
         (emit_text, emit_calls)
     }
 
-    /// Push a chunk of reasoning text; intercepts stray DSML / `<tool_call>` markup emitted inside `<think>`
-    /// while streaming normal reasoning tokens immediately with zero delay.
-    pub fn push_reasoning(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
-        let mut emit_think = String::new();
-        let mut emit_calls = Vec::new();
-        if delta.is_empty() {
-            return (emit_think, emit_calls);
+    /// Drains complete strip-only blocks from `tool_buf` during `<think>` (never emits calls,
+    /// never sets `parse_error`, resets `reasoning_buffering` cleanly with partial-trigger holdback).
+    fn drain_reasoning_buffer(&mut self, emit_think: &mut String) {
+        loop {
+            let Some(trig_pos) = find_earliest_trigger_in(&self.tool_buf, TRIGGERS_REASONING) else {
+                // No full trigger left: release safe prefix, hold back any trailing partial trigger
+                // in `self.pending`, and exit reasoning_buffering cleanly so a 2nd split block cannot leak!
+                let rem = std::mem::take(&mut self.tool_buf);
+                let keep = longest_trigger_suffix_in(&rem, TRIGGERS_REASONING);
+                let flush_len = rem.len().saturating_sub(keep);
+                if flush_len > 0 && rem.is_char_boundary(flush_len) {
+                    emit_think.push_str(&rem[..flush_len]);
+                }
+                if flush_len < rem.len() && rem.is_char_boundary(flush_len) {
+                    self.pending.push_str(&rem[flush_len..]);
+                }
+                self.reasoning_buffering = false;
+                self.buffering_tools = false;
+                self.scan_pos = 0;
+                return;
+            };
+            if trig_pos > 0 {
+                emit_think.push_str(&self.tool_buf[..trig_pos]);
+                self.tool_buf.drain(..trig_pos);
+                self.scan_pos = 0;
+            }
+            if let Some((end, is_benign_json)) = reasoning_block_end(&self.tool_buf) {
+                if is_benign_json {
+                    emit_think.push_str(&self.tool_buf[..end]);
+                }
+                let mut drain_end = end;
+                if !is_benign_json {
+                    if self.tool_buf[drain_end..].starts_with("\r\n") {
+                        drain_end += 2;
+                    } else if self.tool_buf[drain_end..].starts_with('\n') {
+                        drain_end += 1;
+                    }
+                }
+                self.tool_buf.drain(..drain_end);
+                self.scan_pos = 0;
+                continue;
+            }
+            if self.tool_buf.len() > MAX_TOOL_BLOCK_BUFFER_BYTES {
+                let raw = std::mem::take(&mut self.tool_buf);
+                let cleaned = scrub_reasoning_tail(&raw);
+                if !cleaned.is_empty() {
+                    emit_think.push_str(&cleaned);
+                }
+                self.reasoning_buffering = false;
+                self.buffering_tools = false;
+                self.scan_pos = 0;
+                return;
+            }
+            self.scan_pos = self.tool_buf.len();
+            break;
         }
-        if !self.buffering_tools {
-            self.push_non_buffering(delta, false, &mut emit_think, &mut emit_calls);
-        } else {
-            self.tool_buf.push_str(delta);
-            self.drain_complete_xml_calls(&mut emit_think, &mut emit_calls, false);
-        }
-        (emit_think, emit_calls)
     }
 
-    /// Flush any buffered reasoning suffix at the `</think>` boundary.
+    /// Push a chunk of reasoning (`<think>`) text: **strip-only** — tool-call examples inside
+    /// reasoning are stripped cleanly and NEVER parsed or emitted as executable tool calls.
+    pub fn push_reasoning(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
+        let mut emit_think = String::new();
+        self.in_reasoning_region = true;
+        if delta.is_empty() {
+            return (emit_think, Vec::new());
+        }
+        if !self.reasoning_buffering {
+            self.pending.push_str(delta);
+            if let Some(pos) = find_earliest_trigger_in(&self.pending, TRIGGERS_REASONING) {
+                emit_think.push_str(&self.pending[..pos]);
+                self.tool_buf.push_str(&self.pending[pos..]);
+                self.pending.clear();
+                self.scan_pos = 0;
+                self.reasoning_buffering = true;
+                self.buffering_tools = true;
+                self.drain_reasoning_buffer(&mut emit_think);
+            } else {
+                let keep = longest_trigger_suffix_in(&self.pending, TRIGGERS_REASONING);
+                let flush_len = self.pending.len().saturating_sub(keep);
+                if flush_len > 0 && self.pending.is_char_boundary(flush_len) {
+                    emit_think.push_str(&self.pending[..flush_len]);
+                    self.pending.drain(..flush_len);
+                }
+            }
+        } else {
+            self.tool_buf.push_str(delta);
+            self.drain_reasoning_buffer(&mut emit_think);
+        }
+        (emit_think, Vec::new())
+    }
+
+    /// Flush any buffered reasoning suffix at the `</think>` boundary (strip-only; resets state for answer mode).
     pub fn flush_reasoning_boundary(&mut self) -> String {
         self.eat_one_leading_nl = false;
+        self.in_reasoning_region = false;
         let mut out = String::new();
-        if self.buffering_tools {
+        if self.reasoning_buffering || self.buffering_tools {
+            self.reasoning_buffering = false;
             self.buffering_tools = false;
             self.scan_pos = 0;
-            self.self_close_checked = false;
+            self.dsml_scan = None;
+            self.dsml_gate = 0;
             if !self.tool_buf.is_empty() {
                 let rem = std::mem::take(&mut self.tool_buf);
-                if self.suppress_mode {
-                    let cleaned = crate::strip_dsml_tool_blocks(&rem);
-                    if !cleaned.is_empty() {
-                        out.push_str(&cleaned);
-                    }
-                } else {
-                    out.push_str(&rem);
+                let cleaned = scrub_reasoning_tail(&rem);
+                if !cleaned.is_empty() {
+                    out.push_str(&cleaned);
                 }
             }
         }
         if !self.pending.is_empty() {
-            out.push_str(&std::mem::take(&mut self.pending));
+            let p = std::mem::take(&mut self.pending);
+            let cleaned = scrub_reasoning_tail(&p);
+            if !cleaned.is_empty() {
+                out.push_str(&cleaned);
+            }
         }
         out
     }
@@ -579,9 +812,18 @@ impl StreamToolParser {
     pub fn finish_with_length(&mut self, hit_length: bool) -> (String, Vec<ParsedToolCall>) {
         let mut emit_text = String::new();
         let mut emit_calls = Vec::new();
+        let reasoning = self.reasoning_buffering || self.in_reasoning_region;
+        self.reasoning_buffering = false;
+        self.in_reasoning_region = false;
+        self.buffering_tools = false;
         if !self.pending.is_empty() {
             let p = std::mem::take(&mut self.pending);
-            if self.suppress_mode || hit_length || p.contains("DSML") || p.contains("<dsml:") {
+            if reasoning {
+                let cleaned = scrub_reasoning_tail(&p);
+                if !cleaned.is_empty() {
+                    emit_text.push_str(&cleaned);
+                }
+            } else if self.suppress_mode || hit_length || p.contains("DSML") || p.contains("<dsml:") {
                 emit_text.push_str(&crate::strip_dsml_tool_blocks(&p));
             } else {
                 emit_text.push_str(&p);
@@ -589,45 +831,120 @@ impl StreamToolParser {
         }
         if !self.tool_buf.is_empty() {
             let rem = std::mem::take(&mut self.tool_buf);
-            // Even when hitting max_tokens, parse any complete tool call already closed in tool_buf first!
-            if !self.suppress_mode {
-                if let Some(parsed) = parse_model_tool_calls(&rem, &self.valid_names) {
-                    if !parsed.calls.is_empty() {
-                        if let Some(res) = parsed.residual_content {
-                            let cleaned = crate::strip_dsml_tool_blocks(&res);
+            if reasoning {
+                let cleaned = scrub_reasoning_tail(&rem);
+                if !cleaned.is_empty() {
+                    emit_text.push_str(&cleaned);
+                }
+            } else {
+                // Even when hitting max_tokens in answer mode, salvage any complete tool call already closed in tool_buf!
+                if !self.suppress_mode {
+                    if let Some(parsed) = parse_model_tool_calls(&rem, &self.valid_names) {
+                        if !parsed.calls.is_empty() {
+                            if let Some(res) = parsed.residual_content {
+                                let cleaned = crate::strip_dsml_tool_blocks(&res);
+                                if !cleaned.is_empty() {
+                                    emit_text.push_str(&cleaned);
+                                }
+                            }
+                            emit_calls.extend(parsed.calls);
+                            self.dsml_scan = None;
+                            self.dsml_gate = 0;
+                            self.scan_pos = 0;
+                            return (emit_text, emit_calls);
+                        }
+                    }
+                }
+                if self.suppress_mode || hit_length {
+                    // Truncation / suppress: strip silently. `hit_length` must NOT
+                    // set a parse error (standard length/max_tokens semantics).
+                    let cleaned = crate::strip_dsml_tool_blocks(&rem);
+                    if !cleaned.is_empty() {
+                        emit_text.push_str(&cleaned);
+                    }
+                } else {
+                    // EOS: re-scan the remainder with Eof semantics (R2c candidates
+                    // and unclosed invokes resolve at end of text).
+                    match parse_model_tool_calls_ex(&rem, &self.valid_names) {
+                        ToolParseOutcome::Parsed { output } => {
+                            if let Some(res) = output.residual_content {
+                                emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
+                            }
+                            emit_calls.extend(output.calls);
+                        }
+                        ToolParseOutcome::Failed { failure } => {
+                            // Unclosed / malformed DSML at EOS: strip and surface once.
+                            emit_text.push_str(&crate::strip_dsml_tool_blocks(&rem));
+                            self.set_parse_error(failure);
+                        }
+                        ToolParseOutcome::None => {
+                            // Not a complete valid tool call (incomplete/rejected DSML tail
+                            // at EOS, or normal ```json fence). Never leak incomplete/rejected
+                            // DSML markup into streamed content while keeping normal prose.
+                            let cleaned = if rem.contains("DSML") || rem.contains("<dsml:") || rem.contains("<tool_call") {
+                                crate::strip_dsml_tool_blocks(&rem)
+                            } else {
+                                strip_leading_dsml_closing_wrappers(&rem).to_string()
+                            };
                             if !cleaned.is_empty() {
                                 emit_text.push_str(&cleaned);
                             }
                         }
-                        emit_calls.extend(parsed.calls);
-                        return (emit_text, emit_calls);
                     }
                 }
             }
-            if self.suppress_mode || hit_length {
-                let cleaned = crate::strip_dsml_tool_blocks(&rem);
-                if !cleaned.is_empty() {
-                    emit_text.push_str(&cleaned);
+        }
+        self.dsml_scan = None;
+        self.dsml_gate = 0;
+        self.scan_pos = 0;
+        (emit_text, emit_calls)
+    }
+
+    /// Record the first explicit tool-parse failure (later failures are dropped;
+    /// the protocol layer drains this once at the turn terminal).
+    fn set_parse_error(&mut self, failure: ToolParseFailure) {
+        if self.parse_error.is_none() {
+            self.parse_error = Some(failure);
+        }
+    }
+
+    /// Drain the first explicit tool-parse failure (set once per turn).
+    pub(crate) fn take_parse_error(&mut self) -> Option<ToolParseFailure> {
+        self.parse_error.take()
+    }
+
+    /// Next offset of a startable DSML invoke/calls open tag, or `None`. O(N)
+    /// watermark: complete non-startable tags are skipped past; an incomplete
+    /// header pins the gate until it resolves; a clean scan advances the gate to
+    /// near the buffer end (minus the longest open-prefix length) so prefixes
+    /// split across chunks are re-checked.
+    fn next_dsml_block_start(&mut self) -> Option<usize> {
+        const MAX_DSML_OPEN_PREFIX_BYTES: usize = 14;
+        let mut p = self.dsml_gate.min(self.tool_buf.len());
+        while p > 0 && !self.tool_buf.is_char_boundary(p) {
+            p -= 1;
+        }
+        loop {
+            let (pos, _) = match find_next_dsml_tag(&self.tool_buf, p, false) {
+                Some(x) => x,
+                None => {
+                    let mut g = self.tool_buf.len().saturating_sub(MAX_DSML_OPEN_PREFIX_BYTES - 1);
+                    while g > 0 && !self.tool_buf.is_char_boundary(g) {
+                        g -= 1;
+                    }
+                    self.dsml_gate = g;
+                    return None;
                 }
-            } else if let Some(parsed) = parse_model_tool_calls(&rem, &self.valid_names) {
-                if let Some(res) = parsed.residual_content {
-                    emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
-                }
-                emit_calls.extend(parsed.calls);
-            } else {
-                // Not a complete valid tool call (incomplete/rejected DSML tail at EOS, or normal ```json fence).
-                // Never leak incomplete/rejected DSML markup into streamed content while keeping normal prose untouched.
-                let cleaned = if rem.contains("DSML") || rem.contains("<dsml:") || rem.contains("<tool_call") {
-                    crate::strip_dsml_tool_blocks(&rem)
-                } else {
-                    strip_leading_dsml_closing_wrappers(&rem).to_string()
-                };
-                if !cleaned.is_empty() {
-                    emit_text.push_str(&cleaned);
+            };
+            match dsml_tag_at(&self.tool_buf, pos) {
+                Some(_) if dsml_block_startable(&self.tool_buf, pos) => return Some(pos),
+                Some(t) => p = t.header_end,
+                None => {
+                    self.dsml_gate = pos;
+                    return None;
                 }
             }
         }
-        (emit_text, emit_calls)
     }
 }
 
@@ -881,9 +1198,258 @@ mod tests {
         let big_bad = format!("<｜DSML｜{}", "x".repeat(MAX_TOOL_HEADER_BUFFER_BYTES + 256));
         let (t1, c1) = p.push_content(&big_bad);
         assert!(c1.is_empty());
-        assert!(t1.len() > MAX_TOOL_HEADER_BUFFER_BYTES, "oversized malformed tool tag must flush immediately");
+        // Deliberate semantic upgrade over the old release-raw behavior: the
+        // oversized malformed tag is released SANITIZED (never raw) and surfaces
+        // one explicit parse failure; the stream still never freezes.
+        assert!(!t1.contains("DSML"), "oversized malformed tag must not leak raw markup: {t1}");
+        assert!(p.take_parse_error().is_some(), "cap release must surface a parse failure");
         let (t2, c2) = p.push_content(" normal text");
         assert!(c2.is_empty());
         assert_eq!(t2, " normal text");
+    }
+
+    // ---- Scope-aware DSML scanner & reasoning-strip regression tests ----
+
+    /// Build a DSML closing tag without emitting the literal angle-bracket form
+    /// in source: `dclose("parameter")` yields `<` + `/｜DSML｜ parameter>`.
+    fn dclose(word: &str) -> String {
+        format!("<{}｜DSML｜ {}>", "/", word)
+    }
+
+    fn run_parser(
+        chunks: &[&str],
+        valid: &[&str],
+        watch_json: bool,
+    ) -> (String, Vec<ParsedToolCall>, Option<ToolParseFailure>) {
+        let valid: Vec<String> = valid.iter().map(|s| s.to_string()).collect();
+        let mut p = StreamToolParser::new(watch_json, valid);
+        let mut prose = String::new();
+        let mut calls = Vec::new();
+        for c in chunks {
+            let (t, cc) = p.push_content(c);
+            prose.push_str(&t);
+            calls.extend(cc);
+        }
+        let (tf, cf) = p.finish();
+        prose.push_str(&tf);
+        calls.extend(cf);
+        let err = p.take_parse_error();
+        (prose, calls, err)
+    }
+
+    #[test]
+    fn test_dsml_literal_close_inside_value_never_truncates() {
+        // Balanced DSML example inside a parameter value must survive
+        // byte-for-byte; literal close tags never end the block.
+        let cp_open = "<｜DSML｜ parameter name=\"n\">";
+        let cp_close = dclose("parameter");
+        let inv_close = dclose("invoke");
+        let val = format!("before {cp_open}e{cp_close} after {inv_close} tail");
+        let msg = format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"x\" string=\"true\">{val}{cp_close}</｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        let (prose, calls, err) = run_parser(&[&msg], &["run"], true);
+        assert!(err.is_none(), "balanced example must not fail: {err:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "run");
+        let v = crate::parse_json(&calls[0].arguments_json).expect("valid JSON");
+        assert_eq!(v.get("x").and_then(|x| x.as_str()), Some(val.as_str()));
+        assert!(!prose.contains("DSML"));
+        // Char-boundary chunk splits must agree (chunk invariance).
+        for split in [msg.len() / 3, msg.len() / 2, msg.len() - 1] {
+            let mut s = split;
+            while !msg.is_char_boundary(s) {
+                s += 1;
+            }
+            let (_, calls2, err2) = run_parser(&[&msg[..s], &msg[s..]], &["run"], true);
+            assert!(err2.is_none(), "split at {s}");
+            assert_eq!(calls2.len(), 1, "split at {s}");
+            let v2 = crate::parse_json(&calls2[0].arguments_json).expect("valid JSON");
+            assert_eq!(v2.get("x").and_then(|x| x.as_str()), Some(val.as_str()), "split at {s}");
+        }
+    }
+
+    #[test]
+    fn test_dsml_unclosed_invoke_at_eos_surfaces_error_and_strips() {
+        // Missing invoke close at end of text -> explicit failure,
+        // sanitized output, no partial call.
+        let cp_close = dclose("parameter");
+        let msg = format!("<｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"x\" string=\"true\">v{cp_close}");
+        let (prose, calls, err) = run_parser(&[&msg], &["run"], true);
+        assert!(calls.is_empty());
+        let e = err.expect("unclosed invoke at EOS must surface a parse failure");
+        assert_eq!(e.code, crate::FAIL_INVOKE_UNCLOSED);
+        assert!(!prose.contains("DSML"));
+    }
+
+    #[test]
+    fn test_dsml_unpaired_open_param_r2b_rescue() {
+        // R2b: an unpaired open-param literal inflates depth and swallows the
+        // real close; the end-of-text lookahead channel still finds it.
+        let po = "<｜DSML｜ parameter name=\"ghost\">";
+        let cp_close = dclose("parameter");
+        let msg = format!(
+            "<｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"x\" string=\"true\">lead {po} middle{cp_close}</｜DSML｜ invoke>"
+        );
+        let (prose, calls, err) = run_parser(&[&msg], &["run"], true);
+        assert!(err.is_none(), "R2b must rescue: {err:?}");
+        assert_eq!(calls.len(), 1);
+        let v = crate::parse_json(&calls[0].arguments_json).expect("valid JSON");
+        assert_eq!(v.get("x").and_then(|x| x.as_str()), Some(format!("lead {po} middle").as_str()));
+        assert!(!prose.contains("DSML"));
+    }
+
+    #[test]
+    fn test_dsml_valid_block_then_malformed_body_fails_once() {
+        // `{}` tightening: non-empty body with zero parameters fails explicitly;
+        // a truly empty body stays a valid zero-argument call.
+        let cp_close = dclose("parameter");
+        let good = format!("<｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"x\" string=\"true\">1{cp_close}</｜DSML｜ invoke>");
+        let bad = "<｜DSML｜ invoke name=\"run\">oops, no parameters at all</｜DSML｜ invoke>";
+        let (prose, calls, err) = run_parser(&[&good, bad], &["run"], true);
+        assert_eq!(calls.len(), 1, "the valid block before the malformed one must still emit");
+        let e = err.expect("malformed body must surface");
+        assert_eq!(e.code, crate::FAIL_BODY_NO_PARAMS);
+        assert!(!prose.contains("DSML"));
+        let empty = "<｜DSML｜ invoke name=\"ping\"></｜DSML｜ invoke>";
+        let (_, calls2, err2) = run_parser(&[empty], &["ping"], true);
+        assert!(err2.is_none());
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].arguments_json, "{}");
+    }
+
+    #[test]
+    fn test_dsml_suppress_and_hit_length_never_surface_parse_error() {
+        let cp_close = dclose("parameter");
+        let bad = format!("<｜DSML｜ invoke name=\"run\">oops{cp_close}");
+        // Suppress mode: malformed hallucinated markup strips silently.
+        let mut p = StreamToolParser::new_suppress();
+        let (t1, c1) = p.push_content(&bad);
+        let (t2, c2) = p.finish();
+        assert!(c1.is_empty() && c2.is_empty());
+        assert!(p.take_parse_error().is_none(), "suppress must not surface parse errors");
+        assert!(!format!("{t1}{t2}").contains("DSML"));
+        // hit_length truncation: standard length semantics, no parse error.
+        let mut p2 = StreamToolParser::new(true, vec!["run".to_string()]);
+        p2.push_content(&bad);
+        let (t3, c3) = p2.finish_with_length(true);
+        assert!(c3.is_empty());
+        assert!(p2.take_parse_error().is_none(), "hit_length must not surface parse errors");
+        assert!(!t3.contains("DSML"));
+    }
+
+    #[test]
+    fn test_dsml_split_close_prefix_streaming_deepseek_v41() {
+        // Real DeepSeek-V4.1 BPE token stream emits `"\n</"` as one token and
+        // `"｜DSML｜"` as the next token. `structural_lookahead` MUST return NeedMore
+        // when the buffer ends at `"\n</"` instead of rejecting the close tag!
+        let chunks = [
+            "<",
+            "｜DSML｜",
+            " calls>\n<",
+            "｜DSML｜",
+            " invoke name=\"write_file\">\n<",
+            "｜DSML｜",
+            " parameter name=\"content\" string=\"true\">hello world\n</",
+            "｜DSML｜",
+            " parameter>\n</",
+            "｜DSML｜",
+            " invoke>\n</",
+            "｜DSML｜",
+            " calls>",
+        ];
+        let (prose, calls, err) = run_parser(&chunks, &["write_file"], true);
+        assert!(err.is_none(), "split `</` + `｜DSML｜` streaming must succeed: {err:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write_file");
+        let v = crate::parse_json(&calls[0].arguments_json).expect("valid JSON");
+        assert_eq!(v.get("content").and_then(|x| x.as_str()), Some("hello world\n"));
+        assert!(!prose.contains("DSML"));
+    }
+
+    #[test]
+    fn test_dsml_multibyte_cjk_emoji_boundary_no_panic() {
+        // Multi-byte UTF-8 prose right before `<｜DSML｜` must never panic on
+        // backward UTF-8 char-boundary scanning in `next_dsml_block_start`.
+        let cp_close = dclose("parameter");
+        let msg = format!(
+            "你好世界🚀测试前缀<｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"q\" string=\"true\">中文🚀{cp_close}</｜DSML｜ invoke>结束🎉"
+        );
+        // Feed 1 char at a time to stress every possible UTF-8 boundary
+        let chars: Vec<String> = msg.chars().map(|c| c.to_string()).collect();
+        let refs: Vec<&str> = chars.iter().map(|s| s.as_str()).collect();
+        let (prose, calls, err) = run_parser(&refs, &["run"], true);
+        assert!(err.is_none(), "multibyte CJK/emoji stream failed: {err:?}");
+        assert_eq!(calls.len(), 1);
+        let v = crate::parse_json(&calls[0].arguments_json).expect("valid JSON");
+        assert_eq!(v.get("q").and_then(|x| x.as_str()), Some("中文🚀"));
+        assert_eq!(prose, "你好世界🚀测试前缀结束🎉");
+    }
+
+    #[test]
+    fn test_dsml_post_block_prose_streams_immediately() {
+        // After a completed DSML block, `buffering_tools` must reset to `false`
+        // so subsequent prose streams out immediately before `finish()`.
+        let cp_close = dclose("parameter");
+        let block = format!(
+            "<｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"x\" string=\"true\">1{cp_close}</｜DSML｜ invoke>"
+        );
+        let mut p = StreamToolParser::new(true, vec!["run".to_string()]);
+        let (_t1, c1) = p.push_content(&block);
+        assert_eq!(c1.len(), 1);
+        let (t2, c2) = p.push_content("\nAll done now!");
+        assert!(c2.is_empty());
+        assert_eq!(t2, "All done now!", "post-block prose must stream immediately without waiting for finish()");
+        let (tf, cf) = p.finish();
+        assert!(tf.is_empty() && cf.is_empty());
+        assert!(p.take_parse_error().is_none());
+    }
+
+    #[test]
+    fn test_dsml_unoffered_tool_malformed_block_drops_silently() {
+        // Malformed DSML for a tool name that was NOT offered must drop silently
+        // without surfacing a 500 `tool_parse_error`.
+        let bad = "<｜DSML｜ invoke name=\"hallucinated_tool\">no params here</｜DSML｜ invoke>";
+        let (prose, calls, err) = run_parser(&[bad], &["run"], true);
+        assert!(calls.is_empty());
+        assert!(err.is_none(), "unoffered tool malformed block must drop silently: {err:?}");
+        assert!(!prose.contains("DSML"));
+    }
+
+    #[test]
+    fn test_reasoning_strip_only_split_second_block_benign_json_and_tool_call_tags() {
+        // Reasoning (`<think>`) is strictly strip-only:
+        // 1. Two separate DSML blocks where the 2nd starts with split `<` + `｜DSML｜` -> zero leak
+        // 2. Benign ```json``` block preserved; ```json``` containing `"tool_calls"` stripped
+        // 3. `<tool_call>...</tool_call>` and `<｜tool▁calls▁begin｜>...<｜tool▁call▁end｜>` stripped
+        // 4. Zero tool calls ever extracted from reasoning
+        let mut p = StreamToolParser::new(true, vec!["run".to_string()]);
+        let chunks = [
+            "Step 1 ",
+            "<｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"x\" string=\"true\">1</｜DSML｜ parameter></｜DSML｜ invoke>",
+            " middle ",
+            "<",
+            "｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter name=\"x\" string=\"true\">2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            " benign: ```json\n{\"ok\": true}\n``` ",
+            " badjson: ```json\n{\"tool_calls\": [{\"name\": \"run\"}]}\n``` ",
+            " legacy1: <tool_call>{\"name\":\"run\"}</tool_call> ",
+            " legacy2: <｜tool▁calls▁begin｜>foo<｜tool▁call▁end｜> end",
+        ];
+        let mut out = String::new();
+        for c in chunks {
+            let (t, rc) = p.push_reasoning(c);
+            assert!(rc.is_empty(), "push_reasoning must never emit executable tool calls");
+            out.push_str(&t);
+        }
+        out.push_str(&p.flush_reasoning_boundary());
+        let (tf, cf) = p.finish();
+        assert!(tf.is_empty() && cf.is_empty(), "reasoning must never produce executable tool calls");
+        assert!(p.take_parse_error().is_none(), "reasoning strip-only must never emit tool_parse_error");
+        assert!(!out.contains("DSML"), "2nd split DSML block leaked into reasoning: {out}");
+        assert!(!out.contains("tool_calls"), "JSON tool_calls leaked into reasoning: {out}");
+        assert!(!out.contains("tool_call"), "<tool_call> leaked into reasoning: {out}");
+        assert!(!out.contains("tool▁calls▁begin"), "legacy deepseek tag leaked into reasoning: {out}");
+        assert!(out.contains("{\"ok\": true}"), "benign ```json block inside reasoning must be preserved: {out}");
+        assert!(out.contains("Step 1") && out.contains("middle") && out.contains("end"), "prose lost: {out}");
     }
 }

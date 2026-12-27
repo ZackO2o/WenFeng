@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
 </p>
 
-<h1 align="center">WenFeng v1.18.1</h1>
+<h1 align="center">WenFeng v1.18.2</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -13,16 +13,16 @@
 
 <p align="center">
   <strong>Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Direct Hugging Face Safetensors Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% Native Lossless <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>15.5K</code> Cold Prefill (TRUE <code>1M</code> <code>13.7K</code> / <code>71.3s</code>) &middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code> (<code>T=1.0</code>) &middot; <code>C=1</code> Prose <code>92.8</code> cold / <code>231.0</code> warm &middot; Code <code>112.0</code> / <code>105.5</code> (<code>T=1.0</code>)</strong> &middot; <code>285/285</code> 0-Spill &middot; <code>200/200</code> Tests</em>
+  <em>100% Native Lossless <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>15.5K</code> Cold Prefill (TRUE <code>1M</code> <code>13.7K</code> / <code>71.3s</code>) &middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code> (<code>T=1.0</code>) &middot; <code>C=1</code> Prose <code>92.8</code> cold / <code>231.0</code> warm &middot; Code <code>112.0</code> / <code>105.5</code> (<code>T=1.0</code>)</strong> &middot; <code>285/285</code> 0-Spill &middot; <code>216/216</code> Tests</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.18.1-10b981?style=flat-square" alt="Release v1.18.1" />
+  <img src="https://img.shields.io/badge/release-v1.18.2-10b981?style=flat-square" alt="Release v1.18.2" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-15%2C475_Peak_%C2%B7_1M_13%2C698_tok%2Fs-14b8a6?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/Lossless_C1-Prose_92.8_%C2%B7_Code_112.0_%C2%B7_Math_115.1-059669?style=flat-square" alt="Lossless C=1" />
   <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-285%2F285_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="285/285 0-Spill" />
-  <img src="https://img.shields.io/badge/Tests-200%2F200_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="200/200 Tests" />
+  <img src="https://img.shields.io/badge/Tests-216%2F216_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="216/216 Tests" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
@@ -41,7 +41,7 @@
 | **✍️ Solo vs. 32 Concurrent Diverse Users (`C=1` / `C=16` / `C=32`)** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | Full MXFP8 3L D-Spark + 576-dim exact `sh_w2` + Tiled Certified MXFP6 Gumbel LM Head (`Prose 92.8 cold / 231.0 warm`, `Code 112.0 / 105.5 T=1.0`, `Math 115.1`) &amp; `C=32 T=1.0 392.4 tok/s`. |
 | **⚡ Warm Context Follow-Up (`32K` Prefix Cache)** | **`0.033 s`** (`72×` speedup) | Instant multi-turn resume with bit-identical `T=0` determinism (`match=true`). |
 | **🧬 Single-Base Hot-Plug LoRA &amp; Zero-Backprop Baked Adapters** | **`99.3%` zero-copy KV hit** · **`1.2–3.4 ms` load** | Serve Stock + Uncensored (`L21–L39`) adapters side-by-side sharing one 1M KV pool. |
-| **🤖 Autonomous Coding Agents &amp; Zero-Defect SSE** | **`0` malformed SSE** · **`0` `loop_detected`** | RFC 8259 chunked SSE (`<= 4 KiB` tool args), O(N) `StreamToolParser`, `WF-CopySAM`, Zero-Alloc Int BPE, `Int(i64)` JSON, `/v1/responses` `sequence_number`. |
+| **🤖 Autonomous Coding Agents &amp; Zero-Defect SSE** | **`0` malformed SSE** · **`0` `loop_detected`** | RFC 8259 chunked SSE (`<= 4 KiB` tool args), scope-aware O(N) `DsmlScanner` + strip-only `<think>`, native zero-crate static WebP vision, `WF-CopySAM`, Zero-Alloc Int BPE, `Int(i64)` JSON, `/v1/responses` `sequence_number`. |
 | **🐝 Local Multi-Agent Swarms (`POST /v1/state/fanout`)** | **`100%` CoW KV hit** · `0-ULP` confidence audit | Prefill shared repo once, fork up to 32 parallel workers in `<0.1 ms` with zero extra KV. |
 
 ---
@@ -81,7 +81,7 @@ Requires **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibver
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. Zero-warning release build, 200/200 unit tests & 285/285 dual SASS gate
+# 2. Zero-warning release build, 216/216 unit tests & 285/285 dual SASS gate
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

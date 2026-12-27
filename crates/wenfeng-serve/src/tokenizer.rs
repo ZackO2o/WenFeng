@@ -1579,40 +1579,20 @@ impl BpeTokenizer {
                     });
                     if let Some(ref dsml) = am.dsml_calls {
                         if !dsml.is_empty() {
-                            // Encode structural DSML tags (`<｜DSML｜ ...>` / `</｜DSML｜ ...>`) with
-                            // `TOK_DSML`, while encoding parameter bodies literally so quoted `"｜DSML｜"`
-                            // inside tool string arguments NEVER re-tokenizes as a control token!
-                            let mut cur = 0usize;
-                            while cur < dsml.len() {
-                                let next_open = dsml[cur..].find("<｜DSML｜").map(|r| cur + r);
-                                let next_close = dsml[cur..].find("</｜DSML｜").map(|r| cur + r);
-                                let tag_start = match (next_open, next_close) {
-                                    (Some(a), Some(b)) => Some(a.min(b)),
-                                    (Some(a), None) | (None, Some(a)) => Some(a),
-                                    (None, None) => None,
-                                };
-                                let Some(ts) = tag_start else {
-                                    ids.extend(self.encode_literal(&dsml[cur..]));
-                                    break;
-                                };
-                                if ts > cur {
-                                    ids.extend(self.encode_literal(&dsml[cur..ts]));
-                                }
-                                // Check whether this is a genuine structural DSML tag header
-                                let tag_end = dsml[ts..].find('>').map(|r| ts + r + 1).unwrap_or(dsml.len());
-                                let hdr = &dsml[ts..tag_end];
-                                let is_struct = hdr.starts_with("<｜DSML｜ calls>")
-                                    || hdr.starts_with("</｜DSML｜ calls>")
-                                    || hdr.starts_with("<｜DSML｜ invoke ")
-                                    || hdr.starts_with("</｜DSML｜ invoke>")
-                                    || hdr.starts_with("<｜DSML｜ parameter ")
-                                    || hdr.starts_with("</｜DSML｜ parameter>");
+                            // Depth-aware encoding (shares `scan_dsml_block`'s R2 rules
+                            // via `dsml_token_regions`): structural DSML tags encode
+                            // with `TOK_DSML`, while EVERYTHING inside parameter
+                            // values — including look-alike literals such as quoted
+                            // `"｜DSML｜"` or balanced examples — encodes as literal
+                            // BPE and never re-tokenizes as a control token.
+                            // Non-convergent input degrades the remainder to literal.
+                            for (rs, re, is_struct) in crate::dsml_token_regions(dsml) {
+                                let span = &dsml[rs..re];
                                 if is_struct {
-                                    ids.extend(self.encode_assistant_text(hdr, true));
+                                    ids.extend(self.encode_assistant_text(span, true));
                                 } else {
-                                    ids.extend(self.encode_literal(hdr));
+                                    ids.extend(self.encode_literal(span));
                                 }
-                                cur = tag_end;
                             }
                         }
                     }
@@ -1887,6 +1867,35 @@ mod tests {
         let decoded = tok.decode(&ids);
         // Empty assistant content still emits `\n\n` before `<｜DSML｜ calls>`
         assert!(decoded.contains("</think>\n\n<｜DSML｜ calls>"));
+        // Scope-aware DSML encoding: a parameter value carrying look-alike
+        // literals (balanced example + orphan closes) must round-trip
+        // byte-exactly through encode→decode, and the block must re-parse to the
+        // identical arguments. Only structural tag headers may carry TOK_DSML.
+        {
+            let cp_open = "<｜DSML｜ parameter name=\"n\">";
+            let cp_close = format!("<{}｜DSML｜ parameter>", "/");
+            let inv_close = format!("<{}｜DSML｜ invoke>", "/");
+            let tricky = format!("q \"｜DSML｜\" bal {cp_open}e{cp_close} orph {inv_close}");
+            let tricky_json =
+                format!("{{\"x\":\"{}\"}}", tricky.replace('\\', "\\\\").replace('"', "\\\""));
+            let block = format!(
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run\">\n<｜DSML｜ parameter name=\"x\" string=\"true\">{tricky}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+            );
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some(block.clone());
+            let ids2 = tok.apply_chat_template(&[ChatMessage::text("user", "go"), a2], false);
+            let decoded2 = tok.decode(&ids2);
+            assert!(decoded2.contains(&block), "DSML block must round-trip byte-exactly");
+            let reparsed =
+                crate::parse_dsml_tool_calls(&block, &["run".to_string()]).expect("canonical block must re-parse");
+            assert_eq!(reparsed.calls[0].arguments_json, tricky_json);
+            let n_struct = crate::dsml_token_regions(&block).iter().filter(|r| r.2).count();
+            assert_eq!(
+                ids2.iter().filter(|&&id| id == TOK_DSML).count(),
+                n_struct,
+                "TOK_DSML count must equal the structural header count"
+            );
+        }
         // Tool results merged into ONE `<｜User｜>` and reordered `FIRST` before `SECOND`!
         assert!(decoded.find("FIRST").unwrap() < decoded.find("SECOND").unwrap());
         assert_eq!(ids.iter().filter(|&&id| id == TOK_USER).count(), 2);

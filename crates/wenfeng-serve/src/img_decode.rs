@@ -1,5 +1,6 @@
-//! Zero-Dependency Pure-Rust Native Image Decoders (PNG + JPEG + GIF + BMP + PPM).
-//! Replaces external `python3` + PIL subprocesses completely with memory-safe, bounded pure-Rust decoding.
+//! Zero-Dependency Pure-Rust Native Image Decoders (PNG + JPEG + GIF + BMP + PPM + Static WebP).
+//! Replaces external `python3` + PIL subprocesses completely with memory-safe, bounded native decoding
+//! (static WebP validates RIFF/VP8/VP8L/VP8X headers in pure Rust and decodes via system `dlopen(libwebp)`).
 
 pub const MAX_DECODE_DIM: usize = 16384;
 /// Hard 16-megapixel ceiling enforced from image headers before pixel allocation (prevents multi-image
@@ -8,7 +9,7 @@ pub const MAX_DECODE_PIXELS: usize = 16 * 1024 * 1024;
 pub const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Decodes PNG, JPEG (baseline SOF0 & progressive SOF2 + EXIF orientation), GIF (87a/89a LZW),
-/// BMP (24/32-bit), or binary PPM/PGM directly into tightly packed RGB8 `(width, height, rgb)`.
+/// BMP (24/32-bit), binary PPM/PGM, or static WebP (VP8/VP8L/VP8X) directly into tightly packed RGB8 `(width, height, rgb)`.
 pub fn decode_image_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     if bytes.len() < 8 {
         return Err(format!("image payload too small ({} bytes)", bytes.len()));
@@ -28,7 +29,143 @@ pub fn decode_image_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String
     if (bytes.starts_with(b"P6") || bytes.starts_with(b"P5")) && bytes[2].is_ascii_whitespace() {
         return decode_netpbm(bytes);
     }
-    Err("unsupported image format (pure-Rust decoder supports PNG, JPEG, GIF, BMP, PPM/PGM)".into())
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return decode_webp_rgb8(bytes);
+    }
+    Err("unsupported image format (native decoder supports PNG, JPEG, GIF, BMP, PPM/PGM, static WebP)".into())
+}
+
+/// Pure-Rust RIFF/WebP container validator: rejects animated WebP, truncated payloads, and
+/// out-of-bounds dimensions BEFORE any pixel allocation or `libwebp` decode call.
+fn parse_static_webp_dims(bytes: &[u8]) -> Result<(usize, usize), String> {
+    if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return Err("invalid WebP RIFF header".into());
+    }
+    let riff_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let total_len = riff_len
+        .checked_add(8)
+        .ok_or_else(|| "WebP RIFF size overflow".to_string())?;
+    if total_len < 20 || total_len > bytes.len() {
+        return Err("truncated WebP container".into());
+    }
+    let mut off = 12usize;
+    let mut dims: Option<(usize, usize)> = None;
+    while off + 8 <= total_len {
+        let fourcc = &bytes[off..off + 4];
+        let clen = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        let data_start = off + 8;
+        let data_end = data_start
+            .checked_add(clen)
+            .ok_or_else(|| "WebP chunk size overflow".to_string())?;
+        if data_end > total_len {
+            return Err("truncated WebP chunk".into());
+        }
+        let chunk = &bytes[data_start..data_end];
+        if fourcc == b"ANIM" || fourcc == b"ANMF" {
+            return Err("animated WebP is not supported".into());
+        } else if fourcc == b"VP8X" {
+            if chunk.len() < 10 {
+                return Err("truncated WebP VP8X chunk".into());
+            }
+            if (chunk[0] & 0x02) != 0 {
+                return Err("animated WebP is not supported".into());
+            }
+            let w = 1usize + (chunk[4] as usize) + ((chunk[5] as usize) << 8) + ((chunk[6] as usize) << 16);
+            let h = 1usize + (chunk[7] as usize) + ((chunk[8] as usize) << 8) + ((chunk[9] as usize) << 16);
+            dims = Some((w, h));
+        } else if fourcc == b"VP8 " && dims.is_none() {
+            if chunk.len() < 10 {
+                return Err("truncated WebP VP8 bitstream".into());
+            }
+            if (chunk[0] & 1) != 0 || chunk[3] != 0x9D || chunk[4] != 0x01 || chunk[5] != 0x2A {
+                return Err("invalid WebP VP8 keyframe header".into());
+            }
+            let w = (u16::from_le_bytes([chunk[6], chunk[7]]) & 0x3FFF) as usize;
+            let h = (u16::from_le_bytes([chunk[8], chunk[9]]) & 0x3FFF) as usize;
+            dims = Some((w, h));
+        } else if fourcc == b"VP8L" && dims.is_none() {
+            if chunk.len() < 5 || chunk[0] != 0x2F {
+                return Err("invalid WebP VP8L header".into());
+            }
+            let bits = u32::from_le_bytes([chunk[1], chunk[2], chunk[3], chunk[4]]);
+            let w = 1usize + (bits & 0x3FFF) as usize;
+            let h = 1usize + ((bits >> 14) & 0x3FFF) as usize;
+            dims = Some((w, h));
+        }
+        off = data_end + (clen & 1);
+    }
+    let (w, h) = dims.ok_or_else(|| "WebP missing VP8/VP8L/VP8X header".to_string())?;
+    check_dims(w, h)?;
+    Ok((w, h))
+}
+
+#[cfg(target_os = "linux")]
+fn decode_webp_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    type WebpDecodeRgbIntoFn = unsafe extern "C" fn(*const u8, usize, *mut u8, usize, i32) -> *mut u8;
+    extern "C" {
+        fn dlopen(filename: *const i8, flags: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
+    }
+
+    let (w, h) = parse_static_webp_dims(bytes)?;
+    let stride = w
+        .checked_mul(3)
+        .filter(|&s| s <= i32::MAX as usize)
+        .ok_or_else(|| "WebP stride overflow".to_string())?;
+    let out_bytes = stride
+        .checked_mul(h)
+        .filter(|&n| n <= MAX_DECODED_BYTES)
+        .ok_or_else(|| "WebP output buffer exceeds safety limit".to_string())?;
+
+    static DECODE_FN: OnceLock<Option<WebpDecodeRgbIntoFn>> = OnceLock::new();
+    let func = DECODE_FN.get_or_init(|| {
+        const RTLD_NOW_LOCAL: i32 = 2; // RTLD_NOW (2) | RTLD_LOCAL (0) on Linux glibc
+        for lib in [
+            b"libwebp.so.7\0".as_slice(),
+            b"libwebp.so.6\0".as_slice(),
+            b"libwebp.so\0".as_slice(),
+        ] {
+            let hdl = unsafe { dlopen(lib.as_ptr() as *const i8, RTLD_NOW_LOCAL) };
+            if !hdl.is_null() {
+                let sym = unsafe { dlsym(hdl, b"WebPDecodeRGBInto\0".as_ptr() as *const i8) };
+                if !sym.is_null() {
+                    return Some(unsafe { std::mem::transmute::<*mut c_void, WebpDecodeRgbIntoFn>(sym) });
+                }
+            }
+        }
+        None
+    });
+    let Some(decode_rgb_into) = *func else {
+        return Err("static WebP decoding requires system libwebp.so.7/libwebp.so.6 (zero-crate dlopen)".into());
+    };
+
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(out_bytes)
+        .map_err(|_| "cannot allocate WebP output buffer".to_string())?;
+    pixels.resize(out_bytes, 0);
+    let ptr = unsafe {
+        decode_rgb_into(
+            bytes.as_ptr(),
+            bytes.len(),
+            pixels.as_mut_ptr(),
+            pixels.len(),
+            stride as i32,
+        )
+    };
+    if ptr.is_null() {
+        return Err("invalid WebP bitstream".into());
+    }
+    Ok((w, h, pixels))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn decode_webp_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    let _ = parse_static_webp_dims(bytes)?;
+    Err("static WebP decoding via system libwebp requires Linux".into())
 }
 
 fn check_dims(w: usize, h: usize) -> Result<(), String> {
@@ -1669,5 +1806,52 @@ mod tests {
         let (w, h, out) = decode_image_rgb8(ppm).expect("ppm decode");
         assert_eq!((w, h), (2, 1));
         assert_eq!(out, vec![1, 2, 3, 254, 253, 252]);
+    }
+
+    fn decode_hex_fixture(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_webp_header_validation_rejects_animated_truncated_oversized() {
+        // Minimal 2x2 lossless VP8L & animated VP8X+ANIM WebP fixtures (zero external files)
+        const LOSSLESS: &str = "5249464640000000574542505650384c340000002f014000001f201440fc4f2c61e494089980c5904042fd4f0dd40420c0c6ac3c5239cd7f94b4c5e71dd4b46dc0e237e988e87f1c";
+        const ANIMATED: &str = "524946468600000057454250565038580a00000002000000010000010000414e494d06000000000000000000414e4d462a000000000000000000010000010000640000025650384c110000002f014000000750bc5254a6ff8188e87f0000414e4d4628000000000000000000010000010000640000005650384c0f0000002f014000000710d1fffe0722a2ff0100";
+        assert!(decode_image_rgb8(&decode_hex_fixture(ANIMATED)).unwrap_err().contains("animated"));
+        let input = decode_hex_fixture(LOSSLESS);
+        assert!(decode_image_rgb8(&input[..24]).is_err());
+        let mut over_limit = input;
+        over_limit[21..25].copy_from_slice(&0x0fff_ffff_u32.to_le_bytes());
+        assert!(decode_image_rgb8(&over_limit).unwrap_err().contains("dimensions out of bounds"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_native_static_webp_decode_lossy_lossless_rgba() {
+        const LOSSY: &str = "524946463e000000574542505650382032000000d001009d012a0200020000800825a00274ba01f80003b000fefcb84bffa9c7e4e3f271fdc97ffd8027d8027d8027fd7c3000";
+        const LOSSLESS: &str = "5249464640000000574542505650384c340000002f014000001f201440fc4f2c61e494089980c5904042fd4f0dd40420c0c6ac3c5239cd7f94b4c5e71dd4b46dc0e237e988e87f1c";
+        const RGBA: &str = "5249464648000000574542505650384c3b0000002f014000101f201440fc4f2c61e494089980c5904042fd4f0dd40420c0c6ac3c52390904883c4b0ecc8a88126de3e37da869db80c56fd211d1ff3800";
+        let lossy_res = decode_image_rgb8(&decode_hex_fixture(LOSSY));
+        if let Err(ref e) = lossy_res {
+            if e.contains("requires system libwebp") {
+                return; // Gracefully skip pixel assertions only on stripped containers lacking libwebp
+            }
+        }
+        let (w, h, rgb) = lossy_res.expect("lossy webp decode");
+        assert_eq!((w, h, rgb.len()), (2, 2, 12));
+        for px in rgb.chunks_exact(3) {
+            for (v, want) in px.iter().zip([20u8, 120, 50]) {
+                assert!(v.abs_diff(want) <= 8, "unexpected lossy pixel {px:?}");
+            }
+        }
+        let expected = [20u8, 120, 50, 100, 1, 2, 3, 200, 4, 5, 6, 150];
+        for hex in [LOSSLESS, RGBA] {
+            let (w, h, rgb) = decode_image_rgb8(&decode_hex_fixture(hex)).expect("lossless/rgba webp decode");
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(rgb, expected);
+        }
     }
 }

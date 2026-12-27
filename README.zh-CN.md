@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
 </p>
 
-<h1 align="center">WenFeng v1.18.1</h1>
+<h1 align="center">WenFeng v1.18.2</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,16 +13,16 @@
 
 <p align="center">
   <strong>零依赖纯 Rust + Blackwell <code>sm_121a</code> 原生直读 Hugging Face Safetensors 推理引擎 · 专为 4&times; NVIDIA DGX Spark (GB10) 打造</strong><br/>
-  <em>100% 真原生无损 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>15.5K</code> 冷态 Prefill（真百万 <code>977K</code> <code>13.7K</code> / <code>71.3s</code>）&middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code>（<code>T=1.0</code>）&middot; 单流散文 <code>92.8</code> 冷 / <code>231.0</code> 热 · 代码 <code>112.0</code> / <code>105.5</code>（<code>T=1.0</code>）</strong> &middot; <code>285/285</code> 零溢出 &middot; <code>200/200</code> 单测</em>
+  <em>100% 真原生无损 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>15.5K</code> 冷态 Prefill（真百万 <code>977K</code> <code>13.7K</code> / <code>71.3s</code>）&middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code>（<code>T=1.0</code>）&middot; 单流散文 <code>92.8</code> 冷 / <code>231.0</code> 热 · 代码 <code>112.0</code> / <code>105.5</code>（<code>T=1.0</code>）</strong> &middot; <code>285/285</code> 零溢出 &middot; <code>216/216</code> 单测</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.18.1-10b981?style=flat-square" alt="Release v1.18.1" />
+  <img src="https://img.shields.io/badge/release-v1.18.2-10b981?style=flat-square" alt="Release v1.18.2" />
   <img src="https://img.shields.io/badge/无损Prefill-15%2C475峰值_%C2%B7_1M_13%2C698-14b8a6?style=flat-square" alt="无损 Prefill" />
   <img src="https://img.shields.io/badge/无损单流-散文92.8_%C2%B7_代码112.0_%C2%B7_数学115.1-059669?style=flat-square" alt="无损单流" />
   <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
   <img src="https://img.shields.io/badge/SASS双门控-285%2F285零溢出_%C2%B7_0奇号UR-0ea5e9?style=flat-square" alt="285/285 零溢出" />
-  <img src="https://img.shields.io/badge/单测-200%2F200_PASS_%C2%B7_0告警-3b82f6?style=flat-square" alt="200/200 PASS" />
+  <img src="https://img.shields.io/badge/单测-216%2F216_PASS_%C2%B7_0告警-3b82f6?style=flat-square" alt="216/216 PASS" />
   <img src="https://img.shields.io/badge/零依赖-0_Crates_%C2%B7_内核无Python-6366f1?style=flat-square" alt="零依赖" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
@@ -41,7 +41,7 @@
 | **✍️ 单人写作 vs 32 人异构并发（`C=1` / `C=16` / `C=32`）** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | 全精度 MXFP8 3L D-Spark + 576 维完整 `sh_w2` + 分块 0-ULP 认证 MXFP6 Gumbel LM Head（散文冷 `92.8`/热 `231.0` · 代码 `112.0`/`105.5 T=1.0` · 数学 `115.1`），`C=32 T=1.0 392.4 tok/s`。 |
 | **⚡ 缓存命中多轮追问（`32K` 前缀缓存）** | **`0.033 秒`**（`72×` 加速） | 33 毫秒瞬时出字，`T=0` 冷热输出逐比特一致（`match=true`）。 |
 | **🧬 一基座热插拔 &amp; 零反向传播原创烘焙** | **`99.3%` 零拷贝 KV 共享** · **`1.2–3.4 ms` 加载** | 原版基座 + 无审查（`L21–L39`）插件共存共享同一个 1M KV 池。 |
-| **🤖 AI 编程 Agent 与零缺陷 SSE 协议栈** | **`0` 畸形 SSE** · **`0` `loop_detected`** | HTTP `chunked` 原子帧、`<= 4 KiB` 工具参数切片、O(N) `StreamToolParser`、`WF-CopySAM`、零分配整数 BPE、`Int(i64)` JSON、`/v1/responses` `sequence_number`。 |
+| **🤖 AI 编程 Agent 与零缺陷 SSE 协议栈** | **`0` 畸形 SSE** · **`0` `loop_detected`** | HTTP `chunked` 原子帧、`<= 4 KiB` 工具参数切片、作用域感知 O(N) `DsmlScanner` + `<think>` 仅剥离护栏、原生零 Crate 静态 WebP 视觉、`WF-CopySAM`、零分配整数 BPE、`Int(i64)` JSON、`/v1/responses` `sequence_number`。 |
 | **🐝 本地多智能体蜂群（`POST /v1/state/fanout`）** | **`100%` CoW KV 命中** · 0-ULP 置信度审计 | 共享上下文只冷读 1 次，`<0.1 ms` 分叉最多 32 路并发工蜂且零重复 KV。 |
 
 ---
@@ -79,7 +79,7 @@
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 零告警编译 + 200/200 全工作区单测 + 285/285 双门控 SASS 审计
+# 2. 零告警编译 + 216/216 全工作区单测 + 285/285 双门控 SASS 审计
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
