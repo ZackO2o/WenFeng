@@ -1310,6 +1310,8 @@ struct WaitTicket {
     id: u64,
     priority: RequestPriority,
     enqueued_at: Instant,
+    kv_blocked: bool,
+    est_pages: usize,
 }
 
 struct PriorityWaitGuard<'a> {
@@ -1318,20 +1320,43 @@ struct PriorityWaitGuard<'a> {
 }
 
 impl<'a> PriorityWaitGuard<'a> {
-    fn enter(queue: &'a Mutex<Vec<WaitTicket>>, id: u64, priority: RequestPriority) -> Self {
+    fn enter(
+        queue: &'a Mutex<Vec<WaitTicket>>,
+        id: u64,
+        priority: RequestPriority,
+        est_pages: usize,
+    ) -> Self {
         if let Ok(mut q) = queue.lock() {
             q.push(WaitTicket {
                 id,
                 priority,
                 enqueued_at: Instant::now(),
+                kv_blocked: false,
+                est_pages,
             });
         }
         Self { queue, id }
     }
 
-    /// Returns true if this ticket is currently at the head of the priority queue
-    /// (lowest `(effective_rank, id)` after anti-starvation aging every `aging_secs`).
-    fn is_front(&self, now: Instant, aging_secs: u64) -> bool {
+    /// Updates whether this ticket is waiting due to KV-page shortage (rather than full slots).
+    /// Returns `true` when the flag value changed.
+    fn set_kv_blocked(&self, blocked: bool) -> bool {
+        if let Ok(mut q) = self.queue.lock() {
+            if let Some(t) = q.iter_mut().find(|t| t.id == self.id) {
+                if t.kv_blocked != blocked {
+                    t.kv_blocked = blocked;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns whether this ticket may attempt slot/KV acquisition now.
+    /// Allows strictly smaller requests that fit in `free_pages` to backfill past a KV-blocked
+    /// head while the head has waited less than `aging_secs`, preventing head-of-line blocking
+    /// without starving large requests.
+    fn can_proceed(&self, now: Instant, aging_secs: u64, free_pages: usize, est_pages: usize) -> bool {
         let Ok(q) = self.queue.lock() else {
             return true;
         };
@@ -1343,7 +1368,14 @@ impl<'a> PriorityWaitGuard<'a> {
         }) else {
             return true;
         };
-        best.id == self.id
+        if best.id == self.id {
+            return true;
+        }
+        best.kv_blocked
+            && aging_secs > 0
+            && now.saturating_duration_since(best.enqueued_at) < Duration::from_secs(aging_secs)
+            && est_pages < best.est_pages
+            && est_pages <= free_pages
     }
 }
 
@@ -2174,6 +2206,7 @@ impl BatchScheduler {
             .unwrap_or(15);
         // Lazily reap any expired TTL prefix pins before slot allocation so freed KV pages are available.
         let _ = self.reap_expired_states();
+        let est_pages = state_pin_pages_for_tokens(prompt_tokens.len().max(1));
         let deadline = Instant::now() + Duration::from_secs(q_secs);
         let (slot_id, prefix_match) = {
             let mut p = self.kv_pool.lock().unwrap();
@@ -2181,8 +2214,9 @@ impl BatchScheduler {
             let mut prio_guard: Option<PriorityWaitGuard<'_>> = None;
             loop {
                 let now = Instant::now();
+                let free_pages = p.free_pages();
                 let my_turn = match prio_guard {
-                    Some(ref pg) => pg.is_front(now, aging_secs),
+                    Some(ref pg) => pg.can_proceed(now, aging_secs, free_pages, est_pages),
                     None => {
                         // Fast path: if no waiters are queued, proceed immediately; otherwise join priority queue.
                         let has_waiters = self.wait_queue.lock().map(|q| !q.is_empty()).unwrap_or(false);
@@ -2190,10 +2224,10 @@ impl BatchScheduler {
                             true
                         } else {
                             let tid = self.wait_seq.fetch_add(1, Ordering::Relaxed);
-                            let pg = PriorityWaitGuard::enter(&self.wait_queue, tid, params.priority);
-                            let front = pg.is_front(now, aging_secs);
+                            let pg = PriorityWaitGuard::enter(&self.wait_queue, tid, params.priority, est_pages);
+                            let proceed = pg.can_proceed(now, aging_secs, free_pages, est_pages);
                             prio_guard = Some(pg);
-                            front
+                            proceed
                         }
                     }
                 };
@@ -2233,7 +2267,18 @@ impl BatchScheduler {
                                 }
                                 if prio_guard.is_none() {
                                     let tid = self.wait_seq.fetch_add(1, Ordering::Relaxed);
-                                    prio_guard = Some(PriorityWaitGuard::enter(&self.wait_queue, tid, params.priority));
+                                    prio_guard = Some(PriorityWaitGuard::enter(
+                                        &self.wait_queue,
+                                        tid,
+                                        params.priority,
+                                        est_pages,
+                                    ));
+                                }
+                                if let Some(ref pg) = prio_guard {
+                                    if pg.set_kv_blocked(true) {
+                                        // Wake queued short requests that may now backfill past this KV-blocked head.
+                                        self.slot_cv.notify_all();
+                                    }
                                 }
                                 let wait_for = (deadline - now).min(Duration::from_millis(250));
                                 let (guard_p, _) = self.slot_cv.wait_timeout(p, wait_for).unwrap();
@@ -2241,6 +2286,9 @@ impl BatchScheduler {
                                 continue;
                             }
                         }
+                    } else if let Some(ref pg) = prio_guard {
+                        // Concurrency slots are currently full: do not allow backfill past this ticket.
+                        pg.set_kv_blocked(false);
                     }
                 }
                 let now = Instant::now();
@@ -2255,7 +2303,12 @@ impl BatchScheduler {
                 }
                 if prio_guard.is_none() {
                     let tid = self.wait_seq.fetch_add(1, Ordering::Relaxed);
-                    prio_guard = Some(PriorityWaitGuard::enter(&self.wait_queue, tid, params.priority));
+                    prio_guard = Some(PriorityWaitGuard::enter(
+                        &self.wait_queue,
+                        tid,
+                        params.priority,
+                        est_pages,
+                    ));
                 }
                 let wait_for = (deadline - now).min(Duration::from_millis(100));
                 let (guard_p, _) = self.slot_cv.wait_timeout(p, wait_for).unwrap();
@@ -3089,6 +3142,87 @@ mod tests {
         sched.states.lock().unwrap().get_mut(&sid).unwrap().expires_at_ts = Some(1);
         assert_eq!(sched.reap_expired_states(), 1);
         assert!(sched.list_pinned_states().is_empty());
+    }
+
+    #[test]
+    fn test_kv_shortage_backfills_small_request_and_respects_aging() {
+        // 3 concurrency slots, 30 KV pages total.
+        // Slot 0 holds 384 tokens (15 pages), leaving 15 pages free.
+        // Large request A needs 512 tokens (20 pages) -> KV-blocked at queue head.
+        // Small request B needs 128 tokens (5 pages) -> must backfill immediately while Slot 0 stays active.
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 3;
+        cfg.max_kv_pages = 30;
+        let sched = Arc::new(BatchScheduler::new(cfg));
+        let params = SamplingParams::normalized(
+            0.0,
+            1.0,
+            0,
+            None,
+            32,
+            false,
+            None,
+            None,
+            Vec::new(),
+            &ThinkingGuardConfig::default(),
+        );
+        let p_hold: Vec<i32> = (1..=384).collect();
+        let p_big: Vec<i32> = (1001..=1512).collect();
+        let p_small: Vec<i32> = (2001..=2128).collect();
+
+        let lease_hold = sched
+            .acquire_slot_tagged(&params, &p_hold, false, PluginBinding::default())
+            .expect("slot 0 should reserve 15/30 pages");
+
+        let s_big = Arc::clone(&sched);
+        let params_big = params.clone();
+        let h_big = std::thread::spawn(move || {
+            s_big.acquire_slot_tagged(&params_big, &p_big, false, PluginBinding::default())
+        });
+
+        // Wait until request A has registered as KV-blocked at the head of wait_queue.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let blocked = sched
+                .wait_queue
+                .lock()
+                .map(|q| q.iter().any(|t| t.kv_blocked))
+                .unwrap_or(false);
+            if blocked || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            sched.wait_queue.lock().unwrap().iter().any(|t| t.kv_blocked),
+            "large request must be marked kv_blocked at queue head"
+        );
+
+        let lease_small = sched
+            .acquire_slot_tagged(&params, &p_small, false, PluginBinding::default())
+            .expect("small request must backfill immediately past KV-blocked large head");
+        drop(lease_small);
+        drop(lease_hold);
+
+        let lease_big = h_big
+            .join()
+            .expect("large request thread must not panic")
+            .expect("large request must acquire once Slot 0 frees KV pages");
+        drop(lease_big);
+
+        // Verify anti-starvation aging blocks backfill once head waits >= aging_secs.
+        let q = Mutex::new(Vec::<WaitTicket>::new());
+        let g_head = PriorityWaitGuard::enter(&q, 1, RequestPriority::Interactive, 20);
+        assert!(g_head.set_kv_blocked(true));
+        let g_small = PriorityWaitGuard::enter(&q, 2, RequestPriority::Interactive, 5);
+        let head_time = q.lock().unwrap()[0].enqueued_at;
+        assert!(g_small.can_proceed(head_time + Duration::from_secs(5), 15, 15, 5));
+        assert!(!g_small.can_proceed(head_time + Duration::from_secs(15), 15, 15, 5));
+        assert!(!g_small.can_proceed(head_time + Duration::from_secs(5), 15, 4, 5));
+        assert!(!g_small.can_proceed(head_time + Duration::from_secs(5), 15, 25, 20));
+        assert!(g_head.can_proceed(head_time + Duration::from_secs(15), 15, 15, 20));
+        drop(g_small);
+        drop(g_head);
     }
 
     #[test]

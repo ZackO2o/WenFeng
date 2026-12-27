@@ -991,6 +991,12 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                             "  prefill {:7} rep {}/{}: prompt_toks={:7} cached={:6} ttft={:6.3}s tps={:8.1}",
                             sz, rep + 1, reps, r.prompt_tokens, r.cached_tokens, r.ttft_s, tps
                         );
+                        if r.cached_tokens > 0 {
+                            eprintln!(
+                                "  [WARN] prefill {sz} rep {}: expected cold cached=0, got cached={} (TPS may be inflated by prefix cache)",
+                                rep + 1, r.cached_tokens
+                            );
+                        }
                     }
                     Err(e) => {
                         any_fail = true;
@@ -1061,6 +1067,13 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                 distinct.len(),
                 if outs.len() == c { "PASS" } else { "FAIL" },
             );
+            if !outs.is_empty() && distinct.len() < outs.len() {
+                eprintln!(
+                    "  [WARN] {label} (C={c}, T={temp:.1}): duplicate outputs detected (distinct={}/{})",
+                    distinct.len(),
+                    outs.len()
+                );
+            }
         }
     }
 
@@ -1554,6 +1567,18 @@ fn count_odd_ur_ldgsts(sass_block: &str) -> usize {
 /// Pure-Rust Zero-Spill & Zero-Odd-UR LDGSTS SASS Gate (`wenfeng audit-sass [obj_or_binary...]`).
 /// Replaces Python tooling completely: verifies 0 `LDL`/`STL` local-memory spills and 0 odd-UR `LDGSTS`
 /// instructions across all compiled Blackwell `sm_121a` kernels.
+fn should_audit_sass_kernel(name: &str) -> bool {
+    ["wenfeng_", "nr_", "ntc_", "ndsp_", "np4_", "nv_", "wf_", "fill_"]
+        .iter()
+        .any(|tag| name.contains(tag))
+}
+
+fn format_sass_summary(pass: usize, total: usize, odd_ur: usize, objs: usize, skipped: usize) -> String {
+    format!(
+        "\nSASS AUDIT SUMMARY: {pass}/{total} kernels PASS (0 LOCAL/STACK spills, {odd_ur} odd-UR LDGSTS) | objs={objs} | skipped={skipped}"
+    )
+}
+
 pub fn cmd_audit_sass(args: &[String]) -> ExitCode {
     let mut targets: Vec<std::path::PathBuf> = args[1..].iter().map(std::path::PathBuf::from).collect();
     if targets.is_empty() {
@@ -1633,6 +1658,7 @@ pub fn cmd_audit_sass(args: &[String]) -> ExitCode {
     let child_path = path_parts.join(":");
 
     let mut total_k = 0usize;
+    let mut skipped_k = 0usize;
     let mut fail = 0usize;
     let mut total_odd_ur = 0usize;
     for obj in &targets {
@@ -1653,10 +1679,8 @@ pub fn cmd_audit_sass(args: &[String]) -> ExitCode {
         };
         for blk in out.split("\tFunction : ").skip(1) {
             let name = blk.split_whitespace().next().unwrap_or("");
-            if !["wenfeng_", "nr_", "ntc_", "ndsp_", "np4_", "nv_", "wf_", "fill_"]
-                .iter()
-                .any(|tag| name.contains(tag))
-            {
+            if !should_audit_sass_kernel(name) {
+                skipped_k += 1;
                 continue;
             }
             total_k += 1;
@@ -1680,11 +1704,18 @@ pub fn cmd_audit_sass(args: &[String]) -> ExitCode {
             );
         }
     }
+    if skipped_k > 0 {
+        eprintln!("  [WARN] audit-sass skipped {skipped_k} kernel(s) outside the allowlist prefix filter");
+    }
     println!(
-        "\nSASS AUDIT SUMMARY: {}/{} kernels PASS (0 LOCAL/STACK spills, {total_odd_ur} odd-UR LDGSTS) | objs={}",
-        total_k.saturating_sub(fail),
-        total_k,
-        targets.len()
+        "{}",
+        format_sass_summary(
+            total_k.saturating_sub(fail),
+            total_k,
+            total_odd_ur,
+            targets.len(),
+            skipped_k,
+        )
     );
     if total_k == 0 || fail > 0 {
         ExitCode::FAILURE
@@ -2250,5 +2281,15 @@ mod bench_cli_unit_tests {
             ..base.clone()
         };
         assert!((super::tpot_ms(&from_total) - 200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_audit_sass_filter_and_summary_preserves_format_with_skipped_count() {
+        assert!(super::should_audit_sass_kernel("wenfeng_gemm_f16"));
+        assert!(super::should_audit_sass_kernel("wf_reduce_row"));
+        assert!(!super::should_audit_sass_kernel("custom_unlisted_kernel"));
+        let summary = super::format_sass_summary(280, 285, 0, 12, 3);
+        assert!(summary.contains("SASS AUDIT SUMMARY: 280/285 kernels PASS (0 LOCAL/STACK spills, 0 odd-UR LDGSTS) | objs=12"));
+        assert!(summary.contains("skipped=3"));
     }
 }

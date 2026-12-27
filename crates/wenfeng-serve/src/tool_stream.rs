@@ -10,8 +10,8 @@
 use crate::{
     dsml_block_startable, dsml_name_allowed, dsml_tag_at, find_next_dsml_tag,
     find_top_level_json_objects, parse_json_tool_calls, parse_model_tool_calls,
-    parse_model_tool_calls_ex, strip_dsml_tool_blocks, DsmlScanMode, DsmlScanner, DsmlStep,
-    FAIL_MALFORMED_STRUCTURE, ParsedToolCall, ToolParseFailure, ToolParseOutcome,
+    parse_model_tool_calls_ex, strip_dsml_tool_blocks_preserve_ws, DsmlScanMode, DsmlScanner,
+    DsmlStep, FAIL_MALFORMED_STRUCTURE, ParsedToolCall, ToolParseFailure, ToolParseOutcome,
 };
 
 const TRIGGERS_BASE: &[&str] = &[
@@ -263,12 +263,11 @@ fn longest_trigger_suffix(s: &str, watch_json: bool) -> usize {
     longest_trigger_suffix_in(s, triggers(watch_json))
 }
 
-/// Scrubs reasoning residue (`strip_dsml_tool_blocks` + strip any trailing partial reasoning trigger
-/// so fragments like `<｜DS` never leak at `</think>` or EOS).
-/// Scrubs reasoning residue (`strip_reasoning_tool_blocks` + strip any trailing partial reasoning
-/// trigger so fragments like `<｜DS` never leak at `</think>` or EOS while preserving lone `｜`).
+/// Scrubs reasoning residue (`strip_reasoning_tool_blocks_preserve_ws` + strip any trailing
+/// partial reasoning trigger so fragments like `<｜DS` never leak at `</think>` or EOS while
+/// preserving lone `｜` and boundary whitespace across streaming chunks).
 fn scrub_reasoning_tail(s: &str) -> String {
-    let cleaned = crate::strip_reasoning_tool_blocks(s);
+    let cleaned = crate::strip_reasoning_tool_blocks_preserve_ws(s);
     let keep = longest_trigger_suffix_in(&cleaned, TRIGGERS_REASONING);
     let end = cleaned.len().saturating_sub(keep);
     let tail = if end <= cleaned.len() && cleaned.is_char_boundary(end) {
@@ -637,7 +636,7 @@ impl StreamToolParser {
                         // Cap guard: release the buffered block sanitized so SSE
                         // streams never freeze; surface the failure once.
                         let raw = std::mem::take(&mut self.tool_buf);
-                        let cleaned = strip_dsml_tool_blocks(&raw);
+                        let cleaned = strip_dsml_tool_blocks_preserve_ws(&raw);
                         if !cleaned.is_empty() {
                             emit_text.push_str(&cleaned);
                         }
@@ -727,32 +726,118 @@ impl StreamToolParser {
             while win_start > 0 && !self.tool_buf.is_char_boundary(win_start) {
                 win_start -= 1;
             }
+
+            // Precompute earliest competing block start positions so closing tags inside
+            // DSML parameters or JSON strings never preempt an earlier block in the same chunk.
+            let dsml_start = self.next_dsml_block_start();
             let scan_slice = &self.tool_buf[win_start..];
+            let json_start = if watch_json {
+                ["```json", "{\"tool_calls\"", "{ \"tool_calls\""]
+                    .iter()
+                    .filter_map(|p| self.tool_buf.find(p))
+                    .min()
+            } else {
+                None
+            };
+            let tc_start = self.tool_buf.find("<tool_call>");
+            const LEGACY_BLOCK_PAIRS: [(&str, &str); 4] = [
+                ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>"),
+                ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>"),
+                ("<|tool_calls_begin|>", "<|tool_calls_end|>"),
+                ("<|tool_call_begin|>", "<|tool_call_end|>"),
+            ];
+            let legacy_start = LEGACY_BLOCK_PAIRS
+                .iter()
+                .filter_map(|&(open_t, _)| self.tool_buf.find(open_t))
+                .min();
 
             // 1. Complete `<tool_call>...</tool_call>` block (exits buffering immediately so
             //    subsequent prose streams with 0 delay in both tool and suppress/no-tools modes)
             if let Some(rel) = scan_slice.find("</tool_call>") {
                 let close_rel = win_start + rel;
-                if self.tool_buf[..close_rel].contains("<tool_call>") {
-                    let seg_end = close_rel + "</tool_call>".len();
+                if let Some(tc_pos) = self.tool_buf[..close_rel].find("<tool_call>") {
+                    let blocked_by_earlier = dsml_start.map_or(false, |d| d < tc_pos)
+                        || json_start.map_or(false, |j| j < tc_pos)
+                        || legacy_start.map_or(false, |l| l < tc_pos);
+                    if !blocked_by_earlier {
+                        let seg_end = close_rel + "</tool_call>".len();
+                        let seg = self.tool_buf[..seg_end].to_string();
+                        let mut handled = false;
+                        if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
+                            if !parsed.calls.is_empty() {
+                                if let Some(res) = parsed.residual_content {
+                                    emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
+                                }
+                                if !self.suppress_mode {
+                                    emit_calls.extend(parsed.calls);
+                                }
+                                handled = true;
+                            }
+                        }
+                        if !handled {
+                            // Suppress mode or invalid/unoffered `<tool_call>` block: strip the tag
+                            // span while preserving any leading prose before `<tool_call>`.
+                            if let Some(open_pos) = seg.find("<tool_call>") {
+                                emit_text.push_str(&seg[..open_pos]);
+                            }
+                        }
+                        self.tool_buf.drain(..seg_end);
+                        self.scan_pos = 0;
+                        self.dsml_gate = 0;
+                        if self.tool_buf.is_empty() {
+                            self.buffering_tools = false;
+                            self.eat_one_leading_nl = true;
+                            break;
+                        }
+                        if find_earliest_trigger(&self.tool_buf, watch_json).is_none()
+                            && self.next_dsml_block_start().is_none()
+                        {
+                            let mut rest = std::mem::take(&mut self.tool_buf);
+                            if let Some(r) = rest.strip_prefix("\r\n") {
+                                rest = r.to_string();
+                            } else if let Some(r) = rest.strip_prefix('\n') {
+                                rest = r.to_string();
+                            }
+                            self.buffering_tools = false;
+                            self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            }
+            // 1b. Complete legacy DeepSeek `<｜tool▁call[s]▁begin｜>...<｜tool▁call[s]▁end｜>` (and ASCII pipe) blocks
+            let legacy_hit = LEGACY_BLOCK_PAIRS
+                .iter()
+                .filter_map(|&(open_t, close_t)| {
+                    let rel = scan_slice.find(close_t)?;
+                    let close_rel = win_start + rel;
+                    let open_pos = self.tool_buf[..close_rel].find(open_t)?;
+                    Some((open_pos, open_t, close_t, close_rel))
+                })
+                .min_by_key(|&(open_pos, ..)| open_pos);
+            if let Some((legacy_pos, open_t, close_t, close_rel)) = legacy_hit {
+                let blocked_by_earlier = dsml_start.map_or(false, |d| d < legacy_pos)
+                    || json_start.map_or(false, |j| j < legacy_pos)
+                    || tc_start.map_or(false, |t| t < legacy_pos);
+                if !blocked_by_earlier {
+                    let seg_end = close_rel + close_t.len();
                     let seg = self.tool_buf[..seg_end].to_string();
                     let mut handled = false;
-                    if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
-                        if !parsed.calls.is_empty() {
-                            if let Some(res) = parsed.residual_content {
-                                emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
-                            }
-                            if !self.suppress_mode {
+                    if !self.suppress_mode {
+                        if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
+                            if !parsed.calls.is_empty() {
+                                if let Some(res) = parsed.residual_content {
+                                    emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
+                                }
                                 emit_calls.extend(parsed.calls);
+                                handled = true;
                             }
-                            handled = true;
                         }
                     }
                     if !handled {
-                        // Suppress mode or invalid/unoffered `<tool_call>` block: strip the tag
-                        // span while preserving any leading prose before `<tool_call>`.
-                        if let Some(tc_pos) = seg.find("<tool_call>") {
-                            emit_text.push_str(&seg[..tc_pos]);
+                        if let Some(open_pos) = seg.find(open_t) {
+                            emit_text.push_str(&seg[..open_pos]);
                         }
                     }
                     self.tool_buf.drain(..seg_end);
@@ -779,80 +864,25 @@ impl StreamToolParser {
                     continue;
                 }
             }
-            // 1b. Complete legacy DeepSeek `<｜tool▁call[s]▁begin｜>...<｜tool▁call[s]▁end｜>` (and ASCII pipe) blocks
-            let legacy_hit = [
-                ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>"),
-                ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>"),
-                ("<|tool_calls_begin|>", "<|tool_calls_end|>"),
-                ("<|tool_call_begin|>", "<|tool_call_end|>"),
-            ]
-            .iter()
-            .find_map(|&(open_t, close_t)| {
-                let rel = scan_slice.find(close_t)?;
-                let close_rel = win_start + rel;
-                if self.tool_buf[..close_rel].contains(open_t) {
-                    Some((open_t, close_t, close_rel))
-                } else {
-                    None
-                }
-            });
-            if let Some((open_t, close_t, close_rel)) = legacy_hit {
-                let seg_end = close_rel + close_t.len();
-                let seg = self.tool_buf[..seg_end].to_string();
-                let mut handled = false;
-                if !self.suppress_mode {
-                    if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
-                        if !parsed.calls.is_empty() {
-                            if let Some(res) = parsed.residual_content {
-                                emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
-                            }
-                            emit_calls.extend(parsed.calls);
-                            handled = true;
-                        }
-                    }
-                }
-                if !handled {
-                    if let Some(tc_pos) = seg.find(open_t) {
-                        emit_text.push_str(&seg[..tc_pos]);
-                    }
-                }
-                self.tool_buf.drain(..seg_end);
-                self.scan_pos = 0;
-                self.dsml_gate = 0;
-                if self.tool_buf.is_empty() {
-                    self.buffering_tools = false;
-                    self.eat_one_leading_nl = true;
-                    break;
-                }
-                if find_earliest_trigger(&self.tool_buf, watch_json).is_none()
-                    && self.next_dsml_block_start().is_none()
-                {
-                    let mut rest = std::mem::take(&mut self.tool_buf);
-                    if let Some(r) = rest.strip_prefix("\r\n") {
-                        rest = r.to_string();
-                    } else if let Some(r) = rest.strip_prefix('\n') {
-                        rest = r.to_string();
-                    }
-                    self.buffering_tools = false;
-                    self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
-                    return;
-                }
-                continue;
-            }
             // 2. Scope-aware DSML block start gate: activate the incremental
             // scanner at the first startable invoke/calls open tag. Self-closing
             // invokes (PR #25 path 2b) are handled by the scanner itself; the old
             // `self_close_checked` gate is absorbed into the scanner's pending
             // header state. Text before the block streams out immediately.
-            if let Some(pos) = self.next_dsml_block_start() {
-                let pre = strip_leading_dsml_closing_wrappers(&self.tool_buf[..pos]);
-                if !pre.is_empty() {
-                    emit_text.push_str(pre);
+            if let Some(pos) = dsml_start {
+                let blocked_by_earlier = tc_start.map_or(false, |t| t < pos)
+                    || legacy_start.map_or(false, |l| l < pos)
+                    || json_start.map_or(false, |j| j < pos);
+                if !blocked_by_earlier {
+                    let pre = strip_leading_dsml_closing_wrappers(&self.tool_buf[..pos]);
+                    if !pre.is_empty() {
+                        emit_text.push_str(pre);
+                    }
+                    self.tool_buf.drain(..pos);
+                    self.scan_pos = 0;
+                    self.dsml_scan = Some(DsmlScanner::new());
+                    continue;
                 }
-                self.tool_buf.drain(..pos);
-                self.scan_pos = 0;
-                self.dsml_scan = Some(DsmlScanner::new());
-                continue;
             }
             // 3. Stray or post-invoke closing DSML wrapper (`</｜DSML｜ calls>`, `</dsml:function_calls>`, etc.):
             // strip the wrapper (+ optional single newline) and immediately return to 0-delay prose streaming!
@@ -882,42 +912,68 @@ impl StreamToolParser {
                 return;
             }
             // 4. Complete fenced ```json ... ``` or top-level {"tool_calls": ...} block when watching JSON:
-            // parse tool calls if valid, otherwise flush non-tool prose immediately and resume 0-delay streaming.
+            // reuse `json_start` (when leftmost) so a JSON block after a drained block never deadlocks
+            // behind Path 1/1b, parse tool calls if valid, otherwise flush non-tool prose immediately.
             if watch_json {
-                let closed_end = if self.tool_buf.starts_with("```json") {
-                    find_closed_json_fence(&self.tool_buf)
-                } else if self.tool_buf.starts_with("{\"tool_calls\"")
-                    || self.tool_buf.starts_with("{ \"tool_calls\"")
-                {
-                    find_top_level_json_objects(&self.tool_buf)
-                        .first()
-                        .and_then(|&(s, e)| if s == 0 { Some(e) } else { None })
-                } else {
-                    None
-                };
-                if let Some(seg_end) = closed_end {
-                    let seg = self.tool_buf[..seg_end].to_string();
-                    if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
-                        if !parsed.calls.is_empty() {
-                            if let Some(res) = parsed.residual_content {
-                                emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
-                            }
-                            emit_calls.extend(parsed.calls);
+                if let Some(jpos) = json_start {
+                    let json_is_leftmost = dsml_start.map_or(true, |d| jpos < d)
+                        && tc_start.map_or(true, |t| jpos < t)
+                        && legacy_start.map_or(true, |l| jpos < l);
+                    if json_is_leftmost {
+                        let jslice = &self.tool_buf[jpos..];
+                        let closed_end = if jslice.starts_with("```json") {
+                            find_closed_json_fence(jslice)
+                        } else if jslice.starts_with("{\"tool_calls\"")
+                            || jslice.starts_with("{ \"tool_calls\"")
+                        {
+                            find_top_level_json_objects(jslice)
+                                .first()
+                                .and_then(|&(s, e)| if s == 0 { Some(e) } else { None })
                         } else {
-                            emit_text.push_str(strip_leading_dsml_closing_wrappers(&seg));
+                            None
+                        };
+                        if let Some(rel_end) = closed_end {
+                            if jpos > 0 {
+                                let pre = strip_leading_dsml_closing_wrappers(&self.tool_buf[..jpos]);
+                                if !pre.is_empty() {
+                                    emit_text.push_str(pre);
+                                }
+                            }
+                            let seg_end = jpos + rel_end;
+                            let seg = self.tool_buf[jpos..seg_end].to_string();
+                            if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
+                                if !parsed.calls.is_empty() {
+                                    if let Some(res) = parsed.residual_content {
+                                        emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
+                                    }
+                                    emit_calls.extend(parsed.calls);
+                                } else {
+                                    emit_text.push_str(strip_leading_dsml_closing_wrappers(&seg));
+                                }
+                            } else {
+                                emit_text.push_str(strip_leading_dsml_closing_wrappers(&seg));
+                            }
+                            self.tool_buf.drain(..seg_end);
+                            self.scan_pos = 0;
+                            self.dsml_gate = 0;
+                            self.buffering_tools = false;
+                            if !self.tool_buf.is_empty() {
+                                let rest = std::mem::take(&mut self.tool_buf);
+                                self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                            }
+                            return;
+                        } else if jpos > 0 {
+                            // Unclosed JSON block after leading prose: flush the prefix immediately
+                            // and realign the JSON block at offset 0 so buffering stays bounded.
+                            let pre = strip_leading_dsml_closing_wrappers(&self.tool_buf[..jpos]);
+                            if !pre.is_empty() {
+                                emit_text.push_str(pre);
+                            }
+                            self.tool_buf.drain(..jpos);
+                            self.scan_pos = 0;
+                            self.dsml_gate = 0;
                         }
-                    } else {
-                        emit_text.push_str(strip_leading_dsml_closing_wrappers(&seg));
                     }
-                    self.tool_buf.drain(..seg_end);
-                    self.scan_pos = 0;
-                    self.dsml_gate = 0;
-                    self.buffering_tools = false;
-                    if !self.tool_buf.is_empty() {
-                        let rest = std::mem::take(&mut self.tool_buf);
-                        self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
-                    }
-                    return;
                 }
             }
             // 5. Silent-buffer runaway cap: if buffered markup exceeds limits without closing cleanly,
@@ -934,7 +990,7 @@ impl StreamToolParser {
                 // Sanitize instead of releasing raw markup, and surface the
                 // failure once (deliberate semantic upgrade over the old
                 // release-raw behavior).
-                let cleaned = strip_dsml_tool_blocks(&raw);
+                let cleaned = strip_dsml_tool_blocks_preserve_ws(&raw);
                 if !cleaned.is_empty() {
                     emit_text.push_str(&cleaned);
                 }
@@ -1162,7 +1218,7 @@ impl StreamToolParser {
                     emit_text.push_str(&cleaned);
                 }
             } else if self.suppress_mode || hit_length || p.contains("DSML") || p.contains("<dsml:") {
-                let cleaned = crate::strip_dsml_tool_blocks(&p);
+                let cleaned = crate::strip_dsml_tool_blocks_preserve_ws(&p);
                 // Also scrub any trailing partial DSML/tool trigger prefix (e.g. `<｜DS` or `<|tool_`)
                 // while preserving legitimate single-char endings like lone Chinese `｜` (3 bytes).
                 let keep = longest_trigger_suffix_in(&cleaned, TRIGGERS_BASE);
@@ -1194,7 +1250,7 @@ impl StreamToolParser {
                     if let Some(parsed) = parse_model_tool_calls(&rem, &self.valid_names) {
                         if !parsed.calls.is_empty() {
                             if let Some(res) = parsed.residual_content {
-                                let cleaned = crate::strip_dsml_tool_blocks(&res);
+                                let cleaned = crate::strip_dsml_tool_blocks_preserve_ws(&res);
                                 if !cleaned.is_empty() {
                                     emit_text.push_str(&cleaned);
                                 }
@@ -1210,7 +1266,7 @@ impl StreamToolParser {
                 if self.suppress_mode || hit_length {
                     // Truncation / suppress: strip silently. `hit_length` must NOT
                     // set a parse error (standard length/max_tokens semantics).
-                    let cleaned = crate::strip_dsml_tool_blocks(&rem);
+                    let cleaned = crate::strip_dsml_tool_blocks_preserve_ws(&rem);
                     if !cleaned.is_empty() {
                         emit_text.push_str(&cleaned);
                     }
@@ -1226,7 +1282,7 @@ impl StreamToolParser {
                         }
                         ToolParseOutcome::Failed { failure } => {
                             // Unclosed / malformed DSML at EOS: strip and surface once.
-                            emit_text.push_str(&crate::strip_dsml_tool_blocks(&rem));
+                            emit_text.push_str(&crate::strip_dsml_tool_blocks_preserve_ws(&rem));
                             self.set_parse_error(failure);
                         }
                         ToolParseOutcome::None => {
@@ -1234,7 +1290,7 @@ impl StreamToolParser {
                             // at EOS, or normal ```json fence). Never leak incomplete/rejected
                             // DSML markup into streamed content while keeping normal prose.
                             let cleaned = if rem.contains("DSML") || rem.contains("<dsml:") || rem.contains("<tool_call") {
-                                crate::strip_dsml_tool_blocks(&rem)
+                                crate::strip_dsml_tool_blocks_preserve_ws(&rem)
                             } else {
                                 strip_leading_dsml_closing_wrappers(&rem).to_string()
                             };
@@ -1986,5 +2042,76 @@ mod tests {
             out.push_str(&tf);
             assert_eq!(out, sample, "legitimate '>' truncated in suppress mode: {out:?}");
         }
+    }
+
+    #[test]
+    fn test_path1_and_path1b_do_not_preempt_dsml_json_or_xml_in_same_chunk() {
+        // 1. Single-chunk DSML invoke whose parameter literally contains `<tool_call>...</tool_call>`.
+        let dsml_chunk = "<｜DSML｜ invoke name=\"write_file\"><｜DSML｜ parameter name=\"content\" string=\"true\">demo <tool_call>x</tool_call></｜DSML｜ parameter></｜DSML｜ invoke>";
+        let mut p1 = StreamToolParser::new(true, vec!["write_file".to_string()]);
+        let (t1, mut c1) = p1.push_content(dsml_chunk);
+        let (t1f, c1f) = p1.finish();
+        c1.extend(c1f);
+        let prose1 = format!("{t1}{t1f}");
+        assert!(p1.take_parse_error().is_none());
+        assert_eq!(c1.len(), 1, "DSML block with literal <tool_call> must not be truncated");
+        assert_eq!(c1[0].name, "write_file");
+        assert!(c1[0].arguments_json.contains("<tool_call>x</tool_call>"));
+        assert!(!prose1.contains("DSML"), "DSML header must not leak as prose: {prose1}");
+
+        // 2. Single-chunk JSON tool call containing literal `<｜tool▁calls▁begin｜>...<｜tool▁calls▁end｜>`.
+        let json_chunk = r#"{"tool_calls":[{"name":"write_file","arguments":{"content":"<｜tool▁calls▁begin｜>x<｜tool▁calls▁end｜>"}}]}"#;
+        let mut p2 = StreamToolParser::new(true, vec!["write_file".to_string()]);
+        let (t2, mut c2) = p2.push_content(json_chunk);
+        let (t2f, c2f) = p2.finish();
+        c2.extend(c2f);
+        let prose2 = format!("{t2}{t2f}");
+        assert_eq!(c2.len(), 1, "JSON call with literal legacy end tag must not be truncated");
+        assert_eq!(c2[0].name, "write_file");
+        assert!(c2[0].arguments_json.contains("<｜tool▁calls▁end｜>"));
+        assert!(!prose2.contains("tool_calls"), "JSON prefix must not leak: {prose2}");
+
+        // 3. Single-chunk XML `<tool_call>` containing literal legacy end tag.
+        let xml_chunk = r#"<tool_call>{"name":"write_file","arguments":{"content":"<｜tool▁calls▁begin｜>x<｜tool▁calls▁end｜>"}}</tool_call>"#;
+        let mut p3 = StreamToolParser::new(true, vec!["write_file".to_string()]);
+        let (t3, mut c3) = p3.push_content(xml_chunk);
+        let (t3f, c3f) = p3.finish();
+        c3.extend(c3f);
+        let prose3 = format!("{t3}{t3f}");
+        assert_eq!(c3.len(), 1, "XML tool_call with literal legacy end tag must not be truncated");
+        assert_eq!(c3[0].name, "write_file");
+        assert!(c3[0].arguments_json.contains("<｜tool▁calls▁end｜>"));
+        assert!(!prose3.contains("<tool_call>"));
+
+        // 4. Standalone Path 1 and Path 1b blocks still complete and drain normally.
+        let mut p4 = StreamToolParser::new(true, vec!["ping".to_string()]);
+        let (t4, mut c4) = p4.push_content("<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>\nOK");
+        let (t4f, c4f) = p4.finish();
+        c4.extend(c4f);
+        assert_eq!(c4.len(), 1);
+        assert_eq!(c4[0].name, "ping");
+        assert_eq!(format!("{t4}{t4f}"), "OK");
+
+        let mut p5 = StreamToolParser::new_suppress();
+        let (t5, c5) = p5.push_content("<｜tool▁calls▁begin｜>legacy<｜tool▁calls▁end｜>\nDone");
+        let (t5f, c5f) = p5.finish();
+        assert!(c5.is_empty() && c5f.is_empty());
+        assert_eq!(format!("{t5}{t5f}"), "Done");
+    }
+
+    #[test]
+    fn test_json_fence_after_drained_tool_call_never_deadlocks() {
+        let input = "<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>\n```json\n{\"demo\":1}\n```\n<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>\nHello";
+        let mut p = StreamToolParser::new(true, vec!["ping".to_string()]);
+        let (t, mut calls) = p.push_content(input);
+        let (tf, cf) = p.finish();
+        calls.extend(cf);
+        let prose = format!("{t}{tf}");
+        assert!(p.take_parse_error().is_none());
+        assert_eq!(calls.len(), 2, "both ping calls must emit without deadlocking behind json fence");
+        assert!(calls.iter().all(|c| c.name == "ping"));
+        assert!(prose.contains("```json\n{\"demo\":1}\n```"), "benign json fence must be preserved: {prose:?}");
+        assert!(prose.ends_with("Hello"), "trailing prose must stream cleanly: {prose:?}");
+        assert!(!prose.contains("<tool_call>"));
     }
 }

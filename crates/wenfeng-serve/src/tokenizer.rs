@@ -4,7 +4,53 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+static TOKENIZE_WORKERS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII permit capping concurrent OS threads spawned by `>=16 KiB` parallel tokenization
+/// across all in-flight requests (`<= available_parallelism().clamp(2, 16)`).
+struct TokenizeWorkerPermit {
+    count: usize,
+}
+
+impl TokenizeWorkerPermit {
+    fn acquire(desired_extra: usize) -> Self {
+        if desired_extra == 0 {
+            return Self { count: 0 };
+        }
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 16);
+        let mut cur = TOKENIZE_WORKERS_IN_FLIGHT.load(Ordering::Relaxed);
+        loop {
+            let avail = max_workers.saturating_sub(cur);
+            let take = desired_extra.min(avail);
+            if take == 0 {
+                return Self { count: 0 };
+            }
+            match TOKENIZE_WORKERS_IN_FLIGHT.compare_exchange_weak(
+                cur,
+                cur + take,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Self { count: take },
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for TokenizeWorkerPermit {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            TOKENIZE_WORKERS_IN_FLIGHT.fetch_sub(self.count, Ordering::Release);
+        }
+    }
+}
 
 use crate::json::parse_json;
 
@@ -1019,8 +1065,16 @@ impl BpeTokenizer {
     where
         F: Fn(&Self, &str) -> Vec<i32> + Sync,
     {
-        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
-        if text.len() < 16_384 || n_threads <= 1 {
+        let max_par = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
+        if text.len() < 16_384 || max_par <= 1 {
+            let mut out = Vec::with_capacity((text.len() / 3).max(8));
+            if add_bos { out.push(TOK_BOS); }
+            out.extend(f(self, text));
+            return out;
+        }
+        let permit = TokenizeWorkerPermit::acquire(max_par - 1);
+        let n_threads = permit.count + 1;
+        if n_threads <= 1 {
             let mut out = Vec::with_capacity((text.len() / 3).max(8));
             if add_bos { out.push(TOK_BOS); }
             out.extend(f(self, text));
@@ -1056,22 +1110,29 @@ impl BpeTokenizer {
         }
         cuts.push(text.len());
         if cuts.len() <= 2 {
+            drop(permit);
             let mut out = Vec::with_capacity((text.len() / 3).max(8));
             if add_bos { out.push(TOK_BOS); }
             out.extend(f(self, text));
             return out;
         }
         let slices: Vec<&str> = cuts.windows(2).map(|w| &text[w[0]..w[1]]).collect();
+        let (first_slice, rest_slices) = slices.split_first().unwrap();
         let parts: Vec<Vec<i32>> = std::thread::scope(|s| {
-            let handles: Vec<_> = slices
-                .into_iter()
-                .map(|sl| {
-                    let fref = &f;
-                    s.spawn(move || fref(self, sl))
-                })
+            let fref = &f;
+            let handles: Vec<_> = rest_slices
+                .iter()
+                .copied()
+                .map(|sl| s.spawn(move || fref(self, sl)))
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            let mut res = Vec::with_capacity(handles.len() + 1);
+            res.push(fref(self, *first_slice));
+            for h in handles {
+                res.push(h.join().unwrap_or_default());
+            }
+            res
         });
+        drop(permit);
         let tot: usize = parts.iter().map(Vec::len).sum();
         let mut out = Vec::with_capacity(tot + usize::from(add_bos));
         if add_bos { out.push(TOK_BOS); }
@@ -1111,8 +1172,17 @@ impl BpeTokenizer {
     }
 
     fn encode_literal_uncached(&self, text: &str) -> (Vec<i32>, Vec<(usize, usize)>) {
-        let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
-        if text.len() < 16_384 || n_threads <= 1 {
+        let max_par = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
+        if text.len() < 16_384 || max_par <= 1 {
+            let mut out = Vec::with_capacity((text.len() / 3).max(16));
+            let mut cache: HashMap<String, Vec<i32>> = HashMap::with_capacity((text.len() / 8).clamp(16, 16384));
+            let mut cuts = Vec::with_capacity(text.len() / 2048 + 2);
+            self.encode_slice_plain_with_cuts(text, 0, &mut out, &mut cache, Some(&mut cuts));
+            return (out, cuts);
+        }
+        let permit = TokenizeWorkerPermit::acquire(max_par - 1);
+        let n_threads = permit.count + 1;
+        if n_threads <= 1 {
             let mut out = Vec::with_capacity((text.len() / 3).max(16));
             let mut cache: HashMap<String, Vec<i32>> = HashMap::with_capacity((text.len() / 8).clamp(16, 16384));
             let mut cuts = Vec::with_capacity(text.len() / 2048 + 2);
@@ -1137,6 +1207,7 @@ impl BpeTokenizer {
         }
         cuts.push(text.len());
         if cuts.len() <= 2 {
+            drop(permit);
             let mut out = Vec::with_capacity((text.len() / 3).max(16));
             let mut cache: HashMap<String, Vec<i32>> = HashMap::with_capacity((text.len() / 8).clamp(16, 16384));
             let mut safe_cuts = Vec::with_capacity(text.len() / 2048 + 2);
@@ -1144,9 +1215,11 @@ impl BpeTokenizer {
             return (out, safe_cuts);
         }
         let slices: Vec<(usize, &str)> = cuts.windows(2).map(|w| (w[0], &text[w[0]..w[1]])).collect();
+        let (&(first_off, first_sl), rest_slices) = slices.split_first().unwrap();
         let parts: Vec<(Vec<i32>, Vec<(usize, usize)>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = slices
-                .into_iter()
+            let handles: Vec<_> = rest_slices
+                .iter()
+                .copied()
                 .map(|(b_off, sl)| {
                     s.spawn(move || {
                         let mut out = Vec::with_capacity((sl.len() / 3).max(16));
@@ -1157,8 +1230,18 @@ impl BpeTokenizer {
                     })
                 })
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            let mut first_out = Vec::with_capacity((first_sl.len() / 3).max(16));
+            let mut first_cache: HashMap<String, Vec<i32>> = HashMap::with_capacity((first_sl.len() / 8).clamp(16, 8192));
+            let mut first_cuts = Vec::with_capacity(first_sl.len() / 2048 + 2);
+            self.encode_slice_plain_with_cuts(first_sl, first_off, &mut first_out, &mut first_cache, Some(&mut first_cuts));
+            let mut res = Vec::with_capacity(handles.len() + 1);
+            res.push((first_out, first_cuts));
+            for h in handles {
+                res.push(h.join().unwrap_or_default());
+            }
+            res
         });
+        drop(permit);
         let tot: usize = parts.iter().map(|(p, _)| p.len()).sum();
         let mut out = Vec::with_capacity(tot);
         let mut all_cuts = Vec::with_capacity(text.len() / 2048 + cuts.len());
@@ -1300,7 +1383,7 @@ impl BpeTokenizer {
     }
 
     pub fn decode_token(&self, id: i32) -> String {
-        String::from_utf8_lossy(&self.decode_token_bytes(id)).into_owned()
+        String::from_utf8_lossy(self.decode_token_bytes_slice(id)).into_owned()
     }
 
     pub fn decode(&self, ids: &[i32]) -> String {
@@ -1308,7 +1391,7 @@ impl BpeTokenizer {
         let mut out = String::new();
         for &id in ids {
             if id == TOK_BOS || id == TOK_EOS { continue; }
-            out.push_str(&dec.push_bytes(&self.decode_token_bytes(id)));
+            out.push_str(&dec.push_bytes(self.decode_token_bytes_slice(id)));
         }
         out.push_str(&dec.finish());
         out
@@ -2173,5 +2256,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_decode_token_bytes_slice_matches_owned_and_permit_releases() {
+        let (b2c, c2b) = build_byte_unicode_maps();
+        let mut vocab = HashMap::new();
+        let mut id_to_piece = vec![String::new(); 4];
+        id_to_piece[0] = "a".to_string();
+        id_to_piece[2] = "hello".to_string();
+        vocab.insert("a".to_string(), 0);
+        vocab.insert("hello".to_string(), 2);
+        let id_bytes = build_id_bytes(&id_to_piece, &c2b);
+        let (byte_token_id, sym_to_vocab_id, merges_u64) =
+            build_integer_bpe_tables(&vocab, id_to_piece.len(), &b2c, &[]);
+        let tok = BpeTokenizer {
+            vocab,
+            id_to_piece,
+            id_bytes,
+            byte_token_id,
+            sym_to_vocab_id,
+            merges_u64,
+            added_tokens: Vec::new(),
+            added_trie: SpecialTokenTrie::from_pairs(std::iter::empty()),
+            grounding_tokens: Vec::new(),
+            byte_to_char: b2c,
+            global_chunk_cache: RwLock::new(HashMap::new()),
+            prefix_cache: Mutex::new(PrefixTokCache::default()),
+        };
+        for id in [-1, 0, 1, 2, 4, i32::MAX] {
+            assert_eq!(tok.decode_token_bytes_slice(id), tok.decode_token_bytes(id).as_slice());
+        }
+        assert_eq!(tok.decode_token(2), "hello");
+        assert_eq!(tok.decode(&[TOK_BOS, 2, TOK_EOS]), "hello");
+
+        let before = TOKENIZE_WORKERS_IN_FLIGHT.load(Ordering::Relaxed);
+        {
+            let p1 = TokenizeWorkerPermit::acquire(2);
+            let p2 = TokenizeWorkerPermit::acquire(100);
+            let cap = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 16);
+            assert!(p1.count + p2.count <= cap);
+            assert!(TOKENIZE_WORKERS_IN_FLIGHT.load(Ordering::Relaxed) <= cap);
+        }
+        assert_eq!(TOKENIZE_WORKERS_IN_FLIGHT.load(Ordering::Relaxed), before);
     }
 }
