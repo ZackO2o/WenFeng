@@ -1,4 +1,4 @@
-//! Zero-Dependency Pure-Rust Native Image Decoders (PNG + JPEG + GIF + BMP + PPM).
+//! Pure-Rust native image decoders (PNG, JPEG, GIF, BMP, PPM; optional WebP).
 //! Replaces external `python3` + PIL subprocesses completely with memory-safe, bounded pure-Rust decoding.
 
 pub const MAX_DECODE_DIM: usize = 16384;
@@ -28,7 +28,93 @@ pub fn decode_image_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String
     if (bytes.starts_with(b"P6") || bytes.starts_with(b"P5")) && bytes[2].is_ascii_whitespace() {
         return decode_netpbm(bytes);
     }
+    #[cfg(feature = "webp")]
+    {
+        if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            return decode_webp_rgb8(bytes);
+        }
+        Err("unsupported image format (supports PNG, JPEG, GIF, BMP, PPM/PGM, static WebP)".into())
+    }
+    #[cfg(not(feature = "webp"))]
     Err("unsupported image format (pure-Rust decoder supports PNG, JPEG, GIF, BMP, PPM/PGM)".into())
+}
+
+#[cfg(feature = "webp")]
+fn decode_webp_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+        .map_err(|error| format!("invalid WebP header: {error}"))?;
+    if decoder.is_animated() {
+        return Err("animated WebP is not supported".into());
+    }
+    let (w, h) = decoder.dimensions();
+    let (w, h) = (w as usize, h as usize);
+    check_dims(w, h)?;
+    let alpha = decoder.has_alpha();
+    let len = w.checked_mul(h)
+        .and_then(|pixels| pixels.checked_mul(if alpha { 4 } else { 3 }))
+        .filter(|&len| len <= MAX_DECODED_BYTES && decoder.output_buffer_size() == Some(len))
+        .ok_or("invalid WebP output buffer size")?;
+    decoder.set_memory_limit(MAX_DECODED_BYTES);
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).map_err(|_| "cannot allocate WebP output buffer")?;
+    pixels.resize(len, 0);
+    decoder.read_image(&mut pixels).map_err(|error| format!("invalid WebP image: {error}"))?;
+    if alpha {
+        // Drop alpha in place, matching the existing PNG -> RGB8 path.
+        for i in 0..w * h {
+            let [r, g, b] = [pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2]];
+            pixels[i * 3..i * 3 + 3].copy_from_slice(&[r, g, b]);
+        }
+        pixels.truncate(w * h * 3);
+    }
+    Ok((w, h, pixels))
+}
+
+#[cfg(all(test, feature = "webp"))]
+mod webp_tests {
+    use super::decode_image_rgb8;
+
+    // 2x2 fixtures generated with Pillow's WebP writer. No external files required.
+    const LOSSY: &str = "524946463e000000574542505650382032000000d001009d012a0200020000800825a00274ba01f80003b000fefcb84bffa9c7e4e3f271fdc97ffd8027d8027d8027fd7c3000";
+    const LOSSLESS: &str = "5249464640000000574542505650384c340000002f014000001f201440fc4f2c61e494089980c5904042fd4f0dd40420c0c6ac3c5239cd7f94b4c5e71dd4b46dc0e237e988e87f1c";
+    const RGBA: &str = "5249464648000000574542505650384c3b0000002f014000101f201440fc4f2c61e494089980c5904042fd4f0dd40420c0c6ac3c52390904883c4b0ecc8a88126de3e37da869db80c56fd211d1ff3800";
+    const ANIMATED: &str = "524946468600000057454250565038580a00000002000000010000010000414e494d06000000000000000000414e4d462a000000000000000000010000010000640000025650384c110000002f014000000750bc5254a6ff8188e87f0000414e4d4628000000000000000000010000010000640000005650384c0f0000002f014000000710d1fffe0722a2ff0100";
+
+    fn decode_hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn lossy_webp_rgb() {
+        let (w, h, rgb) = decode_image_rgb8(&decode_hex(LOSSY)).unwrap();
+        assert_eq!((w, h, rgb.len()), (2, 2, 12));
+        for pixel in rgb.chunks_exact(3) {
+            for (value, want) in pixel.iter().zip([20, 120, 50]) {
+                assert!(value.abs_diff(want) <= 8, "unexpected lossy pixel {pixel:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn lossless_and_alpha_webp_rgb() {
+        let expected = [20, 120, 50, 100, 1, 2, 3, 200, 4, 5, 6, 150];
+        for data in [LOSSLESS, RGBA] {
+            let (w, h, rgb) = decode_image_rgb8(&decode_hex(data)).unwrap();
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(rgb, expected);
+        }
+    }
+
+    #[test]
+    fn reject_animated_truncated_and_oversized_webp() {
+        assert!(decode_image_rgb8(&decode_hex(ANIMATED)).unwrap_err().contains("animated"));
+        let input = decode_hex(LOSSLESS);
+        assert!(decode_image_rgb8(&input[..24]).is_err());
+        let mut over_limit = input;
+        // VP8L header: set both 14-bit dimensions to 0x3fff + 1, beyond the pixel limit.
+        over_limit[21..25].copy_from_slice(&0x0fff_ffff_u32.to_le_bytes());
+        assert!(decode_image_rgb8(&over_limit).unwrap_err().contains("dimensions out of bounds"));
+    }
 }
 
 fn check_dims(w: usize, h: usize) -> Result<(), String> {
