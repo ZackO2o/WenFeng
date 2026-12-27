@@ -81,23 +81,10 @@ impl RequestThinkingGuard {
                             .ok()
                             .and_then(|s| s.parse::<u32>().ok())
                             .unwrap_or(6144);
-                        if cap_low == 0 {
-                            0
-                        } else if max_tokens <= 4096 {
-                            // Mid-window (2048..=4096): cap low effort at 7/32 so medium/high can
-                            // keep >= 2,944 answer tokens (e.g. full Pelican SVG XML) while staying monotonic.
-                            cap_low.min(max_tokens.saturating_mul(7) / 32)
-                        } else {
-                            cap_low.min(max_tokens / 2)
-                        }
+                        if cap_low == 0 { 0 } else { cap_low.min(max_tokens / 2) }
                     } else {
                         let lc = (cfg.max_thinking_tokens / 8).max(128).min(256);
                         if max_tokens > 64 { lc.min(max_tokens / 3) } else { lc }
-                    };
-                    let med_cap = if cfg.answer_reserve_tokens > 0 && max_tokens >= 3072 && max_tokens <= 6144 {
-                        cfg.max_thinking_tokens.min(max_tokens / 4).max(low_cap)
-                    } else {
-                        cfg.max_thinking_tokens.max(low_cap)
                     };
                     let cap = if effort <= 10 {
                         // reasoning_effort="minimal": ultra-brief thinking cap
@@ -106,22 +93,23 @@ impl RequestThinkingGuard {
                         // reasoning_effort="low": keep rich reasoning headroom on long requests
                         low_cap
                     } else if effort <= 60 {
-                        // reasoning_effort="medium": monotonically >= low_cap
-                        med_cap
+                        // reasoning_effort="medium": at least cfg.max_thinking_tokens and never below low_cap
+                        cfg.max_thinking_tokens.max(low_cap)
                     } else if effort <= 90 {
                         // reasoning_effort="high": 1.5x default, monotonically >= medium,
-                        // while protecting >= 2,944 answer tokens on 4096-token requests (1,152 think cap)
-                        // so complex SVG/code generations complete cleanly with `</svg>` and `finish_reason="stop"`.
+                        // keeping >= 2,560 thinking tokens on 4096-token requests so multi-step
+                        // math/reasoning (e.g. Collatz 996 high, ~1500-2100 think tokens) never gets
+                        // force-cut mid-thought while still protecting >= 1,536 answer tokens.
                         let raw_high = (cfg.max_thinking_tokens.saturating_mul(3) / 2)
                             .max(low_cap.saturating_mul(5) / 4);
                         if cfg.answer_reserve_tokens > 0 && max_tokens >= 3072 && max_tokens <= 8192 {
                             let min_ans_res = std::env::var("WENFENG_HIGH_ANSWER_RESERVE")
                                 .ok()
                                 .and_then(|s| s.parse::<u32>().ok())
-                                .unwrap_or(2944)
-                                .min(max_tokens.saturating_mul(23) / 32);
+                                .unwrap_or(1536)
+                                .min(max_tokens / 2);
                             let protected = max_tokens.saturating_sub(min_ans_res);
-                            raw_high.min(protected.max(med_cap))
+                            raw_high.min(protected.max(cfg.max_thinking_tokens.max(low_cap)))
                         } else {
                             raw_high
                         }
@@ -297,8 +285,8 @@ mod tests {
     fn test_budget_forces_think_end() {
         let cfg = ThinkingGuardConfig::default();
         let mut g = RequestThinkingGuard::new(true, 4096, 50, None, &cfg);
-        assert_eq!(g.effective_budget(), 1024);
-        for step in 1..1024 {
+        assert_eq!(g.effective_budget(), 2048);
+        for step in 1..2048 {
             let mut tok = 100 + (step as i32 % 5000);
             assert_eq!(g.filter_token(&mut tok), GuardTrigger::None);
         }
@@ -417,14 +405,14 @@ mod tests {
         let g_low = RequestThinkingGuard::new(true, 512, 25, None, &cfg);
         assert_eq!(g_low.effective_budget(), 170); // min(256, 512/3) = 170
         let g_low_big = RequestThinkingGuard::new(true, 4096, 25, None, &cfg);
-        assert_eq!(g_low_big.effective_budget(), 896); // 4096*7/32 = 896
+        assert_eq!(g_low_big.effective_budget(), 2048); // min(6144, 4096/2) = 2048
         let g_med_big = RequestThinkingGuard::new(true, 4096, 50, None, &cfg);
-        assert_eq!(g_med_big.effective_budget(), 1024); // 4096/4 = 1024
+        assert_eq!(g_med_big.effective_budget(), 2048);
         let g_low_16k = RequestThinkingGuard::new(true, 16384, 25, None, &cfg);
         assert_eq!(g_low_16k.effective_budget(), 6144); // min(6144, 16384/2) = 6144
         let g_high = RequestThinkingGuard::new(true, 4096, 85, None, &cfg);
-        assert_eq!(g_high.effective_budget(), 1152); // preserves >= 2944 answer tokens for 4096-tok SVG/code
-        assert!(g_low_big.effective_budget() < g_med_big.effective_budget());
+        assert_eq!(g_high.effective_budget(), 2560); // >= 2560 think headroom + >= 1536 answer reserve
+        assert!(g_low_big.effective_budget() <= g_med_big.effective_budget());
         assert!(g_med_big.effective_budget() < g_high.effective_budget());
         let g_tiny = RequestThinkingGuard::new(true, 32, 50, None, &cfg);
         assert_eq!(g_tiny.effective_budget(), 16); // reserves half for final answer!
