@@ -443,6 +443,8 @@ pub struct StreamToolParser {
     reasoning_buffering: bool,
     in_reasoning_region: bool,
     eat_one_leading_nl: bool,
+    /// A lone `\r` held while `eat_one_leading_nl` waits for a possible `\n` across chunk boundaries.
+    held_leading_cr: bool,
     pending: String,
     tool_buf: String,
     /// O(N) watermark tracking the furthest byte offset already scanned for closing tool tags.
@@ -477,6 +479,7 @@ impl StreamToolParser {
             reasoning_buffering: false,
             in_reasoning_region: false,
             eat_one_leading_nl: false,
+            held_leading_cr: false,
             pending: String::new(),
             tool_buf: String::new(),
             scan_pos: 0,
@@ -502,6 +505,7 @@ impl StreamToolParser {
             reasoning_buffering: false,
             in_reasoning_region: false,
             eat_one_leading_nl: false,
+            held_leading_cr: false,
             pending: String::new(),
             tool_buf: String::new(),
             scan_pos: 0,
@@ -1123,18 +1127,28 @@ impl StreamToolParser {
         emit_text: &mut String,
         emit_calls: &mut Vec<ParsedToolCall>,
     ) {
+        let held_cr = std::mem::take(&mut self.held_leading_cr);
         if self.eat_one_leading_nl {
             if let Some(r) = delta.strip_prefix("\r\n") {
                 delta = r;
                 self.eat_one_leading_nl = false;
+                if held_cr {
+                    emit_text.push('\r');
+                }
             } else if let Some(r) = delta.strip_prefix('\n') {
                 delta = r;
                 self.eat_one_leading_nl = false;
-            } else if delta == "\r" {
+            } else if delta == "\r" && !held_cr {
+                self.held_leading_cr = true;
                 return;
             } else {
                 self.eat_one_leading_nl = false;
+                if held_cr {
+                    emit_text.push('\r');
+                }
             }
+        } else if held_cr {
+            emit_text.push('\r');
         }
         if delta.is_empty() {
             return;
@@ -1313,6 +1327,7 @@ impl StreamToolParser {
     /// Flush any buffered reasoning suffix at the `</think>` boundary (strip-only; resets state for answer mode).
     pub fn flush_reasoning_boundary(&mut self) -> String {
         self.eat_one_leading_nl = false;
+        self.held_leading_cr = false;
         self.eat_one_reasoning_nl = false;
         self.in_reasoning_region = false;
         let mut out = String::new();
@@ -1357,7 +1372,11 @@ impl StreamToolParser {
         self.in_reasoning_region = false;
         self.buffering_tools = false;
         self.eat_one_reasoning_nl = false;
+        self.eat_one_leading_nl = false;
         if reasoning && std::mem::take(&mut self.held_reasoning_cr) {
+            emit_text.push('\r');
+        }
+        if !reasoning && std::mem::take(&mut self.held_leading_cr) {
             emit_text.push('\r');
         }
         if !self.pending.is_empty() {
@@ -2328,5 +2347,31 @@ mod tests {
         assert!(c0.is_empty() && c2.is_empty());
         assert!(p.take_parse_error().is_none());
         assert_eq!(format!("{t0}{t1}{t2}"), "\nAnswer", "answer newline must be preserved after think boundary");
+    }
+
+    #[test]
+    fn test_content_stripped_block_cr_is_chunk_invariant() {
+        let block = "<tool_call>{\"name\":\"bash\",\"arguments\":{\"cmd\":\"ls\"}}</tool_call>";
+        // 1. Lone `\r` followed by non-`\n` text must preserve `\r` across chunk splits.
+        let run = |chunks: &[&str]| -> (String, usize) {
+            let mut p = StreamToolParser::new(false, vec!["bash".into()]);
+            let mut out = String::new();
+            let mut n_calls = 0usize;
+            for ch in chunks {
+                let (t, c) = p.push_content(ch);
+                out.push_str(&t);
+                n_calls += c.len();
+            }
+            let (t, c) = p.finish();
+            out.push_str(&t);
+            n_calls += c.len();
+            (out, n_calls)
+        };
+        assert_eq!(run(&[block, "\rhello"]), ("\rhello".to_string(), 1));
+        assert_eq!(run(&[block, "\r", "hello"]), ("\rhello".to_string(), 1));
+        assert_eq!(run(&[block, "\r"]), ("\r".to_string(), 1));
+        // 2. Split CRLF (`\r` + `\nAfter`) still consumes the single post-block newline cleanly.
+        assert_eq!(run(&[block, "\r\nAfter"]), ("After".to_string(), 1));
+        assert_eq!(run(&[block, "\r", "\nAfter"]), ("After".to_string(), 1));
     }
 }

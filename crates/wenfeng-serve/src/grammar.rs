@@ -305,9 +305,8 @@ impl JsonSchemaSpec {
         // `items`, `oneOf`, `allOf`, `not`, `patternProperties`, `dependencies`,
         // `propertyNames`, `if`/`then`/`else`, `contains`, `unevaluatedProperties`,
         // nested `properties`, ...) now errors here instead of being silently ignored.
-        const ALLOWED_PROPERTY_KEYWORDS: [&str; 8] = [
+        const ALLOWED_PROPERTY_KEYWORDS: [&str; 7] = [
             "$schema",
-            "additionalProperties",
             "anyOf",
             "default",
             "description",
@@ -341,6 +340,11 @@ impl JsonSchemaSpec {
         // Root keywords outside the allowlist are rejected (fail-closed) before any
         // other check, so unenforced keywords can never be silently ignored.
         check_keywords(obj, &ALLOWED_ROOT_KEYWORDS, "'schema'")?;
+        if let Some(root_type) = obj.get("type") {
+            if root_type.as_str() != Some("object") {
+                return Err("'schema' root 'type' must be \"object\"".into());
+            }
+        }
         let props_obj = obj
             .get("properties")
             .and_then(|v| v.as_obj())
@@ -356,7 +360,10 @@ impl JsonSchemaSpec {
                 return Err("'additionalProperties' must be a boolean (object form is not enforced)".into());
             }
         }
-        if let Some(req) = obj.get("required").and_then(|v| v.as_arr()) {
+        if let Some(req_val) = obj.get("required") {
+            let req = req_val
+                .as_arr()
+                .ok_or("'required' must be an array of property names")?;
             for r in req {
                 let Some(rk) = r.as_str() else {
                     return Err("'required' entries must be strings".into());
@@ -1645,5 +1652,36 @@ mod tests {
             r#"{"type":"object","properties":{"a":{"anyOf":[{"type":"string"},{"type":"null"}]}}}"#
         ))
         .is_ok());
+    }
+
+    #[test]
+    fn test_validate_strict_rejects_non_object_root_type_non_array_required_and_prop_additional_properties() {
+        // Non-object root `type` must be rejected even when `properties` is present.
+        for bad_root in [
+            r#"{"type":"string","properties":{"a":{"type":"string"}}}"#,
+            r#"{"type":"array","properties":{"a":{"type":"string"}}}"#,
+            r#"{"type":["object","null"],"properties":{"a":{"type":"string"}}}"#,
+            r#"{"type":"bogus","properties":{"a":{"type":"string"}}}"#,
+        ] {
+            assert!(
+                JsonSchemaSpec::validate_strict(&schema_val(bad_root)).is_err(),
+                "non-object root type must be rejected: {bad_root}"
+            );
+        }
+        // Non-array `required` must be rejected rather than silently ignored.
+        for bad_req in [
+            r#"{"type":"object","properties":{"a":{"type":"string"}},"required":"a"}"#,
+            r#"{"type":"object","properties":{"a":{"type":"string"}},"required":true}"#,
+        ] {
+            assert!(
+                JsonSchemaSpec::validate_strict(&schema_val(bad_req)).is_err(),
+                "non-array required must be rejected: {bad_req}"
+            );
+        }
+        // Property-level `additionalProperties` is not enforced by `from_json_val` and must be rejected.
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(
+            r#"{"type":"object","properties":{"meta":{"type":"object","additionalProperties":false}}}"#
+        ))
+        .is_err());
     }
 }
