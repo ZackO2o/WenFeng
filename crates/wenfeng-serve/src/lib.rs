@@ -4681,6 +4681,15 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     }
     let (mut params, effort_str) = extract_sampling(&val, state, default_chat_thinking());
     params.has_tools = has_tools;
+    let want_chat_logprobs = val
+        .get("logprobs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let top_logprobs_n = val
+        .get("top_logprobs")
+        .and_then(|v| v.as_i64())
+        .map(|n| n.clamp(0, 20) as usize)
+        .unwrap_or(0);
     // Parse OpenAI `response_format` (`json_object` / `json_schema` / `vision_box_2d`) and align to official `## Response Format:` section!
     // v1.14.1 added `vision_box_2d` — handled before the shared resolver below
     // (resolve_format_directive returns NotSet for any other type, so the two
@@ -5071,8 +5080,11 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         let mut reasoning = String::new();
         let mut content = String::new();
         let want_audit = params.confidence_audit;
-        let prompt_ids_for_audit = if want_audit { Some(prompt_ids.clone()) } else { None };
-        let mut gen_tokens_for_audit: Vec<i32> = if want_audit { Vec::with_capacity(256) } else { Vec::new() };
+        let want_lp_obj = want_chat_logprobs && vision_images.is_empty();
+        let need_post_lp = want_audit || want_lp_obj;
+        let prompt_ids_for_lp = if need_post_lp { Some(prompt_ids.clone()) } else { None };
+        let mut gen_tokens_for_lp: Vec<i32> = if need_post_lp { Vec::with_capacity(256) } else { Vec::new() };
+        let mut ans_tok_indices: Vec<usize> = if want_lp_obj { Vec::with_capacity(128) } else { Vec::new() };
         let (comp_toks, aborted) = run_generation(
             stream,
             state,
@@ -5083,9 +5095,13 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             sys_prefix_split_pos,
             loop_test,
             |tok| {
-                if want_audit {
-                    gen_tokens_for_audit.push(tok);
-                }
+                let gen_idx = if need_post_lp {
+                    let idx = gen_tokens_for_lp.len();
+                    gen_tokens_for_lp.push(tok);
+                    Some(idx)
+                } else {
+                    None
+                };
                 if tok == TOKEN_THINK_END {
                     if in_think {
                         reasoning.push_str(&think_dec.finish());
@@ -5103,9 +5119,23 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     true
                 } else {
                     let piece = ans_dec.push_bytes(raw_b);
-                    if piece.is_empty() { return true; }
+                    if piece.is_empty() {
+                        if let Some(idx) = gen_idx {
+                            if want_lp_obj {
+                                ans_tok_indices.push(idx);
+                            }
+                        }
+                        return true;
+                    }
                     let (emit, stopped) = stop_flt.push(&piece);
                     content.push_str(&emit);
+                    if !stopped || !emit.is_empty() {
+                        if let Some(idx) = gen_idx {
+                            if want_lp_obj {
+                                ans_tok_indices.push(idx);
+                            }
+                        }
+                    }
                     if stopped {
                         hit_stop = true;
                         return false;
@@ -5175,7 +5205,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     eprintln!("[WenFeng Guard] req={req_id} loop_detected mapped to standard finish_reason={tc_finish} (comp_toks={comp_toks})");
                 }
                 let resp = format!(
-                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_field},\"reasoning_content\":\"{}\",\"tool_calls\":{tc_json}}},\"finish_reason\":\"{tc_finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
+                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_field},\"reasoning_content\":\"{}\",\"tool_calls\":{tc_json}}},\"logprobs\":null,\"finish_reason\":\"{tc_finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
                     unix_ts(), json_escape(&reasoning),
                     prompt_len, comp_toks, reasoning_toks, prompt_len + comp_toks as usize, cached_toks, reasoning_toks
                 );
@@ -5199,13 +5229,32 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         if loop_detected {
             eprintln!("[WenFeng Guard] req={req_id} loop_detected mapped to standard finish_reason={fin_reason} (comp_toks={comp_toks})");
         }
+        let post_lps = if need_post_lp {
+            prompt_ids_for_lp
+                .as_deref()
+                .and_then(|pids| eval_reply_token_logprobs(state, pids, &gen_tokens_for_lp, plugin))
+        } else {
+            None
+        };
+        let logprobs_field = if want_lp_obj {
+            if let Some(ref lps) = post_lps {
+                format_chat_logprobs_json(&state.tok, &gen_tokens_for_lp, lps, &ans_tok_indices, top_logprobs_n)
+            } else {
+                "null".to_string()
+            }
+        } else {
+            "null".to_string()
+        };
         let audit_suffix = if want_audit {
-            if let Some(ref pids) = prompt_ids_for_audit {
-                if let Some(rep) = compute_confidence_audit_for_reply(state, pids, &gen_tokens_for_audit, plugin) {
-                    format!(",\"confidence_audit\":{}", rep.to_json())
-                } else {
-                    String::new()
-                }
+            if let Some(ref lps) = post_lps {
+                let rep = build_confidence_audit(&gen_tokens_for_lp, lps, 0.25, 8, |sl| {
+                    let mut b = Vec::new();
+                    for &t in sl {
+                        b.extend_from_slice(state.tok.decode_token_bytes_slice(t));
+                    }
+                    String::from_utf8_lossy(&b).into_owned()
+                });
+                format!(",\"confidence_audit\":{}", rep.to_json())
             } else {
                 String::new()
             }
@@ -5213,7 +5262,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             String::new()
         };
         let resp = format!(
-            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"reasoning_content\":\"{}\"}},\"finish_reason\":\"{fin_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}{audit_suffix}}}",
+            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"reasoning_content\":\"{}\"}},\"logprobs\":{logprobs_field},\"finish_reason\":\"{fin_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"reasoning_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}}}{audit_suffix}}}",
             unix_ts(), json_escape(&content), json_escape(&reasoning),
             prompt_len, comp_toks, reasoning_toks, prompt_len + comp_toks as usize, cached_toks, reasoning_toks
         );
@@ -8035,32 +8084,26 @@ fn load_glp_into_state(
     Ok((meta, t0.elapsed().as_secs_f64() * 1e3))
 }
 
-/// Computes exact 0-ULP per-token logprob confidence audit for a completed reply.
+/// Computes exact 0-ULP FP32 per-token logprobs for a completed reply.
 /// On live GPU, reuses the already-resident Radix KV prefix cache via `GpuCommand::EvalPromptLogprobs`
-/// so only the generated answer tokens are scored (~20–50ms) with ZERO impact on hot decode CUDA graphs.
-fn compute_confidence_audit_for_reply(
+/// so only the generated tokens are scored (~20–50ms) with ZERO impact on hot decode CUDA graphs.
+fn eval_reply_token_logprobs(
     state: &AppState,
     prompt_ids: &[i32],
     gen_tokens: &[i32],
     plugin: PluginBinding,
-) -> Option<ConfidenceAuditSummary> {
+) -> Option<Vec<Option<f64>>> {
     if gen_tokens.is_empty() {
         return None;
     }
     let Some(ref gpu_tx) = state.gpu_tx else {
-        // Deterministic synthetic audit in --dry-verify mode for end-to-end protocol testing.
+        // Deterministic synthetic logprobs in --dry-verify mode for end-to-end protocol testing.
         let lps: Vec<Option<f64>> = gen_tokens
             .iter()
             .enumerate()
             .map(|(i, _)| Some(if i % 5 == 3 { -1.8 } else { -0.05 }))
             .collect();
-        return Some(build_confidence_audit(gen_tokens, &lps, 0.25, 8, |sl| {
-            let mut b = Vec::new();
-            for &t in sl {
-                b.extend_from_slice(state.tok.decode_token_bytes_slice(t));
-            }
-            String::from_utf8_lossy(&b).into_owned()
-        }));
+        return Some(lps);
     };
     let mut full = Vec::with_capacity(prompt_ids.len() + gen_tokens.len());
     full.extend_from_slice(prompt_ids);
@@ -8092,8 +8135,88 @@ fn compute_confidence_audit_for_reply(
     }
     let (all_lps, _, _) = reply_rx.recv_timeout(Duration::from_secs(60)).ok()?.ok()?;
     let start = prompt_ids.len().min(all_lps.len());
-    let gen_lps = &all_lps[start..];
-    Some(build_confidence_audit(gen_tokens, gen_lps, 0.25, 8, |sl| {
+    Some(all_lps[start..].to_vec())
+}
+
+/// Formats OpenAI-standard `choices[0].logprobs` JSON object from exact 0-ULP per-token logprobs.
+fn format_chat_logprobs_json(
+    tok: &BpeTokenizer,
+    gen_tokens: &[i32],
+    gen_lps: &[Option<f64>],
+    ans_indices: &[usize],
+    top_logprobs_n: usize,
+) -> String {
+    format_chat_logprobs_json_with(
+        gen_tokens,
+        gen_lps,
+        ans_indices,
+        top_logprobs_n,
+        |tid| tok.decode_token_bytes_slice(tid),
+    )
+}
+
+fn format_chat_logprobs_json_with<'a, F>(
+    gen_tokens: &[i32],
+    gen_lps: &[Option<f64>],
+    ans_indices: &[usize],
+    top_logprobs_n: usize,
+    decode_bytes: F,
+) -> String
+where
+    F: Fn(i32) -> &'a [u8],
+{
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(ans_indices.len() * 64 + 24);
+    out.push_str("{\"content\":[");
+    let mut emitted = 0usize;
+    for &idx in ans_indices {
+        let Some(&tid) = gen_tokens.get(idx) else { continue };
+        let Some(raw_lp) = gen_lps.get(idx).copied().flatten() else { continue };
+        if raw_lp.is_nan() {
+            continue;
+        }
+        let lp = if raw_lp.is_infinite() { -100.0 } else { raw_lp.min(0.0) };
+        let raw_b = decode_bytes(tid);
+        let tok_s = json_escape(&String::from_utf8_lossy(raw_b));
+        if emitted > 0 {
+            out.push(',');
+        }
+        emitted += 1;
+        let _ = write!(out, "{{\"token\":\"{tok_s}\",\"logprob\":{lp:.6},\"bytes\":[");
+        for (bi, &b) in raw_b.iter().enumerate() {
+            if bi > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{b}");
+        }
+        out.push_str("],\"top_logprobs\":[");
+        if top_logprobs_n > 0 {
+            let _ = write!(out, "{{\"token\":\"{tok_s}\",\"logprob\":{lp:.6},\"bytes\":[");
+            for (bi, &b) in raw_b.iter().enumerate() {
+                if bi > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{b}");
+            }
+            out.push_str("]}");
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Computes exact 0-ULP per-token logprob confidence audit for a completed reply.
+/// On live GPU, reuses the already-resident Radix KV prefix cache via `GpuCommand::EvalPromptLogprobs`
+/// so only the generated answer tokens are scored (~20–50ms) with ZERO impact on hot decode CUDA graphs.
+fn compute_confidence_audit_for_reply(
+    state: &AppState,
+    prompt_ids: &[i32],
+    gen_tokens: &[i32],
+    plugin: PluginBinding,
+) -> Option<ConfidenceAuditSummary> {
+    let gen_lps = eval_reply_token_logprobs(state, prompt_ids, gen_tokens, plugin)?;
+    Some(build_confidence_audit(gen_tokens, &gen_lps, 0.25, 8, |sl| {
         let mut b = Vec::new();
         for &t in sl {
             b.extend_from_slice(state.tok.decode_token_bytes_slice(t));
@@ -11701,5 +11824,39 @@ mod tests {
         assert_eq!(strip_reasoning_tool_blocks("hi <｜DSML｜ invoke name=\"ping\"/>"), "hi");
         // Untouched whitespace-padded reasoning without DSML is returned verbatim.
         assert_eq!(strip_reasoning_tool_blocks("  plain thought  "), "  plain thought  ");
+    }
+
+    #[test]
+    fn test_format_chat_logprobs_json_openai_schema() {
+        let toks = [101, 102, 103];
+        let lps = [Some(-0.0125), Some(-0.5), Some(f64::NEG_INFINITY)];
+        let ans_idx = [0usize, 1, 2];
+        let decode = |tid: i32| -> &'static [u8] {
+            match tid {
+                101 => b"ALPHA",
+                102 => "你好".as_bytes(),
+                _ => b"\"ok\"",
+            }
+        };
+        let s0 = format_chat_logprobs_json_with(&toks, &lps, &ans_idx, 0, decode);
+        let j0 = parse_json(&s0).expect("valid logprobs json (top=0)");
+        let c0 = j0.get("content").and_then(|v| v.as_arr()).expect("content array");
+        assert_eq!(c0.len(), 3);
+        assert_eq!(c0[0].get("token").and_then(|v| v.as_str()), Some("ALPHA"));
+        assert_eq!(c0[0].get("bytes").and_then(|v| v.as_arr()).map(|a| a.len()), Some(5));
+        assert_eq!(c0[0].get("top_logprobs").and_then(|v| v.as_arr()).map(|a| a.len()), Some(0));
+        assert_eq!(c0[1].get("token").and_then(|v| v.as_str()), Some("你好"));
+        assert_eq!(c0[1].get("bytes").and_then(|v| v.as_arr()).map(|a| a.len()), Some(6));
+        assert_eq!(c0[2].get("token").and_then(|v| v.as_str()), Some("\"ok\""));
+        assert_eq!(c0[2].get("logprob").and_then(|v| v.as_f64()), Some(-100.0));
+
+        let s2 = format_chat_logprobs_json_with(&toks, &lps, &ans_idx, 2, decode);
+        let j2 = parse_json(&s2).expect("valid logprobs json (top=2)");
+        let c2 = j2.get("content").and_then(|v| v.as_arr()).expect("content array");
+        assert_eq!(c2[0].get("top_logprobs").and_then(|v| v.as_arr()).map(|a| a.len()), Some(1));
+        assert_eq!(
+            c2[0].get("top_logprobs").and_then(|v| v.as_arr()).and_then(|a| a[0].get("token")).and_then(|v| v.as_str()),
+            Some("ALPHA")
+        );
     }
 }

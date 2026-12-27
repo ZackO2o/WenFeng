@@ -612,12 +612,26 @@ fn unfilter_png_pass(
     Ok(recon)
 }
 
+/// Composites a foreground color sample `c` onto a white `(255)` background
+/// using straight alpha `a`. Opaque pixels (`a == 255`) are returned bit-for-bit unchanged.
+#[inline]
+fn composite_over_white(c: u8, a: u8) -> u8 {
+    if a == 255 {
+        c
+    } else if a == 0 {
+        255
+    } else {
+        ((c as u16 * a as u16 + 255u16 * (255u16 - a as u16) + 127) / 255) as u8
+    }
+}
+
 fn png_extract_pixel_rgb(
     row: &[u8],
     x: usize,
     bit_depth: u8,
     color_type: u8,
     palette: &[[u8; 3]],
+    palette_alpha: &[u8],
 ) -> [u8; 3] {
     let get_sample = |idx: usize| -> u8 {
         match bit_depth {
@@ -649,13 +663,31 @@ fn png_extract_pixel_rgb(
         2 => [get_sample(x * 3), get_sample(x * 3 + 1), get_sample(x * 3 + 2)],
         3 => {
             let idx = get_sample(x) as usize;
-            palette.get(idx).copied().unwrap_or([0, 0, 0])
+            let [r, g, b] = palette.get(idx).copied().unwrap_or([0, 0, 0]);
+            let a = palette_alpha.get(idx).copied().unwrap_or(255);
+            [
+                composite_over_white(r, a),
+                composite_over_white(g, a),
+                composite_over_white(b, a),
+            ]
         }
         4 => {
             let g = get_sample(x * 2);
-            [g, g, g]
+            let a = get_sample(x * 2 + 1);
+            let out = composite_over_white(g, a);
+            [out, out, out]
         }
-        6 => [get_sample(x * 4), get_sample(x * 4 + 1), get_sample(x * 4 + 2)],
+        6 => {
+            let r = get_sample(x * 4);
+            let g = get_sample(x * 4 + 1);
+            let b = get_sample(x * 4 + 2);
+            let a = get_sample(x * 4 + 3);
+            [
+                composite_over_white(r, a),
+                composite_over_white(g, a),
+                composite_over_white(b, a),
+            ]
+        }
         _ => [0, 0, 0],
     }
 }
@@ -668,6 +700,7 @@ fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     let mut color_type = 0u8;
     let mut interlace = 0u8;
     let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut palette_alpha: Vec<u8> = Vec::new();
     let mut idat = Vec::new();
     let mut got_ihdr = false;
 
@@ -710,6 +743,12 @@ fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                     palette.push([ch[0], ch[1], ch[2]]);
                 }
             }
+            b"tRNS" => {
+                if color_type == 3 {
+                    palette_alpha.clear();
+                    palette_alpha.extend_from_slice(cdata);
+                }
+            }
             b"IDAT" => idat.extend_from_slice(cdata),
             b"IEND" => break,
             _ => {}
@@ -741,7 +780,7 @@ fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
         for y in 0..h {
             let row = &recon[y * row_bytes..(y + 1) * row_bytes];
             for x in 0..w {
-                let px = png_extract_pixel_rgb(row, x, bit_depth, color_type, &palette);
+                let px = png_extract_pixel_rgb(row, x, bit_depth, color_type, &palette, &palette_alpha);
                 let d = (y * w + x) * 3;
                 rgb[d..d + 3].copy_from_slice(&px);
             }
@@ -765,7 +804,7 @@ fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                 let dy = Y0[p] + py * YS[p];
                 for px_i in 0..pw {
                     let dx = X0[p] + px_i * XS[p];
-                    let px = png_extract_pixel_rgb(row, px_i, bit_depth, color_type, &palette);
+                    let px = png_extract_pixel_rgb(row, px_i, bit_depth, color_type, &palette, &palette_alpha);
                     let d = (dy * w + dx) * 3;
                     rgb[d..d + 3].copy_from_slice(&px);
                 }
@@ -2103,5 +2142,84 @@ mod tests {
         bad_ac.extend_from_slice(&[0xFF, 0xD9]);
         let err = decode_image_rgb8(&bad_ac).unwrap_err();
         assert!(err.contains("invalid JPEG AC category"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_png_alpha_compositing_over_white() {
+        // Helper to build a minimal stored-zlib PNG without external crates.
+        fn make_uncompressed_png(w: u32, h: u32, color_type: u8, extra_chunks: &[(&[u8; 4], &[u8])], scanlines: &[u8]) -> Vec<u8> {
+            fn crc32(data: &[u8]) -> u32 {
+                let mut c = 0xFFFF_FFFFu32;
+                for &b in data {
+                    c ^= b as u32;
+                    for _ in 0..8 {
+                        c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                    }
+                }
+                !c
+            }
+            fn adler32(data: &[u8]) -> u32 {
+                let (mut s1, mut s2) = (1u32, 0u32);
+                for &b in data {
+                    s1 = (s1 + b as u32) % 65521;
+                    s2 = (s2 + s1) % 65521;
+                }
+                (s2 << 16) | s1
+            }
+            fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                let start = out.len();
+                out.extend_from_slice(tag);
+                out.extend_from_slice(data);
+                let crc = crc32(&out[start..]);
+                out.extend_from_slice(&crc.to_be_bytes());
+            }
+            let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+            push_chunk(&mut png, b"IHDR", &ihdr);
+            for (tag, data) in extra_chunks {
+                push_chunk(&mut png, tag, data);
+            }
+            let mut z = vec![0x78, 0x01, 0x01];
+            let len = scanlines.len() as u16;
+            z.extend_from_slice(&len.to_le_bytes());
+            z.extend_from_slice(&(!len).to_le_bytes());
+            z.extend_from_slice(scanlines);
+            z.extend_from_slice(&adler32(scanlines).to_be_bytes());
+            push_chunk(&mut png, b"IDAT", &z);
+            push_chunk(&mut png, b"IEND", &[]);
+            png
+        }
+
+        // 1. RGBA (color_type=6): opaque yellow, transparent black, semi-transparent black.
+        let rgba_row = [
+            0u8,
+            240, 210, 20, 255, // opaque yellow -> exact [240, 210, 20]
+            0, 0, 0, 0,        // transparent black -> white [255, 255, 255]
+            0, 0, 0, 128,      // 50% black on white -> [127, 127, 127]
+        ];
+        let png_rgba = make_uncompressed_png(3, 1, 6, &[], &rgba_row);
+        let (w, h, rgb) = decode_image_rgb8(&png_rgba).expect("rgba png");
+        assert_eq!((w, h), (3, 1));
+        assert_eq!(rgb, vec![240, 210, 20, 255, 255, 255, 127, 127, 127]);
+
+        // 2. Grayscale+Alpha (color_type=4): transparent black + opaque dark gray.
+        let ga_row = [0u8, 0, 0, 40, 255];
+        let png_ga = make_uncompressed_png(2, 1, 4, &[], &ga_row);
+        let (w, h, rgb) = decode_image_rgb8(&png_ga).expect("gray+alpha png");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgb, vec![255, 255, 255, 40, 40, 40]);
+
+        // 3. Indexed palette (color_type=3) + tRNS transparency chunk.
+        let plte = [0u8, 0, 0, 10, 20, 30];
+        let trns = [0u8, 255];
+        let idx_row = [0u8, 0, 1];
+        let png_idx = make_uncompressed_png(2, 1, 3, &[(b"PLTE", &plte), (b"tRNS", &trns)], &idx_row);
+        let (w, h, rgb) = decode_image_rgb8(&png_idx).expect("indexed+tRNS png");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgb, vec![255, 255, 255, 10, 20, 30]);
     }
 }
