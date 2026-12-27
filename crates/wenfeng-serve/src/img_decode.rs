@@ -1489,6 +1489,9 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                                             let rs = br.decode_huff(ach)?;
                                             let r = (rs >> 4) as usize;
                                             let s = rs & 0x0F;
+                                            if s > 10 {
+                                                return Err(format!("invalid JPEG AC category {s}"));
+                                            }
                                             if s == 0 {
                                                 if r == 15 { k += 16; } else { break; }
                                             } else {
@@ -1610,6 +1613,9 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                                         let rs = br.decode_huff(ach)?;
                                         let r = (rs >> 4) as usize;
                                         let s = rs & 0x0F;
+                                        if s > 10 {
+                                            return Err(format!("invalid JPEG AC category {s}"));
+                                        }
                                         if s == 0 {
                                             if r == 15 {
                                                 k += 16;
@@ -1647,7 +1653,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                                             let z = ZIGZAG[k];
                                             if blk[z] != 0 {
                                                 if br.read_bits(1) != 0 && (blk[z] & p1) == 0 {
-                                                    blk[z] += if blk[z] > 0 { p1 } else { m1 };
+                                                    blk[z] = blk[z].saturating_add(if blk[z] > 0 { p1 } else { m1 });
                                                 }
                                             } else {
                                                 if zero_run == 0 {
@@ -1665,7 +1671,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                                     while k <= se {
                                         let z = ZIGZAG[k];
                                         if blk[z] != 0 && br.read_bits(1) != 0 && (blk[z] & p1) == 0 {
-                                            blk[z] += if blk[z] > 0 { p1 } else { m1 };
+                                            blk[z] = blk[z].saturating_add(if blk[z] > 0 { p1 } else { m1 });
                                         }
                                         k += 1;
                                     }
@@ -2063,5 +2069,39 @@ mod tests {
             assert_eq!((w, h), (2, 2));
             assert_eq!(rgb, expected);
         }
+    }
+
+    #[test]
+    fn test_jpeg_progressive_ac_refinement_no_i16_overflow_and_invalid_ac_cat() {
+        let mut prog = vec![0xFF, 0xD8];
+        prog.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        prog.extend(std::iter::repeat(1u8).take(64));
+        prog.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1]);
+        prog.extend(std::iter::repeat(0u8).take(15));
+        prog.push(0x00);
+        prog.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x15, 0x10, 1, 1]);
+        prog.extend(std::iter::repeat(0u8).take(14));
+        prog.extend_from_slice(&[0x02, 0x00]);
+        prog.extend_from_slice(&[0xFF, 0xC2, 0x00, 0x0B, 8, 0x00, 0x08, 0x00, 0x08, 1, 1, 0x11, 0]);
+        prog.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 0, 0, 0x00, 0x00]);
+        prog.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 1, 1, 0x0D, 0x60]);
+        prog.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 1, 1, 0x1D, 0xA0]);
+        prog.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(decode_image_rgb8(&prog).is_ok(), "progressive AC refinement must not panic on i16 overflow");
+
+        let mut bad_ac = vec![0xFF, 0xD8];
+        bad_ac.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        bad_ac.extend(std::iter::repeat(1u8).take(64));
+        bad_ac.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1]);
+        bad_ac.extend(std::iter::repeat(0u8).take(15));
+        bad_ac.push(0x00);
+        bad_ac.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10, 1]);
+        bad_ac.extend(std::iter::repeat(0u8).take(15));
+        bad_ac.push(0x0F);
+        bad_ac.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 8, 0x00, 0x08, 0x00, 0x08, 1, 1, 0x11, 0]);
+        bad_ac.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 0, 63, 0x00, 0x00, 0x00]);
+        bad_ac.extend_from_slice(&[0xFF, 0xD9]);
+        let err = decode_image_rgb8(&bad_ac).unwrap_err();
+        assert!(err.contains("invalid JPEG AC category"), "unexpected error: {err}");
     }
 }

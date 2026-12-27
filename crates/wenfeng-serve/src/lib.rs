@@ -1137,9 +1137,15 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
                     .unwrap_or(trimmed_hdr.len());
                 let tag_word = trimmed_hdr[..word_end].to_ascii_lowercase();
                 let self_closing = trimmed_hdr.ends_with('/');
+                let backtick_quoted = idx > 0
+                    && s.as_bytes()[idx - 1] == b'`'
+                    && s.as_bytes().get(body_start) == Some(&b'`');
                 let after_ws = body_start + (s[body_start..].len() - s[body_start..].trim_start().len());
                 let imm_dsml = find_next_dsml_tag(s, after_ws, false).map_or(false, |(i, _)| i == after_ws);
-                if self_closing {
+                if self_closing || backtick_quoted {
+                    // Self-closing tag or inline Markdown backtick-quoted mention (e.g.
+                    // `` `<｜DSML｜ parameter name="command">` ... `</｜DSML｜ parameter>` ``):
+                    // strip only the tag header so prose between two quoted mentions is never swallowed.
                     pos = body_start;
                 } else if is_container_alias(&tag_word) {
                     if let Some(end) = scan_dsml_block_end(s, idx) {
@@ -1152,18 +1158,17 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
                 } else if is_invoke_alias(&tag_word) {
                     if let Some(end) = scan_dsml_block_end(s, idx) {
                         pos = end;
-                    } else if swallow_unclosed
-                        && (trimmed_hdr.contains('=') || imm_dsml || s[after_ws..].starts_with('{'))
-                    {
+                    } else if swallow_unclosed && (imm_dsml || s[after_ws..].starts_with('{')) {
                         pos = s.len();
                     } else {
                         pos = body_start;
                     }
                 } else if is_param_alias(&tag_word) {
+                    // Issue #50 parity: closed parameter blocks strip completely, while unmatched
+                    // inline `<｜DSML｜ parameter ...>` mentions strip tag-only so non-streaming
+                    // matches `StreamToolParser::new_suppress()` without swallowing trailing prose.
                     pos = if let Some(close_end) = find_depth_matched_dsml_end(s, body_start, is_param_alias) {
                         close_end
-                    } else if swallow_unclosed && trimmed_hdr.contains('=') {
-                        s.len()
                     } else {
                         body_start
                     };
@@ -1370,14 +1375,8 @@ pub(crate) fn strip_dsml_no_tools_content(s: &str) -> String {
     }
     let orig_tr = s.trim_end();
     let cl_tr = cleaned.trim_end();
-    let tail_start = cl_tr
-        .char_indices()
-        .rev()
-        .nth(15)
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    let cl_tail = &cl_tr[tail_start..];
-    if !cl_tail.is_empty() && !orig_tr.ends_with(cl_tail) {
+    let cl_last_word = cl_tr.split_whitespace().last().unwrap_or("");
+    if !cl_last_word.is_empty() && !orig_tr.ends_with(cl_last_word) {
         format!("{cl_tr}\n\n{NO_TOOLS_SUPPRESS_FALLBACK}")
     } else {
         cleaned
@@ -1697,6 +1696,9 @@ pub(crate) struct DsmlScanner {
     /// `<calls> keep <calls> inner </calls>`) from closing the outer tag early and swallowing prose.
     container_depth: usize,
     invoke_depth: usize,
+    /// True once at least one nested DSML tag (e.g. `parameter`) was seen inside the current
+    /// `InvokeBody`; distinguishes genuine truncated invokes from isolated inline prose mentions.
+    saw_body_tag: bool,
 }
 
 impl DsmlScanner {
@@ -1718,6 +1720,7 @@ impl DsmlScanner {
             eof_unclosed: false,
             container_depth: 0,
             invoke_depth: 0,
+            saw_body_tag: false,
         }
     }
 
@@ -1844,6 +1847,7 @@ impl DsmlScanner {
                     self.fname = name_attr;
                     self.body_start = t.header_end;
                     self.cursor = t.header_end;
+                    self.saw_body_tag = false;
                     if t.self_closing {
                         // Self-closing invoke: a complete zero-argument call.
                         let call = ParsedToolCall { name: self.fname.clone(), arguments_json: "{}".to_string() };
@@ -1859,6 +1863,20 @@ impl DsmlScanner {
                         if mode == DsmlScanMode::Eof {
                             if !valid_tool_names.is_empty() && !dsml_name_allowed(&self.fname, valid_tool_names) {
                                 return DsmlStep::Step { drain_to: s.len(), calls: vec![], block_done: true };
+                            }
+                            // Issue #49: an isolated inline `<｜DSML｜ invoke ...>` mention in ordinary
+                            // prose (standalone, zero nested parameter/DSML tags seen, non-empty plain
+                            // prose immediately after `>` rather than `{` JSON or `<` markup) is NOT a
+                            // truncated tool call — drain only the tag header so prose survives without 500.
+                            if !self.in_container && !self.saw_body_tag && !self.strip_mode {
+                                let body_tr = s[self.body_start..].trim_start();
+                                if !body_tr.is_empty() && !body_tr.starts_with('{') && !body_tr.starts_with('<') {
+                                    return DsmlStep::Step {
+                                        drain_to: self.body_start,
+                                        calls: vec![],
+                                        block_done: true,
+                                    };
+                                }
                             }
                             return self.fail(FAIL_INVOKE_UNCLOSED, "invoke block ended without a closing invoke tag");
                         }
@@ -1912,6 +1930,20 @@ impl DsmlScanner {
                             }
                             return DsmlStep::Step { drain_to: t.header_end, calls: vec![], block_done: true };
                         }
+                        // Issue #49: if a standalone `<invoke>` was immediately followed by an inline
+                        // Markdown backtick (`` `<｜DSML｜ invoke name="bash">` ... `</｜DSML｜ invoke>` ``)
+                        // with zero nested parameters, treat it as an inline prose mention rather than
+                        // raising `FAIL_BODY_NO_PARAMS` (chunk-invariant across stream & non-stream).
+                        if !self.in_container
+                            && !self.saw_body_tag
+                            && s.as_bytes().get(self.body_start) == Some(&b'`')
+                        {
+                            return DsmlStep::Step {
+                                drain_to: self.body_start,
+                                calls: vec![],
+                                block_done: true,
+                            };
+                        }
                         let body = &s[self.body_start..ts];
                         return match parse_dsml_invoke_body(body) {
                             Ok(args_json) => {
@@ -1952,6 +1984,21 @@ impl DsmlScanner {
                         };
                     }
                     if !t.is_close && is_param_alias(&t.word) {
+                        // Issue #49: if a standalone invoke tag had ordinary prose before a later
+                        // inline parameter mention (e.g. "The tag `<invoke name="bash">` is followed
+                        // by `<parameter ...>`"), drain only the earlier invoke header rather than
+                        // entering ParamValue and failing with `dsml_param_unterminated`.
+                        if !self.in_container && !self.saw_body_tag && !self.strip_mode {
+                            let before_param = s[self.body_start..ts].trim();
+                            if !before_param.is_empty() && !before_param.starts_with('{') {
+                                return DsmlStep::Step {
+                                    drain_to: self.body_start,
+                                    calls: vec![],
+                                    block_done: true,
+                                };
+                            }
+                        }
+                        self.saw_body_tag = true;
                         if t.self_closing {
                             continue; // zero-value parameter; body parser handles semantics
                         }
@@ -2125,6 +2172,7 @@ impl DsmlScanner {
                             return DsmlStep::Step { drain_to: t.header_end, calls: vec![call], block_done: false };
                         }
                         self.invoke_depth = 0;
+                        self.saw_body_tag = false;
                         self.phase = DsmlPhase::InvokeBody;
                         continue;
                     }
@@ -8072,7 +8120,7 @@ fn handle_events_sse(stream: &mut TcpStream, state: &AppState, query: &str) -> s
     let once = query_param(query, "once")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let recent = state.events.recent(history);
+    let (recent, snapshot_cursor) = state.events.recent_with_cursor(history);
     if once {
         let items: Vec<String> = recent
             .iter()
@@ -8086,12 +8134,12 @@ fn handle_events_sse(stream: &mut TcpStream, state: &AppState, query: &str) -> s
                 )
             })
             .collect();
-        let body = format!("{{\"latest_seq\":{},\"events\":[{}]}}", state.events.latest_seq(), items.join(","));
+        let body = format!("{{\"latest_seq\":{},\"events\":[{}]}}", snapshot_cursor, items.join(","));
         return send_http(stream, "200 OK", "application/json", &body);
     }
     start_sse(stream)?;
-    // When `?history=0` returns empty `recent`, start tailing from `latest_seq()` instead of `0`!
-    let mut last_seq = if recent.is_empty() { state.events.latest_seq() } else { 0u64 };
+    // Use the atomic snapshot cursor so events published between snapshot and `wait_after` are never skipped!
+    let mut last_seq = snapshot_cursor;
     for ev in recent {
         last_seq = last_seq.max(ev.seq);
         let safe_kind = sanitize_sse_single_line(&ev.kind);
@@ -11005,10 +11053,67 @@ mod tests {
         assert_eq!(strip_dsml_tool_blocks(standalone_then_invoke), "Use  to set x. Ex:  End.");
         assert_eq!(strip_reasoning_tool_blocks_preserve_ws(standalone_then_invoke), "Use  to set x. Ex:  End.");
         assert_eq!(strip_reasoning_tool_blocks(standalone_then_invoke), "Use  to set x. Ex:  End.");
-        // Genuinely unclosed parameter with '=' still swallows in answer mode and stays bounded in reasoning.
+        // Issue #50 parity: unmatched open parameter tag strips tag-only in BOTH answer & reasoning
+        // modes (matching StreamToolParser::new_suppress) without swallowing trailing prose.
         let unclosed_param = "Use <｜DSML｜ parameter name=\"x\">partial";
-        assert_eq!(strip_dsml_tool_blocks_preserve_ws(unclosed_param), "Use ");
+        assert_eq!(strip_dsml_tool_blocks_preserve_ws(unclosed_param), "Use partial");
         assert_eq!(strip_reasoning_tool_blocks_preserve_ws(unclosed_param), "Use partial");
+
+        // Issue #49 & #50 natural-prompt regression tests:
+        let inline_param_q = "The opening tag `<｜DSML｜ parameter name=\"command\" string=\"true\">` means X. Follow.";
+        assert_eq!(
+            strip_dsml_tool_blocks_preserve_ws(inline_param_q),
+            "The opening tag `` means X. Follow."
+        );
+        assert_eq!(
+            strip_dsml_no_tools_content(inline_param_q),
+            "The opening tag `` means X. Follow."
+        );
+        // Backtick-quoted open + close parameter mention in two-sentence prose MUST NOT swallow middle prose!
+        let quoted_pair = "The opening tag `<｜DSML｜ parameter name=\"command\">` starts a param. Ends with `</｜DSML｜ parameter>` tag.";
+        assert_eq!(
+            strip_dsml_tool_blocks_preserve_ws(quoted_pair),
+            "The opening tag `` starts a param. Ends with `` tag."
+        );
+        assert_eq!(
+            strip_dsml_no_tools_content(quoted_pair),
+            "The opening tag `` starts a param. Ends with `` tag."
+        );
+        let inline_invoke_q = "The opening tag `<｜DSML｜ invoke name=\"bash\">` means X. Follow.";
+        assert!(matches!(
+            parse_model_tool_calls_ex(inline_invoke_q, &["bash".to_string()]),
+            ToolParseOutcome::None
+        ));
+        assert_eq!(
+            strip_dsml_tool_blocks(inline_invoke_q),
+            "The opening tag `` means X. Follow."
+        );
+        // Combined inline invoke + inline parameter mention in prose must NOT fail with 500!
+        let inline_both_q = "The opening tag `<｜DSML｜ invoke name=\"bash\">` is followed by `<｜DSML｜ parameter name=\"command\">` and a close tag.";
+        assert!(matches!(
+            parse_model_tool_calls_ex(inline_both_q, &["bash".to_string()]),
+            ToolParseOutcome::None
+        ));
+        assert_eq!(
+            strip_dsml_tool_blocks(inline_both_q),
+            "The opening tag `` is followed by `` and a close tag."
+        );
+        // Backtick-quoted open + close invoke mention in prose with tools enabled must NOT fail!
+        let quoted_invoke_pair = "The opening tag `<｜DSML｜ invoke name=\"bash\">` starts a call. Closed with `</｜DSML｜ invoke>` tag.";
+        assert!(matches!(
+            parse_model_tool_calls_ex(quoted_invoke_pair, &["bash".to_string()]),
+            ToolParseOutcome::None
+        ));
+        assert_eq!(
+            strip_dsml_tool_blocks(quoted_invoke_pair),
+            "The opening tag `` starts a call. Closed with `` tag."
+        );
+        // Genuine truncated invoke with parameter body MUST still fail with FAIL_INVOKE_UNCLOSED!
+        let genuine_trunc = "<｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter>";
+        match parse_model_tool_calls_ex(genuine_trunc, &["bash".to_string()]) {
+            ToolParseOutcome::Failed { failure } => assert_eq!(failure.code, FAIL_INVOKE_UNCLOSED),
+            other => panic!("expected FAIL_INVOKE_UNCLOSED for truncated invoke with param, got {other:?}"),
+        }
 
         // MF-2a: strip_mode must not cross-pair an inline `<invoke>` with an unrelated later `</calls>`.
         let cross_close = "Before <｜DSML｜ invoke> keep prose </｜DSML｜ calls> after.";

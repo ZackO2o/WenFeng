@@ -347,15 +347,30 @@ fn raw_tensor_to_bf16(raw: &[u8], dtype: &str) -> Result<Vec<u16>, String> {
 
 fn raw_tensor_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
     match dtype {
-        "F32" => Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
-        "BF16" => Ok(raw
-            .chunks_exact(2)
-            .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
-            .collect()),
-        "F16" => Ok(raw
-            .chunks_exact(2)
-            .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-            .collect()),
+        "F32" => {
+            if raw.len() % 4 != 0 {
+                return Err("misaligned F32 byte length".into());
+            }
+            Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        }
+        "BF16" => {
+            if raw.len() % 2 != 0 {
+                return Err("odd BF16 byte length".into());
+            }
+            Ok(raw
+                .chunks_exact(2)
+                .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+                .collect())
+        }
+        "F16" => {
+            if raw.len() % 2 != 0 {
+                return Err("odd F16 byte length".into());
+            }
+            Ok(raw
+                .chunks_exact(2)
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect())
+        }
         other => Err(format!("unsupported scalar dtype '{other}'")),
     }
 }
@@ -1029,5 +1044,13 @@ mod tests {
         let audit = LoadedLoraBundle::compute_trust_audit(&[tgt], 1);
         assert_eq!(audit.risk_level, "healthy");
         assert_eq!(audit.clamped_targets, 1);
+    }
+
+    #[test]
+    fn test_raw_tensor_to_f32_rejects_misaligned_trailing_bytes() {
+        assert!(raw_tensor_to_f32(&[0u8; 5], "F32").is_err());
+        assert!(raw_tensor_to_f32(&[0u8; 3], "BF16").is_err());
+        assert!(raw_tensor_to_f32(&[0u8; 3], "F16").is_err());
+        assert_eq!(raw_tensor_to_f32(&1.0f32.to_le_bytes(), "F32").unwrap(), vec![1.0]);
     }
 }

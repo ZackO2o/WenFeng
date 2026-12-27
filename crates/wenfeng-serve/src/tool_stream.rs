@@ -443,6 +443,8 @@ pub struct StreamToolParser {
     reasoning_buffering: bool,
     in_reasoning_region: bool,
     eat_one_leading_nl: bool,
+    /// A lone `\r` held while `eat_one_leading_nl` waits for a possible `\n` across chunk boundaries.
+    held_leading_cr: bool,
     pending: String,
     tool_buf: String,
     /// O(N) watermark tracking the furthest byte offset already scanned for closing tool tags.
@@ -485,6 +487,7 @@ impl StreamToolParser {
             reasoning_buffering: false,
             in_reasoning_region: false,
             eat_one_leading_nl: false,
+            held_leading_cr: false,
             pending: String::new(),
             tool_buf: String::new(),
             scan_pos: 0,
@@ -514,6 +517,7 @@ impl StreamToolParser {
             reasoning_buffering: false,
             in_reasoning_region: false,
             eat_one_leading_nl: false,
+            held_leading_cr: false,
             pending: String::new(),
             tool_buf: String::new(),
             scan_pos: 0,
@@ -1139,18 +1143,25 @@ impl StreamToolParser {
         emit_text: &mut String,
         emit_calls: &mut Vec<ParsedToolCall>,
     ) {
+        let held_cr = std::mem::take(&mut self.held_leading_cr);
         if self.eat_one_leading_nl {
-            if let Some(r) = delta.strip_prefix("\r\n") {
-                delta = r;
+            if !held_cr && delta.starts_with("\r\n") {
+                delta = &delta[2..];
                 self.eat_one_leading_nl = false;
             } else if let Some(r) = delta.strip_prefix('\n') {
                 delta = r;
                 self.eat_one_leading_nl = false;
-            } else if delta == "\r" {
+            } else if delta == "\r" && !held_cr {
+                self.held_leading_cr = true;
                 return;
             } else {
                 self.eat_one_leading_nl = false;
+                if held_cr {
+                    emit_text.push('\r');
+                }
             }
+        } else if held_cr {
+            emit_text.push('\r');
         }
         if delta.is_empty() {
             return;
@@ -1300,7 +1311,7 @@ impl StreamToolParser {
         }
         let held_cr = std::mem::take(&mut self.held_reasoning_cr);
         if self.eat_one_reasoning_nl {
-            if delta.starts_with("\r\n") {
+            if !held_cr && delta.starts_with("\r\n") {
                 // `\r\n` arriving intact after the block.
                 self.eat_one_reasoning_nl = false;
                 delta = &delta[2..];
@@ -1354,6 +1365,7 @@ impl StreamToolParser {
     /// Flush any buffered reasoning suffix at the `</think>` boundary (strip-only; resets state for answer mode).
     pub fn flush_reasoning_boundary(&mut self) -> String {
         self.eat_one_leading_nl = false;
+        self.held_leading_cr = false;
         self.eat_one_reasoning_nl = false;
         self.in_reasoning_region = false;
         let mut out = String::new();
@@ -1398,7 +1410,11 @@ impl StreamToolParser {
         self.in_reasoning_region = false;
         self.buffering_tools = false;
         self.eat_one_reasoning_nl = false;
+        self.eat_one_leading_nl = false;
         if reasoning && std::mem::take(&mut self.held_reasoning_cr) {
+            emit_text.push('\r');
+        }
+        if !reasoning && std::mem::take(&mut self.held_leading_cr) {
             emit_text.push('\r');
         }
         if !self.pending.is_empty() {
@@ -2434,5 +2450,77 @@ mod tests {
         assert!(c0.is_empty() && c2.is_empty());
         assert!(p.take_parse_error().is_none());
         assert_eq!(format!("{t0}{t1}{t2}"), "\nAnswer", "answer newline must be preserved after think boundary");
+    }
+
+    #[test]
+    fn test_content_stripped_block_cr_is_chunk_invariant() {
+        let block = "<tool_call>{\"name\":\"bash\",\"arguments\":{\"cmd\":\"ls\"}}</tool_call>";
+        let run = |chunks: &[&str]| -> (String, usize) {
+            let mut p = StreamToolParser::new(false, vec!["bash".into()]);
+            let mut out = String::new();
+            let mut n_calls = 0usize;
+            for ch in chunks {
+                let (t, c) = p.push_content(ch);
+                out.push_str(&t);
+                n_calls += c.len();
+            }
+            let (t, c) = p.finish();
+            out.push_str(&t);
+            n_calls += c.len();
+            (out, n_calls)
+        };
+        assert_eq!(run(&[block, "\rhello"]), ("\rhello".to_string(), 1));
+        assert_eq!(run(&[block, "\r", "hello"]), ("\rhello".to_string(), 1));
+        assert_eq!(run(&[block, "\r"]), ("\r".to_string(), 1));
+        assert_eq!(run(&[block, "\r\nAfter"]), ("After".to_string(), 1));
+        assert_eq!(run(&[block, "\r", "\nAfter"]), ("After".to_string(), 1));
+        // Double-CR + LF (`\r\r\n`) must also be chunk-invariant!
+        assert_eq!(run(&[block, "\r\r\nAfter"]), ("\r\r\nAfter".to_string(), 1));
+        assert_eq!(run(&[block, "\r", "\r\nAfter"]), ("\r\r\nAfter".to_string(), 1));
+    }
+
+    #[test]
+    fn test_issue_49_and_50_inline_dsml_mentions_stream_nonstream_parity() {
+        // Issue #49: tools-enabled inline `<｜DSML｜ invoke name="bash">` mention (with or without
+        // a later `<｜DSML｜ parameter ...>` mention) must NOT raise tool_parse_error and must
+        // preserve all prose identically in streaming & non-streaming modes!
+        for sample in [
+            "The opening tag `<｜DSML｜ invoke name=\"bash\">` means X. Follow.",
+            "The opening tag `<｜DSML｜ invoke name=\"bash\">` is followed by `<｜DSML｜ parameter name=\"command\">` and a close tag.",
+        ] {
+            let mut p = StreamToolParser::new(true, vec!["bash".into()]);
+            let mut out = String::new();
+            let mut calls = Vec::new();
+            for ch in sample.chars() {
+                let (t, c) = p.push_content(&ch.to_string());
+                out.push_str(&t);
+                calls.extend(c);
+            }
+            let (tf, cf) = p.finish();
+            out.push_str(&tf);
+            calls.extend(cf);
+            assert!(calls.is_empty(), "inline mention must emit 0 calls");
+            assert!(p.take_parse_error().is_none(), "inline mention must not set parse_error: {sample}");
+            let nonstream = crate::strip_dsml_tool_blocks(sample);
+            assert_eq!(out, nonstream, "stream/non-stream mismatch for {sample}");
+            assert!(!out.contains("DSML"));
+        }
+
+        // Issue #50: no-tools inline `<｜DSML｜ parameter name="command">` mention must preserve
+        // trailing prose identically in both streaming suppress & non-streaming paths.
+        let p_sample = "The opening tag `<｜DSML｜ parameter name=\"command\" string=\"true\">` means X. Follow.";
+        let mut sp = StreamToolParser::new_suppress();
+        let mut s_out = String::new();
+        for ch in p_sample.chars() {
+            let (t, c) = sp.push_content(&ch.to_string());
+            assert!(c.is_empty());
+            s_out.push_str(&t);
+        }
+        let (tf, cf) = sp.finish();
+        assert!(cf.is_empty());
+        s_out.push_str(&tf);
+        let ns_out = crate::strip_dsml_no_tools_content(p_sample);
+        assert_eq!(s_out, "The opening tag `` means X. Follow.");
+        assert_eq!(ns_out, s_out, "Issue #50 stream/non-stream parity failed");
     }
 }
