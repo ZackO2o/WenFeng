@@ -27,7 +27,7 @@
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.18.0 실측 벤치마크](assets/wenfeng_benchmarks.png)
+![WenFeng v1.18.5 실측 벤치마크](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -41,7 +41,7 @@
 | **✍️ 단일 vs 고동시성 (`C=1` / `C=16` / `C=32`)** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | MXFP8 3L D-Spark + 576차원 완전 `sh_w2` + 타일드 0-ULP MXFP6 Gumbel LM Head (Prose `92.8`/`231.0` · Code `112.0`/`105.5 T=1.0` · Math `115.1`) · `C=32 T=1.0 392.4`. |
 | **⚡ 웜 캐시 재사용 (`32K` Prefix Cache)** | **`0.033초`** (`72×` 가속) | `T=0` 콜드=웜 비트 단위 완전 일치 (`match=true`). |
 | **🧬 단일 베이스 LoRA / GLP &amp; 제로 역전파 베이커** | **`99.3%` 제로카피 KV 공유** · **`0.75 MiB`** | `L21–L39` 능력 보호 ReLU 반공간 플러그인 (`ΔNLL = -0.0113` · XSTest `10/10` · `120.9 tok/s`). |
-| **🤖 코딩 에이전트 · 무결점 SSE &amp; Swarm** | **`0` 깨진 SSE** · **`0` `loop_detected`** | HTTP `chunked` SSE, `<= 4 KiB` 도구 인자 청킹, 스코프 인식 `DsmlScanner` + `<think>` 스트립 전용, 네이티브 정적 WebP 비전, 제로할당 정수 BPE, `Int(i64)` JSON, `WF-CopySAM`, `/v1/responses` `sequence_number`. |
+| **🤖 코딩 에이전트 · 무결점 SSE &amp; Swarm** | **`0` 깨진 SSE** · **`0` DSML 누출** | HTTP `chunked` SSE, `<= 4 KiB` 도구 인자 청킹, **도구 미지정 시 100% DSML 제로 누출 가드 (`14/14` 검증 PASS)**, 추론 강도 연동 `max_tokens` 기본값 (`4K/8K/16K`), 스코프 인식 `DsmlScanner` + `<think>` 스트립 전용, 네이티브 정적 WebP 비전, `WF-CopySAM`, `/v1/responses` `sequence_number`. |
 
 ---
 

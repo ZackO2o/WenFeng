@@ -27,7 +27,7 @@
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.18.0 実機ベンチマーク](assets/wenfeng_benchmarks.png)
+![WenFeng v1.18.5 実機ベンチマーク](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -41,7 +41,7 @@
 | **✍️ 単流 vs 高並列（`C=1` / `C=16` / `C=32`）** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | MXFP8 3L D-Spark + 576 次元完全 `sh_w2` + 分割 0-ULP MXFP6 Gumbel LM Head（Prose `92.8`/`231.0` · Code `112.0`/`105.5 T=1.0` · Math `115.1`）・`C=32 T=1.0 392.4`。 |
 | **⚡ 温キャッシュ再利用（`32K` Prefix Cache）** | **`0.033 秒`**（`72×` 高速化） | `T=0` 冷/温ビット完全一致（`match=true`）。 |
 | **🧬 単一ベース LoRA / GLP ＆ ゼロ逆伝播ベーカー** | **`99.3%` ゼロコピー KV 共有** · **`0.75 MiB`** | `L21–L39` 能力保護 ReLU 半空間プラグイン（`ΔNLL = -0.0113`・XSTest `10/10`・`120.9 tok/s`）。 |
-| **🤖 コーディング Agent・SSE ゼロ欠陥 &amp; Swarm** | **`0` 破損 SSE** · **`0` `loop_detected`** | HTTP `chunked` SSE、`<= 4 KiB` ツール引数分割、スコープ認識 `DsmlScanner` + `<think>` ストリップ専用、ネイティブ静的 WebP ビジョン、ゼロ確保整数 BPE、`Int(i64)` JSON、`WF-CopySAM`、`/v1/responses` `sequence_number`。 |
+| **🤖 コーディング Agent・SSE ゼロ欠陥 &amp; Swarm** | **`0` 破損 SSE** · **`0` DSML 漏洩** | HTTP `chunked` SSE、`<= 4 KiB` ツール引数分割、**ツール未指定時 100% DSML ゼロ漏洩ガード（`14/14` 耐性検証 PASS）**、思考強度連動 `max_tokens` 既定値（`4K/8K/16K`）、スコープ認識 `DsmlScanner` + `<think>` ストリップ専用、ネイティブ静的 WebP ビジョン、`WF-CopySAM`、`/v1/responses` `sequence_number`。 |
 
 ---
 

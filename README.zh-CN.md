@@ -27,7 +27,7 @@
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.18.0 实机基准数据](assets/wenfeng_benchmarks.png)
+![WenFeng v1.18.5 实机基准数据](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -41,7 +41,7 @@
 | **✍️ 单人写作 vs 32 人异构并发（`C=1` / `C=16` / `C=32`）** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | 全精度 MXFP8 3L D-Spark + 576 维完整 `sh_w2` + 分块 0-ULP 认证 MXFP6 Gumbel LM Head（散文冷 `92.8`/热 `231.0` · 代码 `112.0`/`105.5 T=1.0` · 数学 `115.1`），`C=32 T=1.0 392.4 tok/s`。 |
 | **⚡ 缓存命中多轮追问（`32K` 前缀缓存）** | **`0.033 秒`**（`72×` 加速） | 33 毫秒瞬时出字，`T=0` 冷热输出逐比特一致（`match=true`）。 |
 | **🧬 一基座热插拔 &amp; 零反向传播原创烘焙** | **`99.3%` 零拷贝 KV 共享** · **`1.2–3.4 ms` 加载** | 原版基座 + 无审查（`L21–L39`）插件共存共享同一个 1M KV 池。 |
-| **🤖 AI 编程 Agent 与零缺陷 SSE 协议栈** | **`0` 畸形 SSE** · **`0` `loop_detected`** | HTTP `chunked` 原子帧、`<= 4 KiB` 工具参数切片、作用域感知 O(N) `DsmlScanner` + `<think>` 仅剥离护栏、原生零 Crate 静态 WebP 视觉、`WF-CopySAM`、零分配整数 BPE、`Int(i64)` JSON、`/v1/responses` `sequence_number`。 |
+| **🤖 AI 编程 Agent 与零缺陷 SSE 协议栈** | **`0` 畸形 SSE** · **`0` DSML 泄漏** | HTTP `chunked` 原子帧、`<= 4 KiB` 工具参数切片、**无 `tools` 100% DSML 零泄漏护栏（`14/14` 对抗压测全过，覆盖裸 `｜DSML｜` 与截断尾缀）**、省略 `max_tokens` 按思考档位自适应上限（`4K/8K/16K` 零截断）、作用域感知 O(N) `DsmlScanner` + `<think>` 仅剥离护栏、原生静态 WebP 视觉、`WF-CopySAM`、`/v1/responses` `sequence_number`。 |
 | **🐝 本地多智能体蜂群（`POST /v1/state/fanout`）** | **`100%` CoW KV 命中** · 0-ULP 置信度审计 | 共享上下文只冷读 1 次，`<0.1 ms` 分叉最多 32 路并发工蜂且零重复 KV。 |
 
 ---

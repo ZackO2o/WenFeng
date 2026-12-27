@@ -27,7 +27,7 @@
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.18.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
+![WenFeng v1.18.5 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -41,7 +41,7 @@
 | **✍️ Solo vs. 32 Concurrent Diverse Users (`C=1` / `C=16` / `C=32`)** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | Full MXFP8 3L D-Spark + 576-dim exact `sh_w2` + Tiled Certified MXFP6 Gumbel LM Head (`Prose 92.8 cold / 231.0 warm`, `Code 112.0 / 105.5 T=1.0`, `Math 115.1`) &amp; `C=32 T=1.0 392.4 tok/s`. |
 | **⚡ Warm Context Follow-Up (`32K` Prefix Cache)** | **`0.033 s`** (`72×` speedup) | Instant multi-turn resume with bit-identical `T=0` determinism (`match=true`). |
 | **🧬 Single-Base Hot-Plug LoRA &amp; Zero-Backprop Baked Adapters** | **`99.3%` zero-copy KV hit** · **`1.2–3.4 ms` load** | Serve Stock + Uncensored (`L21–L39`) adapters side-by-side sharing one 1M KV pool. |
-| **🤖 Autonomous Coding Agents &amp; Zero-Defect SSE** | **`0` malformed SSE** · **`0` `loop_detected`** | RFC 8259 chunked SSE (`<= 4 KiB` tool args), scope-aware O(N) `DsmlScanner` + strip-only `<think>`, native zero-crate static WebP vision, `WF-CopySAM`, Zero-Alloc Int BPE, `Int(i64)` JSON, `/v1/responses` `sequence_number`. |
+| **🤖 Autonomous Coding Agents &amp; Zero-Defect SSE** | **`0` malformed SSE** · **`0` DSML leak** | RFC 8259 chunked SSE (`<= 4 KiB` tool args), **100% Zero-DSML-Leak no-tools guard (`14/14` torture PASS, bare `｜DSML｜` &amp; EOS partial scrub)**, effort-scaled omitted `max_tokens` (`4K/8K/16K`), scope-aware O(N) `DsmlScanner` + strip-only `<think>`, native static WebP vision, `WF-CopySAM`, `/v1/responses` `sequence_number`. |
 | **🐝 Local Multi-Agent Swarms (`POST /v1/state/fanout`)** | **`100%` CoW KV hit** · `0-ULP` confidence audit | Prefill shared repo once, fork up to 32 parallel workers in `<0.1 ms` with zero extra KV. |
 
 ---
