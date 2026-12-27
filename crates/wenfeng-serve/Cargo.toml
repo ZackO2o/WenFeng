@@ -9,3 +9,7 @@ license.workspace = true
 wenfeng-fabric = { path = "../wenfeng-fabric" }
 wenfeng-guard = { path = "../wenfeng-guard" }
 wenfeng-model = { path = "../wenfeng-model" }
+image-webp = { version = "=0.2.5", optional = true }
+
+[features]
+webp = ["dep:image-webp"]
