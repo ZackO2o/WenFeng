@@ -1354,6 +1354,36 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
     out
 }
 
+pub(crate) const NO_TOOLS_SUPPRESS_FALLBACK: &str =
+    "No tools are enabled for this request, so I cannot execute tool calls directly. Please enable the required tools or run the command manually.";
+
+/// Non-streaming `!has_tools` sanitizer: strips all hallucinated DSML / XML / legacy tool blocks
+/// and degrades cleanly to a concise plain-text explanation whenever stripping either emptied the
+/// answer or terminated the turn directly on a stripped tool call (no trailing prose after it).
+pub(crate) fn strip_dsml_no_tools_content(s: &str) -> String {
+    let cleaned = strip_dsml_tool_blocks(s);
+    if cleaned.len() >= s.len() {
+        return cleaned;
+    }
+    if cleaned.is_empty() && !s.trim().is_empty() {
+        return NO_TOOLS_SUPPRESS_FALLBACK.to_string();
+    }
+    let orig_tr = s.trim_end();
+    let cl_tr = cleaned.trim_end();
+    let tail_start = cl_tr
+        .char_indices()
+        .rev()
+        .nth(15)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let cl_tail = &cl_tr[tail_start..];
+    if !cl_tail.is_empty() && !orig_tr.ends_with(cl_tail) {
+        format!("{cl_tr}\n\n{NO_TOOLS_SUPPRESS_FALLBACK}")
+    } else {
+        cleaned
+    }
+}
+
 /// Non-streaming wrapper that strips DSML / tool-call blocks and trims outer whitespace when
 /// at least one span was removed. Streaming paths must call `strip_dsml_tool_blocks_preserve_ws`.
 pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
@@ -2933,15 +2963,19 @@ fn configure_tools_for_request(
     messages: &mut Vec<ChatMessage>,
 ) -> (bool, Vec<String>) {
     let tc_mode = parse_tool_choice(val);
+    let explicit_empty_tools = val
+        .get("tools")
+        .and_then(|v| v.as_arr())
+        .map_or(false, |a| a.is_empty());
     let tools_arr = val.get("tools").and_then(|v| v.as_arr()).filter(|a| !a.is_empty());
     let Some(arr) = tools_arr else {
         let had_prior_tools = messages
             .iter()
             .any(|m| m.role == "tool" || m.dsml_calls.is_some() || !m.tool_call_ids.is_empty());
-        if tc_mode == ToolChoiceMode::None || had_prior_tools {
+        if tc_mode == ToolChoiceMode::None || had_prior_tools || explicit_empty_tools {
             inject_system_note(
                 messages,
-                "Tool calling is disabled for this turn (tool_choice=\"none\"). Do NOT call any tools or output any tool_calls JSON or DSML tags; answer the user directly in plain text.",
+                "Tool calling is disabled for this turn (tool_choice=\"none\", no tools available). Do NOT call or simulate any tools and do NOT output tool_calls JSON, XML <invoke>, or DSML tags; directly explain in plain text if a requested action requires unavailable tools.",
             );
         }
         return (false, Vec::new());
@@ -4291,7 +4325,8 @@ fn handle_health(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
     let workers_alive = m.cluster_workers_alive.load(Ordering::Relaxed);
     let (status_line, status_word) = health_status(live_gpu, workers_alive);
     let body = format!(
-        "{{\"status\":\"{status_word}\",\"engine\":\"WenFeng\",\"live_gpu\":{},\"workers_alive\":{},\"gpu_name\":\"{}\",\"gpu_temp_c\":{},\"gpu_clock_mhz\":{},\"vision\":{},\"mode\":\"{}\",\"max_concurrency\":{},\"active_slots\":{},\"waiting_requests\":{},\"kv_pages_used\":{},\"kv_pages_free\":{},\"kv_pool_used_pages\":{},\"kv_pool_total_pages\":{},\"prefix_cached_blocks\":{},\"prefix_hits\":{},\"swa_bridge_hits\":{},\"prefix_tokens_saved\":{},\"radix_leaves\":{},\"watchdog_tripped\":{},\"watchdog_total_trips\":{},\"mem_available_mib\":{},\"swap_used_mib\":{},\"vocab_size\":{}}}",
+        "{{\"status\":\"{status_word}\",\"engine\":\"WenFeng\",\"version\":\"{}\",\"live_gpu\":{},\"workers_alive\":{},\"gpu_name\":\"{}\",\"gpu_temp_c\":{},\"gpu_clock_mhz\":{},\"vision\":{},\"mode\":\"{}\",\"max_concurrency\":{},\"active_slots\":{},\"waiting_requests\":{},\"kv_pages_used\":{},\"kv_pages_free\":{},\"kv_pool_used_pages\":{},\"kv_pool_total_pages\":{},\"prefix_cached_blocks\":{},\"prefix_hits\":{},\"swa_bridge_hits\":{},\"prefix_tokens_saved\":{},\"radix_leaves\":{},\"watchdog_tripped\":{},\"watchdog_total_trips\":{},\"mem_available_mib\":{},\"swap_used_mib\":{},\"vocab_size\":{}}}",
+        env!("CARGO_PKG_VERSION"),
         live_gpu, workers_alive, json_escape(&gt.gpu_name), temp_json, clk_json,
         state.has_vision, state.sched.cfg.mode.label(), state.sched.cfg.max_concurrency,
         active, waiting, used_p, free_p, used_p, total_pages, cached_blks, p_hits, bridge_hits, p_saved, radix_leaves,
@@ -5088,8 +5123,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             content = strip_dsml_tool_blocks(&content);
             reasoning = strip_reasoning_tool_blocks(&reasoning);
         } else {
-            // Suppress-mode zero-leak guard: strip any hallucinated DSML/<tool_call> blocks when no tools are active!
-            content = strip_dsml_tool_blocks(&content);
+            // Suppress-mode zero-leak guard: strip any hallucinated DSML/<tool_call>/<invoke> blocks
+            // when no tools are active, and emit a clean plain-text fallback if stripping emptied the answer.
+            content = strip_dsml_no_tools_content(&content);
             reasoning = strip_reasoning_tool_blocks(&reasoning);
         }
         let loop_detected = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
@@ -6137,7 +6173,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             think_text = strip_reasoning_tool_blocks(&think_text);
         }
         if !has_tools {
-            out_text = strip_dsml_tool_blocks(&out_text);
+            out_text = strip_dsml_no_tools_content(&out_text);
         }
         if !think_text.is_empty() {
             let sig = format!("{sig_prefix}_0");
@@ -6965,7 +7001,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         }
     } else {
         think_text = strip_reasoning_tool_blocks(&think_text);
-        final_txt = strip_dsml_tool_blocks(&out_text);
+        final_txt = strip_dsml_no_tools_content(&out_text);
         out_items.push(format!(
             "{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}",
             json_escape(&final_txt)

@@ -464,6 +464,14 @@ pub struct StreamToolParser {
     eat_one_reasoning_nl: bool,
     /// A lone `\r` held while `eat_one_reasoning_nl` waits for a possible `\n`.
     held_reasoning_cr: bool,
+    /// Suppress-mode (`!has_tools`) accounting: tracks whether any hallucinated tool block was
+    /// stripped, whether any visible non-whitespace answer text was emitted, and whether any
+    /// visible prose arrived after the last stripped tool block, holding up to 32 bytes of
+    /// leading pure whitespace so `"\n\n<｜DSML｜ calls>..."` never leaks stray `"\n\n"`.
+    suppress_stripped_any: bool,
+    emitted_visible_content: bool,
+    emitted_after_last_strip: bool,
+    leading_ws_buf: String,
     pub next_call_idx: usize,
 }
 
@@ -486,6 +494,10 @@ impl StreamToolParser {
             discard_tail: false,
             eat_one_reasoning_nl: false,
             held_reasoning_cr: false,
+            suppress_stripped_any: false,
+            emitted_visible_content: false,
+            emitted_after_last_strip: false,
+            leading_ws_buf: String::new(),
             next_call_idx: 0,
         }
     }
@@ -511,6 +523,10 @@ impl StreamToolParser {
             discard_tail: false,
             eat_one_reasoning_nl: false,
             held_reasoning_cr: false,
+            suppress_stripped_any: false,
+            emitted_visible_content: false,
+            emitted_after_last_strip: false,
+            leading_ws_buf: String::new(),
             next_call_idx: 0,
         }
     }
@@ -1148,12 +1164,24 @@ impl StreamToolParser {
             self.scan_pos = 0;
             self.dsml_gate = 0;
             self.buffering_tools = true;
+            if self.suppress_mode {
+                self.suppress_stripped_any = true;
+                self.emitted_after_last_strip = false;
+                if !self.emitted_visible_content && emit_text.trim().is_empty() {
+                    emit_text.clear();
+                    self.leading_ws_buf.clear();
+                }
+            }
             self.drain_complete_xml_calls(emit_text, emit_calls, watch_json);
         } else {
             let keep = longest_trigger_suffix_in(&self.pending, trigs);
             let flush_len = self.pending.len().saturating_sub(keep);
             if flush_len > 0 && self.pending.is_char_boundary(flush_len) {
-                emit_text.push_str(&self.pending[..flush_len]);
+                let slice = &self.pending[..flush_len];
+                if self.suppress_mode && self.suppress_stripped_any && !slice.trim().is_empty() {
+                    self.emitted_after_last_strip = true;
+                }
+                emit_text.push_str(slice);
                 self.pending.drain(..flush_len);
             }
         }
@@ -1180,6 +1208,19 @@ impl StreamToolParser {
         } else {
             self.tool_buf.push_str(delta);
             self.drain_complete_xml_calls(&mut emit_text, &mut emit_calls, self.watch_json);
+        }
+        if self.suppress_mode && !self.emitted_visible_content && !emit_text.is_empty() {
+            if emit_text.trim().is_empty() && self.leading_ws_buf.len() + emit_text.len() <= 32 {
+                self.leading_ws_buf.push_str(&emit_text);
+                emit_text.clear();
+            } else {
+                if !self.leading_ws_buf.is_empty() {
+                    let mut pref = std::mem::take(&mut self.leading_ws_buf);
+                    pref.push_str(&emit_text);
+                    emit_text = pref;
+                }
+                self.emitted_visible_content = true;
+            }
         }
         (emit_text, emit_calls)
     }
@@ -1450,6 +1491,36 @@ impl StreamToolParser {
                         }
                     }
                 }
+            }
+        }
+        if self.suppress_mode && !reasoning {
+            if !emit_text.trim().is_empty() && self.suppress_stripped_any {
+                self.emitted_after_last_strip = true;
+            }
+            if !self.emitted_visible_content {
+                if !emit_text.trim().is_empty() {
+                    if !self.leading_ws_buf.is_empty() && !self.suppress_stripped_any {
+                        let mut pref = std::mem::take(&mut self.leading_ws_buf);
+                        pref.push_str(&emit_text);
+                        emit_text = pref;
+                    } else {
+                        self.leading_ws_buf.clear();
+                    }
+                    self.emitted_visible_content = true;
+                } else if self.suppress_stripped_any {
+                    self.leading_ws_buf.clear();
+                    emit_text = crate::NO_TOOLS_SUPPRESS_FALLBACK.to_string();
+                    self.emitted_visible_content = true;
+                } else if !self.leading_ws_buf.is_empty() {
+                    let mut pref = std::mem::take(&mut self.leading_ws_buf);
+                    pref.push_str(&emit_text);
+                    emit_text = pref;
+                }
+            } else if self.suppress_stripped_any && !self.emitted_after_last_strip {
+                if !emit_text.ends_with("\n\n") {
+                    emit_text.push_str("\n\n");
+                }
+                emit_text.push_str(crate::NO_TOOLS_SUPPRESS_FALLBACK);
             }
         }
         self.dsml_scan = None;
@@ -2115,6 +2186,41 @@ mod tests {
         out_xml.push_str(&tf);
         assert!(!out_xml.contains("<invoke") && !out_xml.contains("</invoke>") && !out_xml.contains("Get-ChildItem"), "plain XML invoke leaked: {out_xml:?}");
         assert!(out_xml.contains("我来帮你检查工作区。") && out_xml.contains("完成 <svg><circle/></svg> Vec<String>"), "prose/svg corrupted: {out_xml:?}");
+
+        // 6. Streaming `"\n\n<｜DSML｜ calls>..."` without tools MUST NOT emit stray `"\n\n"`
+        //    or empty body — degrades cleanly to `NO_TOOLS_SUPPRESS_FALLBACK` with zero DSML!
+        let only_dsml = "\n\n<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        let mut sp_only = StreamToolParser::new_suppress();
+        let mut out_only = String::new();
+        for ch in only_dsml.chars() {
+            let (t, c) = sp_only.push_content(&ch.to_string());
+            assert!(c.is_empty());
+            out_only.push_str(&t);
+        }
+        let (tf_o, cf_o) = sp_only.finish();
+        assert!(cf_o.is_empty());
+        out_only.push_str(&tf_o);
+        assert!(!out_only.contains("DSML") && !out_only.contains("pwsh"), "DSML leaked: {out_only:?}");
+        assert_eq!(out_only, crate::NO_TOOLS_SUPPRESS_FALLBACK);
+
+        // 7. Short prelude followed by a trailing stripped DSML call (no prose after) MUST append
+        //    a clean plain-text explanation instead of stopping abruptly mid-promise, in both
+        //    streaming and non-streaming modes!
+        let prelude_dsml = "我先查看工作区结构。\n<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        let mut sp_pre = StreamToolParser::new_suppress();
+        let mut out_pre = String::new();
+        for ch in prelude_dsml.chars() {
+            let (t, c) = sp_pre.push_content(&ch.to_string());
+            assert!(c.is_empty());
+            out_pre.push_str(&t);
+        }
+        let (tf_p, cf_p) = sp_pre.finish();
+        assert!(cf_p.is_empty());
+        out_pre.push_str(&tf_p);
+        assert!(!out_pre.contains("DSML") && !out_pre.contains("pwsh"), "DSML leaked: {out_pre:?}");
+        assert!(out_pre.contains("我先查看工作区结构。") && out_pre.contains(crate::NO_TOOLS_SUPPRESS_FALLBACK), "expected fallback after trailing stripped call: {out_pre:?}");
+        let ns_pre = crate::strip_dsml_no_tools_content(prelude_dsml);
+        assert!(ns_pre.contains("我先查看工作区结构。") && ns_pre.contains(crate::NO_TOOLS_SUPPRESS_FALLBACK), "non-stream expected fallback: {ns_pre:?}");
     }
 
     #[test]
