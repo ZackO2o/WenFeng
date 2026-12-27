@@ -1006,7 +1006,23 @@ fn dsml_param_value_to_json(raw_val: &str, string_attr: Option<&str>) -> String 
 /// Strips all hallucinated DSML / `<tool_call>` / legacy `<｜tool▁call...｜>` tool-call blocks
 /// and orphan closing wrappers from model output when no tools are enabled (`!has_tools`),
 /// while preserving all surrounding prose verbatim.
+/// Strip DSML/tool markup from **answer** text. A truncated open block consumes
+/// through end-of-string (answer never leaks partial tool markup); complete blocks
+/// are dropped whole.
 pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
+    strip_dsml_markup(s, true)
+}
+
+/// Strip DSML/tool markup from **reasoning** (`<think>`) text, bounded: complete
+/// blocks are dropped whole, but an unmatched/inline mention (e.g. prose that
+/// discusses `<｜DSML｜ calls>` without a complete block) neutralizes only its own
+/// tag bytes instead of swallowing every following byte up to EOS. Keeps normal
+/// analysis prose after a DSML syntax mention.
+pub(crate) fn strip_reasoning_tool_blocks(s: &str) -> String {
+    strip_dsml_markup(s, false)
+}
+
+fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
     if !(s.contains("DSML")
         || s.contains("<dsml:")
         || s.contains("</dsml:")
@@ -1085,20 +1101,23 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
                 let body_start = header_end + 1;
                 if self_closing {
                     pos = body_start;
-                } else if matches!(tag_word.as_str(), "function_calls" | "calls" | "tool_calls") {
-                    pos = find_matching_dsml_close(s, body_start, &["function_calls", "calls", "tool_calls"])
-                        .map(|(_, nxt)| nxt)
-                        .unwrap_or(s.len());
-                } else if matches!(tag_word.as_str(), "invoke" | "call" | "function") {
-                    pos = find_matching_dsml_close(s, body_start, &["invoke", "call", "function"])
-                        .map(|(_, nxt)| nxt)
-                        .unwrap_or(s.len());
-                } else if matches!(tag_word.as_str(), "parameter" | "param" | "arg") {
-                    pos = find_matching_dsml_close(s, body_start, &["parameter", "param", "arg"])
-                        .map(|(_, nxt)| nxt)
-                        .unwrap_or(s.len());
                 } else {
-                    pos = body_start;
+                    let aliases: Option<&[&str]> = match tag_word.as_str() {
+                        "function_calls" | "calls" | "tool_calls" => {
+                            Some(&["function_calls", "calls", "tool_calls"])
+                        }
+                        "invoke" | "call" | "function" => Some(&["invoke", "call", "function"]),
+                        "parameter" | "param" | "arg" => Some(&["parameter", "param", "arg"]),
+                        _ => None,
+                    };
+                    match aliases.and_then(|al| find_matching_dsml_close(s, body_start, al)) {
+                        Some((_, nxt)) => pos = nxt,
+                        // Reason-mode bounded fallback: neutralize only this tag
+                        // header and keep scanning (do not swallow prose to EOS).
+                        None if !swallow_unclosed => pos = body_start,
+                        // Answer-mode: a truncated open block consumes to EOS.
+                        None => pos = s.len(),
+                    }
                 }
             }
             1 => {
@@ -1115,8 +1134,10 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
             2 => {
                 if let Some(rel_end) = s[idx..].find("</tool_call>") {
                     pos = idx + rel_end + "</tool_call>".len();
-                } else {
+                } else if swallow_unclosed {
                     break;
+                } else {
+                    pos = idx + "<tool_call".len();
                 }
             }
             3 => {
@@ -1130,16 +1151,21 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
                         pos = idx + rel + "<｜tool▁calls▁end｜>".len();
                     } else if let Some(rel) = rest.find("<|tool_calls_end|>") {
                         pos = idx + rel + "<|tool_calls_end|>".len();
-                    } else {
+                    } else if swallow_unclosed {
                         break;
+                    } else {
+                        // reasoning: neutralize the open marker, keep following prose
+                        pos = idx + if rest.starts_with("<｜tool▁calls▁begin｜>") { "<｜tool▁calls▁begin｜>".len() } else { "<|tool_calls_begin|>".len() };
                     }
                 } else if rest.starts_with("<｜tool▁call▁begin｜>") || rest.starts_with("<|tool_call_begin|>") {
                     if let Some(rel) = rest.find("<｜tool▁call▁end｜>") {
                         pos = idx + rel + "<｜tool▁call▁end｜>".len();
                     } else if let Some(rel) = rest.find("<|tool_call_end|>") {
                         pos = idx + rel + "<|tool_call_end|>".len();
-                    } else {
+                    } else if swallow_unclosed {
                         break;
+                    } else {
+                        pos = idx + if rest.starts_with("<｜tool▁call▁begin｜>") { "<｜tool▁call▁begin｜>".len() } else { "<|tool_call_begin|>".len() };
                     }
                 } else if let Some(gt) = rest.find('>') {
                     pos = idx + gt + 1;
@@ -4678,7 +4704,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         if has_tools {
             // Reasoning (think) region is strip-only: never extract executable tool calls from <think>.
             if !reasoning.is_empty() {
-                reasoning = strip_dsml_tool_blocks(&reasoning);
+                reasoning = strip_reasoning_tool_blocks(&reasoning);
             }
             let hit_length = !hit_stop && comp_toks >= params.max_tokens;
             let mut all_calls: Vec<ParsedToolCall> = Vec::new();
@@ -4726,11 +4752,11 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             }
             // No complete valid tool calls (e.g., truncated or rejected DSML): scrub raw DSML tags!
             content = strip_dsml_tool_blocks(&content);
-            reasoning = strip_dsml_tool_blocks(&reasoning);
+            reasoning = strip_reasoning_tool_blocks(&reasoning);
         } else {
             // Suppress-mode zero-leak guard: strip any hallucinated DSML/<tool_call> blocks when no tools are active!
             content = strip_dsml_tool_blocks(&content);
-            reasoning = strip_dsml_tool_blocks(&reasoning);
+            reasoning = strip_reasoning_tool_blocks(&reasoning);
         }
         let loop_detected = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
         let fin_reason = if !hit_stop && comp_toks >= params.max_tokens {
@@ -5760,7 +5786,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         let mut all_calls: Vec<ParsedToolCall> = Vec::new();
         // Reasoning (think) region is strictly strip-only: never extract tool calls from <think>.
         if !think_text.is_empty() {
-            think_text = strip_dsml_tool_blocks(&think_text);
+            think_text = strip_reasoning_tool_blocks(&think_text);
         }
         if !has_tools {
             out_text = strip_dsml_tool_blocks(&out_text);
@@ -6526,7 +6552,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     if has_tools {
         // Reasoning (think) region is strictly strip-only: never extract tool calls from <think>.
         if !think_text.is_empty() {
-            think_text = strip_dsml_tool_blocks(&think_text);
+            think_text = strip_reasoning_tool_blocks(&think_text);
         }
         let hit_length = comp_toks >= params.max_tokens;
         let mut tool_parse_failure: Option<ToolParseFailure> = None;
@@ -6574,7 +6600,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             ));
         }
     } else {
-        think_text = strip_dsml_tool_blocks(&think_text);
+        think_text = strip_reasoning_tool_blocks(&think_text);
         final_txt = strip_dsml_tool_blocks(&out_text);
         out_items.push(format!(
             "{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}",
@@ -8393,7 +8419,7 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                     }
                     content.push_str(&stop_flt.finish());
                     content = strip_dsml_tool_blocks(strip_leading_dsml_closing_wrappers(&content));
-                    reasoning = strip_dsml_tool_blocks(&reasoning);
+                    reasoning = strip_reasoning_tool_blocks(&reasoning);
                     let loop_det = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
                     let fin_reason = if aborted && !hit_stop {
                         "error"
