@@ -73,6 +73,40 @@ const TRIGGERS_WITH_JSON: &[&str] = &[
     "{ \"tool_calls\"",
 ];
 
+const TRIGGERS_SUPPRESS: &[&str] = &[
+    "<tool_call>",
+    "<｜DSML｜",
+    "｜DSML｜",
+    "<|DSML|",
+    "< | DSML |",
+    "< ｜ DSML ｜",
+    "<dsml:",
+    "<｜tool▁calls▁begin｜>",
+    "<｜tool▁call▁begin｜>",
+    "<｜tool▁outputs▁begin｜>",
+    "<｜tool▁output▁begin｜>",
+    "<|tool_calls_begin|>",
+    "<|tool_call_begin|>",
+    "</｜DSML｜",
+    "</|DSML|",
+    "</ | DSML |",
+    "</ ｜ DSML ｜",
+    "</dsml:",
+    "<｜tool▁calls▁end｜>",
+    "<｜tool▁call▁end｜>",
+    "<｜tool▁outputs▁end｜>",
+    "<｜tool▁output▁end｜>",
+    "<｜tool▁sep｜>",
+    "<|tool_calls_end|>",
+    "<|tool_call_end|>",
+    "<function_calls>",
+    "<function_calls ",
+    "</function_calls>",
+    "<invoke ",
+    "<invoke>",
+    "</invoke>",
+];
+
 const TRIGGERS_REASONING: &[&str] = &[
     "<tool_call>",
     "<｜DSML｜",
@@ -99,6 +133,12 @@ const TRIGGERS_REASONING: &[&str] = &[
     "<｜tool▁sep｜>",
     "<|tool_calls_end|>",
     "<|tool_call_end|>",
+    "<function_calls>",
+    "<function_calls ",
+    "</function_calls>",
+    "<invoke ",
+    "<invoke>",
+    "</invoke>",
     "```json",
     "{\"tool_calls\"",
     "{ \"tool_calls\"",
@@ -106,6 +146,8 @@ const TRIGGERS_REASONING: &[&str] = &[
 
 const REASONING_CLOSES: &[&str] = &[
     "</tool_call>",
+    "</function_calls>",
+    "</invoke>",
     "</｜DSML｜ calls>",
     "</｜DSML｜calls>",
     "</｜DSML｜function_calls>",
@@ -224,12 +266,18 @@ fn find_closed_json_fence(buf: &str) -> Option<usize> {
     None
 }
 
-fn triggers(watch_json: bool) -> &'static [&'static str] {
-    if watch_json {
+fn triggers_for(watch_json: bool, suppress_mode: bool) -> &'static [&'static str] {
+    if suppress_mode {
+        TRIGGERS_SUPPRESS
+    } else if watch_json {
         TRIGGERS_WITH_JSON
     } else {
         TRIGGERS_BASE
     }
+}
+
+fn triggers(watch_json: bool) -> &'static [&'static str] {
+    triggers_for(watch_json, false)
 }
 
 fn find_earliest_trigger_in(s: &str, trigs: &[&str]) -> Option<usize> {
@@ -257,10 +305,6 @@ fn longest_trigger_suffix_in(s: &str, trigs: &[&str]) -> usize {
         }
     }
     best
-}
-
-fn longest_trigger_suffix(s: &str, watch_json: bool) -> usize {
-    longest_trigger_suffix_in(s, triggers(watch_json))
 }
 
 /// Scrubs reasoning residue (`strip_reasoning_tool_blocks_preserve_ws` + strip any trailing
@@ -414,6 +458,12 @@ pub struct StreamToolParser {
     /// terminal (`tool_parse_error`), so trailing close-wrapper chunks are discarded
     /// rather than streamed out as fragmented prose.
     discard_tail: bool,
+    /// Chunk-invariance for reasoning strip blocks: if a stripped block ends exactly
+    /// at a chunk boundary, the newline that whole-buffer stripping consumes after
+    /// the block arrives in the next chunk and is consumed here instead.
+    eat_one_reasoning_nl: bool,
+    /// A lone `\r` held while `eat_one_reasoning_nl` waits for a possible `\n`.
+    held_reasoning_cr: bool,
     pub next_call_idx: usize,
 }
 
@@ -434,6 +484,8 @@ impl StreamToolParser {
             dsml_scan: None,
             parse_error: None,
             discard_tail: false,
+            eat_one_reasoning_nl: false,
+            held_reasoning_cr: false,
             next_call_idx: 0,
         }
     }
@@ -457,6 +509,8 @@ impl StreamToolParser {
             dsml_scan: None,
             parse_error: None,
             discard_tail: false,
+            eat_one_reasoning_nl: false,
+            held_reasoning_cr: false,
             next_call_idx: 0,
         }
     }
@@ -567,6 +621,8 @@ impl StreamToolParser {
                     "<｜tool▁sep｜>",
                     "<|tool_calls_end|>",
                     "<|tool_call_end|>",
+                    "</function_calls>",
+                    "</invoke>",
                 ]
                 .iter()
                 .find(|&&p| self.tool_buf.starts_with(p))
@@ -582,6 +638,54 @@ impl StreamToolParser {
                     self.buffering_tools = false;
                     self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
                     return;
+                } else if let Some((_open_t, close_t)) = [
+                    ("<function_calls>", "</function_calls>"),
+                    ("<function_calls ", "</function_calls>"),
+                    ("<invoke ", "</invoke>"),
+                    ("<invoke>", "</invoke>"),
+                ]
+                .iter()
+                .copied()
+                .find(|&(o, _)| self.tool_buf.starts_with(o))
+                {
+                    if let Some(rel) = self.tool_buf.find(close_t) {
+                        self.tool_buf.drain(..rel + close_t.len());
+                        self.scan_pos = 0;
+                        self.dsml_gate = 0;
+                        if self.tool_buf.is_empty() {
+                            self.buffering_tools = false;
+                            self.eat_one_leading_nl = true;
+                            break;
+                        }
+                        let mut rest = std::mem::take(&mut self.tool_buf);
+                        if let Some(r) = rest.strip_prefix("\r\n") {
+                            rest = r.to_string();
+                        } else if let Some(r) = rest.strip_prefix('\n') {
+                            rest = r.to_string();
+                        }
+                        self.buffering_tools = false;
+                        self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                        return;
+                    }
+                    // Bare `<invoke>` or `<function_calls>` without attributes followed by plain prose:
+                    // strip only the single tag itself so trailing prose is never swallowed!
+                    if let Some(gt) = self.tool_buf.find('>') {
+                        let hdr = &self.tool_buf[..=gt];
+                        if !hdr.contains('=') {
+                            let tr = self.tool_buf[gt + 1..].trim_start();
+                            if tr.len() >= 12 && !tr.starts_with('<') && !tr.starts_with('{') {
+                                self.tool_buf.drain(..=gt);
+                                self.scan_pos = 0;
+                                self.dsml_gate = 0;
+                                let rest = std::mem::take(&mut self.tool_buf);
+                                self.buffering_tools = false;
+                                self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                                return;
+                            }
+                        }
+                    }
+                    self.scan_pos = self.tool_buf.len();
+                    break;
                 } else if let Some((_open_t, close_t)) = [
                     ("<｜tool▁outputs▁begin｜>", "<｜tool▁outputs▁end｜>"),
                     ("<｜tool▁output▁begin｜>", "<｜tool▁output▁end｜>"),
@@ -1036,7 +1140,8 @@ impl StreamToolParser {
             return;
         }
         self.pending.push_str(delta);
-        if let Some(pos) = find_earliest_trigger(&self.pending, watch_json) {
+        let trigs = triggers_for(watch_json, self.suppress_mode);
+        if let Some(pos) = find_earliest_trigger_in(&self.pending, trigs) {
             emit_text.push_str(&self.pending[..pos]);
             self.tool_buf.push_str(&self.pending[pos..]);
             self.pending.clear();
@@ -1045,7 +1150,7 @@ impl StreamToolParser {
             self.buffering_tools = true;
             self.drain_complete_xml_calls(emit_text, emit_calls, watch_json);
         } else {
-            let keep = longest_trigger_suffix(&self.pending, watch_json);
+            let keep = longest_trigger_suffix_in(&self.pending, trigs);
             let flush_len = self.pending.len().saturating_sub(keep);
             if flush_len > 0 && self.pending.is_char_boundary(flush_len) {
                 emit_text.push_str(&self.pending[..flush_len]);
@@ -1058,6 +1163,8 @@ impl StreamToolParser {
     pub fn push_content(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
         let mut emit_text = String::new();
         let mut emit_calls = Vec::new();
+        self.eat_one_reasoning_nl = false;
+        self.held_reasoning_cr = false;
         if self.discard_tail {
             return (emit_text, emit_calls);
         }
@@ -1117,6 +1224,12 @@ impl StreamToolParser {
                 }
                 self.tool_buf.drain(..drain_end);
                 self.scan_pos = 0;
+                // If the block ended exactly at the chunk boundary, the optional
+                // newline after it arrives in the next chunk; remember to consume
+                // it there so whole-input and chunked-input stripping agree.
+                if !is_benign_json && self.tool_buf.is_empty() {
+                    self.eat_one_reasoning_nl = true;
+                }
                 continue;
             }
             if self.tool_buf.len() > MAX_TOOL_BLOCK_BUFFER_BYTES {
@@ -1140,6 +1253,35 @@ impl StreamToolParser {
     pub fn push_reasoning(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
         let mut emit_think = String::new();
         self.in_reasoning_region = true;
+        let mut delta = delta;
+        if delta.is_empty() {
+            return (emit_think, Vec::new());
+        }
+        let held_cr = std::mem::take(&mut self.held_reasoning_cr);
+        if self.eat_one_reasoning_nl {
+            if delta.starts_with("\r\n") {
+                // `\r\n` arriving intact after the block.
+                self.eat_one_reasoning_nl = false;
+                delta = &delta[2..];
+            } else if delta.starts_with('\n') {
+                // `\r\n` split across chunks: the held `\r` + this `\n` is the single
+                // newline that whole-buffer stripping consumes after the block.
+                self.eat_one_reasoning_nl = false;
+                delta = &delta[1..];
+            } else if delta == "\r" && !held_cr {
+                // Lone `\r` at chunk end: wait one chunk for a possible `\n`.
+                self.held_reasoning_cr = true;
+                return (emit_think, Vec::new());
+            } else {
+                // Next chunk is not a newline: nothing to consume; release any held `\r`.
+                self.eat_one_reasoning_nl = false;
+                if held_cr {
+                    emit_think.push('\r');
+                }
+            }
+        } else if held_cr {
+            emit_think.push('\r');
+        }
         if delta.is_empty() {
             return (emit_think, Vec::new());
         }
@@ -1171,8 +1313,12 @@ impl StreamToolParser {
     /// Flush any buffered reasoning suffix at the `</think>` boundary (strip-only; resets state for answer mode).
     pub fn flush_reasoning_boundary(&mut self) -> String {
         self.eat_one_leading_nl = false;
+        self.eat_one_reasoning_nl = false;
         self.in_reasoning_region = false;
         let mut out = String::new();
+        if std::mem::take(&mut self.held_reasoning_cr) {
+            out.push('\r');
+        }
         if self.reasoning_buffering || self.buffering_tools {
             self.reasoning_buffering = false;
             self.buffering_tools = false;
@@ -1210,6 +1356,10 @@ impl StreamToolParser {
         self.reasoning_buffering = false;
         self.in_reasoning_region = false;
         self.buffering_tools = false;
+        self.eat_one_reasoning_nl = false;
+        if reasoning && std::mem::take(&mut self.held_reasoning_cr) {
+            emit_text.push('\r');
+        }
         if !self.pending.is_empty() {
             let p = std::mem::take(&mut self.pending);
             if reasoning {
@@ -1221,7 +1371,7 @@ impl StreamToolParser {
                 let cleaned = crate::strip_dsml_tool_blocks_preserve_ws(&p);
                 // Also scrub any trailing partial DSML/tool trigger prefix (e.g. `<｜DS` or `<|tool_`)
                 // while preserving legitimate single-char endings like lone Chinese `｜` (3 bytes).
-                let keep = longest_trigger_suffix_in(&cleaned, TRIGGERS_BASE);
+                let keep = longest_trigger_suffix_in(&cleaned, triggers_for(false, self.suppress_mode));
                 let tail_start = cleaned.len().saturating_sub(keep);
                 let tail = if tail_start <= cleaned.len() && cleaned.is_char_boundary(tail_start) {
                     &cleaned[tail_start..]
@@ -1306,6 +1456,8 @@ impl StreamToolParser {
         self.dsml_gate = 0;
         self.scan_pos = 0;
         self.discard_tail = false;
+        self.eat_one_reasoning_nl = false;
+        self.held_reasoning_cr = false;
         (emit_text, emit_calls)
     }
 
@@ -1946,6 +2098,23 @@ mod tests {
         let full_b = format!("{b1}{b2}{b3}");
         assert!(!full_b.contains("DSML") && !full_b.contains("secret") && !full_b.contains("tool▁outputs"), "bare DSML/output leaked: {full_b}");
         assert!(full_b.contains("Alpha") && full_b.contains("Beta") && full_b.ends_with("Gamma｜"), "prose or lone ｜ corrupted: {full_b}");
+
+        // 5. Plain XML `<invoke name="pwsh">...</invoke>` and `<function_calls>...</function_calls>`
+        //    without `tools` MUST be 100% stripped even when streamed char-by-char, while keeping
+        //    surrounding prose and `<svg></svg>` / `Vec<String>` intact!
+        let pwsh_leak = "我来帮你检查工作区。\n\n<invoke name=\"pwsh\">\n<parameter name=\"command\">Get-ChildItem</parameter>\n</invoke>\n完成 <svg><circle/></svg> Vec<String>";
+        let mut sp_xml = StreamToolParser::new_suppress();
+        let mut out_xml = String::new();
+        for ch in pwsh_leak.chars() {
+            let (t, c) = sp_xml.push_content(&ch.to_string());
+            assert!(c.is_empty());
+            out_xml.push_str(&t);
+        }
+        let (tf, cf) = sp_xml.finish();
+        assert!(cf.is_empty());
+        out_xml.push_str(&tf);
+        assert!(!out_xml.contains("<invoke") && !out_xml.contains("</invoke>") && !out_xml.contains("Get-ChildItem"), "plain XML invoke leaked: {out_xml:?}");
+        assert!(out_xml.contains("我来帮你检查工作区。") && out_xml.contains("完成 <svg><circle/></svg> Vec<String>"), "prose/svg corrupted: {out_xml:?}");
     }
 
     #[test]
@@ -2113,5 +2282,51 @@ mod tests {
         assert!(prose.contains("```json\n{\"demo\":1}\n```"), "benign json fence must be preserved: {prose:?}");
         assert!(prose.ends_with("Hello"), "trailing prose must stream cleanly: {prose:?}");
         assert!(!prose.contains("<tool_call>"));
+    }
+    #[test]
+    fn test_reasoning_stripped_block_newline_is_chunk_invariant() {
+        let dopen = |w: &str| format!("<{}DSML{} {}>", "\u{ff5c}", "\u{ff5c}", w);
+        let block = format!(
+            "{}{}echo hi{}{}",
+            dopen("invoke name=\"bash\""),
+            dopen("parameter name=\"command\" string=\"true\">"),
+            dclose("parameter"),
+            dclose("invoke")
+        );
+        let run = |chunks: Vec<String>| -> String {
+            let mut p = StreamToolParser::new(true, vec!["bash".into()]);
+            let mut out = String::new();
+            for ch in chunks {
+                let (t, c) = p.push_reasoning(&ch);
+                assert!(c.is_empty());
+                out.push_str(&t);
+            }
+            out.push_str(&p.flush_reasoning_boundary());
+            let (t, c) = p.finish();
+            out.push_str(&t);
+            assert!(c.is_empty());
+            assert!(p.take_parse_error().is_none(), "reasoning strip must not set a parse error");
+            out
+        };
+        for (label, nl) in [("LF", "\n"), ("CRLF", "\r\n")] {
+            let text = format!("Before:{nl}{block}{nl}After block.{nl}Tail.{nl}");
+            let whole = run(vec![text.clone()]);
+            let per_char = run(text.chars().map(|c| c.to_string()).collect());
+            let chars: Vec<char> = text.chars().collect();
+            let per7 = run(chars.chunks(7).map(|c| c.iter().collect()).collect());
+            assert_eq!(per_char, whole, "{label}: per-char output must match whole input: whole={whole:?} per_char={per_char:?}");
+            assert_eq!(per7, whole, "{label}: 7-char output must match whole input: whole={whole:?} per7={per7:?}");
+            assert_eq!(whole, format!("Before:{nl}After block.{nl}Tail.{nl}"), "{label}: unexpected strip result");
+            assert!(!whole.contains("DSML"), "{label}: DSML markup leaked: {whole:?}");
+        }
+        // A stripped block ending exactly at the think boundary must not make the
+        // trailing-newline hold eat the first answer newline.
+        let mut p = StreamToolParser::new(true, vec!["bash".into()]);
+        let (t0, c0) = p.push_reasoning(&block);
+        let t1 = p.flush_reasoning_boundary();
+        let (t2, c2) = p.push_content("\nAnswer");
+        assert!(c0.is_empty() && c2.is_empty());
+        assert!(p.take_parse_error().is_none());
+        assert_eq!(format!("{t0}{t1}{t2}"), "\nAnswer", "answer newline must be preserved after think boundary");
     }
 }

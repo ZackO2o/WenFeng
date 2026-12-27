@@ -1028,6 +1028,10 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
         || s.contains("</dsml:")
         || s.contains("<tool_call")
         || s.contains("</tool_call")
+        || s.contains("<function_calls")
+        || s.contains("</function_calls")
+        || s.contains("<invoke")
+        || s.contains("</invoke")
         || s.contains("tool▁call")
         || s.contains("tool▁output")
         || s.contains("tool▁sep")
@@ -1092,6 +1096,22 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
             let i = pos + rel;
             if best.map_or(true, |(b, _)| i < b) {
                 best = Some((i, 5));
+            }
+        }
+        // Plain XML Anthropic/Claude-style tool tags (`<function_calls>`, `<invoke ...>`, `</invoke>`, `</function_calls>`)
+        for (pat, k) in [
+            ("<function_calls>", 6u8),
+            ("<function_calls ", 6u8),
+            ("</function_calls>", 7u8),
+            ("<invoke ", 8u8),
+            ("<invoke>", 8u8),
+            ("</invoke>", 9u8),
+        ] {
+            if let Some(rel) = s[pos..].find(pat) {
+                let i = pos + rel;
+                if best.map_or(true, |(b, _)| i < b) {
+                    best = Some((i, k));
+                }
             }
         }
         let Some((idx, kind)) = best else {
@@ -1185,6 +1205,51 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
                 // Bare DeepSeek token 128825 (`｜DSML｜`) without leading `<`: strip only the marker.
                 pos = idx + "｜DSML｜".len();
             }
+            6 => {
+                // Plain XML `<function_calls>...</function_calls>` block: strip complete block,
+                // or strip only the tag when unclosed and followed by plain prose.
+                let open_end = s[idx..].find('>').map(|r| idx + r + 1);
+                if let Some(rel_end) = s[idx..].find("</function_calls>") {
+                    pos = idx + rel_end + "</function_calls>".len();
+                } else if let Some(oe) = open_end {
+                    let after = s[oe..].trim_start();
+                    if swallow_unclosed && (after.starts_with("<invoke") || after.starts_with('{')) {
+                        break;
+                    }
+                    pos = oe;
+                } else if swallow_unclosed {
+                    break;
+                } else {
+                    pos = idx + "<function_calls".len();
+                }
+            }
+            7 => {
+                pos = idx + "</function_calls>".len();
+            }
+            8 => {
+                // Plain XML `<invoke name="...">...</invoke>` tool call: strip complete block,
+                // or strip to EOS only when `swallow_unclosed` and real tool attrs/body follow.
+                let open_end = s[idx..].find('>').map(|r| idx + r + 1);
+                if let Some(rel_end) = s[idx..].find("</invoke>") {
+                    pos = idx + rel_end + "</invoke>".len();
+                } else if let Some(oe) = open_end {
+                    let hdr = &s[idx..oe];
+                    let after = s[oe..].trim_start();
+                    if swallow_unclosed
+                        && (hdr.contains('=') || after.starts_with("<parameter") || after.starts_with('{'))
+                    {
+                        break;
+                    }
+                    pos = oe;
+                } else if swallow_unclosed {
+                    break;
+                } else {
+                    pos = idx + "<invoke".len();
+                }
+            }
+            9 => {
+                pos = idx + "</invoke>".len();
+            }
             _ => {
                 // Legacy DeepSeek tool call/output block or marker: always strip (0% leak).
                 let rest = &s[idx..];
@@ -1265,6 +1330,11 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
         "</dsml:",
         "<tool_call>",
         "</tool_call>",
+        "<function_calls>",
+        "</function_calls>",
+        "<invoke ",
+        "<invoke>",
+        "</invoke>",
     ];
     let mut trim_end = out.len();
     let ob = out.as_bytes();
@@ -4706,7 +4776,10 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             sys_prefix_split_pos,
             loop_test,
             |tok| {
-                if tok == TOKEN_THINK_END && in_think {
+                if tok == TOKEN_THINK_END {
+                    if !in_think {
+                        return true;
+                    }
                     let raw_tail = think_dec.finish();
                     let (t_emit, calls) = tool_parser.push_reasoning(&raw_tail);
                     let mut combined = t_emit;
@@ -4725,6 +4798,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                         }
                     }
                     in_think = false;
+                    return true;
+                }
+                if tok == tokenizer::TOK_THINK_START && !in_think {
                     return true;
                 }
                 let raw_b = state.tok.decode_token_bytes_slice(tok);
@@ -4913,9 +4989,14 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                 if want_audit {
                     gen_tokens_for_audit.push(tok);
                 }
-                if tok == TOKEN_THINK_END && in_think {
-                    reasoning.push_str(&think_dec.finish());
-                    in_think = false;
+                if tok == TOKEN_THINK_END {
+                    if in_think {
+                        reasoning.push_str(&think_dec.finish());
+                        in_think = false;
+                    }
+                    return true;
+                }
+                if tok == tokenizer::TOK_THINK_START && !in_think {
                     return true;
                 }
                 let raw_b = state.tok.decode_token_bytes_slice(tok);
@@ -5713,7 +5794,10 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             sys_prefix_split_pos,
             false,
             |tok| {
-                if tok == TOKEN_THINK_END && in_think {
+                if tok == TOKEN_THINK_END {
+                    if !in_think {
+                        return true;
+                    }
                     let raw_tail = think_dec.finish();
                     let (t_emit, calls) = tool_parser.push_reasoning(&raw_tail);
                     let mut combined = t_emit;
@@ -5760,6 +5844,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                         }
                     }
                     in_think = false;
+                    return true;
+                }
+                if tok == tokenizer::TOK_THINK_START && !in_think {
                     return true;
                 }
                 let raw_b = state.tok.decode_token_bytes_slice(tok);
@@ -5999,9 +6086,14 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             sys_prefix_split_pos,
             false,
             |tok| {
-                if tok == TOKEN_THINK_END && in_think {
-                    think_text.push_str(&think_dec.finish());
-                    in_think = false;
+                if tok == TOKEN_THINK_END {
+                    if in_think {
+                        think_text.push_str(&think_dec.finish());
+                        in_think = false;
+                    }
+                    return true;
+                }
+                if tok == tokenizer::TOK_THINK_START && !in_think {
                     return true;
                 }
                 let raw_b = state.tok.decode_token_bytes_slice(tok);
@@ -6493,7 +6585,10 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             sys_prefix_split_pos,
             false,
             |tok| {
-                if tok == TOKEN_THINK_END && in_think {
+                if tok == TOKEN_THINK_END {
+                    if !in_think {
+                        return true;
+                    }
                     let raw_tail = think_dec.finish();
                     let (t_emit, calls) = tool_parser.push_reasoning(&raw_tail);
                     think_text.push_str(&t_emit);
@@ -6512,6 +6607,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                         return false;
                     }
                     in_think = false;
+                    return true;
+                }
+                if tok == tokenizer::TOK_THINK_START && !in_think {
                     return true;
                 }
                 let raw_b = state.tok.decode_token_bytes_slice(tok);
@@ -6770,9 +6868,14 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         sys_prefix_split_pos,
         false,
         |tok| {
-            if tok == TOKEN_THINK_END && in_think {
-                think_text.push_str(&think_dec.finish());
-                in_think = false;
+            if tok == TOKEN_THINK_END {
+                if in_think {
+                    think_text.push_str(&think_dec.finish());
+                    in_think = false;
+                }
+                return true;
+            }
+            if tok == tokenizer::TOK_THINK_START && !in_think {
                 return true;
             }
             let raw_b = state.tok.decode_token_bytes_slice(tok);
@@ -10576,6 +10679,15 @@ mod tests {
         assert_eq!(strip_dsml_tool_blocks("Bare ｜DSML｜ token and <｜tool▁sep｜> stay clean. DONE_OK"), "Bare  token and  stay clean. DONE_OK");
         assert_eq!(strip_dsml_tool_blocks("Truncated bare｜DS"), "Truncated bare");
         assert_eq!(strip_dsml_tool_blocks("中文分隔符｜"), "中文分隔符｜");
+        // Plain XML `<invoke name="...">...</invoke>` and `<function_calls>...</function_calls>` without tools
+        let xml_pwsh = "我来帮你检查工作区。\n\n<invoke name=\"pwsh\">\n<parameter name=\"command\">Get-ChildItem</parameter>\n</invoke>";
+        assert_eq!(strip_dsml_tool_blocks(xml_pwsh), "我来帮你检查工作区。");
+        let xml_fc = "Lead <function_calls><invoke name=\"bash\"><parameter name=\"cmd\">ls</parameter></invoke></function_calls> Tail";
+        assert_eq!(strip_dsml_tool_blocks(xml_fc), "Lead  Tail");
+        let bare_inv = "Discuss <invoke> and <function_calls> tags safely. DONE_OK";
+        let cleaned_bi = strip_dsml_tool_blocks(bare_inv);
+        assert!(!cleaned_bi.contains("<invoke") && !cleaned_bi.contains("<function_calls"), "{cleaned_bi}");
+        assert!(cleaned_bi.contains("DONE_OK"), "bare xml mention swallowed prose: {cleaned_bi}");
 
         // 2. Streaming suppress-mode StreamToolParser strips DSML cleanly with zero delay on plain prose/fences
         let mut sp = StreamToolParser::new_suppress();

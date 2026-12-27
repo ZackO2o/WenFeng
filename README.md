@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
 </p>
 
-<h1 align="center">WenFeng v1.18.7</h1>
+<h1 align="center">WenFeng v1.18.8</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -13,21 +13,21 @@
 
 <p align="center">
   <strong>Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Direct Hugging Face Safetensors Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% Native Lossless <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>17.0K</code> Cold Prefill (<code>17.6K</code> 32K Chunk Peak · TRUE <code>1M</code> <code>14.6K</code> / <code>66.9s</code>) &middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code> (<code>T=1.0</code>) &middot; <code>C=1</code> Prose <code>92.8</code> cold / <code>231.0</code> warm &middot; Code <code>112.0</code> / <code>105.5</code> (<code>T=1.0</code>)</strong> &middot; <code>285/285</code> 0-Spill &middot; <code>234/234</code> Tests</em>
+  <em>100% Native Lossless <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>17.0K</code> Cold Prefill (<code>17.6K</code> 32K Chunk Peak · TRUE <code>1M</code> <code>14.6K</code> / <code>66.9s</code>) &middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code> (<code>T=1.0</code>) &middot; <code>C=1</code> Prose <code>92.8</code> cold / <code>231.0</code> warm &middot; Code <code>112.0</code> / <code>105.5</code> (<code>T=1.0</code>)</strong> &middot; <code>285/285</code> 0-Spill &middot; <code>236/236</code> Tests</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.18.7-10b981?style=flat-square" alt="Release v1.18.7" />
+  <img src="https://img.shields.io/badge/release-v1.18.8-10b981?style=flat-square" alt="Release v1.18.8" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-16%2C975_Peak_%C2%B7_1M_14%2C570_tok%2Fs-14b8a6?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/Lossless_C1-Prose_92.8_%C2%B7_Code_112.0_%C2%B7_Math_115.1-059669?style=flat-square" alt="Lossless C=1" />
   <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-285%2F285_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="285/285 0-Spill" />
-  <img src="https://img.shields.io/badge/Tests-234%2F234_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="234/234 Tests" />
+  <img src="https://img.shields.io/badge/Tests-236%2F236_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="236/236 Tests" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.18.7 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
+![WenFeng v1.18.8 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -81,7 +81,7 @@ Requires **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibver
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. Zero-warning release build, 234/234 unit tests & 285/285 dual SASS gate
+# 2. Zero-warning release build, 236/236 unit tests & 285/285 dual SASS gate
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

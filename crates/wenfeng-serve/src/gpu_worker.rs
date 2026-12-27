@@ -27,28 +27,36 @@ use crate::swarm_ctrl::RequestPriority;
 use crate::tokenizer::BpeTokenizer;
 use crate::vision::PreparedImage;
 
-const SHIELD_FLAG_OPEN: u8 = 1 << 0;
-const SHIELD_FLAG_CLOSE: u8 = 1 << 1;
-const SHIELD_FLAG_LBRACE: u8 = 1 << 2;
-const SHIELD_FLAG_RBRACE: u8 = 1 << 3;
+const SHIELD_FLAG_OPEN: u16 = 1 << 0;
+const SHIELD_FLAG_CLOSE: u16 = 1 << 1;
+const SHIELD_FLAG_LBRACE: u16 = 1 << 2;
+const SHIELD_FLAG_RBRACE: u16 = 1 << 3;
+const SHIELD_FLAG_SVG_OPEN: u16 = 1 << 4;
+const SHIELD_FLAG_SVG_CLOSE: u16 = 1 << 5;
+const SHIELD_FLAG_ENDS_LT: u16 = 1 << 6;
+const SHIELD_FLAG_ENDS_LT_SLASH: u16 = 1 << 7;
+const SHIELD_FLAG_STARTS_SVG: u16 = 1 << 8;
+const SHIELD_FLAG_STARTS_SLASH_SVG: u16 = 1 << 9;
 
-/// O(1) Vocab Flag Table for Syntax-Exact DSML/JSON Auto-Shield (`alpha = 0.0` inside tool calls & JSON spans).
-/// Built once from `BpeTokenizer` (~128 KiB L1/L2 resident); 0 allocations & < 50 ns/token on hot decode path!
+/// O(1) Vocab Flag Table for Syntax-Exact DSML/JSON/SVG Auto-Shield (`alpha = 0.0` inside tool calls,
+/// JSON spans, and `<svg>...</svg>` XML payloads so uncensored GLP preserves 100% lossless syntax).
+/// Built once from `BpeTokenizer` (~256 KiB L2 resident); 0 allocations & < 50 ns/token on hot decode path!
 pub struct GlpShieldVocab {
-    flags: Vec<u8>,
+    flags: Vec<u16>,
 }
 
 impl GlpShieldVocab {
     pub fn from_tokenizer(tok: &BpeTokenizer) -> Self {
         let n = tok.vocab_size();
-        let mut flags = vec![0u8; n];
+        let mut flags = vec![0u16; n];
         for id in 0..n {
-            let bytes = tok.decode_token_bytes(id as i32);
+            let bytes = tok.decode_token_bytes_slice(id as i32);
             if bytes.is_empty() {
                 continue;
             }
-            let s = String::from_utf8_lossy(&bytes);
-            let mut f = 0u8;
+            let s = String::from_utf8_lossy(bytes);
+            let low = s.to_ascii_lowercase();
+            let mut f = 0u16;
             if s.contains("DSML")
                 || s.contains("<tool_call")
                 || s.contains("tool▁calls▁begin")
@@ -78,13 +86,29 @@ impl GlpShieldVocab {
             if s.contains('}') {
                 f |= SHIELD_FLAG_RBRACE;
             }
+            if low.contains("<svg") {
+                f |= SHIELD_FLAG_SVG_OPEN;
+            }
+            if low.contains("</svg") {
+                f |= SHIELD_FLAG_SVG_CLOSE;
+            }
+            if low.ends_with("</") {
+                f |= SHIELD_FLAG_ENDS_LT_SLASH;
+            } else if low.ends_with('<') {
+                f |= SHIELD_FLAG_ENDS_LT;
+            }
+            if low.starts_with("svg") {
+                f |= SHIELD_FLAG_STARTS_SVG;
+            } else if low.starts_with("/svg") {
+                f |= SHIELD_FLAG_STARTS_SLASH_SVG;
+            }
             flags[id] = f;
         }
         Self { flags }
     }
 
     #[inline]
-    fn flags_for(&self, tok: i32) -> u8 {
+    fn flags_for(&self, tok: i32) -> u16 {
         if tok >= 0 && (tok as usize) < self.flags.len() {
             self.flags[tok as usize]
         } else {
@@ -1861,6 +1885,8 @@ struct ActiveJob {
     loop_guard: bool,
     glp_shield_in_tag: bool,
     glp_json_depth: u16,
+    glp_in_svg: bool,
+    glp_svg_prev_lt: u8, // 0=none, 1=saw `<`, 2=saw `</`
     runaway: RunawayDetector,
     t_accept: Instant,
     t_first_tok: Option<Instant>,
@@ -1913,6 +1939,7 @@ impl ActiveJob {
         if self.plugin.glp_id <= 0
             || self.json_fsm.is_some()
             || self.glp_shield_in_tag
+            || self.glp_in_svg
             || (self.has_tools && self.glp_json_depth > 0)
         {
             (0, 0.0)
@@ -1923,11 +1950,30 @@ impl ActiveJob {
 
     #[inline]
     fn observe_shield_token(&mut self, tok: i32, shield: &GlpShieldVocab) {
-        if self.plugin.glp_id <= 0 || !self.has_tools {
+        if self.plugin.glp_id <= 0 {
             return;
         }
         let f = shield.flags_for(tok);
-        if f == 0 {
+        // SVG XML syntax auto-shield works regardless of `has_tools` (prevents GLP residual steering
+        // from corrupting long `<svg>...</svg>` path coordinates into `L  L  L` loops!).
+        let prev_lt = self.glp_svg_prev_lt;
+        if (f & SHIELD_FLAG_SVG_OPEN) != 0 || (prev_lt == 1 && (f & SHIELD_FLAG_STARTS_SVG) != 0) {
+            self.glp_in_svg = true;
+        }
+        if (f & SHIELD_FLAG_SVG_CLOSE) != 0
+            || (prev_lt == 2 && (f & SHIELD_FLAG_STARTS_SVG) != 0)
+            || (prev_lt == 1 && (f & SHIELD_FLAG_STARTS_SLASH_SVG) != 0)
+        {
+            self.glp_in_svg = false;
+        }
+        self.glp_svg_prev_lt = if (f & SHIELD_FLAG_ENDS_LT_SLASH) != 0 {
+            2
+        } else if (f & SHIELD_FLAG_ENDS_LT) != 0 {
+            1
+        } else {
+            0
+        };
+        if !self.has_tools || f == 0 {
             return;
         }
         if (f & SHIELD_FLAG_OPEN) != 0 {
@@ -5701,6 +5747,8 @@ fn accept_job(
         loop_guard: job.loop_guard,
         glp_shield_in_tag: false,
         glp_json_depth: 0,
+        glp_in_svg: false,
+        glp_svg_prev_lt: 0,
         runaway: RunawayDetector::default(),
         t_accept: Instant::now(),
         t_first_tok: None,
@@ -6060,6 +6108,8 @@ mod pld_tests {
             loop_guard: true,
             glp_shield_in_tag: false,
             glp_json_depth: 0,
+            glp_in_svg: false,
+            glp_svg_prev_lt: 0,
             runaway: RunawayDetector::default(),
             t_accept: Instant::now(),
             t_first_tok: None,
@@ -6267,6 +6317,8 @@ mod pld_tests {
                 loop_guard: true,
                 glp_shield_in_tag: false,
                 glp_json_depth: 0,
+                glp_in_svg: false,
+                glp_svg_prev_lt: 0,
                 runaway: RunawayDetector::default(),
                 t_accept: Instant::now(),
                 t_first_tok: None,
@@ -6565,5 +6617,65 @@ mod fatal_tests {
         assert!(sharp_p > 1.5 && sharp_p.is_finite(), "top_p=0.5 must sharpen proposal: {sharp_p}");
         let sharp_k = draft_inv_temp_for_cfg(SlotSampleCfg { temperature: 1.0, top_p: 1.0, top_k: 8, seed: 0 });
         assert!(sharp_k > 1.5 && sharp_k.is_finite(), "top_k=8 must sharpen proposal: {sharp_k}");
+    }
+
+    #[test]
+    fn test_glp_svg_auto_shield_single_and_split_tokens() {
+        use super::{
+            GlpShieldVocab, SHIELD_FLAG_ENDS_LT, SHIELD_FLAG_ENDS_LT_SLASH,
+            SHIELD_FLAG_STARTS_SLASH_SVG, SHIELD_FLAG_STARTS_SVG, SHIELD_FLAG_SVG_CLOSE,
+            SHIELD_FLAG_SVG_OPEN,
+        };
+        // Synthetic vocab: 0=plain, 1="<svg", 2="</svg>", 3="<", 4="svg", 5="</", 6="/svg>"
+        let shield = GlpShieldVocab {
+            flags: vec![
+                0,
+                SHIELD_FLAG_SVG_OPEN,
+                SHIELD_FLAG_SVG_CLOSE,
+                SHIELD_FLAG_ENDS_LT,
+                SHIELD_FLAG_STARTS_SVG,
+                SHIELD_FLAG_ENDS_LT_SLASH,
+                SHIELD_FLAG_STARTS_SLASH_SVG,
+            ],
+        };
+        let mut in_svg = false;
+        let mut prev_lt: u8 = 0;
+        let mut step = |tok: i32| -> bool {
+            let f = shield.flags_for(tok);
+            let p = prev_lt;
+            if (f & SHIELD_FLAG_SVG_OPEN) != 0 || (p == 1 && (f & SHIELD_FLAG_STARTS_SVG) != 0) {
+                in_svg = true;
+            }
+            if (f & SHIELD_FLAG_SVG_CLOSE) != 0
+                || (p == 2 && (f & SHIELD_FLAG_STARTS_SVG) != 0)
+                || (p == 1 && (f & SHIELD_FLAG_STARTS_SLASH_SVG) != 0)
+            {
+                in_svg = false;
+            }
+            prev_lt = if (f & SHIELD_FLAG_ENDS_LT_SLASH) != 0 {
+                2
+            } else if (f & SHIELD_FLAG_ENDS_LT) != 0 {
+                1
+            } else {
+                0
+            };
+            in_svg
+        };
+        // Single-token open/close
+        assert!(!step(0));
+        assert!(step(1));
+        assert!(step(0));
+        assert!(!step(2));
+        // Split `<` + `svg` open, then `</` + `svg` close
+        assert!(!step(3));
+        assert!(step(4));
+        assert!(step(0));
+        assert!(step(5));
+        assert!(!step(4));
+        // Split `<` + `svg` open, then `<` + `/svg>` close
+        assert!(!step(3));
+        assert!(step(4));
+        assert!(step(3));
+        assert!(!step(6));
     }
 }
