@@ -3570,6 +3570,24 @@ fn resolve_format_directive(val: &JsonVal, responses_endpoint: bool) -> FormatDi
     }
 }
 
+/// Error `param` for json_schema validation failures on the Responses endpoint:
+/// point at `text.format` when that native field supplied the directive, else
+/// `response_format` (legacy alias / chat field). Keeps `error.param` aligned
+/// with whichever field the caller actually sent.
+fn responses_json_schema_error_param(val: &JsonVal) -> &'static str {
+    let from_text_format = val
+        .get("text")
+        .and_then(|t| t.get("format"))
+        .and_then(|f| f.get("type"))
+        .and_then(|t| t.as_str())
+        == Some("json_schema");
+    if from_text_format {
+        "text.format"
+    } else {
+        "response_format"
+    }
+}
+
 fn validate_sampling_request_ex(
     val: &JsonVal,
     require_max_tokens: bool,
@@ -6530,9 +6548,11 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     match crate::grammar::JsonSchemaSpec::validate_strict(sv) {
                         Ok(compiled) => params.json_schema = Some(Arc::new(compiled)),
                         Err(reason) => {
+                            let param = responses_json_schema_error_param(&val);
                             let err_body = format!(
-                                "{{\"error\":{{\"message\":\"Unsupported json_schema: {}. The strict constraint engine supports flat object schemas with 1-64 properties, per-property type and all-string enum; nested constraints, $ref and non-string enums are rejected rather than silently ignored.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"invalid_json_schema\"}}}}",
-                                json_escape(&reason)
+                                "{{\"error\":{{\"message\":\"Unsupported json_schema: {}. The strict constraint engine supports flat object schemas with 1-64 properties, per-property type and all-string enum; nested constraints, $ref and non-string enums are rejected rather than silently ignored.\",\"type\":\"invalid_request_error\",\"param\":\"{}\",\"code\":\"invalid_json_schema\"}}}}",
+                                json_escape(&reason),
+                                param
                             );
                             return send_http(stream, "400 Bad Request", "application/json", &err_body);
                         }
@@ -6545,8 +6565,12 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     // Rejected before streaming starts, so even stream=true gets a JSON
                     // 400 instead of an SSE stream. `schema:null`/scalar keep their
                     // existing 400 via the non-object check in validate_strict above.
-                    let err_body = "{\"error\":{\"message\":\"Missing json_schema: format type 'json_schema' requires a schema object; rejecting rather than silently degrading to the generic JSON grammar.\",\"type\":\"invalid_request_error\",\"param\":\"text.format\",\"code\":\"invalid_json_schema\"}}";
-                    return send_http(stream, "400 Bad Request", "application/json", err_body);
+                    let param = responses_json_schema_error_param(&val);
+                    let err_body = format!(
+                        "{{\"error\":{{\"message\":\"Missing json_schema: format type 'json_schema' requires a schema object; rejecting rather than silently degrading to the generic JSON grammar.\",\"type\":\"invalid_request_error\",\"param\":\"{}\",\"code\":\"invalid_json_schema\"}}}}",
+                        param
+                    );
+                    return send_http(stream, "400 Bad Request", "application/json", &err_body);
                 }
             }
             let note = format!(
@@ -11701,5 +11725,40 @@ mod tests {
         assert_eq!(strip_reasoning_tool_blocks("hi <｜DSML｜ invoke name=\"ping\"/>"), "hi");
         // Untouched whitespace-padded reasoning without DSML is returned verbatim.
         assert_eq!(strip_reasoning_tool_blocks("  plain thought  "), "  plain thought  ");
+    }
+    #[test]
+    fn test_responses_json_schema_error_param_matches_directive_source() {
+        let p = |s: &str| crate::json::parse_json(s).unwrap();
+        // Native `text.format` supplied the directive -> error.param points at text.format.
+        assert_eq!(
+            responses_json_schema_error_param(&p(r#"{"text":{"format":{"type":"json_schema"}}}"#)),
+            "text.format"
+        );
+        assert_eq!(
+            responses_json_schema_error_param(&p(
+                r#"{"text":{"format":{"type":"json_schema","schema":"nope"}}}"#
+            )),
+            "text.format"
+        );
+        // Legacy `response_format` fallback -> error.param stays response_format.
+        assert_eq!(
+            responses_json_schema_error_param(&p(
+                r#"{"response_format":{"type":"json_schema","schema":"nope"}}"#
+            )),
+            "response_format"
+        );
+        assert_eq!(
+            responses_json_schema_error_param(&p(
+                r#"{"response_format":{"type":"json_schema"}}"#
+            )),
+            "response_format"
+        );
+        // Non-json_schema / absent directives keep the legacy label (no schema error is
+        // produced for these, so this is only a defensive consistency check).
+        assert_eq!(
+            responses_json_schema_error_param(&p(r#"{"text":{"format":{"type":"json_object"}}}"#)),
+            "response_format"
+        );
+        assert_eq!(responses_json_schema_error_param(&p("{}")), "response_format");
     }
 }
