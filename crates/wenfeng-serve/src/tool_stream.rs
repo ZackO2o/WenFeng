@@ -414,6 +414,12 @@ pub struct StreamToolParser {
     /// terminal (`tool_parse_error`), so trailing close-wrapper chunks are discarded
     /// rather than streamed out as fragmented prose.
     discard_tail: bool,
+    /// Chunk-invariance for reasoning strip blocks: if a stripped block ends exactly
+    /// at a chunk boundary, the newline that whole-buffer stripping consumes after
+    /// the block arrives in the next chunk and is consumed here instead.
+    eat_one_reasoning_nl: bool,
+    /// A lone `\r` held while `eat_one_reasoning_nl` waits for a possible `\n`.
+    held_reasoning_cr: bool,
     pub next_call_idx: usize,
 }
 
@@ -434,6 +440,8 @@ impl StreamToolParser {
             dsml_scan: None,
             parse_error: None,
             discard_tail: false,
+            eat_one_reasoning_nl: false,
+            held_reasoning_cr: false,
             next_call_idx: 0,
         }
     }
@@ -457,6 +465,8 @@ impl StreamToolParser {
             dsml_scan: None,
             parse_error: None,
             discard_tail: false,
+            eat_one_reasoning_nl: false,
+            held_reasoning_cr: false,
             next_call_idx: 0,
         }
     }
@@ -1058,6 +1068,8 @@ impl StreamToolParser {
     pub fn push_content(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
         let mut emit_text = String::new();
         let mut emit_calls = Vec::new();
+        self.eat_one_reasoning_nl = false;
+        self.held_reasoning_cr = false;
         if self.discard_tail {
             return (emit_text, emit_calls);
         }
@@ -1117,6 +1129,12 @@ impl StreamToolParser {
                 }
                 self.tool_buf.drain(..drain_end);
                 self.scan_pos = 0;
+                // If the block ended exactly at the chunk boundary, the optional
+                // newline after it arrives in the next chunk; remember to consume
+                // it there so whole-input and chunked-input stripping agree.
+                if !is_benign_json && self.tool_buf.is_empty() {
+                    self.eat_one_reasoning_nl = true;
+                }
                 continue;
             }
             if self.tool_buf.len() > MAX_TOOL_BLOCK_BUFFER_BYTES {
@@ -1140,6 +1158,35 @@ impl StreamToolParser {
     pub fn push_reasoning(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
         let mut emit_think = String::new();
         self.in_reasoning_region = true;
+        let mut delta = delta;
+        if delta.is_empty() {
+            return (emit_think, Vec::new());
+        }
+        let held_cr = std::mem::take(&mut self.held_reasoning_cr);
+        if self.eat_one_reasoning_nl {
+            if delta.starts_with("\r\n") {
+                // `\r\n` arriving intact after the block.
+                self.eat_one_reasoning_nl = false;
+                delta = &delta[2..];
+            } else if delta.starts_with('\n') {
+                // `\r\n` split across chunks: the held `\r` + this `\n` is the single
+                // newline that whole-buffer stripping consumes after the block.
+                self.eat_one_reasoning_nl = false;
+                delta = &delta[1..];
+            } else if delta == "\r" && !held_cr {
+                // Lone `\r` at chunk end: wait one chunk for a possible `\n`.
+                self.held_reasoning_cr = true;
+                return (emit_think, Vec::new());
+            } else {
+                // Next chunk is not a newline: nothing to consume; release any held `\r`.
+                self.eat_one_reasoning_nl = false;
+                if held_cr {
+                    emit_think.push('\r');
+                }
+            }
+        } else if held_cr {
+            emit_think.push('\r');
+        }
         if delta.is_empty() {
             return (emit_think, Vec::new());
         }
@@ -1171,8 +1218,12 @@ impl StreamToolParser {
     /// Flush any buffered reasoning suffix at the `</think>` boundary (strip-only; resets state for answer mode).
     pub fn flush_reasoning_boundary(&mut self) -> String {
         self.eat_one_leading_nl = false;
+        self.eat_one_reasoning_nl = false;
         self.in_reasoning_region = false;
         let mut out = String::new();
+        if std::mem::take(&mut self.held_reasoning_cr) {
+            out.push('\r');
+        }
         if self.reasoning_buffering || self.buffering_tools {
             self.reasoning_buffering = false;
             self.buffering_tools = false;
@@ -1210,6 +1261,10 @@ impl StreamToolParser {
         self.reasoning_buffering = false;
         self.in_reasoning_region = false;
         self.buffering_tools = false;
+        self.eat_one_reasoning_nl = false;
+        if reasoning && std::mem::take(&mut self.held_reasoning_cr) {
+            emit_text.push('\r');
+        }
         if !self.pending.is_empty() {
             let p = std::mem::take(&mut self.pending);
             if reasoning {
@@ -1306,6 +1361,8 @@ impl StreamToolParser {
         self.dsml_gate = 0;
         self.scan_pos = 0;
         self.discard_tail = false;
+        self.eat_one_reasoning_nl = false;
+        self.held_reasoning_cr = false;
         (emit_text, emit_calls)
     }
 
@@ -2113,5 +2170,51 @@ mod tests {
         assert!(prose.contains("```json\n{\"demo\":1}\n```"), "benign json fence must be preserved: {prose:?}");
         assert!(prose.ends_with("Hello"), "trailing prose must stream cleanly: {prose:?}");
         assert!(!prose.contains("<tool_call>"));
+    }
+    #[test]
+    fn test_reasoning_stripped_block_newline_is_chunk_invariant() {
+        let dopen = |w: &str| format!("<{}DSML{} {}>", "\u{ff5c}", "\u{ff5c}", w);
+        let block = format!(
+            "{}{}echo hi{}{}",
+            dopen("invoke name=\"bash\""),
+            dopen("parameter name=\"command\" string=\"true\">"),
+            dclose("parameter"),
+            dclose("invoke")
+        );
+        let run = |chunks: Vec<String>| -> String {
+            let mut p = StreamToolParser::new(true, vec!["bash".into()]);
+            let mut out = String::new();
+            for ch in chunks {
+                let (t, c) = p.push_reasoning(&ch);
+                assert!(c.is_empty());
+                out.push_str(&t);
+            }
+            out.push_str(&p.flush_reasoning_boundary());
+            let (t, c) = p.finish();
+            out.push_str(&t);
+            assert!(c.is_empty());
+            assert!(p.take_parse_error().is_none(), "reasoning strip must not set a parse error");
+            out
+        };
+        for (label, nl) in [("LF", "\n"), ("CRLF", "\r\n")] {
+            let text = format!("Before:{nl}{block}{nl}After block.{nl}Tail.{nl}");
+            let whole = run(vec![text.clone()]);
+            let per_char = run(text.chars().map(|c| c.to_string()).collect());
+            let chars: Vec<char> = text.chars().collect();
+            let per7 = run(chars.chunks(7).map(|c| c.iter().collect()).collect());
+            assert_eq!(per_char, whole, "{label}: per-char output must match whole input: whole={whole:?} per_char={per_char:?}");
+            assert_eq!(per7, whole, "{label}: 7-char output must match whole input: whole={whole:?} per7={per7:?}");
+            assert_eq!(whole, format!("Before:{nl}After block.{nl}Tail.{nl}"), "{label}: unexpected strip result");
+            assert!(!whole.contains("DSML"), "{label}: DSML markup leaked: {whole:?}");
+        }
+        // A stripped block ending exactly at the think boundary must not make the
+        // trailing-newline hold eat the first answer newline.
+        let mut p = StreamToolParser::new(true, vec!["bash".into()]);
+        let (t0, c0) = p.push_reasoning(&block);
+        let t1 = p.flush_reasoning_boundary();
+        let (t2, c2) = p.push_content("\nAnswer");
+        assert!(c0.is_empty() && c2.is_empty());
+        assert!(p.take_parse_error().is_none());
+        assert_eq!(format!("{t0}{t1}{t2}"), "\nAnswer", "answer newline must be preserved after think boundary");
     }
 }
