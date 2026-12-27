@@ -3169,6 +3169,20 @@ fn resolve_format_directive(val: &JsonVal, responses_endpoint: bool) -> FormatDi
     }
 }
 
+/// Error code for a validation rejection: schema-shape failures on
+/// `response_format` use `invalid_json_schema` (consistent with the explicit
+/// response_format error paths in chat/responses/fanout); all other sampling
+/// validation errors keep `invalid_parameter`.
+fn validation_error_code(param: &str, msg: &str) -> &'static str {
+    if param == "response_format"
+        && (msg.contains("requires a schema object") || msg.contains("must be a JSON object"))
+    {
+        "invalid_json_schema"
+    } else {
+        "invalid_parameter"
+    }
+}
+
 fn validate_sampling_request_ex(
     val: &JsonVal,
     require_max_tokens: bool,
@@ -4244,8 +4258,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if let Err((param, msg)) = validate_sampling_request(&val, false) {
+        let code = validation_error_code(param, msg);
         let err_body = format!(
-            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"invalid_parameter\"}}}}"
+            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"{code}\"}}}}"
         );
         return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
@@ -4821,8 +4836,9 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
         .unwrap_or(false);
     let allow_zero_mt = want_echo || want_prompt_lp;
     if let Err((param, msg)) = validate_sampling_request_ex(&val, false, allow_zero_mt) {
+        let code = validation_error_code(param, msg);
         let err_body = format!(
-            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"invalid_parameter\"}}}}"
+            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"{code}\"}}}}"
         );
         return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
@@ -6012,8 +6028,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         );
     }
     if let Err((param, msg)) = validate_sampling_request(&val, false) {
+        let code = validation_error_code(param, msg);
         let err_body = format!(
-            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"invalid_parameter\"}}}}"
+            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"{code}\"}}}}"
         );
         return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
@@ -10460,5 +10477,21 @@ mod tests {
             cursor = *e;
         }
         assert_eq!(cursor, block.len());
+    }
+    #[test]
+    fn test_validation_error_code_json_schema() {
+        assert_eq!(
+            validation_error_code("response_format", "response_format type 'json_schema' requires a schema object"),
+            "invalid_json_schema"
+        );
+        assert_eq!(
+            validation_error_code("response_format", "response_format json_schema 'schema' must be a JSON object"),
+            "invalid_json_schema"
+        );
+        assert_eq!(
+            validation_error_code("response_format", "unsupported response_format.type (expected text, json_object, json_schema, or vision_box_2d)"),
+            "invalid_parameter"
+        );
+        assert_eq!(validation_error_code("max_tokens", "max_tokens exceeds maximum allowed output tokens"), "invalid_parameter");
     }
 }
