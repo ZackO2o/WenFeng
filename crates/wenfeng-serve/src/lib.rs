@@ -1004,8 +1004,9 @@ fn dsml_param_value_to_json(raw_val: &str, string_attr: Option<&str>) -> String 
 }
 
 /// Strips all hallucinated DSML / `<tool_call>` / legacy `<｜tool▁call...｜>` tool-call blocks
-/// and orphan closing wrappers from model output when no tools are enabled (`!has_tools`),
-/// while preserving all surrounding prose verbatim.
+/// and orphan opening/closing wrappers from model output when no tools are enabled (`!has_tools`).
+/// Guarantees ZERO DSML markup ever leaks into prose (even inside backticks or truncated at EOS)
+/// while never swallowing unrelated trailing prose after an isolated bare mention.
 pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
     if !(s.contains("DSML")
         || s.contains("<dsml:")
@@ -1013,7 +1014,15 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
         || s.contains("<tool_call")
         || s.contains("</tool_call")
         || s.contains("tool▁call")
-        || s.contains("tool_call"))
+        || s.contains("tool▁output")
+        || s.contains("tool▁sep")
+        || s.contains("tool_call")
+        || s.contains("<｜")
+        || s.contains("</｜")
+        || s.contains("｜D")
+        || s.contains("<|DS")
+        || s.contains("</|DS")
+        || s.contains("<|tool_"))
     {
         return s.to_string();
     }
@@ -1052,12 +1061,23 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
             "<|tool_calls_end|>",
             "<｜tool▁call▁end｜>",
             "<|tool_call_end|>",
+            "<｜tool▁outputs▁begin｜>",
+            "<｜tool▁outputs▁end｜>",
+            "<｜tool▁output▁begin｜>",
+            "<｜tool▁output▁end｜>",
+            "<｜tool▁sep｜>",
         ] {
             if let Some(rel) = s[pos..].find(pat) {
                 let i = pos + rel;
                 if best.map_or(true, |(b, _)| i < b) {
                     best = Some((i, 4));
                 }
+            }
+        }
+        if let Some(rel) = s[pos..].find("｜DSML｜") {
+            let i = pos + rel;
+            if best.map_or(true, |(b, _)| i < b) {
+                best = Some((i, 5));
             }
         }
         let Some((idx, kind)) = best else {
@@ -1068,7 +1088,9 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
         stripped_any = true;
         match kind {
             0 => {
-                // Open DSML tag: consume through matching closing tag (or end-of-string if truncated).
+                // Open DSML tag: ALWAYS strip DSML markup (0% leak guarantee!), consuming through
+                // the matching closing tag, or to end-of-string ONLY if a real truncated tool-call
+                // structure follows (never swallowing unrelated trailing prose after a bare tag).
                 let Some((_, after_pfx)) = find_next_dsml_tag(s, idx, false) else {
                     break;
                 };
@@ -1076,33 +1098,53 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
                     break;
                 };
                 let header_end = after_pfx + gt_rel;
+                let body_start = header_end + 1;
                 let trimmed_hdr = s[after_pfx..header_end].trim();
                 let word_end = trimmed_hdr
                     .find(|c: char| c.is_whitespace() || c == '/')
                     .unwrap_or(trimmed_hdr.len());
                 let tag_word = trimmed_hdr[..word_end].to_ascii_lowercase();
                 let self_closing = trimmed_hdr.ends_with('/');
-                let body_start = header_end + 1;
+                let after_ws = body_start + (s[body_start..].len() - s[body_start..].trim_start().len());
+                let imm_dsml = find_next_dsml_tag(s, after_ws, false).map_or(false, |(i, _)| i == after_ws);
                 if self_closing {
                     pos = body_start;
                 } else if matches!(tag_word.as_str(), "function_calls" | "calls" | "tool_calls") {
-                    pos = find_matching_dsml_close(s, body_start, &["function_calls", "calls", "tool_calls"])
-                        .map(|(_, nxt)| nxt)
-                        .unwrap_or(s.len());
+                    if let Some((_, nxt)) =
+                        find_matching_dsml_close(s, body_start, &["function_calls", "calls", "tool_calls"])
+                    {
+                        pos = nxt;
+                    } else if imm_dsml {
+                        pos = s.len();
+                    } else {
+                        pos = body_start;
+                    }
                 } else if matches!(tag_word.as_str(), "invoke" | "call" | "function") {
-                    pos = find_matching_dsml_close(s, body_start, &["invoke", "call", "function"])
-                        .map(|(_, nxt)| nxt)
-                        .unwrap_or(s.len());
+                    if let Some((_, nxt)) =
+                        find_matching_dsml_close(s, body_start, &["invoke", "call", "function"])
+                    {
+                        pos = nxt;
+                    } else if trimmed_hdr.contains('=') || imm_dsml || s[after_ws..].starts_with('{') {
+                        pos = s.len();
+                    } else {
+                        pos = body_start;
+                    }
                 } else if matches!(tag_word.as_str(), "parameter" | "param" | "arg") {
-                    pos = find_matching_dsml_close(s, body_start, &["parameter", "param", "arg"])
-                        .map(|(_, nxt)| nxt)
-                        .unwrap_or(s.len());
+                    if let Some((_, nxt)) =
+                        find_matching_dsml_close(s, body_start, &["parameter", "param", "arg"])
+                    {
+                        pos = nxt;
+                    } else if trimmed_hdr.contains('=') {
+                        pos = s.len();
+                    } else {
+                        pos = body_start;
+                    }
                 } else {
                     pos = body_start;
                 }
             }
             1 => {
-                // Orphan DSML closing tag: skip through '>'.
+                // Orphan DSML closing tag: always strip through '>'.
                 let Some((_, after_pfx)) = find_next_dsml_tag(s, idx, true) else {
                     break;
                 };
@@ -1113,8 +1155,15 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
                 }
             }
             2 => {
+                let open_end = s[idx..].find('>').map(|r| idx + r + 1);
                 if let Some(rel_end) = s[idx..].find("</tool_call>") {
                     pos = idx + rel_end + "</tool_call>".len();
+                } else if let Some(oe) = open_end {
+                    let after = s[oe..].trim_start();
+                    if after.starts_with('{') || after.starts_with('<') {
+                        break;
+                    }
+                    pos = oe;
                 } else {
                     break;
                 }
@@ -1122,14 +1171,40 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
             3 => {
                 pos = idx + "</tool_call>".len();
             }
+            5 => {
+                // Bare DeepSeek token 128825 (`｜DSML｜`) without leading `<`: strip only the marker.
+                pos = idx + "｜DSML｜".len();
+            }
             _ => {
-                // Legacy DeepSeek tool call block/marker
+                // Legacy DeepSeek tool call/output block or marker: always strip (0% leak).
                 let rest = &s[idx..];
-                if rest.starts_with("<｜tool▁calls▁begin｜>") || rest.starts_with("<|tool_calls_begin|>") {
+                if rest.starts_with("<｜tool▁outputs▁begin｜>") {
+                    if let Some(rel) = rest.find("<｜tool▁outputs▁end｜>") {
+                        pos = idx + rel + "<｜tool▁outputs▁end｜>".len();
+                    } else if let Some(gt) = rest.find('>') {
+                        pos = idx + gt + 1;
+                    } else {
+                        break;
+                    }
+                } else if rest.starts_with("<｜tool▁output▁begin｜>") {
+                    if let Some(rel) = rest.find("<｜tool▁output▁end｜>") {
+                        pos = idx + rel + "<｜tool▁output▁end｜>".len();
+                    } else if let Some(gt) = rest.find('>') {
+                        pos = idx + gt + 1;
+                    } else {
+                        break;
+                    }
+                } else if rest.starts_with("<｜tool▁calls▁begin｜>") || rest.starts_with("<|tool_calls_begin|>") {
                     if let Some(rel) = rest.find("<｜tool▁calls▁end｜>") {
                         pos = idx + rel + "<｜tool▁calls▁end｜>".len();
                     } else if let Some(rel) = rest.find("<|tool_calls_end|>") {
                         pos = idx + rel + "<|tool_calls_end|>".len();
+                    } else if let Some(gt) = rest.find('>') {
+                        let after = rest[gt + 1..].trim_start();
+                        if after.starts_with('{') || after.starts_with('<') {
+                            break;
+                        }
+                        pos = idx + gt + 1;
                     } else {
                         break;
                     }
@@ -1138,6 +1213,12 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
                         pos = idx + rel + "<｜tool▁call▁end｜>".len();
                     } else if let Some(rel) = rest.find("<|tool_call_end|>") {
                         pos = idx + rel + "<|tool_call_end|>".len();
+                    } else if let Some(gt) = rest.find('>') {
+                        let after = rest[gt + 1..].trim_start();
+                        if after.starts_with('{') || after.starts_with('<') {
+                            break;
+                        }
+                        pos = idx + gt + 1;
                     } else {
                         break;
                     }
@@ -1149,6 +1230,48 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
             }
         }
     }
+    // Scrub any trailing partial DSML / legacy DeepSeek tool prefix truncated at EOS/max_tokens
+    // (e.g. `<｜DS`, `</｜DS`, `<|DSML`, `<｜tool▁`, `<|tool_`) so partial markers NEVER leak.
+    const PARTIAL_DSML_TAIL: &[&str] = &[
+        "<｜DSML｜",
+        "</｜DSML｜",
+        "｜DSML｜",
+        "<|DSML|",
+        "</|DSML|",
+        "<｜tool▁calls▁begin｜>",
+        "<｜tool▁call▁begin｜>",
+        "<｜tool▁calls▁end｜>",
+        "<｜tool▁call▁end｜>",
+        "<｜tool▁outputs▁begin｜>",
+        "<｜tool▁outputs▁end｜>",
+        "<｜tool▁output▁begin｜>",
+        "<｜tool▁output▁end｜>",
+        "<｜tool▁sep｜>",
+        "<|tool_calls_begin|>",
+        "<|tool_call_begin|>",
+        "<|tool_calls_end|>",
+        "<|tool_call_end|>",
+        "<dsml:",
+        "</dsml:",
+        "<tool_call>",
+        "</tool_call>",
+    ];
+    let mut trim_end = out.len();
+    let ob = out.as_bytes();
+    for trig in PARTIAL_DSML_TAIL {
+        let tb = trig.as_bytes();
+        let min_k = if trig.starts_with("<｜") || trig.starts_with("</｜") || trig.starts_with("｜") { 4 } else { 3 };
+        let max_k = trim_end.min(tb.len().saturating_sub(1));
+        for k in (min_k..=max_k).rev() {
+            let st = trim_end - k;
+            if out.is_char_boundary(st) && &ob[st..trim_end] == &tb[..k] {
+                trim_end = st;
+                stripped_any = true;
+                break;
+            }
+        }
+    }
+    out.truncate(trim_end);
     if stripped_any {
         out.trim().to_string()
     } else {
@@ -2634,7 +2757,10 @@ fn configure_tools_for_request(
     let tc_mode = parse_tool_choice(val);
     let tools_arr = val.get("tools").and_then(|v| v.as_arr()).filter(|a| !a.is_empty());
     let Some(arr) = tools_arr else {
-        if tc_mode == ToolChoiceMode::None {
+        let had_prior_tools = messages
+            .iter()
+            .any(|m| m.role == "tool" || m.dsml_calls.is_some() || !m.tool_call_ids.is_empty());
+        if tc_mode == ToolChoiceMode::None || had_prior_tools {
             inject_system_note(
                 messages,
                 "Tool calling is disabled for this turn (tool_choice=\"none\"). Do NOT call any tools or output any tool_calls JSON or DSML tags; answer the user directly in plain text.",
@@ -3316,12 +3442,10 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
     let top_k = val.get("top_k").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
     let seed = val.get("seed").and_then(|v| v.as_i64()).map(|v| v as u64);
     // Match the validator: skip null aliases so `{"max_tokens": null, "max_output_tokens": 64}`
-    // actually uses 64 instead of silently falling back to the 4096 default.
-    let max_tokens = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+    // actually uses 64 instead of falling back to the default.
+    let explicit_max_tokens = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
         .iter()
-        .find_map(|k| val.get(*k).and_then(|v| v.as_i64()))
-        .unwrap_or(4096)
-        .clamp(1, u32::MAX as i64) as u32;
+        .find_map(|k| val.get(*k).and_then(|v| v.as_i64()));
     let effort_str = val
         .get("reasoning_effort")
         .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
@@ -3371,6 +3495,23 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
         .map(|v| v.clamp(1, u32::MAX as i64) as u32)
         .or_else(|| profile_defaults.and_then(|d| d.max_thinking_tokens));
     let effort = effort_str.as_deref().map(map_reasoning_effort);
+    // When max_tokens is omitted, scale the default ceiling with reasoning effort so high/medium
+    // thinking requests (e.g. complex SVG/code generation) never truncate mid-answer at 4096 tokens.
+    let default_max_tokens: i64 = if thinking {
+        let eff = effort.unwrap_or(state.sched.cfg.guard_cfg.default_effort);
+        if eff > 60 {
+            16384
+        } else if eff > 25 {
+            8192
+        } else {
+            4096
+        }
+    } else {
+        4096
+    };
+    let max_tokens = explicit_max_tokens
+        .unwrap_or(default_max_tokens)
+        .clamp(1, u32::MAX as i64) as u32;
     let mut stop = Vec::new();
     for key in ["stop", "stop_sequences"] {
         if let Some(sv) = val.get(key) {
@@ -10275,6 +10416,20 @@ mod tests {
         let self_close = "OK <｜DSML｜ invoke name=\"ping\"/> </｜DSML｜ calls> ready.";
         let cleaned_sc = strip_dsml_tool_blocks(self_close);
         assert!(!cleaned_sc.contains("DSML") && cleaned_sc.contains("OK") && cleaned_sc.contains("ready."));
+
+        // 1b. Zero DSML tag leak even inside backticks, while NEVER swallowing trailing prose!
+        let doc_prose = "Engines scan for `<tool_call>` or `<｜DSML｜function_calls>` and `<｜DSML｜invoke>` markers. DONE_OK";
+        let cleaned_doc = strip_dsml_tool_blocks(doc_prose);
+        assert!(!cleaned_doc.contains("<｜DSML｜") && !cleaned_doc.contains("<tool_call>"), "DSML tag leaked: {cleaned_doc}");
+        assert!(cleaned_doc.contains("DONE_OK"), "trailing prose swallowed: {cleaned_doc}");
+        let bare_prose = "Explain <tool_call> and <｜DSML｜function_calls> without tools. DONE_OK";
+        let cleaned_bare = strip_dsml_tool_blocks(bare_prose);
+        assert!(!cleaned_bare.contains("<｜DSML｜") && !cleaned_bare.contains("<tool_call>"), "DSML tag leaked: {cleaned_bare}");
+        assert!(cleaned_bare.contains("DONE_OK"), "bare prose mention must not eat trailing text: {cleaned_bare}");
+        assert_eq!(strip_dsml_tool_blocks("Truncated mid-tag<｜DS"), "Truncated mid-tag");
+        assert_eq!(strip_dsml_tool_blocks("Bare ｜DSML｜ token and <｜tool▁sep｜> stay clean. DONE_OK"), "Bare  token and  stay clean. DONE_OK");
+        assert_eq!(strip_dsml_tool_blocks("Truncated bare｜DS"), "Truncated bare");
+        assert_eq!(strip_dsml_tool_blocks("中文分隔符｜"), "中文分隔符｜");
 
         // 2. Streaming suppress-mode StreamToolParser strips DSML cleanly with zero delay on plain prose/fences
         let mut sp = StreamToolParser::new_suppress();

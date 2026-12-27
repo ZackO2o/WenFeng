@@ -17,47 +17,15 @@ use crate::{
 const TRIGGERS_BASE: &[&str] = &[
     "<tool_call>",
     "<｜DSML｜",
-    "<|DSML|",
-    "< | DSML |",
-    "< ｜ DSML ｜",
-    "<dsml:",
-    "<｜tool▁calls▁begin｜>",
-    "</｜DSML｜",
-    "</|DSML|",
-    "</ | DSML |",
-    "</ ｜ DSML ｜",
-    "</dsml:",
-    "<｜tool▁calls▁end｜>",
-];
-
-const TRIGGERS_WITH_JSON: &[&str] = &[
-    "<tool_call>",
-    "<｜DSML｜",
-    "<|DSML|",
-    "< | DSML |",
-    "< ｜ DSML ｜",
-    "<dsml:",
-    "<｜tool▁calls▁begin｜>",
-    "</｜DSML｜",
-    "</|DSML|",
-    "</ | DSML |",
-    "</ ｜ DSML ｜",
-    "</dsml:",
-    "<｜tool▁calls▁end｜>",
-    "```json",
-    "{\"tool_calls\"",
-    "{ \"tool_calls\"",
-];
-
-const TRIGGERS_REASONING: &[&str] = &[
-    "<tool_call>",
-    "<｜DSML｜",
+    "｜DSML｜",
     "<|DSML|",
     "< | DSML |",
     "< ｜ DSML ｜",
     "<dsml:",
     "<｜tool▁calls▁begin｜>",
     "<｜tool▁call▁begin｜>",
+    "<｜tool▁outputs▁begin｜>",
+    "<｜tool▁output▁begin｜>",
     "<|tool_calls_begin|>",
     "<|tool_call_begin|>",
     "</｜DSML｜",
@@ -67,6 +35,68 @@ const TRIGGERS_REASONING: &[&str] = &[
     "</dsml:",
     "<｜tool▁calls▁end｜>",
     "<｜tool▁call▁end｜>",
+    "<｜tool▁outputs▁end｜>",
+    "<｜tool▁output▁end｜>",
+    "<｜tool▁sep｜>",
+    "<|tool_calls_end|>",
+    "<|tool_call_end|>",
+];
+
+const TRIGGERS_WITH_JSON: &[&str] = &[
+    "<tool_call>",
+    "<｜DSML｜",
+    "｜DSML｜",
+    "<|DSML|",
+    "< | DSML |",
+    "< ｜ DSML ｜",
+    "<dsml:",
+    "<｜tool▁calls▁begin｜>",
+    "<｜tool▁call▁begin｜>",
+    "<｜tool▁outputs▁begin｜>",
+    "<｜tool▁output▁begin｜>",
+    "<|tool_calls_begin|>",
+    "<|tool_call_begin|>",
+    "</｜DSML｜",
+    "</|DSML|",
+    "</ | DSML |",
+    "</ ｜ DSML ｜",
+    "</dsml:",
+    "<｜tool▁calls▁end｜>",
+    "<｜tool▁call▁end｜>",
+    "<｜tool▁outputs▁end｜>",
+    "<｜tool▁output▁end｜>",
+    "<｜tool▁sep｜>",
+    "<|tool_calls_end|>",
+    "<|tool_call_end|>",
+    "```json",
+    "{\"tool_calls\"",
+    "{ \"tool_calls\"",
+];
+
+const TRIGGERS_REASONING: &[&str] = &[
+    "<tool_call>",
+    "<｜DSML｜",
+    "｜DSML｜",
+    "<|DSML|",
+    "< | DSML |",
+    "< ｜ DSML ｜",
+    "<dsml:",
+    "<｜tool▁calls▁begin｜>",
+    "<｜tool▁call▁begin｜>",
+    "<｜tool▁outputs▁begin｜>",
+    "<｜tool▁output▁begin｜>",
+    "<|tool_calls_begin|>",
+    "<|tool_call_begin|>",
+    "</｜DSML｜",
+    "</|DSML|",
+    "</ | DSML |",
+    "</ ｜ DSML ｜",
+    "</dsml:",
+    "<｜tool▁calls▁end｜>",
+    "<｜tool▁call▁end｜>",
+    "<｜tool▁outputs▁end｜>",
+    "<｜tool▁output▁end｜>",
+    "<｜tool▁sep｜>",
     "<|tool_calls_end|>",
     "<|tool_call_end|>",
     "```json",
@@ -239,7 +269,12 @@ fn scrub_reasoning_tail(s: &str) -> String {
     let cleaned = strip_dsml_tool_blocks(s);
     let keep = longest_trigger_suffix_in(&cleaned, TRIGGERS_REASONING);
     let end = cleaned.len().saturating_sub(keep);
-    if end < cleaned.len() && cleaned.is_char_boundary(end) {
+    let tail = if end <= cleaned.len() && cleaned.is_char_boundary(end) {
+        &cleaned[end..]
+    } else {
+        ""
+    };
+    if end < cleaned.len() && cleaned.is_char_boundary(end) && tail != "｜" {
         cleaned[..end].to_string()
     } else {
         cleaned
@@ -260,6 +295,27 @@ fn reasoning_block_end(s: &str) -> Option<(usize, bool)> {
         return find_top_level_json_objects(s)
             .first()
             .and_then(|&(st, en)| if st == 0 { Some((en, false)) } else { None });
+    }
+    // Bare DeepSeek token 128825 (`｜DSML｜`) or lone tool output/sep markers inside `<think>`
+    for &tok in &[
+        "｜DSML｜",
+        "<｜tool▁sep｜>",
+        "<｜tool▁outputs▁end｜>",
+        "<｜tool▁output▁end｜>",
+        "<｜tool▁calls▁end｜>",
+        "<｜tool▁call▁end｜>",
+        "<|tool_calls_end|>",
+        "<|tool_call_end|>",
+    ] {
+        if s.starts_with(tok) {
+            return Some((tok.len(), false));
+        }
+    }
+    if s.starts_with("<｜tool▁outputs▁begin｜>") {
+        return s.find("<｜tool▁outputs▁end｜>").map(|p| (p + "<｜tool▁outputs▁end｜>".len(), false));
+    }
+    if s.starts_with("<｜tool▁output▁begin｜>") {
+        return s.find("<｜tool▁output▁end｜>").map(|p| (p + "<｜tool▁output▁end｜>".len(), false));
     }
     // Check self-closing DSML tag at byte 0 (e.g. `<｜DSML｜ invoke name="x"/>`)
     if let Some(t) = dsml_tag_at(s, 0) {
@@ -329,8 +385,8 @@ impl StreamToolParser {
     }
 
     /// Suppress-only mode for requests with NO declared tools (or `tool_choice: "none"`):
-    /// streams prose and normal ```json fences with zero delay while silently stripping
-    /// any hallucinated `<｜DSML｜ calls>` / `<｜DSML｜ invoke>` / `<tool_call>` markup.
+    /// streams prose and normal ```json fences with zero delay while guaranteeing 100% ZERO
+    /// DSML / `<tool_call>` / legacy `<｜tool▁call...｜>` markup ever leaks into prose.
     pub fn new_suppress() -> Self {
         Self {
             watch_json: false,
@@ -357,6 +413,145 @@ impl StreamToolParser {
         watch_json: bool,
     ) {
         loop {
+            // Bare DeepSeek token 128825 (`｜DSML｜` without leading `<`) or stray `<｜tool▁sep｜>` /
+            // `<｜tool▁output[s]▁end｜>` at buffer start: strip immediately in BOTH suppress & tool modes
+            // (note `<｜DSML｜` always triggers 1 byte earlier so real DSML tags are untouched!).
+            if self.dsml_scan.is_none() {
+                if let Some(&btag) = [
+                    "｜DSML｜",
+                    "<｜tool▁sep｜>",
+                    "<｜tool▁outputs▁end｜>",
+                    "<｜tool▁output▁end｜>",
+                ]
+                .iter()
+                .find(|&&p| self.tool_buf.starts_with(p))
+                {
+                    self.tool_buf.drain(..btag.len());
+                    self.scan_pos = 0;
+                    self.dsml_gate = 0;
+                    if self.tool_buf.is_empty() {
+                        self.buffering_tools = false;
+                        break;
+                    }
+                    let rest = std::mem::take(&mut self.tool_buf);
+                    self.buffering_tools = false;
+                    self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                    return;
+                }
+            }
+            // 0. Suppress-mode 0-leak + 0-prose-swallow guards:
+            //    (a) If a lone unclosed DSML tag (e.g. `<｜DSML｜function_calls>` or `<｜DSML｜invoke>`
+            //        without `name=` or nested `<｜DSML｜...>` tag) is followed by plain prose, strip
+            //        ONLY the DSML tag itself and immediately resume 0-delay prose streaming.
+            //    (b) Same for a stray non-startable DSML tag (e.g. `<｜DSML｜parameter ...>` or unknown
+            //        `<｜DSML｜...>`) or bare `<tool_call>` / legacy begin tag followed by plain prose.
+            if self.suppress_mode && self.dsml_scan.is_none() {
+                if let Some(t) = dsml_tag_at(&self.tool_buf, 0) {
+                    let is_startable = !t.is_close
+                        && !t.self_closing
+                        && dsml_block_startable(&self.tool_buf, 0);
+                    if !is_startable {
+                        // Orphan close, self-closing, or non-startable DSML tag: strip tag immediately.
+                        self.tool_buf.drain(..t.header_end);
+                        self.scan_pos = 0;
+                        self.dsml_gate = 0;
+                        if self.tool_buf.is_empty() {
+                            self.buffering_tools = false;
+                            break;
+                        }
+                        if find_earliest_trigger(&self.tool_buf, watch_json).is_none() {
+                            let rest = std::mem::take(&mut self.tool_buf);
+                            self.buffering_tools = false;
+                            self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                            return;
+                        }
+                        continue;
+                    }
+                    // Startable DSML tag (`function_calls`/`calls`/`invoke`) without `name=` attribute:
+                    // wait briefly to see if a nested `<` or `{` tool body starts; if plain prose follows,
+                    // strip ONLY this single DSML tag so ZERO DSML leaks and ZERO prose is swallowed!
+                    let hdr = &self.tool_buf[..t.header_end];
+                    if !hdr.contains('=') {
+                        let after = &self.tool_buf[t.header_end..];
+                        let tr = after.trim_start();
+                        if tr.len() >= 8 && !tr.starts_with('<') && !tr.starts_with('{') {
+                            self.tool_buf.drain(..t.header_end);
+                            self.scan_pos = 0;
+                            self.dsml_gate = 0;
+                            let rest = std::mem::take(&mut self.tool_buf);
+                            self.buffering_tools = false;
+                            self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                            return;
+                        }
+                        if tr.is_empty() || (tr.len() < 8 && !tr.starts_with('<') && !tr.starts_with('{')) {
+                            // Need a few more bytes to distinguish `<｜DSML｜calls>\n<｜DSML｜invoke...` from prose.
+                            self.scan_pos = self.tool_buf.len();
+                            break;
+                        }
+                    }
+                } else if self.tool_buf.starts_with("<tool_call>") {
+                    let after = &self.tool_buf["<tool_call>".len()..];
+                    if !after.contains("</tool_call>") && after.len() >= 16 {
+                        let tr = after.trim_start();
+                        if !tr.is_empty() && !tr.starts_with('{') && !tr.starts_with('<') {
+                            self.tool_buf.drain(.."<tool_call>".len());
+                            self.scan_pos = 0;
+                            self.dsml_gate = 0;
+                            self.buffering_tools = false;
+                            let rest = std::mem::take(&mut self.tool_buf);
+                            self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                            return;
+                        }
+                    }
+                } else if let Some(&ltag) = [
+                    "｜DSML｜",
+                    "<｜tool▁calls▁end｜>",
+                    "<｜tool▁call▁end｜>",
+                    "<｜tool▁outputs▁end｜>",
+                    "<｜tool▁output▁end｜>",
+                    "<｜tool▁sep｜>",
+                    "<|tool_calls_end|>",
+                    "<|tool_call_end|>",
+                ]
+                .iter()
+                .find(|&&p| self.tool_buf.starts_with(p))
+                {
+                    self.tool_buf.drain(..ltag.len());
+                    self.scan_pos = 0;
+                    self.dsml_gate = 0;
+                    if self.tool_buf.is_empty() {
+                        self.buffering_tools = false;
+                        break;
+                    }
+                    let rest = std::mem::take(&mut self.tool_buf);
+                    self.buffering_tools = false;
+                    self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                    return;
+                } else if let Some((_open_t, close_t)) = [
+                    ("<｜tool▁outputs▁begin｜>", "<｜tool▁outputs▁end｜>"),
+                    ("<｜tool▁output▁begin｜>", "<｜tool▁output▁end｜>"),
+                ]
+                .iter()
+                .copied()
+                .find(|&(o, _)| self.tool_buf.starts_with(o))
+                {
+                    if let Some(rel) = self.tool_buf.find(close_t) {
+                        self.tool_buf.drain(..rel + close_t.len());
+                        self.scan_pos = 0;
+                        self.dsml_gate = 0;
+                        if self.tool_buf.is_empty() {
+                            self.buffering_tools = false;
+                            break;
+                        }
+                        let rest = std::mem::take(&mut self.tool_buf);
+                        self.buffering_tools = false;
+                        self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                        return;
+                    }
+                    self.scan_pos = self.tool_buf.len();
+                    break;
+                }
+            }
             // Active scope-aware DSML block scan owns the buffer until the block
             // completes (R1/R2/R2a/R2b/R2c/R3 via `DsmlScanner`); literal close
             // tags inside parameter values never truncate the block, and malformed
@@ -524,52 +719,65 @@ impl StreamToolParser {
                     continue;
                 }
             }
-            // 1b. Complete legacy `<｜tool▁calls▁begin｜>...<｜tool▁calls▁end｜>` block
-            if let Some(rel) = scan_slice.find("<｜tool▁calls▁end｜>") {
+            // 1b. Complete legacy DeepSeek `<｜tool▁call[s]▁begin｜>...<｜tool▁call[s]▁end｜>` (and ASCII pipe) blocks
+            let legacy_hit = [
+                ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>"),
+                ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>"),
+                ("<|tool_calls_begin|>", "<|tool_calls_end|>"),
+                ("<|tool_call_begin|>", "<|tool_call_end|>"),
+            ]
+            .iter()
+            .find_map(|&(open_t, close_t)| {
+                let rel = scan_slice.find(close_t)?;
                 let close_rel = win_start + rel;
-                if self.tool_buf[..close_rel].contains("<｜tool▁calls▁begin｜>") {
-                    let seg_end = close_rel + "<｜tool▁calls▁end｜>".len();
-                    let seg = self.tool_buf[..seg_end].to_string();
-                    let mut handled = false;
-                    if !self.suppress_mode {
-                        if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
-                            if !parsed.calls.is_empty() {
-                                if let Some(res) = parsed.residual_content {
-                                    emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
-                                }
-                                emit_calls.extend(parsed.calls);
-                                handled = true;
-                            }
-                        }
-                    }
-                    if !handled {
-                        if let Some(tc_pos) = seg.find("<｜tool▁calls▁begin｜>") {
-                            emit_text.push_str(&seg[..tc_pos]);
-                        }
-                    }
-                    self.tool_buf.drain(..seg_end);
-                    self.scan_pos = 0;
-                    self.dsml_gate = 0;
-                    if self.tool_buf.is_empty() {
-                        self.buffering_tools = false;
-                        self.eat_one_leading_nl = true;
-                        break;
-                    }
-                    if find_earliest_trigger(&self.tool_buf, watch_json).is_none()
-                        && self.next_dsml_block_start().is_none()
-                    {
-                        let mut rest = std::mem::take(&mut self.tool_buf);
-                        if let Some(r) = rest.strip_prefix("\r\n") {
-                            rest = r.to_string();
-                        } else if let Some(r) = rest.strip_prefix('\n') {
-                            rest = r.to_string();
-                        }
-                        self.buffering_tools = false;
-                        self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
-                        return;
-                    }
-                    continue;
+                if self.tool_buf[..close_rel].contains(open_t) {
+                    Some((open_t, close_t, close_rel))
+                } else {
+                    None
                 }
+            });
+            if let Some((open_t, close_t, close_rel)) = legacy_hit {
+                let seg_end = close_rel + close_t.len();
+                let seg = self.tool_buf[..seg_end].to_string();
+                let mut handled = false;
+                if !self.suppress_mode {
+                    if let Some(parsed) = parse_model_tool_calls(&seg, &self.valid_names) {
+                        if !parsed.calls.is_empty() {
+                            if let Some(res) = parsed.residual_content {
+                                emit_text.push_str(strip_leading_dsml_closing_wrappers(&res));
+                            }
+                            emit_calls.extend(parsed.calls);
+                            handled = true;
+                        }
+                    }
+                }
+                if !handled {
+                    if let Some(tc_pos) = seg.find(open_t) {
+                        emit_text.push_str(&seg[..tc_pos]);
+                    }
+                }
+                self.tool_buf.drain(..seg_end);
+                self.scan_pos = 0;
+                self.dsml_gate = 0;
+                if self.tool_buf.is_empty() {
+                    self.buffering_tools = false;
+                    self.eat_one_leading_nl = true;
+                    break;
+                }
+                if find_earliest_trigger(&self.tool_buf, watch_json).is_none()
+                    && self.next_dsml_block_start().is_none()
+                {
+                    let mut rest = std::mem::take(&mut self.tool_buf);
+                    if let Some(r) = rest.strip_prefix("\r\n") {
+                        rest = r.to_string();
+                    } else if let Some(r) = rest.strip_prefix('\n') {
+                        rest = r.to_string();
+                    }
+                    self.buffering_tools = false;
+                    self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                    return;
+                }
+                continue;
             }
             // 2. Scope-aware DSML block start gate: activate the incremental
             // scanner at the first startable invoke/calls open tag. Self-closing
@@ -891,7 +1099,21 @@ impl StreamToolParser {
                     emit_text.push_str(&cleaned);
                 }
             } else if self.suppress_mode || hit_length || p.contains("DSML") || p.contains("<dsml:") {
-                emit_text.push_str(&crate::strip_dsml_tool_blocks(&p));
+                let cleaned = crate::strip_dsml_tool_blocks(&p);
+                // Also scrub any trailing partial DSML/tool trigger prefix (e.g. `<｜DS` or `<|tool_`)
+                // while preserving legitimate single-char endings like lone Chinese `｜` (3 bytes).
+                let keep = longest_trigger_suffix_in(&cleaned, TRIGGERS_BASE);
+                let tail_start = cleaned.len().saturating_sub(keep);
+                let tail = if tail_start <= cleaned.len() && cleaned.is_char_boundary(tail_start) {
+                    &cleaned[tail_start..]
+                } else {
+                    ""
+                };
+                let scrub = keep >= 2 && tail != "｜";
+                let end = if scrub { tail_start } else { cleaned.len() };
+                if end > 0 && cleaned.is_char_boundary(end) {
+                    emit_text.push_str(&cleaned[..end]);
+                }
             } else {
                 emit_text.push_str(&p);
             }
@@ -1552,5 +1774,57 @@ mod tests {
         assert!(l0.is_empty() && lc0.is_empty());
         let (l1, _) = sl.push_content("\nAfter legacy.");
         assert_eq!(l1, "After legacy.", "prose after legacy tool block must stream immediately");
+    }
+
+    #[test]
+    fn test_dsml_no_tools_zero_leak_and_zero_prose_swallow() {
+        // 1. Backtick/bare DSML mentions without `tools`: 0% DSML leak AND 0% trailing prose loss!
+        let mut sp = StreamToolParser::new_suppress();
+        let chunks = [
+            "Engines scan for `",
+            "<tool_call>` or DeepSeek DSML markers like `",
+            "<｜DSML｜function_calls>` and `",
+            "<｜DSML｜invoke>` in the stream. ",
+            "DONE_OK",
+        ];
+        let mut out = String::new();
+        for ch in chunks {
+            let (t, c) = sp.push_content(ch);
+            assert!(c.is_empty());
+            out.push_str(&t);
+        }
+        let (tf, cf) = sp.finish();
+        assert!(cf.is_empty());
+        out.push_str(&tf);
+        assert!(
+            !out.contains("<｜DSML｜") && !out.contains("<|DSML|") && !out.contains("<tool_call>"),
+            "DSML tag leaked in suppress mode: {out}"
+        );
+        assert!(out.contains("DONE_OK"), "trailing prose swallowed: {out}");
+
+        // 2. Truncated partial DSML prefix at EOS/max_tokens (`<｜DS`, `<|tool_`) MUST NEVER leak!
+        let mut sp_trunc = StreamToolParser::new_suppress();
+        let (t1, _) = sp_trunc.push_content("Final answer is 42.<｜DS");
+        let (t2, _) = sp_trunc.finish_with_length(true);
+        let full_t = format!("{t1}{t2}");
+        assert_eq!(full_t, "Final answer is 42.");
+
+        // 3. Legacy singular `<｜tool▁call▁begin｜>` and ASCII `<|tool_calls_begin|>` MUST NEVER leak!
+        let mut sp_leg = StreamToolParser::new_suppress();
+        let (a, _) = sp_leg.push_content("Before <｜tool▁call▁begin｜>bash<｜tool▁call▁end｜> middle <|tool_calls_begin|>x<|tool_calls_end|> after.");
+        let (b, _) = sp_leg.finish();
+        let full_l = format!("{a}{b}");
+        assert!(!full_l.contains("tool▁call") && !full_l.contains("tool_calls_begin"), "legacy marker leaked: {full_l}");
+        assert!(full_l.contains("Before") && full_l.contains("middle") && full_l.contains("after."));
+
+        // 4. Bare DeepSeek token 128825 (`｜DSML｜`) split across chunks, `<｜tool▁outputs▁begin｜>...`,
+        //    and legitimate Chinese lone `｜` at EOS MUST all behave cleanly!
+        let mut sp_bare = StreamToolParser::new_suppress();
+        let (b1, _) = sp_bare.push_content("Alpha ｜DS");
+        let (b2, _) = sp_bare.push_content("ML｜ Beta <｜tool▁outputs▁begin｜>secret<｜tool▁outputs▁end｜> Gamma｜");
+        let (b3, _) = sp_bare.finish();
+        let full_b = format!("{b1}{b2}{b3}");
+        assert!(!full_b.contains("DSML") && !full_b.contains("secret") && !full_b.contains("tool▁outputs"), "bare DSML/output leaked: {full_b}");
+        assert!(full_b.contains("Alpha") && full_b.contains("Beta") && full_b.ends_with("Gamma｜"), "prose or lone ｜ corrupted: {full_b}");
     }
 }
