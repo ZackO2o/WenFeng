@@ -1004,10 +1004,21 @@ fn dsml_param_value_to_json(raw_val: &str, string_attr: Option<&str>) -> String 
 }
 
 /// Strips all hallucinated DSML / `<tool_call>` / legacy `<｜tool▁call...｜>` tool-call blocks
-/// and orphan opening/closing wrappers from model output when no tools are enabled (`!has_tools`).
+/// and orphan opening/closing wrappers from **answer** output when no tools are enabled (`!has_tools`).
 /// Guarantees ZERO DSML markup ever leaks into prose (even inside backticks or truncated at EOS)
 /// while never swallowing unrelated trailing prose after an isolated bare mention.
 pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
+    strip_dsml_markup(s, true)
+}
+
+/// Bounded DSML/tool-marker scrubber for **reasoning** (`<think>`) text: complete blocks are
+/// dropped whole, while unmatched/inline mentions neutralize only their own tag bytes instead of
+/// swallowing subsequent reasoning analysis to EOS.
+pub(crate) fn strip_reasoning_tool_blocks(s: &str) -> String {
+    strip_dsml_markup(s, false)
+}
+
+fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
     if !(s.contains("DSML")
         || s.contains("<dsml:")
         || s.contains("</dsml:")
@@ -1114,7 +1125,7 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
                         find_matching_dsml_close(s, body_start, &["function_calls", "calls", "tool_calls"])
                     {
                         pos = nxt;
-                    } else if imm_dsml {
+                    } else if swallow_unclosed && imm_dsml {
                         pos = s.len();
                     } else {
                         pos = body_start;
@@ -1124,7 +1135,9 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
                         find_matching_dsml_close(s, body_start, &["invoke", "call", "function"])
                     {
                         pos = nxt;
-                    } else if trimmed_hdr.contains('=') || imm_dsml || s[after_ws..].starts_with('{') {
+                    } else if swallow_unclosed
+                        && (trimmed_hdr.contains('=') || imm_dsml || s[after_ws..].starts_with('{'))
+                    {
                         pos = s.len();
                     } else {
                         pos = body_start;
@@ -1134,7 +1147,7 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
                         find_matching_dsml_close(s, body_start, &["parameter", "param", "arg"])
                     {
                         pos = nxt;
-                    } else if trimmed_hdr.contains('=') {
+                    } else if swallow_unclosed && trimmed_hdr.contains('=') {
                         pos = s.len();
                     } else {
                         pos = body_start;
@@ -1160,12 +1173,14 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
                     pos = idx + rel_end + "</tool_call>".len();
                 } else if let Some(oe) = open_end {
                     let after = s[oe..].trim_start();
-                    if after.starts_with('{') || after.starts_with('<') {
+                    if swallow_unclosed && (after.starts_with('{') || after.starts_with('<')) {
                         break;
                     }
                     pos = oe;
-                } else {
+                } else if swallow_unclosed {
                     break;
+                } else {
+                    pos = idx + "<tool_call".len();
                 }
             }
             3 => {
@@ -1201,7 +1216,7 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
                         pos = idx + rel + "<|tool_calls_end|>".len();
                     } else if let Some(gt) = rest.find('>') {
                         let after = rest[gt + 1..].trim_start();
-                        if after.starts_with('{') || after.starts_with('<') {
+                        if swallow_unclosed && (after.starts_with('{') || after.starts_with('<')) {
                             break;
                         }
                         pos = idx + gt + 1;
@@ -1215,7 +1230,7 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
                         pos = idx + rel + "<|tool_call_end|>".len();
                     } else if let Some(gt) = rest.find('>') {
                         let after = rest[gt + 1..].trim_start();
-                        if after.starts_with('{') || after.starts_with('<') {
+                        if swallow_unclosed && (after.starts_with('{') || after.starts_with('<')) {
                             break;
                         }
                         pos = idx + gt + 1;
@@ -3243,6 +3258,20 @@ fn validate_sampling_request(val: &JsonVal, require_max_tokens: bool) -> Result<
     validate_sampling_request_ex(val, require_max_tokens, false)
 }
 
+/// Error code for a validation rejection: schema-shape failures on
+/// `response_format` use `invalid_json_schema` (consistent with the explicit
+/// response_format error paths in chat/responses/fanout); all other sampling
+/// validation errors keep `invalid_parameter`.
+fn validation_error_code(param: &str, msg: &str) -> &'static str {
+    if param == "response_format"
+        && (msg.contains("requires a schema object") || msg.contains("must be a JSON object"))
+    {
+        "invalid_json_schema"
+    } else {
+        "invalid_parameter"
+    }
+}
+
 // Pure resolver for the `text.format` /
 // `response_format` directive shared by the chat and responses handlers, so the
 // schema-presence matrix is unit-testable. The two endpoints historically differ
@@ -4108,6 +4137,17 @@ fn handle_health(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
     send_http(stream, status_line, "application/json", &body)
 }
 
+/// Additional observability series appended to `/metrics` (additive; existing
+/// series are unchanged): loop-trigger cause split + explicit tool-parse failures.
+fn observability_metrics_lines(m: &crate::scheduler::ServerMetrics) -> String {
+    format!(
+        "wenfeng_guard_loop_triggers_runaway {}\nwenfeng_guard_loop_triggers_request {}\nwenfeng_tool_parse_errors {}\n",
+        m.guard_loop_triggers_runaway.load(Ordering::Relaxed),
+        m.guard_loop_triggers_request.load(Ordering::Relaxed),
+        m.tool_parse_errors.load(Ordering::Relaxed),
+    )
+}
+
 fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
     let (avail_mib, swap_mib) = BatchScheduler::host_mem_mib();
     let (active, used_p, free_p, cached_blks, p_hits, bridge_hits, p_saved, p_evict, radix_leaves) = {
@@ -4162,6 +4202,7 @@ fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<(
         m.guard_loop_triggers.load(Ordering::Relaxed),
         wd_tripped, wd_trips, avail_mib, swap_mib
     );
+    body.push_str(&observability_metrics_lines(m));
     if let Some(t) = gt.gpu_temp_c {
         body.push_str(&format!("wenfeng_gpu_temp_celsius {t:.1}\n"));
     }
@@ -4385,8 +4426,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if let Err((param, msg)) = validate_sampling_request(&val, false) {
+        let code = validation_error_code(param, msg);
         let err_body = format!(
-            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"invalid_parameter\"}}}}"
+            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"{code}\"}}}}"
         );
         return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
@@ -4702,6 +4744,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         // then a clean chunked close — no finish_reason chunk and no [DONE] (the
         // SDK throws on the error frame; zero non-standard finish_reason values).
         if let Some(f) = tool_parser.take_parse_error() {
+            state.sched.metrics.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
             eprintln!("[WenFeng] req={req_id} tool-parse failure: {}", tool_parse_error_message(&f));
             if wire_ok {
                 wire_ok = write_sse_data(stream, &openai_tool_error_body(&f)).is_ok();
@@ -4819,7 +4862,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         if has_tools {
             // Reasoning (think) region is strip-only: never extract executable tool calls from <think>.
             if !reasoning.is_empty() {
-                reasoning = strip_dsml_tool_blocks(&reasoning);
+                reasoning = strip_reasoning_tool_blocks(&reasoning);
             }
             let hit_length = !hit_stop && comp_toks >= params.max_tokens;
             let mut all_calls: Vec<ParsedToolCall> = Vec::new();
@@ -4836,6 +4879,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                         // max_tokens truncation exemption: strip truncated tail and return standard `length`.
                         final_content = Some(strip_dsml_tool_blocks(&content));
                     } else {
+                        state.sched.metrics.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
                         eprintln!("[WenFeng] req={req_id} tool-parse failure: {}", tool_parse_error_message(&failure));
                         return send_http_no_retry(
                             stream,
@@ -4867,11 +4911,11 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             }
             // No complete valid tool calls (e.g., truncated or rejected DSML): scrub raw DSML tags!
             content = strip_dsml_tool_blocks(&content);
-            reasoning = strip_dsml_tool_blocks(&reasoning);
+            reasoning = strip_reasoning_tool_blocks(&reasoning);
         } else {
             // Suppress-mode zero-leak guard: strip any hallucinated DSML/<tool_call> blocks when no tools are active!
             content = strip_dsml_tool_blocks(&content);
-            reasoning = strip_dsml_tool_blocks(&reasoning);
+            reasoning = strip_reasoning_tool_blocks(&reasoning);
         }
         let loop_detected = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
         let fin_reason = if !hit_stop && comp_toks >= params.max_tokens {
@@ -4962,8 +5006,9 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
         .unwrap_or(false);
     let allow_zero_mt = want_echo || want_prompt_lp;
     if let Err((param, msg)) = validate_sampling_request_ex(&val, false, allow_zero_mt) {
+        let code = validation_error_code(param, msg);
         let err_body = format!(
-            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"invalid_parameter\"}}}}"
+            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"{code}\"}}}}"
         );
         return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
@@ -5808,6 +5853,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         // Explicit tool-parse failure: standard anthropic `event: error` (same
         // wire shape as the existing inference-abort precedent), then clean close.
         if let Some(f) = tool_parser.take_parse_error() {
+            state.sched.metrics.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
             eprintln!("[WenFeng] req={msg_id} tool-parse failure: {}", tool_parse_error_message(&f));
             if block_open {
                 let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
@@ -5901,7 +5947,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         let mut all_calls: Vec<ParsedToolCall> = Vec::new();
         // Reasoning (think) region is strictly strip-only: never extract tool calls from <think>.
         if !think_text.is_empty() {
-            think_text = strip_dsml_tool_blocks(&think_text);
+            think_text = strip_reasoning_tool_blocks(&think_text);
         }
         if !has_tools {
             out_text = strip_dsml_tool_blocks(&out_text);
@@ -5932,6 +5978,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             None
         };
         if let Some(f) = tool_parse_failure {
+            state.sched.metrics.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
             eprintln!("[WenFeng] req={msg_id} tool-parse failure: {}", tool_parse_error_message(&f));
             state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
             return send_http_no_retry(
@@ -6153,8 +6200,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         );
     }
     if let Err((param, msg)) = validate_sampling_request(&val, false) {
+        let code = validation_error_code(param, msg);
         let err_body = format!(
-            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"invalid_parameter\"}}}}"
+            "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"param\":\"{param}\",\"code\":\"{code}\"}}}}"
         );
         return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
@@ -6522,6 +6570,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         // Explicit tool-parse failure: standard `response.failed` event (same
         // family as the existing `response.incomplete`), then clean close.
         if let Some(f) = tool_parser.take_parse_error() {
+            state.sched.metrics.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
             eprintln!("[WenFeng] req={resp_id} tool-parse failure: {}", tool_parse_error_message(&f));
             let s_f = next_seq(&mut seq_no);
             let fail_ev = format!(
@@ -6667,7 +6716,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     if has_tools {
         // Reasoning (think) region is strictly strip-only: never extract tool calls from <think>.
         if !think_text.is_empty() {
-            think_text = strip_dsml_tool_blocks(&think_text);
+            think_text = strip_reasoning_tool_blocks(&think_text);
         }
         let hit_length = comp_toks >= params.max_tokens;
         let mut tool_parse_failure: Option<ToolParseFailure> = None;
@@ -6694,6 +6743,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             }
         }
         if let Some(f) = tool_parse_failure {
+            state.sched.metrics.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
             eprintln!("[WenFeng] tool-parse failure: {}", tool_parse_error_message(&f));
             return send_http_no_retry(
                 stream,
@@ -6715,7 +6765,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             ));
         }
     } else {
-        think_text = strip_dsml_tool_blocks(&think_text);
+        think_text = strip_reasoning_tool_blocks(&think_text);
         final_txt = strip_dsml_tool_blocks(&out_text);
         out_items.push(format!(
             "{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}",
@@ -8534,7 +8584,7 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                     }
                     content.push_str(&stop_flt.finish());
                     content = strip_dsml_tool_blocks(strip_leading_dsml_closing_wrappers(&content));
-                    reasoning = strip_dsml_tool_blocks(&reasoning);
+                    reasoning = strip_reasoning_tool_blocks(&reasoning);
                     let loop_det = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
                     let fin_reason = if aborted && !hit_stop {
                         "error"
@@ -10615,5 +10665,43 @@ mod tests {
             cursor = *e;
         }
         assert_eq!(cursor, block.len());
+    }
+
+    #[test]
+    fn test_observability_metrics_lines_split_guard_and_parse_errors() {
+        use crate::scheduler::ServerMetrics;
+        use std::sync::atomic::Ordering;
+        let m = ServerMetrics::default();
+        assert_eq!(m.guard_loop_triggers_runaway.load(Ordering::Relaxed), 0);
+        assert_eq!(m.guard_loop_triggers_request.load(Ordering::Relaxed), 0);
+        assert_eq!(m.tool_parse_errors.load(Ordering::Relaxed), 0);
+        m.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
+        m.guard_loop_triggers_request.fetch_add(2, Ordering::Relaxed);
+        m.tool_parse_errors.fetch_add(3, Ordering::Relaxed);
+        let lines = observability_metrics_lines(&m);
+        assert!(lines.contains("wenfeng_guard_loop_triggers_runaway 1\n"), "{lines}");
+        assert!(lines.contains("wenfeng_guard_loop_triggers_request 2\n"), "{lines}");
+        assert!(lines.contains("wenfeng_tool_parse_errors 3\n"), "{lines}");
+        assert_eq!(m.guard_loop_triggers.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_validation_error_code_json_schema() {
+        assert_eq!(
+            validation_error_code("response_format", "response_format type 'json_schema' requires a schema object"),
+            "invalid_json_schema"
+        );
+        assert_eq!(
+            validation_error_code("response_format", "response_format json_schema 'schema' must be a JSON object"),
+            "invalid_json_schema"
+        );
+        assert_eq!(
+            validation_error_code("response_format", "unsupported response_format.type (expected text, json_object, json_schema, or vision_box_2d)"),
+            "invalid_parameter"
+        );
+        assert_eq!(
+            validation_error_code("max_tokens", "max_tokens exceeds maximum allowed output tokens"),
+            "invalid_parameter"
+        );
     }
 }

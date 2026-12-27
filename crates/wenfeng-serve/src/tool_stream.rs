@@ -265,8 +265,10 @@ fn longest_trigger_suffix(s: &str, watch_json: bool) -> usize {
 
 /// Scrubs reasoning residue (`strip_dsml_tool_blocks` + strip any trailing partial reasoning trigger
 /// so fragments like `<｜DS` never leak at `</think>` or EOS).
+/// Scrubs reasoning residue (`strip_reasoning_tool_blocks` + strip any trailing partial reasoning
+/// trigger so fragments like `<｜DS` never leak at `</think>` or EOS while preserving lone `｜`).
 fn scrub_reasoning_tail(s: &str) -> String {
-    let cleaned = strip_dsml_tool_blocks(s);
+    let cleaned = crate::strip_reasoning_tool_blocks(s);
     let keep = longest_trigger_suffix_in(&cleaned, TRIGGERS_REASONING);
     let end = cleaned.len().saturating_sub(keep);
     let tail = if end <= cleaned.len() && cleaned.is_char_boundary(end) {
@@ -278,6 +280,45 @@ fn scrub_reasoning_tail(s: &str) -> String {
         cleaned[..end].to_string()
     } else {
         cleaned
+    }
+}
+
+/// Strips a split DSML closing-wrapper fragment (e.g. `/｜DSML｜ calls>`, `｜DSML｜ calls>`,
+/// `DSML｜ calls>`, `L｜ calls>`, `calls>`, `function_calls>`) ONLY when it appears at the
+/// very start of a post-DSML residual buffer (never scanning prose or eating legitimate `>`
+/// in `</svg>`, `</div>`, `Vec<String>`, etc.).
+fn strip_leading_dsml_wrapper_fragment(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        let mut matched_len = 0usize;
+        for &w in DSML_CLOSING_WRAPPERS {
+            let base = &w[1..]; // drop leading '<'
+            for k in (5..=base.len()).rev() {
+                let start = base.len() - k;
+                if !base.is_char_boundary(start) {
+                    continue;
+                }
+                let frag = &base[start..];
+                if trimmed.starts_with(frag) {
+                    let after = &trimmed[frag.len()..];
+                    if after.is_empty() || after.starts_with('\n') || after.starts_with('\r') {
+                        matched_len = frag.len();
+                        break;
+                    }
+                }
+            }
+            if matched_len > 0 {
+                break;
+            }
+        }
+        if matched_len == 0 {
+            return s;
+        }
+        let rest = &trimmed[matched_len..];
+        s = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+            .unwrap_or(rest);
     }
 }
 
@@ -322,6 +363,15 @@ fn reasoning_block_end(s: &str) -> Option<(usize, bool)> {
         if t.self_closing || t.is_close {
             return Some((t.header_end, false));
         }
+        // Inline mention guard: a tag at byte 0 whose word is not a structural
+        // DSML alias must not anchor an unbounded strip block — let `scrub_reasoning_tail`
+        // neutralize it boundedly without swallowing subsequent reasoning prose.
+        if !matches!(
+            t.word.as_str(),
+            "function_calls" | "calls" | "tool_calls" | "invoke" | "call" | "function" | "parameter" | "param" | "arg"
+        ) {
+            return None;
+        }
     }
     // Check earliest closing tag by (start_pos, end_pos) comparator (fixed min-by-start!)
     let mut best: Option<(usize, usize)> = None;
@@ -361,6 +411,10 @@ pub struct StreamToolParser {
     /// First explicit tool-parse failure (set once; drained by the protocol
     /// layer via `take_parse_error`).
     parse_error: Option<ToolParseFailure>,
+    /// Latched after a definitive in-stream DSML structural failure: the turn is
+    /// terminal (`tool_parse_error`), so trailing close-wrapper chunks are discarded
+    /// rather than streamed out as fragmented prose.
+    discard_tail: bool,
     pub next_call_idx: usize,
 }
 
@@ -380,6 +434,7 @@ impl StreamToolParser {
             dsml_gate: 0,
             dsml_scan: None,
             parse_error: None,
+            discard_tail: false,
             next_call_idx: 0,
         }
     }
@@ -402,6 +457,7 @@ impl StreamToolParser {
             dsml_gate: 0,
             dsml_scan: None,
             parse_error: None,
+            discard_tail: false,
             next_call_idx: 0,
         }
     }
@@ -564,10 +620,13 @@ impl StreamToolParser {
                 match sc.feed_allowed(&self.tool_buf, DsmlScanMode::BufferEnd, &self.valid_names) {
                     DsmlStep::Failed { failure } => {
                         // Definitive structural damage: drop the whole block (never
-                        // leak raw markup) and surface the failure once.
+                        // leak raw markup) and surface the failure once. A failed turn
+                        // is terminal (`tool_parse_error`), so latch `discard_tail` to
+                        // drop any split closing-wrapper chunks rather than leaking them.
                         self.tool_buf.clear();
                         if !self.suppress_mode {
                             self.set_parse_error(failure);
+                            self.discard_tail = true;
                         }
                         self.scan_pos = 0;
                         self.dsml_gate = 0;
@@ -649,6 +708,7 @@ impl StreamToolParser {
                                 }
                                 self.buffering_tools = false;
                                 self.scan_pos = 0;
+                                let rest = strip_leading_dsml_wrapper_fragment(&rest).to_string();
                                 self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
                                 return;
                             }
@@ -942,6 +1002,9 @@ impl StreamToolParser {
     pub fn push_content(&mut self, delta: &str) -> (String, Vec<ParsedToolCall>) {
         let mut emit_text = String::new();
         let mut emit_calls = Vec::new();
+        if self.discard_tail {
+            return (emit_text, emit_calls);
+        }
         if self.reasoning_buffering || self.in_reasoning_region {
             // Defensively clear any leftover reasoning-only state before answer mode begins.
             let _ = self.flush_reasoning_boundary();
@@ -1186,6 +1249,7 @@ impl StreamToolParser {
         self.dsml_scan = None;
         self.dsml_gate = 0;
         self.scan_pos = 0;
+        self.discard_tail = false;
         (emit_text, emit_calls)
     }
 
@@ -1826,5 +1890,101 @@ mod tests {
         let full_b = format!("{b1}{b2}{b3}");
         assert!(!full_b.contains("DSML") && !full_b.contains("secret") && !full_b.contains("tool▁outputs"), "bare DSML/output leaked: {full_b}");
         assert!(full_b.contains("Alpha") && full_b.contains("Beta") && full_b.ends_with("Gamma｜"), "prose or lone ｜ corrupted: {full_b}");
+    }
+
+    #[test]
+    fn test_reasoning_inline_dsml_mentions_do_not_swallow_prose() {
+        let dopen_calls = format!("<{}DSML{} calls>", "\u{ff5c}", "\u{ff5c}");
+        let text = format!(
+            "DSML special tokens: `｜DSML｜` = TOK_DSML. {dopen_calls} maybe tokens. Let's run a script that tokenizes: We need /tokenize via SSH; let's write a helper. Let's test. Closing mention: {}",
+            dclose("...")
+        );
+        let mut p = StreamToolParser::new(true, Vec::new());
+        let mut out = String::new();
+        let (t, c) = p.push_reasoning(&text);
+        out.push_str(&t);
+        assert!(c.is_empty());
+        out.push_str(&p.flush_reasoning_boundary());
+        let (t2, c2) = p.finish();
+        out.push_str(&t2);
+        assert!(c2.is_empty());
+        assert!(p.take_parse_error().is_none(), "reasoning strip-only must never set a parse error");
+        assert!(out.contains("Let's run a script that tokenizes:"), "analysis prose lost: {out:?}");
+        assert!(out.contains("We need /tokenize via SSH"), "analysis prose lost: {out:?}");
+        assert!(out.contains("Let's test."), "tail prose swallowed: {out:?}");
+        assert!(!out.contains(" calls>") && !out.contains(" invoke>"), "structural marker leaked: {out:?}");
+        // Per-char chunking must produce identical output.
+        let mut q = StreamToolParser::new(true, Vec::new());
+        let mut out2 = String::new();
+        for ch in text.chars() {
+            let s = ch.to_string();
+            let (t, c) = q.push_reasoning(&s);
+            assert!(c.is_empty());
+            out2.push_str(&t);
+        }
+        out2.push_str(&q.flush_reasoning_boundary());
+        let (t2, c2) = q.finish();
+        out2.push_str(&t2);
+        assert!(c2.is_empty());
+        assert_eq!(out2, out, "reasoning strip must be chunk-invariant");
+        // Non-streaming reasoning path preserves the same analysis prose.
+        let nonstream = crate::strip_reasoning_tool_blocks(&text);
+        assert!(nonstream.contains("Let's run a script that tokenizes:"), "non-stream analysis prose lost: {nonstream:?}");
+        assert!(nonstream.contains("We need /tokenize via SSH"), "non-stream analysis prose lost: {nonstream:?}");
+        assert!(nonstream.contains("Let's test."), "non-stream tail prose swallowed: {nonstream:?}");
+        assert!(!nonstream.contains(" calls>") && !nonstream.contains(" invoke>"), "non-stream structural marker leaked: {nonstream:?}");
+        // Unclosed `<tool_call>` inside reasoning must not leave a stray `>`.
+        let tc_reason = crate::strip_reasoning_tool_blocks("Mention <tool_call> in thinking. Keep going.");
+        assert!(!tc_reason.contains("<tool_call") && !tc_reason.contains('>'), "stray '>' left: {tc_reason:?}");
+        assert!(tc_reason.contains("Keep going."), "reasoning prose swallowed: {tc_reason:?}");
+    }
+
+    #[test]
+    fn test_failed_body_no_params_split_no_leak_and_svg_generics_intact() {
+        let dopen = |w: &str| format!("<{}DSML{} {}>", "\u{ff5c}", "\u{ff5c}", w);
+        let msg = format!(
+            "Checking.\n{}{}oops{}{}",
+            dopen("calls"),
+            dopen("invoke name=\"bash\""),
+            dclose("invoke"),
+            dclose("calls")
+        );
+        for sz in [1usize, 2, 3, 5, 6, 7, 8, 9, 10, 12, 13, 14, 17, 23, 31] {
+            let mut p = StreamToolParser::new(true, vec!["bash".into()]);
+            let mut out = String::new();
+            let mut calls = Vec::new();
+            let chars: Vec<char> = msg.chars().collect();
+            for chunk in chars.chunks(sz) {
+                let s: String = chunk.iter().collect();
+                let (t, c) = p.push_content(&s);
+                out.push_str(&t);
+                calls.extend(c);
+            }
+            let (t, c) = p.finish();
+            out.push_str(&t);
+            calls.extend(c);
+            let err = p.take_parse_error();
+            assert!(calls.is_empty(), "sz={sz}: body-no-params must emit no calls");
+            assert_eq!(err.map(|e| e.code), Some(crate::FAIL_BODY_NO_PARAMS), "sz={sz}: expected body-no-params failure");
+            for frag in ["DSML", "calls>", "invoke>", ">"] {
+                assert!(!out.contains(frag), "sz={sz}: leaked wrapper fragment {frag:?} in {out:?}");
+            }
+            assert_eq!(out.trim_end_matches('\n'), "Checking.", "sz={sz}: prose distorted: {out:?}");
+        }
+        // Legitimate `>` endings (`</svg>`, `</div>`, `Vec<String>`) must NEVER be truncated!
+        for sample in [
+            "<svg viewBox=\"0 0 100 100\"><circle r=\"5\"/></svg>",
+            "fn f() -> Vec<String>\n<div>ok</div>",
+        ] {
+            let mut sp = StreamToolParser::new_suppress();
+            let mut out = String::new();
+            for ch in sample.chars() {
+                let (t, _) = sp.push_content(&ch.to_string());
+                out.push_str(&t);
+            }
+            let (tf, _) = sp.finish();
+            out.push_str(&tf);
+            assert_eq!(out, sample, "legitimate '>' truncated in suppress mode: {out:?}");
+        }
     }
 }

@@ -647,6 +647,13 @@ pub struct ServerMetrics {
     pub tokens_generated: AtomicU64,
     pub guard_budget_triggers: AtomicU64,
     pub guard_loop_triggers: AtomicU64,
+    /// Split of `guard_loop_triggers` by cause: RunawayDetector (gpu_worker)
+    /// vs request-level GuardTrigger (scheduler committed-token filter).
+    pub guard_loop_triggers_runaway: AtomicU64,
+    pub guard_loop_triggers_request: AtomicU64,
+    /// Explicit `tool_parse_error` failures surfaced to clients (once per failed
+    /// request; excludes `hit_length` / suppress / unoffered-tool exemptions).
+    pub tool_parse_errors: AtomicU64,
     pub watchdog_tripped: AtomicBool,
     pub watchdog_total_trips: AtomicU64,
     pub active_prefills: AtomicUsize,
@@ -669,6 +676,9 @@ impl Default for ServerMetrics {
             tokens_generated: AtomicU64::new(0),
             guard_budget_triggers: AtomicU64::new(0),
             guard_loop_triggers: AtomicU64::new(0),
+            guard_loop_triggers_runaway: AtomicU64::new(0),
+            guard_loop_triggers_request: AtomicU64::new(0),
+            tool_parse_errors: AtomicU64::new(0),
             watchdog_tripped: AtomicBool::new(false),
             watchdog_total_trips: AtomicU64::new(0),
             active_prefills: AtomicUsize::new(0),
@@ -900,6 +910,7 @@ impl SlotLease {
             }
             GuardTrigger::LoopDetected => {
                 metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+                metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
             }
             GuardTrigger::None => {}
         }
