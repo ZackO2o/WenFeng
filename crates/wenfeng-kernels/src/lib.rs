@@ -551,6 +551,7 @@ extern "C" {
         bucket_stride_bytes: usize,
         max_cnt: i32,
         h_rdma_slab: *const std::ffi::c_void,
+        head_only: i32,
     ) -> i32;
     pub fn nr_engine_sp4_layer_ffn_post_only(
         handle: *mut std::ffi::c_void,

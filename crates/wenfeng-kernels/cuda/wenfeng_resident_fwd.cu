@@ -1116,7 +1116,7 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         const char* p12_env = std::getenv("WENFENG_BF16_PACK12");
         c->bf16_pack12 = (p12_env && std::atoi(p12_env) == 0) ? 0 : 1;
         const char* kslab_env = std::getenv("WENFENG_IDX_KSLAB");
-        c->idx_kslab = (kslab_env && kslab_env[0]) ? std::max(16384, std::min(131072, std::atoi(kslab_env) & ~63)) : 65536;
+        c->idx_kslab = (kslab_env && kslab_env[0]) ? std::max(16384, std::min(131072, std::atoi(kslab_env) & ~63)) : 131072;
         const char* qp_env = std::getenv("WENFENG_QUEST_PAGES");
         if (qp_env && qp_env[0]) {
             c->quest_pages = std::max(0, std::min(512, std::atoi(qp_env)));
@@ -8942,7 +8942,7 @@ extern "C" int nr_engine_sp4_layer_moe_w1w3(
     const int split_w2_parts = (!c->prefill_mxfp4 && use_w2_2half && M_full > 16384 && (M_full & 3) == 0) ? 2 : 0;
     static const int w13_64x192_env = []() {
         const char* e = std::getenv("WENFENG_W13_64X192");
-        return (e && e[0] == '0') ? 0 : 1; // Exact 3-tile 64x192 K=128 (3.0x less x_fp8 gather + 0-spill unified pass!)
+        return (e && e[0] == '1') ? 1 : 0; // Default OFF: 2-CTA/SM 128x64 outperforms 1-CTA/SM 64x192 by +260..301 tok/s on 40K-320K!
     }();
     static const int w13_128_env = []() {
         const char* e = std::getenv("WENFENG_W13_128");
@@ -9178,21 +9178,25 @@ extern "C" int nr_engine_sp4_layer_w2_mxfp8_reduce4_all(
     return 0;
 }
 
-// Compact Raw-FP8 Engram Zero-Copy A2A -> Direct GPU MXFP8 Scatter (DATA_OFF self + RX_OFF peers!)
+// Compact Raw-FP8 Engram Zero-Copy A2A/Scatter -> Direct GPU MXFP8 Unpack (DATA_OFF self + RX_OFF peers!)
 extern "C" int nr_engine_sp4_engram_from_a2a(
-    void* handle, int layer_id, int M_sp, size_t bucket_stride_bytes, int max_cnt, const void* h_rdma_slab
+    void* handle, int layer_id, int M_sp, size_t bucket_stride_bytes, int max_cnt, const void* h_rdma_slab, int head_only
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || layer_id < 0 || layer_id >= kNLayers || M_sp <= 0 || !c->d_rdma_mapped || h_rdma_slab != c->h_rdma_pinned) return -1;
     const auto& L = c->layers[layer_id];
     if (!L.eng_wkv_w) return -2;
-    WENFENG_CHECK(cudaMemsetAsync(c->d_eng_q, 0, static_cast<size_t>(M_sp) * 6144ULL, c->stream));
-    WENFENG_CHECK(cudaMemsetAsync(c->d_eng_s, 127, static_cast<size_t>(M_sp) * 192ULL, c->stream));
+    const int full_rows = M_sp * 24;
+    if (!(head_only != 0 && max_cnt == full_rows)) {
+        WENFENG_CHECK(cudaMemsetAsync(c->d_eng_q, 0, static_cast<size_t>(M_sp) * 6144ULL, c->stream));
+        WENFENG_CHECK(cudaMemsetAsync(c->d_eng_s, 127, static_cast<size_t>(M_sp) * 192ULL, c->stream));
+    }
     if (max_cnt > 0) {
         const uint8_t* base = reinterpret_cast<const uint8_t*>(c->d_rdma_mapped);
         constexpr size_t kRxOff = 256ULL * 1024ULL * 1024ULL;
-        np4_engram_unpack_raw272_to_mxfp8_kernel<<<dim3(48, 4), 256, 0, c->stream>>>(
-            base, base + kRxOff, c->d_eng_q, c->d_eng_s, bucket_stride_bytes, c->rank, max_cnt, M_sp * 24);
+        const int n_src = (head_only != 0) ? 1 : 4;
+        np4_engram_unpack_raw272_to_mxfp8_kernel<<<dim3(48, n_src), 256, 0, c->stream>>>(
+            base, base + kRxOff, c->d_eng_q, c->d_eng_s, bucket_stride_bytes, c->rank, max_cnt, full_rows);
     }
     if (M_sp >= 128 && L.eng_wkv_nvf4_w && L.eng_wkv_nvf4_swz) {
         const int M_pad = (M_sp + 127) & ~127;

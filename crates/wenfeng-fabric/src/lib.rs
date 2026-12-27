@@ -223,6 +223,11 @@ extern "C" {
         byte_off: usize,
         chunk_bytes: usize,
     ) -> i32;
+    fn wenfeng_ring4_scatter_zerocopy_rank0(
+        handle: *mut std::ffi::c_void,
+        byte_off: usize,
+        chunk_bytes: usize,
+    ) -> i32;
     fn wenfeng_ring4_bcast_from_rank_inplace(
         handle: *mut std::ffi::c_void,
         src_rank: i32,
@@ -508,6 +513,19 @@ impl Ring4Session {
         #[cfg(target_os = "linux")]
         {
             let rc = unsafe { wenfeng_ring4_alltoall_zerocopy(self.handle, byte_off, chunk_bytes) };
+            if rc == 0 { Ok(()) } else { Err(rc) }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (byte_off, chunk_bytes);
+            Err(-99)
+        }
+    }
+
+    pub fn scatter_zerocopy_rank0(&mut self, byte_off: usize, chunk_bytes: usize) -> Result<(), i32> {
+        #[cfg(target_os = "linux")]
+        {
+            let rc = unsafe { wenfeng_ring4_scatter_zerocopy_rank0(self.handle, byte_off, chunk_bytes) };
             if rc == 0 { Ok(()) } else { Err(rc) }
         }
         #[cfg(not(target_os = "linux"))]

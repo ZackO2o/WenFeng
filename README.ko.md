@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
 </p>
 
-<h1 align="center">WenFeng v1.18.3</h1>
+<h1 align="center">WenFeng v1.18.4</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,12 +13,12 @@
 
 <p align="center">
   <strong>의존성 제로 순수 Rust + Blackwell <code>sm_121a</code> Hugging Face Safetensors 직접 추론 엔진 (4&times; NVIDIA DGX Spark / GB10 전용)</strong><br/>
-  <em>100% 네이티브 무손실 <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>15.5K</code> 콜드 Prefill (TRUE <code>1M</code> <code>13.7K</code> / <code>71.3s</code>) &middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code> (<code>T=1.0</code>) &middot; Prose <code>92.8</code> 콜드 / <code>231.0</code> 웜 · Code <code>112.0</code> / <code>105.5</code> (<code>T=1.0</code>)</strong> &middot; <code>285/285</code> 0-Spill &middot; <code>217/217</code> 테스트</em>
+  <em>100% 네이티브 무손실 <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>17.0K</code> 콜드 Prefill (32K 피크 <code>17.6K</code> · TRUE <code>1M</code> <code>14.6K</code> / <code>66.9s</code>) &middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code> (<code>T=1.0</code>) &middot; Prose <code>92.8</code> 콜드 / <code>231.0</code> 웜 · Code <code>112.0</code> / <code>105.5</code> (<code>T=1.0</code>)</strong> &middot; <code>285/285</code> 0-Spill &middot; <code>217/217</code> 테스트</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.18.3-10b981?style=flat-square" alt="Release v1.18.3" />
-  <img src="https://img.shields.io/badge/Lossless_Prefill-15%2C475_Peak_%C2%B7_1M_13%2C698-14b8a6?style=flat-square" alt="Lossless Prefill" />
+  <img src="https://img.shields.io/badge/release-v1.18.4-10b981?style=flat-square" alt="Release v1.18.4" />
+  <img src="https://img.shields.io/badge/Lossless_Prefill-16%2C975_Peak_%C2%B7_1M_14%2C570-14b8a6?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/Lossless_C1-Prose_92.8_%C2%B7_Code_112.0_%C2%B7_Math_115.1-059669?style=flat-square" alt="Lossless C=1" />
   <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-285%2F285_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="285/285 0-Spill" />
@@ -37,7 +37,7 @@
 
 | 실무 시나리오 (`4× GB10` · `<= 2,200 MHz ClockGuard`) | `--mode lossless` *(기본)* | 검증 요약 |
 |---|---:|---|
-| **📖 콜드 프리필 (`128K` 피크 / `256K` / `512K` / TRUE `1M` 977K)** | **`15,475` / `15,213` / `14,562` / `13,698 tok/s`** | **977K 콜드 토큰**을 **`71.3 s`** (v1.17.0 대비 `+21.3%` / `-15.9 s`) 만에 완전 무손실 판독 (`ΔNLL = 0.000000`). |
+| **📖 콜드 프리필 (`64K–131K` 피크 / `262K` / `524K` / TRUE `1M` 975K)** | **`16,975` / `16,612` / `15,845` / `14,570 tok/s`** | **975K 콜드 토큰**을 **`66.9 s`** (v1.18.0 대비 `-4.4 s` / v1.17.0 대비 `-20.3 s` · 32K 피크 `17,600 tok/s`) 만에 완전 무손실 판독 (`ΔNLL = 0.000000`). |
 | **✍️ 단일 vs 고동시성 (`C=1` / `C=16` / `C=32`)** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | MXFP8 3L D-Spark + 576차원 완전 `sh_w2` + 타일드 0-ULP MXFP6 Gumbel LM Head (Prose `92.8`/`231.0` · Code `112.0`/`105.5 T=1.0` · Math `115.1`) · `C=32 T=1.0 392.4`. |
 | **⚡ 웜 캐시 재사용 (`32K` Prefix Cache)** | **`0.033초`** (`72×` 가속) | `T=0` 콜드=웜 비트 단위 완전 일치 (`match=true`). |
 | **🧬 단일 베이스 LoRA / GLP &amp; 제로 역전파 베이커** | **`99.3%` 제로카피 KV 공유** · **`0.75 MiB`** | `L21–L39` 능력 보호 ReLU 반공간 플러그인 (`ΔNLL = -0.0113` · XSTest `10/10` · `120.9 tok/s`). |
@@ -47,7 +47,7 @@
 
 ## 4대 핵심 아키텍처
 
-1. **100% 무손실 Blackwell `sm_121a` 코어**: 네이티브 `MXFP8 × MXFP4` 384 전문가 MoE (정밀 3-Tile `64×192 K=128` W1W3 · 512B 병합 `.sys` W2 리듀서 `27×` · 192-CTA 상주 Engram 언팩 `283×` · 융합 `QKVNorm+RoPE`), 2-Barrier 200GbE RoCEv2 Ring4 (`TINY_BASE=2048`), 8-Way S3-FIFO `io_uring` Engram, 탄력 CUDA VMM 1M KV 풀, `285/285` 0-Spill &amp; 0-Odd-UR `LDGSTS` SASS 듀얼 게이트 (전체 `wf_*` 포함).
+1. **100% 무손실 Blackwell `sm_121a` 코어**: 네이티브 `MXFP8 × MXFP4` 384 전문가 MoE (2-CTA/SM `128×64` W1W3 · Rank-0 제로카피 2-Hop Engram Scatter `4×` 절감 · 512B 병합 `.sys` W2 리듀서 `27×` · 192-CTA 상주 Engram 언팩 `283×` · 융합 `QKVNorm+RoPE`), 2-Barrier 200GbE RoCEv2 Ring4 (`ro_mr=1` · `slab=posix` · `TINY_BASE=2048` · `idx_kslab=131072`), 8-Way S3-FIFO `io_uring` Engram, 탄력 CUDA VMM 1M KV 풀, `285/285` 0-Spill &amp; 0-Odd-UR `LDGSTS` SASS 듀얼 게이트 (전체 `wf_*` 포함).
 2. **프로덕션 프로토콜 &amp; 정보이론 컨텍스트 가드**: OpenAI / Anthropic / `/v1/responses` / `/v1/nll` / `/v1/probe/hidden`, 멀티이미지 `<= 4,096`행 청크 RDMA, `#/$defs` JSON Schema FSM, 3-Regime 노이즈 게이트 (`-99.0%`), `128 B` `EvictionBloom`, RFC 2104 `HMAC-SHA256` 테넌트 격리.
 3. **제로카피 핫플러그 &amp; 제로 역전파 베이커**: 최대 7개 PEFT LoRA + 7개 GLP v1–v4 무중단 로드, Gram-Trace 신뢰영역 감사, 활성 요청 `409 Conflict` 안전 언로드 보호, 세대 격리 `spec_alias_salt`, [bake_orth_lora.py](tools/wenfeng-lora-trainer/bake_orth_lora.py) 내장.
 4. **GB10 하드웨어 자가치유**: `ClockGuard <= 2,200 MHz` + `<= 900 MHz` 자동 재잠금, `>= 85°C` 감시, cgroup v2 `MemGuard`, RAII Graph 캡처 보호, `catch_unwind` 경계 (신규 Xid `0` · Swap 증가 `0 B`).

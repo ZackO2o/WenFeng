@@ -5867,20 +5867,29 @@ impl ResidentClusterEngine {
                     let tight_stride = ((16 + (max_cnt as usize) * 272) + 255) & !255;
                     let rdma_addr = rdma_ptr as usize;
                     let src_addr = buf_ref.as_ptr() as usize;
-                    for d in 0..4usize {
-                        let copy_len = 16 + (cnts[d] as usize) * 272;
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                (src_addr + d * use_stride) as *const u8,
-                                (rdma_addr + d * tight_stride) as *mut u8,
-                                copy_len,
-                            );
+                    if !eng_head_owned || self.rank == 0 {
+                        for d in 0..4usize {
+                            let copy_len = 16 + (cnts[d] as usize) * 272;
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    (src_addr + d * use_stride) as *const u8,
+                                    (rdma_addr + d * tight_stride) as *mut u8,
+                                    copy_len,
+                                );
+                            }
                         }
                     }
-                    self.ring.alltoall_zerocopy(0, tight_stride).map_err(|e| format!("A2A engram(ilv) L{lid}: {e}"))?;
+                    if eng_head_owned {
+                        self.ring.scatter_zerocopy_rank0(0, tight_stride)
+                            .map_err(|e| format!("Scatter engram(ilv) L{lid}: {e}"))?;
+                    } else {
+                        self.ring.alltoall_zerocopy(0, tight_stride)
+                            .map_err(|e| format!("A2A engram(ilv) L{lid}: {e}"))?;
+                    }
                     let rc = unsafe {
                         wenfeng_kernels::nr_engine_sp4_engram_from_a2a(
                             self.gpu, lid as i32, m_sp as i32, tight_stride, max_cnt as i32, rdma_ptr,
+                            if eng_head_owned { 1 } else { 0 },
                         )
                     };
                     if rc != 0 { return Err(format!("sp4 engram_from_a2a(ilv) L{lid} rc={rc}")); }
@@ -6173,29 +6182,38 @@ impl ResidentClusterEngine {
                         let tight_stride = ((16 + (max_cnt as usize) * 272) + 255) & !255;
                         let rdma_addr = rdma_ptr as usize;
                         let src_addr = buf.as_ptr() as usize;
-                        std::thread::scope(|cp_s| {
-                            for d in 0..4usize {
-                                let copy_len = 16 + (cnts[d] as usize) * 272;
-                                let s_off = d * src_alloc_stride;
-                                let d_off = d * tight_stride;
-                                cp_s.spawn(move || unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        (src_addr + s_off) as *const u8,
-                                        (rdma_addr + d_off) as *mut u8,
-                                        copy_len,
-                                    );
-                                });
-                            }
-                        });
+                        if !eng_head_owned || self.rank == 0 {
+                            std::thread::scope(|cp_s| {
+                                for d in 0..4usize {
+                                    let copy_len = 16 + (cnts[d] as usize) * 272;
+                                    let s_off = d * src_alloc_stride;
+                                    let d_off = d * tight_stride;
+                                    cp_s.spawn(move || unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            (src_addr + s_off) as *const u8,
+                                            (rdma_addr + d_off) as *mut u8,
+                                            copy_len,
+                                        );
+                                    });
+                                }
+                            });
+                        }
                         if lid == 1 {
                             if from_pre { ret_b_next = Some(buf); } else { ret_b1 = Some(buf); }
                         } else {
                             ret_b14 = Some(buf);
                         }
-                        ring.alltoall_zerocopy(0, tight_stride).map_err(|e| format!("A2A engram L{lid}: {e}"))?;
+                        if eng_head_owned {
+                            ring.scatter_zerocopy_rank0(0, tight_stride)
+                                .map_err(|e| format!("Scatter engram L{lid}: {e}"))?;
+                        } else {
+                            ring.alltoall_zerocopy(0, tight_stride)
+                                .map_err(|e| format!("A2A engram L{lid}: {e}"))?;
+                        }
                         let rc = unsafe {
                             wenfeng_kernels::nr_engine_sp4_engram_from_a2a(
                                 gpu, lid as i32, m_sp as i32, tight_stride, max_cnt as i32, rdma_ptr,
+                                if eng_head_owned { 1 } else { 0 },
                             )
                         };
                         if rc != 0 { return Err(format!("sp4 engram_from_a2a L{lid} rc={rc}")); }

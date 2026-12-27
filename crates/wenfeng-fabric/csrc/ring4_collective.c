@@ -368,11 +368,11 @@ static int init_rail(
                     dev_name, slab_bytes >> 20, errno);
             return -5;
         }
-#ifdef IBV_ACCESS_RELAXED_ORDERING
+        /* IBV_ACCESS_RELAXED_ORDERING is an enum constant (not a #define macro) in verbs.h;
+         * register unconditionally on Linux and fall back cleanly to r->mr if HCA/kernel declines. */
         r->mr_ro = ibv_reg_mr(r->base_pd, slab, slab_bytes,
                               IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
                               IBV_ACCESS_RELAXED_ORDERING);
-#endif
         if (!r->mr_ro) r->mr_ro = r->mr;
     }
 
@@ -1386,6 +1386,66 @@ static int ring4_alltoall_4hca(
     return 0;
 }
 
+/* 2-Hop Bidirectional Zero-Copy Rank-0 Scatter over 4x 200GbE CX-7 Rails:
+ * Used for Head-Owned HF Engram (L1/L14) where Rank 0 owns all 4 buckets and Ranks 1..3 own 0 rows.
+ * Eliminates 3x empty worker traffic (4x less total fabric & UMA traffic, 0 B RX on Rank 0!):
+ *   - Rank 0 sends bucket[2] (split CW via R1 + CCW via R3) FIRST so R1/R3 forward to R2 while receiving
+ *     their own bucket[1]/bucket[3].
+ *   - Destination on Ranks 1..3 is rx_off + 0 (matching src=0 layout of np4_engram_unpack_raw272_to_mxfp8_kernel). */
+static int ring4_scatter_zerocopy_rank0_4hca(
+    int rank, RailLink next_r[2], RailLink prev_r[2],
+    uint8_t* slab, size_t chunk_bytes,
+    size_t data_off, size_t rx_off, size_t flag_base, uint64_t* epoch_io, int need_rtr
+) {
+    if (need_rtr && ring4_rtr_sync_2way(next_r, prev_r, slab, flag_base, epoch_io) != 0) return -90;
+    const size_t half0 = (chunk_bytes / 2) & ~127ULL;
+    const size_t half1 = chunk_bytes - half0;
+    const size_t h0a = (half0 / 2) & ~63ULL, h0b = half0 - h0a;
+    const size_t h1a = (half1 / 2) & ~63ULL, h1b = half1 - h1a;
+    const size_t full_a = (chunk_bytes / 2) & ~63ULL, full_b = chunk_bytes - full_a;
+    volatile uint64_t* rx_f = (volatile uint64_t*)(slab + flag_base + 128);
+    uint64_t* tx_f = (uint64_t*)(slab + flag_base + 384);
+    const uint64_t ep1 = ++(*epoch_io);
+    const uint64_t ep2 = ++(*epoch_io);
+    const size_t s1     = data_off + 1ULL * chunk_bytes;
+    const size_t s2     = data_off + 2ULL * chunk_bytes;
+    const size_t s3     = data_off + 3ULL * chunk_bytes;
+    const size_t r0_dst = rx_off;
+    const size_t stg    = rx_off + 4ULL * chunk_bytes;
+
+    if (rank == 0) {
+        /* Post Rank 2's halves FIRST on CW & CCW so Rank 1 and Rank 3 start relaying while receiving own buckets */
+        if (post_write_and_flag(&next_r[0], slab, s2,               stg,               h0a,    flag_base + 128, &tx_f[0], ep1) != 0) return -1;
+        if (post_write_and_flag(&next_r[1], slab, s2 + h0a,         stg + h0a,         h0b,    flag_base + 136, &tx_f[1], ep1) != 0) return -2;
+        if (post_write_and_flag(&prev_r[0], slab, s2 + half0,       stg + half0,       h1a,    flag_base + 144, &tx_f[2], ep1) != 0) return -3;
+        if (post_write_and_flag(&prev_r[1], slab, s2 + half0 + h1a, stg + half0 + h1a, h1b,    flag_base + 152, &tx_f[3], ep1) != 0) return -4;
+        if (post_write_and_flag(&next_r[0], slab, s1,               r0_dst,            full_a, flag_base + 160, &tx_f[4], ep2) != 0) return -5;
+        if (post_write_and_flag(&next_r[1], slab, s1 + full_a,      r0_dst + full_a,   full_b, flag_base + 168, &tx_f[5], ep2) != 0) return -6;
+        if (post_write_and_flag(&prev_r[0], slab, s3,               r0_dst,            full_a, flag_base + 176, &tx_f[6], ep2) != 0) return -7;
+        if (post_write_and_flag(&prev_r[1], slab, s3 + full_a,      r0_dst + full_a,   full_b, flag_base + 184, &tx_f[7], ep2) != 0) return -8;
+        if (drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0 ||
+            drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0 ||
+            drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0 ||
+            drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0) return -9;
+    } else if (rank == 1) {
+        if (wait_flag(&rx_f[0], ep1) != 0 || wait_flag(&rx_f[1], ep1) != 0) return -10;
+        if (post_write_and_flag(&next_r[0], slab, stg,       r0_dst,       h0a, flag_base + 128, &tx_f[0], ep2) != 0) return -11;
+        if (post_write_and_flag(&next_r[1], slab, stg + h0a, r0_dst + h0a, h0b, flag_base + 136, &tx_f[1], ep2) != 0) return -12;
+        if (wait_flag(&rx_f[4], ep2) != 0 || wait_flag(&rx_f[5], ep2) != 0) return -13;
+        if (drain_one_cq(&next_r[0]) != 0 || drain_one_cq(&next_r[1]) != 0) return -14;
+    } else if (rank == 3) {
+        if (wait_flag(&rx_f[2], ep1) != 0 || wait_flag(&rx_f[3], ep1) != 0) return -15;
+        if (post_write_and_flag(&prev_r[0], slab, stg + half0,       r0_dst + half0,       h1a, flag_base + 144, &tx_f[2], ep2) != 0) return -16;
+        if (post_write_and_flag(&prev_r[1], slab, stg + half0 + h1a, r0_dst + half0 + h1a, h1b, flag_base + 152, &tx_f[3], ep2) != 0) return -17;
+        if (wait_flag(&rx_f[6], ep2) != 0 || wait_flag(&rx_f[7], ep2) != 0) return -18;
+        if (drain_one_cq(&prev_r[0]) != 0 || drain_one_cq(&prev_r[1]) != 0) return -19;
+    } else {
+        if (wait_flag(&rx_f[0], ep2) != 0 || wait_flag(&rx_f[1], ep2) != 0 ||
+            wait_flag(&rx_f[2], ep2) != 0 || wait_flag(&rx_f[3], ep2) != 0) return -20;
+    }
+    return 0;
+}
+
 /* 2-Hop Bidirectional Ring4 Broadcast from arbitrary src_rank (0..3) */
 static int ring4_bcast_2hop_from(
     int rank, int src_rank, RailLink next_r[2], RailLink prev_r[2],
@@ -2105,8 +2165,10 @@ typedef struct {
 } WfCuMemAccessDesc;
 
 static void* ring4_try_alloc_host_numa_slab(size_t bytes, uint64_t* out_handle, size_t* out_mapped_bytes) {
-    const char* disable = getenv("WENFENG_RDMA_HOST_NUMA");
-    if (disable && disable[0] == '0') return NULL;
+    /* Default OFF: live 4x GB10 A/B proved posix_memalign + cudaHostRegisterMapped outperforms
+     * cuMemCreate(HOST_NUMA) on both 32K-131K cold prefill and C=1 decode. Opt-in via WENFENG_RDMA_HOST_NUMA=1. */
+    const char* enable = getenv("WENFENG_RDMA_HOST_NUMA");
+    if (!enable || enable[0] != '1') return NULL;
     void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) return NULL;
     wf_cuInit_fn              p_init    = (wf_cuInit_fn)dlsym(lib, "cuInit");
@@ -3125,6 +3187,19 @@ int wenfeng_ring4_alltoall_zerocopy(void* handle, size_t byte_off, size_t chunk_
     int gate = ring4_sync_gate(h);
     if (gate != 0) return gate;
     return ring4_alltoall_zerocopy_impl(h, byte_off, chunk_bytes);
+}
+
+int wenfeng_ring4_scatter_zerocopy_rank0(void* handle, size_t byte_off, size_t chunk_bytes) {
+    WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
+    int gate = ring4_sync_gate(h);
+    if (gate != 0) return gate;
+    if (chunk_bytes == 0 || (chunk_bytes & 255ULL) != 0) return -1;
+    if (chunk_bytes > LIVE_MAILBOX_OFF / 5ULL || byte_off > LIVE_MAILBOX_OFF - chunk_bytes * 5ULL) return -2;
+    int rc = ring4_scatter_zerocopy_rank0_4hca(
+        h->rank, h->next_r, h->prev_r, h->slab, chunk_bytes,
+        LIVE_DATA_OFF + byte_off, LIVE_RX_OFF + byte_off, LIVE_FLAG_OFF, &h->epoch, (byte_off == 0) ? 1 : 0);
+    if (rc != 0) ring4_latch_fault(h, rc);
+    return rc;
 }
 
 int wenfeng_ring4_bcast_from_rank_inplace(void* handle, int src_rank, size_t byte_off, size_t nbytes) {

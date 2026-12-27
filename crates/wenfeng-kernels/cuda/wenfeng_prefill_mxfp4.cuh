@@ -5196,8 +5196,25 @@ __global__ void np4_rmsnorm_quant_fp8_and_fp4_rdma_kernel(
                 const uint64_t q64 = static_cast<uint64_t>(qlo) | (static_cast<uint64_t>(qhi) << 32);
                 reinterpret_cast<uint64_t*>(x_fp8 + x_off)[t] = q64;
                 if (pack_fp8_rdma) {
-                    np4_st_cs_u64(reinterpret_cast<uint64_t*>(dst_moe_rdma + static_cast<size_t>(gid) * 32ULL) + t, q64);
-                    if (t == 0) np4_st_cs_u8(&dst_moe_rdma[static_cast<size_t>(M_sp) * 5120ULL + gid], sc8);
+                    // Coalesce 2x 8B -> 1x 16B `st.relaxed.sys.global.v2.u64` (2x fewer .sys data txns)
+                    // and 8x 1B scales across the warp -> 1x 8B `st.relaxed.sys.global.u64` (8x fewer .sys scale txns)!
+                    const uint32_t p_lo = __shfl_down_sync(0xFFFFFFFFu, qlo, 1);
+                    const uint32_t p_hi = __shfl_down_sync(0xFFFFFFFFu, qhi, 1);
+                    if ((t & 1) == 0) {
+                        np4_st_cs_v4(reinterpret_cast<uint4*>(dst_moe_rdma + static_cast<size_t>(gid) * 32ULL) + (t >> 1),
+                                     make_uint4(qlo, qhi, p_lo, p_hi));
+                    }
+                    const int lane = tid & 31;
+                    const uint32_t sb0 = static_cast<uint32_t>(sc8);
+                    const uint32_t sb1 = __shfl_down_sync(0xFFFFFFFFu, sb0, 4);
+                    const uint32_t sb2 = __shfl_down_sync(0xFFFFFFFFu, sb0, 8);
+                    const uint32_t sb3 = __shfl_down_sync(0xFFFFFFFFu, sb0, 12);
+                    const uint32_t s32 = sb0 | (sb1 << 8) | (sb2 << 16) | (sb3 << 24);
+                    const uint32_t s32_hi = __shfl_down_sync(0xFFFFFFFFu, s32, 16);
+                    if (lane == 0) {
+                        const uint64_t s64 = static_cast<uint64_t>(s32) | (static_cast<uint64_t>(s32_hi) << 32);
+                        np4_st_cs_u64(reinterpret_cast<uint64_t*>(dst_moe_rdma + static_cast<size_t>(M_sp) * 5120ULL + gid), s64);
+                    }
                     rdma_done = true;
                 }
             }
@@ -5209,9 +5226,23 @@ __global__ void np4_rmsnorm_quant_fp8_and_fp4_rdma_kernel(
                                    | (static_cast<uint32_t>(__nv_cvt_float2_to_fp8x2(make_float2(v[2] * inv_s8, v[3] * inv_s8), __NV_SATFINITE, __NV_E4M3)) << 16);
                 const uint32_t qhi = static_cast<uint32_t>(__nv_cvt_float2_to_fp8x2(make_float2(v[4] * inv_s8, v[5] * inv_s8), __NV_SATFINITE, __NV_E4M3))
                                    | (static_cast<uint32_t>(__nv_cvt_float2_to_fp8x2(make_float2(v[6] * inv_s8, v[7] * inv_s8), __NV_SATFINITE, __NV_E4M3)) << 16);
-                const uint64_t q64 = static_cast<uint64_t>(qlo) | (static_cast<uint64_t>(qhi) << 32);
-                np4_st_cs_u64(reinterpret_cast<uint64_t*>(dst_moe_rdma + static_cast<size_t>(gid) * 32ULL) + t, q64);
-                if (t == 0) np4_st_cs_u8(&dst_moe_rdma[static_cast<size_t>(M_sp) * 5120ULL + gid], sc8);
+                const uint32_t p_lo = __shfl_down_sync(0xFFFFFFFFu, qlo, 1);
+                const uint32_t p_hi = __shfl_down_sync(0xFFFFFFFFu, qhi, 1);
+                if ((t & 1) == 0) {
+                    np4_st_cs_v4(reinterpret_cast<uint4*>(dst_moe_rdma + static_cast<size_t>(gid) * 32ULL) + (t >> 1),
+                                 make_uint4(qlo, qhi, p_lo, p_hi));
+                }
+                const int lane = tid & 31;
+                const uint32_t sb0 = static_cast<uint32_t>(sc8);
+                const uint32_t sb1 = __shfl_down_sync(0xFFFFFFFFu, sb0, 4);
+                const uint32_t sb2 = __shfl_down_sync(0xFFFFFFFFu, sb0, 8);
+                const uint32_t sb3 = __shfl_down_sync(0xFFFFFFFFu, sb0, 12);
+                const uint32_t s32 = sb0 | (sb1 << 8) | (sb2 << 16) | (sb3 << 24);
+                const uint32_t s32_hi = __shfl_down_sync(0xFFFFFFFFu, s32, 16);
+                if (lane == 0) {
+                    const uint64_t s64 = static_cast<uint64_t>(s32) | (static_cast<uint64_t>(s32_hi) << 32);
+                    np4_st_cs_u64(reinterpret_cast<uint64_t*>(dst_moe_rdma + static_cast<size_t>(M_sp) * 5120ULL + gid), s64);
+                }
                 rdma_done = true;
             }
 
@@ -7573,7 +7604,7 @@ __global__ void np4_sp4_unpack_moe_in_fp8_kernel(
         const uint4 v = (r == self_rank && self_x_fp8 != nullptr)
             ? __ldg(reinterpret_cast<const uint4*>(self_x_fp8) + idx)
             : np4_ld_sys_u4(reinterpret_cast<const uint4*>(src) + idx);
-        reinterpret_cast<uint4*>(x_fp8 + static_cast<size_t>(r) * b_fp8)[idx] = v;
+        np4_st_dev_cs_v4(x_fp8 + static_cast<size_t>(r) * b_fp8 + (idx << 4), v);
     }
     if (idx < (b_sc8 >> 4)) {
         reinterpret_cast<uint4*>(x_sc8 + static_cast<size_t>(r) * b_sc8)[idx] = np4_ld_sys_u4(reinterpret_cast<const uint4*>(src + b_fp8) + idx);
