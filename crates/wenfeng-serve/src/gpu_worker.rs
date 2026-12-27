@@ -1372,21 +1372,34 @@ pub(crate) fn plan_short_pack_and_starvation(
             packed_total_m += rem;
         }
     }
-    let starved_pidx = cands
-        .iter()
-        .filter(|c| {
-            !is_packable_short_prefill(c, max_pack_m)
-                && (now.saturating_duration_since(c.last_progress) >= Duration::from_millis(1200)
-                    || c.srtf_wait_turns >= srtf_starve_turns)
-        })
-        .max_by_key(|c| {
-            (
-                c.donor_waiters > 0,
-                c.srtf_wait_turns,
-                now.saturating_duration_since(c.last_progress),
-            )
-        })
-        .map(|c| c.idx);
+    // Break multi-long-prefill mutual-starvation livelock: when 2+ huge prefills (e.g. 600K+)
+    // each take >1.2s per chunk, they continually mark each other >=1.2s starved and would lock
+    // out a 24-token interactive chat for 30+ seconds. Once any packable short prefill has
+    // already yielded >=1 turn (or waited >=1.2s), let the short pack drain first (<30ms)!
+    let short_already_yielded = cands.iter().any(|c| {
+        is_packable_short_prefill(c, max_pack_m)
+            && (c.srtf_wait_turns >= 1
+                || now.saturating_duration_since(c.last_progress) >= Duration::from_millis(1200))
+    });
+    let starved_pidx = if short_already_yielded {
+        None
+    } else {
+        cands
+            .iter()
+            .filter(|c| {
+                !is_packable_short_prefill(c, max_pack_m)
+                    && (now.saturating_duration_since(c.last_progress) >= Duration::from_millis(1200)
+                        || c.srtf_wait_turns >= srtf_starve_turns)
+            })
+            .max_by_key(|c| {
+                (
+                    c.donor_waiters > 0,
+                    c.srtf_wait_turns,
+                    now.saturating_duration_since(c.last_progress),
+                )
+            })
+            .map(|c| c.idx)
+    };
     (packed_jobs, packed_total_m, starved_pidx)
 }
 
@@ -2710,6 +2723,7 @@ pub fn spawn_gpu_coordinator(
                     })
                     .map(|w| w.donor_target_pos)
                     .min();
+                let active_count = active.len();
                 let job = &mut active[pidx];
                 // Pass 2: lazily upgrade ONLY the ONE selected prefill job into SWA-Bridge
                 // so it promotes the permanent fork snapshot ONCE for all other waiting agents!
@@ -2747,8 +2761,9 @@ pub fn spawn_gpu_coordinator(
                 // When active decode OR another concurrent request is present alongside a large cold prefill (>= 8K),
                 // keep FULL 16K weight-amortization chunks and yield at layer boundaries (~120ms/seg) to serve
                 // decode tokens AND bypass short queries (`<= 256t` / `<= 1024t`)! Zero overhead when solo!
+                let has_other_active = has_ready_decode || active_count > 1;
                 let want_sp4_interleave = sp4_interleave_on
-                    && has_ready_decode
+                    && has_other_active
                     && !in_swa_bridge
                     && !job_has_plugins
                     && rem_total >= sp4_interleave_min_rem;
@@ -5966,6 +5981,56 @@ mod pld_tests {
         ];
         let (_, _, starved) = plan_short_pack_and_starvation(&cands, 512, now, 24);
         assert_eq!(starved, Some(1));
+
+        // 2b. Multi-long-prefill anti-livelock: when 2+ huge 600K prefills are all >1.2s stale
+        //     and a 24-token interactive chat has already yielded >=1 turn, `starved_pidx` must
+        //     yield (`None`) so the short interactive chat runs immediately instead of waiting 30s+!
+        let old = now - std::time::Duration::from_millis(2500);
+        let cands_livelock = vec![
+            PrefillSchedCand {
+                idx: 0,
+                rem: 605_000,
+                fork_snap_pos: 0,
+                has_vision: false,
+                has_json_fsm: false,
+                prefill_only_state: false,
+                needs_sys_split: false,
+                last_progress: old,
+                srtf_wait_turns: 2,
+                donor_waiters: 0,
+                priority: 1,
+            },
+            PrefillSchedCand {
+                idx: 1,
+                rem: 605_000,
+                fork_snap_pos: 0,
+                has_vision: false,
+                has_json_fsm: false,
+                prefill_only_state: false,
+                needs_sys_split: false,
+                last_progress: old,
+                srtf_wait_turns: 1,
+                donor_waiters: 0,
+                priority: 1,
+            },
+            PrefillSchedCand {
+                idx: 2,
+                rem: 24,
+                fork_snap_pos: 0,
+                has_vision: false,
+                has_json_fsm: false,
+                prefill_only_state: false,
+                needs_sys_split: false,
+                last_progress: now,
+                srtf_wait_turns: 1,
+                donor_waiters: 0,
+                priority: 1,
+            },
+        ];
+        let (packed_ll, _, starved_ll) = plan_short_pack_and_starvation(&cands_livelock, 4096, now, 24);
+        assert_eq!(packed_ll, vec![2]);
+        assert_eq!(starved_ll, None, "yielded 24-token short chat must break 600K mutual-starvation livelock");
+        assert_eq!(select_srtf_prefill_idx(&cands_livelock, starved_ll), Some(2));
 
         // 3. Active live-donor leader (with parked followers) preempts non-donor shorter long prefill
         let cands_donor = vec![
