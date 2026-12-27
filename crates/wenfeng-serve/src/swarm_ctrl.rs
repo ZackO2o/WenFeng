@@ -923,6 +923,254 @@ pub fn vision_box_2d_schema() -> Option<Arc<JsonSchemaSpec>> {
     JsonSchemaSpec::from_json_val(&val).map(Arc::new)
 }
 
+// ============================================================================
+// 8. Engine-Native `/swarm` Slash Command Parser & Synthesis Builder
+// ============================================================================
+
+/// Minimum and maximum specialist branches allowed via the inline `/swarm` chat command.
+pub const SWARM_SLASH_MIN_ROLES: usize = 2;
+pub const SWARM_SLASH_MAX_ROLES: usize = 6;
+
+/// One specialist worker branch in an inline `/swarm` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmSlashRole {
+    pub id: String,
+    pub title: String,
+    pub instruction: String,
+    pub priority: RequestPriority,
+}
+
+/// Parsed specification of a user prompt beginning with `/swarm ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmSlashSpec {
+    pub task: String,
+    pub roles: Vec<SwarmSlashRole>,
+}
+
+/// Returns `true` when engine-native `/swarm` command interception is enabled
+/// (enabled by default; disable with `WENFENG_SWARM_SLASH=0|false|off`).
+pub fn swarm_slash_enabled() -> bool {
+    match std::env::var("WENFENG_SWARM_SLASH") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Constructs a focused specialist role definition from a role key (built-in or custom).
+pub fn build_swarm_role(raw_key: &str) -> Option<SwarmSlashRole> {
+    let key: String = raw_key
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(24)
+        .collect();
+    if key.is_empty() {
+        return None;
+    }
+    let (title, instruction, priority) = match key.as_str() {
+        "architect" | "arch" | "planner" | "design" => (
+            "Architect",
+            "Act as the Principal Architect. Focus on system decomposition, design trade-offs, data flow, and clean structural decisions. Be concise, concrete, and structured.",
+            RequestPriority::Worker,
+        ),
+        "builder" | "impl" | "engineer" | "code" | "dev" => (
+            "Builder",
+            "Act as the Senior Implementation Engineer. Provide concrete step-by-step solutions, exact code/commands/formulas, and actionable details. Avoid fluff.",
+            RequestPriority::Worker,
+        ),
+        "verifier" | "review" | "audit" | "critic" => (
+            "Verifier",
+            "Act as the Adversarial Verifier. Actively hunt for hidden edge cases, bugs, security risks, failure modes, and faulty assumptions. State exact fixes for every issue found.",
+            RequestPriority::Critical,
+        ),
+        "security" | "sec" => (
+            "Security",
+            "Act as the Security Auditor. Inspect auth boundaries, injection vectors, privilege escalation, secret handling, and abuse resistance with concrete mitigations.",
+            RequestPriority::Critical,
+        ),
+        "perf" | "performance" | "opt" => (
+            "Performance",
+            "Act as the Performance Engineer. Analyze latency, memory footprint, lock contention, algorithmic complexity, caching, and throughput bottlenecks with concrete optimizations.",
+            RequestPriority::Worker,
+        ),
+        "qa" | "test" | "tests" => (
+            "QA",
+            "Act as the QA & Reliability Lead. Identify boundary conditions, regression vectors, failure recovery paths, and the minimal high-signal verification test matrix.",
+            RequestPriority::Worker,
+        ),
+        _ => {
+            return Some(SwarmSlashRole {
+                title: key.clone(),
+                instruction: format!(
+                    "Act as the '{}' specialist on a multi-agent engineering swarm. Analyze the task strictly from your '{}' perspective and deliver concise, concrete, high-signal findings.",
+                    key, key
+                ),
+                id: key,
+                priority: RequestPriority::Worker,
+            });
+        }
+    };
+    Some(SwarmSlashRole {
+        id: key,
+        title: title.to_string(),
+        instruction: instruction.to_string(),
+        priority,
+    })
+}
+
+/// Curated default roster ordered by complementary perspective diversity.
+const DEFAULT_SWARM_ROSTER: [&str; 6] = [
+    "architect",
+    "builder",
+    "verifier",
+    "perf",
+    "security",
+    "qa",
+];
+
+/// Parses an inline `/swarm` chat command from a user message.
+///
+/// Strictly opt-in: returns `Some` ONLY when the trimmed message begins with `/swarm`
+/// followed by ASCII whitespace and contains a non-empty task after optional leading flags:
+/// - `--roles=a,b,c` or `--roles a,b,c`
+/// - `--n=K` or `-n K` (`2..=6`)
+///
+/// Normal prompts, `/swarm-foo`, mid-sentence mentions of `/swarm`, and bare `/swarm`
+/// with no task return `None` so non-swarm traffic has 0% behavioral impact.
+pub fn parse_swarm_slash_command(user_text: &str) -> Option<SwarmSlashSpec> {
+    let trimmed = user_text.trim_start();
+    let after_cmd = trimmed.strip_prefix("/swarm")?;
+    let first = after_cmd.chars().next()?;
+    if !first.is_ascii_whitespace() {
+        return None;
+    }
+    let mut rest = after_cmd.trim_start();
+    let mut requested_n: Option<usize> = None;
+    let mut requested_roles: Vec<String> = Vec::new();
+
+    // Parse optional leading flags before the task description.
+    loop {
+        if let Some(after) = rest.strip_prefix("--roles=") {
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            for r in after[..end].split(',') {
+                if !r.trim().is_empty() {
+                    requested_roles.push(r.trim().to_string());
+                }
+            }
+            rest = after[end..].trim_start();
+        } else if let Some(after) = rest.strip_prefix("--roles") {
+            if after.chars().next().is_some_and(char::is_whitespace) {
+                let after_ws = after.trim_start();
+                let end = after_ws.find(char::is_whitespace).unwrap_or(after_ws.len());
+                for r in after_ws[..end].split(',') {
+                    if !r.trim().is_empty() {
+                        requested_roles.push(r.trim().to_string());
+                    }
+                }
+                rest = after_ws[end..].trim_start();
+            } else {
+                break;
+            }
+        } else if let Some(after) = rest.strip_prefix("--n=") {
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            if let Ok(k) = after[..end].parse::<usize>() {
+                requested_n = Some(k);
+            }
+            rest = after[end..].trim_start();
+        } else if let Some(after) = rest.strip_prefix("-n") {
+            if after.chars().next().is_some_and(char::is_whitespace) {
+                let after_ws = after.trim_start();
+                let end = after_ws.find(char::is_whitespace).unwrap_or(after_ws.len());
+                if let Ok(k) = after_ws[..end].parse::<usize>() {
+                    requested_n = Some(k);
+                }
+                rest = after_ws[end..].trim_start();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    let task = rest.trim().to_string();
+    if task.is_empty() {
+        return None;
+    }
+
+    let mut roles: Vec<SwarmSlashRole> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if !requested_roles.is_empty() {
+        for raw in requested_roles {
+            if roles.len() >= SWARM_SLASH_MAX_ROLES {
+                break;
+            }
+            if let Some(role) = build_swarm_role(&raw) {
+                if seen.insert(role.id.clone()) {
+                    roles.push(role);
+                }
+            }
+        }
+        // Guarantee at least 2 distinct perspectives when a single role was given.
+        if roles.len() < SWARM_SLASH_MIN_ROLES {
+            for fallback in ["verifier", "architect", "builder"] {
+                if roles.len() >= SWARM_SLASH_MIN_ROLES {
+                    break;
+                }
+                if let Some(role) = build_swarm_role(fallback) {
+                    if seen.insert(role.id.clone()) {
+                        roles.push(role);
+                    }
+                }
+            }
+        }
+    } else {
+        let count = requested_n
+            .unwrap_or(3)
+            .clamp(SWARM_SLASH_MIN_ROLES, SWARM_SLASH_MAX_ROLES);
+        for key in DEFAULT_SWARM_ROSTER.iter().take(count) {
+            if let Some(role) = build_swarm_role(key) {
+                roles.push(role);
+            }
+        }
+    }
+
+    Some(SwarmSlashSpec { task, roles })
+}
+
+/// Builds the Coordinator synthesis prompt combining all parallel specialist reports
+/// into one crisp, deduplicated, conflict-resolved final response in the user's language.
+pub fn build_swarm_synthesis_prompt(
+    task: &str,
+    worker_outputs: &[(String, String, String)], // (role_id, role_title, content)
+) -> String {
+    let mut out = String::with_capacity(1024 + task.len() + worker_outputs.len() * 512);
+    out.push_str("You are the Swarm Coordinator. Multiple specialist agents analyzed the user's task in parallel.\n");
+    out.push_str("Synthesize their findings into ONE clear, authoritative, well-structured final response:\n");
+    out.push_str("- Respond in the EXACT same language as the user's task.\n");
+    out.push_str("- Cross-check specialist findings, resolve any contradictions, and drop fluff/duplication.\n");
+    out.push_str("- Preserve exact code, commands, numbers, and concrete edge-case fixes.\n\n");
+    out.push_str("### User Task\n");
+    out.push_str(task);
+    out.push_str("\n\n### Parallel Specialist Findings\n");
+    for (role_id, title, content) in worker_outputs {
+        out.push_str(&format!("\n#### [{title} ({role_id})]\n"));
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            out.push_str("(no output)\n");
+        } else {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out.push_str("\n### Final Synthesized Answer\n");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1033,5 +1281,47 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(cur2, 1);
         assert!(bus.wait_after(cur2, Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn test_parse_swarm_slash_command_and_synthesis() {
+        // Non-matching cases must never hijack normal prompts
+        assert!(parse_swarm_slash_command("Please explain /swarm mode").is_none());
+        assert!(parse_swarm_slash_command("/swarm-extra test").is_none());
+        assert!(parse_swarm_slash_command("/swarm").is_none());
+        assert!(parse_swarm_slash_command("/swarm   --n=3   ").is_none());
+
+        // Default 3-role roster
+        let s1 = parse_swarm_slash_command("/swarm 审查这段代码的并发隐患").unwrap();
+        assert_eq!(s1.task, "审查这段代码的并发隐患");
+        let ids1: Vec<&str> = s1.roles.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids1, vec!["architect", "builder", "verifier"]);
+
+        // Explicit --roles= and deduplication + clamping
+        let s2 = parse_swarm_slash_command("  /swarm --roles=security,perf,security,qa Audit API").unwrap();
+        assert_eq!(s2.task, "Audit API");
+        let ids2: Vec<&str> = s2.roles.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids2, vec!["security", "perf", "qa"]);
+        assert_eq!(s2.roles[0].priority, RequestPriority::Critical);
+
+        // Single role pads with verifier for multi-perspective coverage
+        let s3 = parse_swarm_slash_command("/swarm --roles perf Optimize GEMM").unwrap();
+        assert_eq!(s3.task, "Optimize GEMM");
+        assert_eq!(s3.roles.len(), 2);
+        assert_eq!(s3.roles[0].id, "perf");
+        assert_eq!(s3.roles[1].id, "verifier");
+
+        // --n / -n clamped to 2..=6
+        let s4 = parse_swarm_slash_command("/swarm --n=99 Design rate limiter").unwrap();
+        assert_eq!(s4.roles.len(), SWARM_SLASH_MAX_ROLES);
+        let s5 = parse_swarm_slash_command("/swarm -n 1 Tiny task").unwrap();
+        assert_eq!(s5.roles.len(), SWARM_SLASH_MIN_ROLES);
+
+        // Synthesis prompt embeds task and specialist reports cleanly
+        let synth = build_swarm_synthesis_prompt(
+            "Fix race",
+            &[("verifier".into(), "Verifier".into(), "Lock order bug".into())],
+        );
+        assert!(synth.contains("Fix race") && synth.contains("Verifier") && synth.contains("Lock order bug"));
     }
 }

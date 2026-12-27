@@ -8,6 +8,7 @@
 //! wenfeng probe [gid|-1] | bench-ring4 ... | bench-engram <safetensors_file>
 
 mod bench;
+mod swarm_cmd;
 
 use std::env;
 use std::process::ExitCode;
@@ -614,6 +615,7 @@ fn main() -> ExitCode {
             cmd_probe(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(-1))
         }
         Some("bench") => bench::cmd_bench(&args[1..]),
+        Some("swarm") => swarm_cmd::cmd_swarm(&args[1..]),
         Some("audit-sass") => bench::cmd_audit_sass(&args[1..]),
         Some("bench-ring4") => cmd_bench_ring4(&args[1..]),
         Some("bench-engram") => {
@@ -625,12 +627,12 @@ fn main() -> ExitCode {
         }
         None | Some("--help") | Some("-h") | Some("help") => {
             println!("WenFeng v{} — Pure Hugging Face Safetensors Zero-Dependency Rust + CUDA (sm_121a) 4x GB10 Engine", env!("CARGO_PKG_VERSION"));
-            println!("Commands: serve | worker | inspect | plan-memory | probe | bench | audit-sass | bench-ring4 | bench-engram");
+            println!("Commands: serve | worker | swarm | inspect | plan-memory | probe | bench | audit-sass | bench-ring4 | bench-engram");
             ExitCode::SUCCESS
         }
         Some(unknown) => {
             eprintln!("Unknown subcommand: {unknown}");
-            eprintln!("Commands: serve | worker | inspect | plan-memory | probe | bench | audit-sass | bench-ring4 | bench-engram");
+            eprintln!("Commands: serve | worker | swarm | inspect | plan-memory | probe | bench | audit-sass | bench-ring4 | bench-engram");
             ExitCode::FAILURE
         }
     }
@@ -641,6 +643,7 @@ mod tests {
     const KNOWN_SUBCOMMANDS: &[&str] = &[
         "serve",
         "worker",
+        "swarm",
         "inspect",
         "plan-memory",
         "probe",

@@ -38,9 +38,10 @@ use scheduler::{
 };
 use context_intel::{distill_context_fail_closed, strip_ambient_noise, DEFAULT_NOISE_TAU_BPB};
 use swarm_ctrl::{
-    build_confidence_audit, ct_eq_bytes, hmac_sha256_hex, redact_secrets, sha256_hex,
+    build_confidence_audit, build_swarm_synthesis_prompt, ct_eq_bytes, hmac_sha256_hex,
+    parse_swarm_slash_command, redact_secrets, sha256_hex, swarm_slash_enabled,
     vision_box_2d_schema, ConfidenceAuditSummary, EventBus, PluginRoutingMeta, ProfilePreset,
-    RequestPriority,
+    RequestPriority, SwarmSlashSpec,
 };
 use tokenizer::{BpeTokenizer, ChatMessage, Utf8StreamDecoder, IMG_SENTINEL};
 use tool_stream::{strip_leading_dsml_closing_wrappers, StreamToolParser};
@@ -4470,7 +4471,7 @@ fn handle_models(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
         .iter()
         .map(|id| {
             format!(
-                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"effective_context_tokens\":{eff_ctx},\"kv_pages_total\":{kv_pages_total},\"kv_capacity_tokens\":{kv_capacity_tokens},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"max_thinking_tokens\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"vision_box_2d\":true,\"lora\":true,\"lora_trust_audit\":true,\"glp\":true,\"swarm_fanout\":true,\"priority_queue\":true,\"prefix_pin_ttl\":true,\"confidence_audit\":true,\"context_intel\":true,\"state_hmac_isolation\":true,\"events_sse\":true}}}}",
+                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"effective_context_tokens\":{eff_ctx},\"kv_pages_total\":{kv_pages_total},\"kv_capacity_tokens\":{kv_capacity_tokens},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"max_thinking_tokens\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"vision_box_2d\":true,\"lora\":true,\"lora_trust_audit\":true,\"glp\":true,\"swarm_fanout\":true,\"swarm_slash\":true,\"priority_queue\":true,\"prefix_pin_ttl\":true,\"confidence_audit\":true,\"context_intel\":true,\"state_hmac_isolation\":true,\"events_sse\":true}}}}",
                 json_escape(id)
             )
         })
@@ -4733,6 +4734,19 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
+    if let Some(swarm_spec) = detect_swarm_slash_request(&messages) {
+        return handle_chat_completions_swarm_slash(
+            stream,
+            state,
+            &resolved_model,
+            plugin,
+            &messages,
+            &swarm_spec,
+            &params,
+            is_stream,
+            include_usage,
+        );
+    }
     let (mut prompt_ids, mut vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
     let state_toks_opt = if let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) {
         if let Some(st_toks) = state.sched.get_state_tokens(sid) {
@@ -5763,6 +5777,17 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
     params.has_tools = has_tools;
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
+    if let Some(swarm_spec) = detect_swarm_slash_request(&messages) {
+        match run_swarm_slash_workers(state, plugin, &messages, &swarm_spec, &params, |_| {}) {
+            Ok(wres) => {
+                messages = wres.synth_messages;
+                params.priority = RequestPriority::Critical;
+                params.thinking = false;
+                params.has_tools = false;
+            }
+            Err(e) => return send_acquire_error_anthropic(stream, e),
+        }
+    }
     let (mut prompt_ids, mut vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
     apply_opt_in_context_overflow(
         &val,
@@ -6533,6 +6558,17 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
+    if let Some(swarm_spec) = detect_swarm_slash_request(&messages) {
+        match run_swarm_slash_workers(state, plugin, &messages, &swarm_spec, &params, |_| {}) {
+            Ok(wres) => {
+                messages = wres.synth_messages;
+                params.priority = RequestPriority::Critical;
+                params.thinking = false;
+                params.has_tools = false;
+            }
+            Err(e) => return send_acquire_error_openai(stream, e),
+        }
+    }
     let (mut prompt_ids, mut vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
     let resp_state_toks = if let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) {
         if let Some(st_toks) = state.sched.get_state_tokens(sid) {
@@ -8977,6 +9013,521 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
         total_comp_tokens,
         agg_tok_s,
         branch_jsons.join(",")
+    );
+    send_http(stream, "200 OK", "application/json", &resp)
+}
+
+/// Detects an opt-in engine-native `/swarm ...` slash command on the final text-only user turn.
+fn detect_swarm_slash_request(messages: &[ChatMessage]) -> Option<SwarmSlashSpec> {
+    if !swarm_slash_enabled() {
+        return None;
+    }
+    let last = messages.last()?;
+    if last.role != "user" || !last.images.is_empty() {
+        return None;
+    }
+    parse_swarm_slash_command(&last.content)
+}
+
+struct SwarmSlashWorkersResult {
+    synth_messages: Vec<ChatMessage>,
+    progress_trace: String,
+    worker_comp_tokens: u32,
+}
+
+/// Executes Stage 1 (1x CoW shared KV prefill) + Stage 2 (N-way parallel specialist waves)
+/// for an engine-native `/swarm` command, emitting real-time progress lines to `on_progress`
+/// and returning Coordinator synthesis messages for Stage 3.
+fn run_swarm_slash_workers<F>(
+    state: &AppState,
+    plugin: PluginBinding,
+    messages: &[ChatMessage],
+    spec: &SwarmSlashSpec,
+    base_params: &SamplingParams,
+    mut on_progress: F,
+) -> Result<SwarmSlashWorkersResult, AcquireError>
+where
+    F: FnMut(&str),
+{
+    let t0 = Instant::now();
+    let swarm_id = next_unique_id("swarm-slash");
+    let role_names: Vec<&str> = spec.roles.iter().map(|r| r.id.as_str()).collect();
+    let mut progress_trace = String::new();
+    let mut emit_prog = |line: &str| {
+        progress_trace.push_str(line);
+        on_progress(line);
+    };
+
+    emit_prog(&format!(
+        "[WenFeng Swarm] Dispatching {} specialists ({}) via 1x CoW shared KV...\n",
+        spec.roles.len(),
+        role_names.join(", ")
+    ));
+
+    // Build shared conversation prefix with `/swarm ...` stripped from the last user turn.
+    let mut shared_messages: Vec<ChatMessage> = messages.to_vec();
+    if let Some(last) = shared_messages.last_mut() {
+        last.content = spec.task.clone();
+    }
+
+    let (mut shared_ids, _) = state.tok.apply_chat_template_multimodal(&shared_messages, false);
+    if shared_messages.last().map(|m| m.role == "user").unwrap_or(false) && shared_ids.len() >= 2 {
+        let tail2 = &shared_ids[shared_ids.len() - 2..];
+        if tail2[0] == 128804 && (tail2[1] == 128822 || tail2[1] == 128821) {
+            shared_ids.truncate(shared_ids.len() - 2);
+        }
+    }
+
+    // RAII guard ensures the temporary CoW shared snapshot is always unloaded even on error/panic.
+    struct TempSwarmGuard<'a> {
+        sched: &'a BatchScheduler,
+        sid: Option<String>,
+    }
+    impl<'a> Drop for TempSwarmGuard<'a> {
+        fn drop(&mut self) {
+            if let Some(ref sid) = self.sid {
+                let _ = self.sched.unload_state(sid);
+            }
+        }
+    }
+    let mut temp_guard = TempSwarmGuard {
+        sched: &state.sched,
+        sid: None,
+    };
+    let mut shared_tail_toks: Vec<i32> = Vec::new();
+    let mut shared_tokens_count = shared_ids.len();
+
+    if shared_ids.len() >= PREFIX_BLOCK_TOKENS {
+        let mut sp = base_params.clone();
+        sp.priority = RequestPriority::Critical;
+        sp.thinking = false;
+        let orig_ids = shared_ids.clone();
+        if let Ok((sid, n_toks, _, pms)) = create_resident_state_from_tokens(state, shared_ids, &sp, plugin) {
+            if n_toks < orig_ids.len() {
+                shared_tail_toks = orig_ids[n_toks..].to_vec();
+            }
+            shared_tokens_count = n_toks;
+            temp_guard.sid = Some(sid);
+            emit_prog(&format!(
+                "[WenFeng Swarm] Shared prefix cached ({n_toks} tok in {pms:.0}ms)\n"
+            ));
+        }
+    }
+
+    let shared_state_toks = temp_guard
+        .sid
+        .as_deref()
+        .and_then(|sid| state.sched.get_state_tokens(sid));
+    let worker_max_tokens = (base_params.max_tokens / 2).clamp(384, 1536);
+
+    struct WorkerTask {
+        idx: usize,
+        id: String,
+        title: String,
+        params: SamplingParams,
+        prompt_ids: Vec<i32>,
+    }
+    let mut tasks: Vec<WorkerTask> = Vec::with_capacity(spec.roles.len());
+    for (idx, role) in spec.roles.iter().enumerate() {
+        let mut wp = base_params.clone();
+        wp.max_tokens = worker_max_tokens;
+        wp.thinking = false;
+        wp.has_tools = false;
+        wp.json_strict = false;
+        wp.json_schema = None;
+        wp.priority = role.priority;
+
+        let mut wmsgs: Vec<ChatMessage> = if shared_state_toks.is_some() {
+            Vec::new()
+        } else {
+            shared_messages.clone()
+        };
+        wmsgs.push(ChatMessage::text(
+            "user",
+            format!(
+                "[Swarm Specialist: {}]\n{}\nGive a focused, concise analysis for the shared task above (respond in the user's language).",
+                role.title, role.instruction
+            ),
+        ));
+        let (mut pids, _) = state.tok.apply_chat_template_multimodal(&wmsgs, false);
+        if let Some(ref st_toks) = shared_state_toks {
+            let suffix = if pids.first() == Some(&0) && !st_toks.is_empty() {
+                &pids[1..]
+            } else {
+                &pids[..]
+            };
+            let mut combined = Vec::with_capacity(st_toks.len() + shared_tail_toks.len() + suffix.len());
+            combined.extend_from_slice(st_toks);
+            combined.extend_from_slice(&shared_tail_toks);
+            combined.extend_from_slice(suffix);
+            pids = combined;
+        }
+        tasks.push(WorkerTask {
+            idx,
+            id: role.id.clone(),
+            title: role.title.clone(),
+            params: wp,
+            prompt_ids: pids,
+        });
+    }
+
+    let wave_size = state
+        .sched
+        .recommended_fanout_wave_size(tasks.len(), worker_max_tokens as usize + 256, None);
+    state.events.publish(
+        "swarm_slash_start",
+        format!(
+            "{{\"swarm_id\":\"{}\",\"specialists\":{},\"wave_size\":{},\"shared_tokens\":{}}}",
+            json_escape(&swarm_id),
+            tasks.len(),
+            wave_size,
+            shared_tokens_count
+        ),
+    );
+
+    let mut ordered_outputs: Vec<Option<(String, String, String)>> = vec![None; tasks.len()];
+    let mut worker_comp_tokens: u32 = 0;
+
+    for chunk in tasks.chunks(wave_size) {
+        let (tx, rx) = mpsc::channel::<(usize, String, String, String, u32, usize, f64)>();
+        thread::scope(|s| {
+            for wt in chunk {
+                let tx_w = tx.clone();
+                let sid_ref = swarm_id.as_str();
+                s.spawn(move || {
+                    let tb = Instant::now();
+                    let sys_split = compute_sys_prefix_split_pos(&wt.prompt_ids);
+                    let lease = match state.sched.acquire_slot_tagged(&wt.params, &wt.prompt_ids, true, plugin) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let _ = tx_w.send((
+                                wt.idx,
+                                wt.id.clone(),
+                                wt.title.clone(),
+                                format!("(worker unavailable: {:?})", e),
+                                0,
+                                0,
+                                tb.elapsed().as_secs_f64() * 1e3,
+                            ));
+                            return;
+                        }
+                    };
+                    let cached = lease.prefix_match.matched_tokens;
+                    let mut dec = Utf8StreamDecoder::default();
+                    let mut raw_text = String::new();
+                    let (ct, _) = run_generation_with_idle(
+                        state,
+                        lease,
+                        wt.prompt_ids.clone(),
+                        Vec::new(),
+                        &wt.params,
+                        sys_split,
+                        false,
+                        |tok| {
+                            if tok == TOKEN_THINK_END || tok == tokenizer::TOK_THINK_START {
+                                return true;
+                            }
+                            let piece = dec.push_bytes(state.tok.decode_token_bytes_slice(tok));
+                            if !piece.is_empty() {
+                                raw_text.push_str(&piece);
+                            }
+                            true
+                        },
+                        || true,
+                        || true,
+                    );
+                    raw_text.push_str(&dec.finish());
+                    let cleaned = strip_dsml_no_tools_content(&raw_text);
+                    let ms = tb.elapsed().as_secs_f64() * 1e3;
+                    state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+                    state.events.publish(
+                        "swarm_slash_branch_done",
+                        format!(
+                            "{{\"swarm_id\":\"{}\",\"id\":\"{}\",\"cached_tokens\":{},\"completion_tokens\":{},\"wall_ms\":{:.1}}}",
+                            json_escape(sid_ref),
+                            json_escape(&wt.id),
+                            cached,
+                            ct,
+                            ms
+                        ),
+                    );
+                    let _ = tx_w.send((wt.idx, wt.id.clone(), wt.title.clone(), cleaned, ct, cached, ms));
+                });
+            }
+            drop(tx);
+            while let Ok((idx, id, title, content, ct, cached, ms)) = rx.recv() {
+                worker_comp_tokens = worker_comp_tokens.saturating_add(ct);
+                emit_prog(&format!(
+                    "[WenFeng Swarm] ✓ [{title}] done ({ct} tok, {cached} cached, {ms:.0}ms)\n"
+                ));
+                if idx < ordered_outputs.len() {
+                    ordered_outputs[idx] = Some((id, title, content));
+                }
+            }
+        });
+    }
+
+    // Release temporary shared KV snapshot before Coordinator synthesis runs.
+    drop(temp_guard);
+
+    let worker_results: Vec<(String, String, String)> = ordered_outputs
+        .into_iter()
+        .flatten()
+        .collect();
+    let workers_ms = t0.elapsed().as_secs_f64() * 1e3;
+    emit_prog(&format!(
+        "[WenFeng Swarm] Synthesizing final answer ({} specialists completed in {workers_ms:.0}ms)...\n",
+        worker_results.len()
+    ));
+    state.events.publish(
+        "swarm_slash_done",
+        format!(
+            "{{\"swarm_id\":\"{}\",\"specialists\":{},\"worker_completion_tokens\":{},\"workers_wall_ms\":{:.1}}}",
+            json_escape(&swarm_id),
+            worker_results.len(),
+            worker_comp_tokens,
+            workers_ms
+        ),
+    );
+
+    // Build Coordinator messages: retain prior conversation context + replace final user turn with synthesis prompt.
+    let mut synth_messages: Vec<ChatMessage> = if messages.len() > 1 {
+        messages[..messages.len() - 1].to_vec()
+    } else {
+        Vec::new()
+    };
+    synth_messages.push(ChatMessage::text(
+        "user",
+        build_swarm_synthesis_prompt(&spec.task, &worker_results),
+    ));
+
+    Ok(SwarmSlashWorkersResult {
+        synth_messages,
+        progress_trace,
+        worker_comp_tokens,
+    })
+}
+
+/// Handles `POST /v1/chat/completions` when the user invokes `/swarm ...` directly in chat.
+/// Streams live specialist progress in `reasoning_content` and streams the Coordinator's
+/// synthesized final answer into `content` (both SSE `stream=true` and JSON `stream=false`).
+fn handle_chat_completions_swarm_slash(
+    stream: &mut TcpStream,
+    state: &AppState,
+    resolved_model: &str,
+    plugin: PluginBinding,
+    messages: &[ChatMessage],
+    spec: &SwarmSlashSpec,
+    base_params: &SamplingParams,
+    is_stream: bool,
+    include_usage: bool,
+) -> std::io::Result<()> {
+    let req_id = next_unique_id("chatcmpl-swarm");
+    let model = json_escape(resolved_model);
+
+    if is_stream {
+        if start_sse(stream).is_err() {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let mut role_sent = false;
+        let io_failed = std::cell::Cell::new(false);
+        let stream_cell = std::cell::RefCell::new(stream);
+
+        let emit_delta = |field: &str, text: &str, role_sent: &mut bool| -> bool {
+            if text.is_empty() || io_failed.get() {
+                return !io_failed.get();
+            }
+            let role_pfx = if !*role_sent {
+                *role_sent = true;
+                "\"role\":\"assistant\","
+            } else {
+                ""
+            };
+            let chunk = format!(
+                "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{{role_pfx}\"{field}\":\"{}\"}},\"finish_reason\":null}}]}}",
+                unix_ts(),
+                json_escape(text)
+            );
+            if write_sse_data(&mut stream_cell.borrow_mut(), &chunk).is_err() {
+                io_failed.set(true);
+                return false;
+            }
+            true
+        };
+
+        let wres = match run_swarm_slash_workers(state, plugin, messages, spec, base_params, |line| {
+            let _ = emit_delta("reasoning_content", line, &mut role_sent);
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                let err_ev = format!(
+                    "{{\"error\":{{\"message\":\"Swarm dispatch failed: {:?}\",\"type\":\"server_error\",\"code\":\"swarm_error\"}}}}",
+                    e
+                );
+                let _ = write_sse_data(&mut stream_cell.borrow_mut(), &err_ev);
+                let _ = finish_sse(&mut stream_cell.borrow_mut());
+                return Ok(());
+            }
+        };
+        if io_failed.get() {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let mut synth_params = base_params.clone();
+        synth_params.priority = RequestPriority::Critical;
+        synth_params.thinking = false;
+        synth_params.has_tools = false;
+        let (synth_ids, _) = state.tok.apply_chat_template_multimodal(&wres.synth_messages, false);
+        let prompt_len = synth_ids.len();
+        let sys_split = compute_sys_prefix_split_pos(&synth_ids);
+        let lease = match state.sched.acquire_slot_tagged(&synth_params, &synth_ids, true, plugin) {
+            Ok(l) => l,
+            Err(e) => {
+                let err_ev = format!(
+                    "{{\"error\":{{\"message\":\"Coordinator slot unavailable: {:?}\",\"type\":\"server_error\",\"code\":\"swarm_error\"}}}}",
+                    e
+                );
+                let _ = write_sse_data(&mut stream_cell.borrow_mut(), &err_ev);
+                let _ = finish_sse(&mut stream_cell.borrow_mut());
+                return Ok(());
+            }
+        };
+        let mut ans_dec = Utf8StreamDecoder::default();
+        let mut stop_flt = StopFilter::new(&synth_params.stop);
+        let mut hit_stop = false;
+        let mut tool_parser = StreamToolParser::new_suppress();
+
+        let (synth_toks, aborted) = run_generation_with_idle(
+            state,
+            lease,
+            synth_ids,
+            Vec::new(),
+            &synth_params,
+            sys_split,
+            false,
+            |tok| {
+                if tok == TOKEN_THINK_END || tok == tokenizer::TOK_THINK_START {
+                    return true;
+                }
+                let piece = ans_dec.push_bytes(state.tok.decode_token_bytes_slice(tok));
+                if piece.is_empty() {
+                    return true;
+                }
+                let (emit, stopped) = stop_flt.push(&piece);
+                if stopped {
+                    hit_stop = true;
+                }
+                let (prose, _) = tool_parser.push_content(&emit);
+                if !prose.is_empty() && !emit_delta("content", &prose, &mut role_sent) {
+                    return false;
+                }
+                !stopped
+            },
+            || {
+                if write_http_chunk(&mut stream_cell.borrow_mut(), b": keepalive\n\n").is_err() {
+                    io_failed.set(true);
+                    return false;
+                }
+                true
+            },
+            || !io_failed.get() && peer_socket_alive(&stream_cell.borrow()),
+        );
+        if aborted || io_failed.get() {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let mut tail = ans_dec.finish();
+        tail.push_str(&stop_flt.finish());
+        if !tail.is_empty() {
+            let (prose, _) = tool_parser.push_content(&tail);
+            let _ = emit_delta("content", &prose, &mut role_sent);
+        }
+        let hit_length = !hit_stop && synth_toks >= synth_params.max_tokens;
+        let (f_prose, _) = tool_parser.finish_with_length(hit_length);
+        let _ = emit_delta("content", &f_prose, &mut role_sent);
+
+        let finish_reason = if hit_length { "length" } else { "stop" };
+        let done_chunk = format!(
+            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}",
+            unix_ts()
+        );
+        let _ = write_sse_data(&mut stream_cell.borrow_mut(), &done_chunk);
+        if include_usage {
+            let total_comp = wres.worker_comp_tokens.saturating_add(synth_toks);
+            let usage_chunk = format!(
+                "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_len},\"completion_tokens\":{total_comp},\"total_tokens\":{}}}}}",
+                unix_ts(),
+                prompt_len + total_comp as usize
+            );
+            let _ = write_sse_data(&mut stream_cell.borrow_mut(), &usage_chunk);
+        }
+        let _ = write_sse_data(&mut stream_cell.borrow_mut(), "[DONE]");
+        let _ = finish_sse(&mut stream_cell.borrow_mut());
+        state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
+
+    // Non-streaming `/swarm` response (standard OpenAI JSON)
+    let wres = match run_swarm_slash_workers(state, plugin, messages, spec, base_params, |_| {}) {
+        Ok(r) => r,
+        Err(e) => return send_acquire_error_openai(stream, e),
+    };
+    let mut synth_params = base_params.clone();
+    synth_params.priority = RequestPriority::Critical;
+    synth_params.thinking = false;
+    synth_params.has_tools = false;
+    let (synth_ids, _) = state.tok.apply_chat_template_multimodal(&wres.synth_messages, false);
+    let prompt_len = synth_ids.len();
+    let sys_split = compute_sys_prefix_split_pos(&synth_ids);
+    let lease = match state.sched.acquire_slot_tagged(&synth_params, &synth_ids, true, plugin) {
+        Ok(l) => l,
+        Err(e) => return send_acquire_error_openai(stream, e),
+    };
+    let mut ans_dec = Utf8StreamDecoder::default();
+    let mut stop_flt = StopFilter::new(&synth_params.stop);
+    let mut hit_stop = false;
+    let mut raw_content = String::new();
+    let (synth_toks, _) = run_generation_with_idle(
+        state,
+        lease,
+        synth_ids,
+        Vec::new(),
+        &synth_params,
+        sys_split,
+        false,
+        |tok| {
+            if tok == TOKEN_THINK_END || tok == tokenizer::TOK_THINK_START {
+                return true;
+            }
+            let piece = ans_dec.push_bytes(state.tok.decode_token_bytes_slice(tok));
+            if piece.is_empty() {
+                return true;
+            }
+            let (emit, stopped) = stop_flt.push(&piece);
+            if stopped {
+                hit_stop = true;
+            }
+            raw_content.push_str(&emit);
+            !stopped
+        },
+        || true,
+        || true,
+    );
+    raw_content.push_str(&ans_dec.finish());
+    raw_content.push_str(&stop_flt.finish());
+    let content = strip_dsml_no_tools_content(&raw_content);
+    let hit_length = !hit_stop && synth_toks >= synth_params.max_tokens;
+    let finish_reason = if hit_length { "length" } else { "stop" };
+    let total_comp = wres.worker_comp_tokens.saturating_add(synth_toks);
+    state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+    let resp = format!(
+        "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"reasoning_content\":\"{}\"}},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{prompt_len},\"completion_tokens\":{total_comp},\"total_tokens\":{}}}}}",
+        unix_ts(),
+        json_escape(&content),
+        json_escape(wres.progress_trace.trim_end()),
+        prompt_len + total_comp as usize
     );
     send_http(stream, "200 OK", "application/json", &resp)
 }
