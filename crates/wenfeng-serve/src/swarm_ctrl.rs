@@ -226,11 +226,23 @@ impl EventBus {
 
     /// Returns up to `limit` most recent events (ordered oldest -> newest).
     pub fn recent(&self, limit: usize) -> Vec<TelemetryEvent> {
+        self.recent_with_cursor(limit).0
+    }
+
+    /// Atomically returns up to `limit` most recent events AND the exact sequence cursor
+    /// at the moment of the snapshot under the same lock, eliminating missed events between
+    /// initial snapshot and `wait_after(cursor, ...)`.
+    pub fn recent_with_cursor(&self, limit: usize) -> (Vec<TelemetryEvent>, u64) {
         let Ok(q) = self.inner.lock() else {
-            return Vec::new();
+            return (Vec::new(), self.latest_seq());
         };
         let n = limit.min(q.len());
-        q.iter().skip(q.len() - n).cloned().collect()
+        let events: Vec<TelemetryEvent> = q.iter().skip(q.len() - n).cloned().collect();
+        let cursor = q
+            .back()
+            .map(|e| e.seq)
+            .unwrap_or_else(|| self.next_seq.load(Ordering::Relaxed).saturating_sub(1));
+        (events, cursor)
     }
 
     /// Blocks up to `timeout` waiting for any event with `seq > after_seq`.
@@ -1003,5 +1015,25 @@ mod tests {
         assert!(ct_eq_bytes(b"wenfeng", b"wenfeng"));
         assert!(!ct_eq_bytes(b"wenfeng", b"wenfenx"));
         assert!(vision_box_2d_schema().is_some());
+    }
+
+    #[test]
+    fn test_event_bus_recent_with_cursor_no_missed_events() {
+        let bus = EventBus::new(64);
+        let (recent, cursor) = bus.recent_with_cursor(32);
+        assert!(recent.is_empty());
+        assert_eq!(cursor, 0);
+
+        // An event published right after taking the snapshot must be delivered by wait_after(cursor).
+        bus.publish("test", "{}".into());
+        let batch = bus.wait_after(cursor, Duration::ZERO);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].seq, 1);
+
+        // `?history=0` still tails from the current latest seq without replaying older events.
+        let (empty, cur2) = bus.recent_with_cursor(0);
+        assert!(empty.is_empty());
+        assert_eq!(cur2, 1);
+        assert!(bus.wait_after(cur2, Duration::ZERO).is_empty());
     }
 }

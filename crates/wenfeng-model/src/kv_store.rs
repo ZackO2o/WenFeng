@@ -363,6 +363,7 @@ impl NvmeL3Slab {
     }
 }
 
+
 fn open_direct_or_fallback(path: &Path) -> Result<File, String> {
     #[cfg(target_os = "linux")]
     {
@@ -651,6 +652,7 @@ impl TieredKvStore {
         self.stats.l2_entries = self.stats.l2_entries.saturating_sub(1);
 
         let need_pages = meta.pages.len();
+        let mut evicted_l3 = false;
         let mut written_ok = false;
         let mut demoted_l3_pages = Vec::new();
         if self.l3.is_some() && need_pages <= self.stats.l3_capacity_pages {
@@ -658,6 +660,7 @@ impl TieredKvStore {
                 if !self.evict_one_l3() {
                     break;
                 }
+                evicted_l3 = true;
             }
             if let Some(l3_pages) = self.l3.as_mut().unwrap().alloc_pages(need_pages) {
                 // Zero-double-copy coalesced write directly from L2 pages to L3 NVMe!
@@ -692,6 +695,10 @@ impl TieredKvStore {
             );
             self.stats.l3_entries += 1;
             self.stats.l2_to_l3_demotions += 1;
+            self.persist_l3_index();
+        } else if evicted_l3 {
+            // An L3 entry was removed from memory/free-list before the replacement write failed;
+            // persist the updated index so a restart cannot resurrect the evicted entry.
             self.persist_l3_index();
         }
         true
@@ -1137,5 +1144,49 @@ impl SplitColdSession {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod l3_persist_regression_tests {
+    use super::*;
+
+    #[test]
+    fn test_demote_l3_write_failure_persists_eviction() {
+        let dir = std::env::temp_dir().join(format!(
+            "wf_kv_l3_evict_fail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut store = TieredKvStore::new(0, 1, 1, Some(&dir), 1);
+        let ka = PrefixHash128 { h1: 1, h2: 1 };
+        let kb = PrefixHash128 { h1: 2, h2: 2 };
+        let kc = PrefixHash128 { h1: 3, h2: 3 };
+        let payload = vec![0xABu8; 4096];
+
+        // Put A, then B -> A is demoted to L3 and persisted in the L3 index file.
+        store.put(ka, 128, &payload).unwrap();
+        store.put(kb, 128, &payload).unwrap();
+        assert_eq!(store.stats.l3_entries, 1);
+
+        // Replace internal L3 file handle with a read-only handle so the next L3 write fails after evicting A.
+        let ro_path = store.l3.as_ref().unwrap().path.clone();
+        store.l3.as_mut().unwrap().file = File::open(&ro_path).unwrap();
+        store.put(kc, 128, &payload).unwrap();
+        assert_eq!(store.stats.l3_entries, 0);
+        drop(store);
+
+        // Reopen from disk: evicted entry A must NOT be resurrected from stale L3 index.
+        let mut reopened = TieredKvStore::new(0, 1, 1, Some(&dir), 1);
+        assert!(
+            reopened.get(ka).is_none(),
+            "evicted L3 entry A must not survive restart after write failure"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

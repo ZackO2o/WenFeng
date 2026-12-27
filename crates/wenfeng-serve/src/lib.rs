@@ -8036,7 +8036,7 @@ fn handle_events_sse(stream: &mut TcpStream, state: &AppState, query: &str) -> s
     let once = query_param(query, "once")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let recent = state.events.recent(history);
+    let (recent, snapshot_cursor) = state.events.recent_with_cursor(history);
     if once {
         let items: Vec<String> = recent
             .iter()
@@ -8050,12 +8050,12 @@ fn handle_events_sse(stream: &mut TcpStream, state: &AppState, query: &str) -> s
                 )
             })
             .collect();
-        let body = format!("{{\"latest_seq\":{},\"events\":[{}]}}", state.events.latest_seq(), items.join(","));
+        let body = format!("{{\"latest_seq\":{},\"events\":[{}]}}", snapshot_cursor, items.join(","));
         return send_http(stream, "200 OK", "application/json", &body);
     }
     start_sse(stream)?;
-    // When `?history=0` returns empty `recent`, start tailing from `latest_seq()` instead of `0`!
-    let mut last_seq = if recent.is_empty() { state.events.latest_seq() } else { 0u64 };
+    // Use the atomic snapshot cursor so events published between snapshot and `wait_after` are never skipped!
+    let mut last_seq = snapshot_cursor;
     for ev in recent {
         last_seq = last_seq.max(ev.seq);
         let safe_kind = sanitize_sse_single_line(&ev.kind);

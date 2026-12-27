@@ -1944,11 +1944,15 @@ impl BatchScheduler {
     /// timeout reaper paths). Explicit `/v1/state/unload` remains allowed; the extra physical pin
     /// keeps pages alive until the async save completes.
     pub fn get_state_export_lease(&self, state_id: &str) -> Result<StateExportLease, String> {
-        let st = self.states.lock().unwrap();
+        let mut st = self.states.lock().unwrap();
+        self.reap_expired_states_locked(&mut st);
         let rec = st
             .get(state_id)
             .cloned()
             .ok_or_else(|| format!("unknown state_id '{state_id}'"))?;
+        if rec.expires_at_ts.is_some_and(|exp| unix_secs() >= exp) {
+            return Err(format!("state_id '{state_id}' has expired"));
+        }
         {
             let mut leases = self.state_export_leases.lock().unwrap();
             *leases.entry(state_id.to_string()).or_insert(0) += 1;
@@ -3300,5 +3304,19 @@ mod tests {
         near_tie[128] = 1.0 + f32::EPSILON;
         near_tie[200] = 1.0 + f32::EPSILON;
         assert_eq!(pick(&near_tie), 128, "exact ties must deterministically break to lowest token id");
+    }
+
+    #[test]
+    fn test_expired_state_cannot_acquire_export_lease() {
+        let sched = BatchScheduler::new(ServerConfig::default());
+        let (sid, _) = import_state(&sched, 1000, 1).unwrap();
+        {
+            let mut st = sched.states.lock().unwrap();
+            st.get_mut(&sid).unwrap().expires_at_ts = Some(0);
+        }
+        assert!(
+            sched.get_state_export_lease(&sid).is_err(),
+            "expired state must not be granted a new export lease"
+        );
     }
 }
