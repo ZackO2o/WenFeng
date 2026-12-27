@@ -5296,7 +5296,7 @@ impl ResidentClusterEngine {
                             unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); }
                         }
                         ring.bcast_from_rank_inplace(0, 0, n_eng_raw).map_err(|e| format!("BCAST engram raw264 L1: {e}"))?;
-                        if m <= 64 {
+                        if m <= 512 {
                             let rc = unsafe { wenfeng_kernels::nr_engine_engram_sharded_proj_raw264(gpu, 1, rdma_ptr as *const u8, m as i32) };
                             if rc != 0 { return Err(format!("engram_sharded_proj_raw264 L1 rc={rc}")); }
                             ring.allgather4_bf16(m * 6400, 0).map_err(|e| format!("AG4 engram L1: {e}"))?;
@@ -5324,7 +5324,7 @@ impl ResidentClusterEngine {
                             unsafe { wenfeng_kernels::nr_engine_stream_sync(gpu); }
                         }
                         ring.bcast_from_rank_inplace(0, 0, n_eng_raw).map_err(|e| format!("BCAST engram raw264 L14: {e}"))?;
-                        if m <= 64 {
+                        if m <= 512 {
                             let rc = unsafe { wenfeng_kernels::nr_engine_engram_sharded_proj_raw264(gpu, 14, rdma_ptr as *const u8, m as i32) };
                             if rc != 0 { return Err(format!("engram_sharded_proj_raw264 L14 rc={rc}")); }
                             ring.allgather4_bf16(m * 6400, 0).map_err(|e| format!("AG4 engram L14: {e}"))?;

@@ -747,7 +747,7 @@ __global__ void nr_cert_rescore_bf16_kernel(
     int V, int K
 ) {
     const int raw_ns = *nsurv;
-    const bool overflow = (raw_ns > 4096);
+    const bool overflow = (raw_ns <= 0 || raw_ns > 4096);
     const int ns = overflow ? V : raw_ns;
     const int tid = static_cast<int>(threadIdx.x), wid = tid >> 5, lane = tid & 31;
     const int gw = static_cast<int>(blockIdx.x) * 8 + wid, sw = static_cast<int>(gridDim.x) * 8;
@@ -1251,7 +1251,7 @@ __global__ void nr_cert_rescore_bf16_batch_kernel(
     const int m = static_cast<int>(blockIdx.y);
     if (m >= M) return;
     const int raw_ns = nsurv[m];
-    const bool overflow = (raw_ns > 2048);
+    const bool overflow = (raw_ns <= 0 || raw_ns > 2048);
     const int ns = overflow ? V : raw_ns;
     const int tid = static_cast<int>(threadIdx.x), wid = tid >> 5, lane = tid & 31;
     const int gw = static_cast<int>(blockIdx.x) * 8 + wid;
@@ -2255,7 +2255,7 @@ void nr_cert_i8_refine_batch_kernel(
                 if (it_a[m] > 0.0f) {
                     const double itd = static_cast<double>(it_a[m]);
                     const double gd  = static_cast<double>(nr_splitmix64_gumbel(gs_a[m], vocab_rank_offset + r));
-                    ub = (y + er) * itd + gd + 1e-4;
+                    ub = (y + er) * itd + gd + 1e-4 + 1e-5 * (fabs(y) + er) * itd;
                 }
                 if (ub >= lb[m]) {
                     const int idx = atomicAdd(nsurv + m, 1);
@@ -2369,7 +2369,7 @@ void nr_cert_i8_refine_batch_m16_kernel(
                     if (sm_it[m] > 0.0f) {
                         const double itd = static_cast<double>(sm_it[m]);
                         const double gd  = static_cast<double>(nr_splitmix64_gumbel(sm_gs[m], vocab_rank_offset + r));
-                        ub = (y + er) * itd + gd + 1e-4;
+                        ub = (y + er) * itd + gd + 1e-4 + 1e-5 * (fabs(y) + er) * itd;
                     }
                     if (ub >= sm_lb[m]) {
                         const int idx = atomicAdd(nsurv + m, 1);

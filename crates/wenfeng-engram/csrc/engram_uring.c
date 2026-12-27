@@ -301,6 +301,7 @@ struct WenfengEngramReader {
     int job_li;
     int job_use_full_scale;
     int job_n_active;
+    volatile int poisoned;
     const EngramReq* job_sorted;
     uint8_t* job_out_rows;
     size_t job_u_beg[ENGRAM_NQ];
@@ -498,6 +499,10 @@ void wenfeng_engram_reader_close(void* handle);
 static inline const uint8_t* engram_cache_lookup(
     WenfengEngramReader* r, int li, uint64_t g
 ) {
+    /* Reject out-of-range and S3-FIFO empty-slot sentinel gids before hashing or
+     * truncating to uint32_t so callers always fall through to engram_hf_read_rows_uring (-8). */
+    const uint64_t max_gid = (r->hf_s_rows[li] > 0 && r->hf_s_rows[li] < (1ULL << 30)) ? r->hf_s_rows[li] : (1ULL << 30);
+    if (g >= max_gid || (uint32_t)g == 0xFFFFFFFFu) return NULL;
     uint32_t* ctags = r->cache_tags[li];
     if (!ctags) return NULL;
     const size_t set = engram_set_hash(g, r->cache_set_mask);
@@ -686,7 +691,9 @@ static int engram_run_weight_slice(WenfengEngramReader* r, int qid) {
         const size_t real_sqes = n_sqes;
         /* PM9C1a NVMe interrupt-coalescing padding (read_batch=8): Samsung PM9C1a holds MSI-X
          * interrupts until 8 completions or a 200 us timer (~200 us for 1-7 reads vs ~74 us for 8).
-         * Padding small decode batches up to 8 SQEs with discard reads cuts decode NVMe p50 by 2.7x! */
+         * With floor(n_uniq / 8) queue selection, every active queue receives >= 8 unique rows when
+         * n_uniq >= 8 (zero discard reads unless 8 KiB coalescing drops real_sqes < 8), while
+         * n_uniq < 8 pads on a single queue only (zero multi-queue amplification + 2.7x lower p50). */
         if (real_sqes > 0 && real_sqes < 8 && fs_rows >= 64ULL) {
             const uint64_t pad_pg = w_base & ~4095ULL;
             while (n_sqes < 8) {
@@ -1129,6 +1136,10 @@ void* wenfeng_engram_reader_open_hf_worker(int rank) {
 void wenfeng_engram_reader_close(void* handle) {
     WenfengEngramReader* r = (WenfengEngramReader*)handle;
     if (!r) return;
+    if (__atomic_load_n(&r->poisoned, __ATOMIC_ACQUIRE)) {
+        fprintf(stderr, "[WenFeng Engram] WARNING: reader is poisoned after worker timeout; skipping join and buffer free to prevent UAF\n");
+        return;
+    }
     if (r->mode == 1) {
         if (r->scale_thr_started && !r->scale_thr_joined) {
             pthread_join(r->scale_thr, NULL);
@@ -1385,8 +1396,16 @@ static int engram_hf_read_rows_uring(
     WenfengEngramReader* r, int li, const uint64_t* gids, size_t n_rows, uint8_t* out_rows
 ) {
     if (n_rows == 0) return 0;
+    if (__atomic_load_n(&r->poisoned, __ATOMIC_ACQUIRE)) return -7;
     if (r->full_scale_enabled) engram_wait_scale_ready(r);
     const int use_fs = (r->full_scale_ok && r->full_scale[li] != NULL) ? 1 : 0;
+
+    /* Validate all gids before any sort/lookup branch so n_rows <= 64 decode paths
+     * cannot bypass bounds checks or collide with S3-FIFO empty sentinel 0xFFFFFFFFu. */
+    const uint64_t max_gid = (r->hf_s_rows[li] > 0 && r->hf_s_rows[li] < (1ULL << 30)) ? r->hf_s_rows[li] : (1ULL << 30);
+    for (size_t i = 0; i < n_rows; ++i) {
+        if (gids[i] >= max_gid || gids[i] == 0xFFFFFFFFu) return -8;
+    }
 
     /* 1. Build (gid, orig_idx) array and LBA-sort:
      *    - Fast in-place insertion sort for n_rows <= 64 (avoids 3x 4 KiB memset & 3072-bin histogram scan on 24-row decode!)
@@ -1424,10 +1443,7 @@ static int engram_hf_read_rows_uring(
             i = j;
         }
     } else {
-        /* Validate gids fit 30-bit radix sort + valid scale table bounds before sorting. */
-        const uint64_t max_gid = (r->hf_s_rows[li] > 0 && r->hf_s_rows[li] < (1ULL << 30)) ? r->hf_s_rows[li] : (1ULL << 30);
         for (size_t i = 0; i < n_rows; ++i) {
-            if (gids[i] >= max_gid) return -8;
             r->reqs[i].page = gids[i];
             r->reqs[i].slot = 0u;
             r->reqs[i].dst_row = (uint32_t)i;
@@ -1470,12 +1486,14 @@ static int engram_hf_read_rows_uring(
         }
     }
 
-    /* 3. Phase A: Parallel 4-Queue Coalesced Weight Reads (+ instant RAM-scale assembly when use_fs==1!) */
+    /* 3. Phase A: Parallel Multi-Queue Coalesced Weight Reads (+ instant RAM-scale assembly when use_fs==1).
+     *    Use floor(n_uniq / 8) queues so n_uniq < 8 runs on 1 queue (zero multi-queue amplification) and
+     *    every active queue gets >= 8 unique rows for n_uniq >= 8 (preserving Samsung PM9C1a 8-SQE MSI-X
+     *    coalescing without unnecessary discard reads). */
     int n_active = 1;
-    if (r->n_queues > 1) {
-        if (n_uniq >= 32) n_active = r->n_queues;
-        else if (n_uniq >= 16) n_active = (r->n_queues >= 4) ? 4 : r->n_queues;
-        else if (n_uniq >= 6) n_active = (r->n_queues >= 2) ? 2 : 1;
+    if (r->n_queues > 1 && n_uniq >= 8) {
+        size_t want_q = n_uniq / 8ULL;
+        n_active = (want_q > (size_t)r->n_queues) ? r->n_queues : (int)want_q;
     }
     r->job_li = li;
     r->job_use_full_scale = use_fs;
@@ -1506,14 +1524,16 @@ static int engram_hf_read_rows_uring(
         }
         int rc0 = engram_run_weight_slice(r, 0);
         if (rc0 != 0) rc = rc0;
-        /* Targeted wakeup wakes only 1..n_active-1 workers and each updates w_done_epoch[q] = ep; join active workers with 120s bounded wait. */
+        /* Targeted wakeup wakes only 1..n_active-1 workers and each updates w_done_epoch[q] = ep;
+         * join active workers against a single shared batch-level 120s deadline. */
+        const uint64_t w_dl = now_ms_u64() + 120000ULL;
+        int timed_out = 0;
         for (int q = 1; q < n_active; ++q) {
             /* bounded completion wait — the old pure spin had no deadline, so a stuck
              * worker (kernel-level NVMe hang etc.) pinned this core at 100% forever. Spin ~25 ms
              * actively for the normal sub-millisecond case, then usleep backoff; after a generous
              * 120 s absolute cap (>> the 15 s per-batch io_uring deadline inside the worker) log
              * and fail the batch instead of hanging the whole engine. */
-            const uint64_t w_dl = now_ms_u64() + 120000ULL;
             uint32_t w_spins = 0;
             while (__atomic_load_n(&r->w_done_epoch[q], __ATOMIC_ACQUIRE) < ep) {
                 if (++w_spins < 25000u) {
@@ -1523,12 +1543,15 @@ static int engram_hf_read_rows_uring(
                 usleep(200);
                 uint64_t now = now_ms_u64();
                 if (now >= w_dl) {
-                    fprintf(stderr, "[WenFeng Engram] ERROR: worker q=%d completion wait exceeded 120s (ep=%llu done=%llu) — failing batch\n",
+                    __atomic_store_n(&r->poisoned, 1, __ATOMIC_RELEASE);
+                    fprintf(stderr, "[WenFeng Engram] ERROR: worker q=%d completion wait exceeded 120s (ep=%llu done=%llu) — poisoning reader and failing batch\n",
                             q, (unsigned long long)ep, (unsigned long long)__atomic_load_n(&r->w_done_epoch[q], __ATOMIC_ACQUIRE));
                     if (rc == 0) rc = -7;
+                    timed_out = 1;
                     break;
                 }
             }
+            if (timed_out) break;
             /* on timeout skip this queue's stale w_rc (never completed for this epoch). */
             if (__atomic_load_n(&r->w_done_epoch[q], __ATOMIC_ACQUIRE) < ep) continue;
             if (r->w_rc[q] != 0 && rc == 0) rc = r->w_rc[q];
@@ -1703,6 +1726,7 @@ int wenfeng_engram_fetch_batch_f32(
 ) {
     WenfengEngramReader* r = (WenfengEngramReader*)handle;
     if (!r || !row_ids || !out_f32 || M <= 0) return -1;
+    if (__atomic_load_n(&r->poisoned, __ATOMIC_ACQUIRE)) return -7;
     const size_t total_rows = (size_t)M * ENGRAM_ROWS_PER_TOK;
     if (r->mode == 2) {
         memset(out_f32, 0, total_rows * 256ULL * sizeof(float));
@@ -1776,6 +1800,7 @@ int wenfeng_engram_fetch_batch_bf16(
 ) {
     WenfengEngramReader* r = (WenfengEngramReader*)handle;
     if (!r || !row_ids || !out_bf16 || M <= 0) return -1;
+    if (__atomic_load_n(&r->poisoned, __ATOMIC_ACQUIRE)) return -7;
     const size_t total_rows = (size_t)M * ENGRAM_ROWS_PER_TOK;
     if (r->mode == 2) {
         memset(out_bf16, 0, total_rows * 256ULL * sizeof(uint16_t));
@@ -1832,6 +1857,7 @@ int wenfeng_engram_fetch_batch_raw264(
 ) {
     WenfengEngramReader* r = (WenfengEngramReader*)handle;
     if (!r || !row_ids || !out_raw264 || m <= 0) return -1;
+    if (__atomic_load_n(&r->poisoned, __ATOMIC_ACQUIRE)) return -7;
     const size_t total_rows = (size_t)m * 24ULL;
     if (r->mode == 2) {
         return 0; /* Worker does not read disk; receives raw264 via 2-hop RDMA broadcast */
@@ -1875,6 +1901,7 @@ int wenfeng_engram_fetch_sp4_packed(
     WenfengEngramReader* r = (WenfengEngramReader*)handle;
     if (!r || !row_ids || !out_buckets || !out_counts || M_full <= 0 || (M_full & 3) != 0
         || (layer_id != 1 && layer_id != 14) || bucket_stride_bytes < 16ULL) return -1;
+    if (__atomic_load_n(&r->poisoned, __ATOMIC_ACQUIRE)) return -7;
     const int li = (layer_id == 1) ? 0 : 1;
     const int M_sp = M_full >> 2;
     const size_t total_rows = (size_t)M_full * ENGRAM_ROWS_PER_TOK;

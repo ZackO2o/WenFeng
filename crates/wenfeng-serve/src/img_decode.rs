@@ -35,9 +35,10 @@ pub fn decode_image_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String
     Err("unsupported image format (native decoder supports PNG, JPEG, GIF, BMP, PPM/PGM, static WebP)".into())
 }
 
-/// Pure-Rust RIFF/WebP container validator: rejects animated WebP, truncated payloads, and
-/// out-of-bounds dimensions BEFORE any pixel allocation or `libwebp` decode call.
-fn parse_static_webp_dims(bytes: &[u8]) -> Result<(usize, usize), String> {
+/// Pure-Rust RIFF/WebP container validator: rejects animated WebP, truncated payloads, duplicate
+/// `VP8X`/bitstream chunks, mismatched canvas/frame dimensions, and out-of-bounds dimensions BEFORE
+/// any pixel allocation or `libwebp` decode call. Returns `(width, height, validated_riff_len)`.
+fn parse_static_webp_dims(bytes: &[u8]) -> Result<(usize, usize, usize), String> {
     if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return Err("invalid WebP RIFF header".into());
     }
@@ -49,7 +50,8 @@ fn parse_static_webp_dims(bytes: &[u8]) -> Result<(usize, usize), String> {
         return Err("truncated WebP container".into());
     }
     let mut off = 12usize;
-    let mut dims: Option<(usize, usize)> = None;
+    let mut vp8x_dims: Option<(usize, usize)> = None;
+    let mut bitstream_dims: Option<(usize, usize)> = None;
     while off + 8 <= total_len {
         let fourcc = &bytes[off..off + 4];
         let clen = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
@@ -64,6 +66,9 @@ fn parse_static_webp_dims(bytes: &[u8]) -> Result<(usize, usize), String> {
         if fourcc == b"ANIM" || fourcc == b"ANMF" {
             return Err("animated WebP is not supported".into());
         } else if fourcc == b"VP8X" {
+            if vp8x_dims.is_some() {
+                return Err("duplicate WebP VP8X chunk".into());
+            }
             if chunk.len() < 10 {
                 return Err("truncated WebP VP8X chunk".into());
             }
@@ -72,8 +77,11 @@ fn parse_static_webp_dims(bytes: &[u8]) -> Result<(usize, usize), String> {
             }
             let w = 1usize + (chunk[4] as usize) + ((chunk[5] as usize) << 8) + ((chunk[6] as usize) << 16);
             let h = 1usize + (chunk[7] as usize) + ((chunk[8] as usize) << 8) + ((chunk[9] as usize) << 16);
-            dims = Some((w, h));
-        } else if fourcc == b"VP8 " && dims.is_none() {
+            vp8x_dims = Some((w, h));
+        } else if fourcc == b"VP8 " {
+            if bitstream_dims.is_some() {
+                return Err("duplicate WebP bitstream chunk".into());
+            }
             if chunk.len() < 10 {
                 return Err("truncated WebP VP8 bitstream".into());
             }
@@ -82,21 +90,31 @@ fn parse_static_webp_dims(bytes: &[u8]) -> Result<(usize, usize), String> {
             }
             let w = (u16::from_le_bytes([chunk[6], chunk[7]]) & 0x3FFF) as usize;
             let h = (u16::from_le_bytes([chunk[8], chunk[9]]) & 0x3FFF) as usize;
-            dims = Some((w, h));
-        } else if fourcc == b"VP8L" && dims.is_none() {
+            bitstream_dims = Some((w, h));
+        } else if fourcc == b"VP8L" {
+            if bitstream_dims.is_some() {
+                return Err("duplicate WebP bitstream chunk".into());
+            }
             if chunk.len() < 5 || chunk[0] != 0x2F {
                 return Err("invalid WebP VP8L header".into());
             }
             let bits = u32::from_le_bytes([chunk[1], chunk[2], chunk[3], chunk[4]]);
             let w = 1usize + (bits & 0x3FFF) as usize;
             let h = 1usize + ((bits >> 14) & 0x3FFF) as usize;
-            dims = Some((w, h));
+            bitstream_dims = Some((w, h));
         }
-        off = data_end + (clen & 1);
+        off = data_end
+            .checked_add(clen & 1)
+            .ok_or_else(|| "WebP chunk offset overflow".to_string())?;
     }
-    let (w, h) = dims.ok_or_else(|| "WebP missing VP8/VP8L/VP8X header".to_string())?;
-    check_dims(w, h)?;
-    Ok((w, h))
+    let (bw, bh) = bitstream_dims.ok_or_else(|| "WebP missing VP8/VP8L bitstream chunk".to_string())?;
+    if let Some((cw, ch)) = vp8x_dims {
+        if cw != bw || ch != bh {
+            return Err("WebP VP8X canvas dimensions do not match bitstream".into());
+        }
+    }
+    check_dims(bw, bh)?;
+    Ok((bw, bh, total_len))
 }
 
 #[cfg(target_os = "linux")]
@@ -110,7 +128,7 @@ fn decode_webp_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
         fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
     }
 
-    let (w, h) = parse_static_webp_dims(bytes)?;
+    let (w, h, total_len) = parse_static_webp_dims(bytes)?;
     let stride = w
         .checked_mul(3)
         .filter(|&s| s <= i32::MAX as usize)
@@ -150,7 +168,7 @@ fn decode_webp_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     let ptr = unsafe {
         decode_rgb_into(
             bytes.as_ptr(),
-            bytes.len(),
+            total_len,
             pixels.as_mut_ptr(),
             pixels.len(),
             stride as i32,
@@ -1109,16 +1127,25 @@ struct JpegComp {
     bx_stride: usize,
 }
 
+const MAX_JPEG_SOS_SCANS: usize = 32;
+
+fn idct_cos_table() -> &'static [[f32; 8]; 8] {
+    static TABLE: std::sync::OnceLock<[[f32; 8]; 8]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut c = [[0.0f32; 8]; 8];
+        for u in 0..8 {
+            let cu = if u == 0 { 0.70710678f32 } else { 1.0f32 };
+            for x in 0..8 {
+                c[u][x] = cu * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
+            }
+        }
+        c
+    })
+}
+
 fn idct_8x8(block: &[i16; 64], qt: &[u16; 64], out: &mut [u8; 64]) {
     let mut tmp = [0.0f32; 64];
-    // Precompute cosine table on stack (small 8x8)
-    let mut c = [[0.0f32; 8]; 8];
-    for u in 0..8 {
-        let cu = if u == 0 { 0.70710678f32 } else { 1.0f32 };
-        for x in 0..8 {
-            c[u][x] = cu * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
-        }
-    }
+    let c = idct_cos_table();
     // 1D IDCT along rows
     for y in 0..8 {
         for x in 0..8 {
@@ -1224,6 +1251,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     let mut restart_interval = 0usize;
     let mut adobe_transform: Option<u8> = None;
     let mut exif_orient = 1u16;
+    let mut sos_count = 0usize;
 
     while pos + 2 <= bytes.len() {
         while pos < bytes.len() && bytes[pos] != 0xFF {
@@ -1343,15 +1371,44 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                 }
                 mcu_x = (w + h_max * 8 - 1) / (h_max * 8);
                 mcu_y = (h + v_max * 8 - 1) / (v_max * 8);
-                for c in &mut comps {
-                    c.bx_stride = mcu_x * c.h_samp;
-                    let total_blks = c.bx_stride * mcu_y * c.v_samp;
+                // 16 MP 4:4:4 RGB needs 4096*4096*3*2 = 96 MiB of i16 DCT blocks (output RGB8 <= 48 MiB),
+                // while 4-component 4096x4096 CMYK (128 MiB) or amplified subsampling DoS is still rejected.
+                const MAX_JPEG_COEFF_BYTES: usize = 96 * 1024 * 1024;
+                let mut total_block_bytes = 0usize;
+                let mut comp_counts = Vec::with_capacity(comps.len());
+                for c in &comps {
+                    let bx_stride = mcu_x
+                        .checked_mul(c.h_samp)
+                        .ok_or_else(|| "JPEG block stride overflow".to_string())?;
+                    let by_rows = mcu_y
+                        .checked_mul(c.v_samp)
+                        .ok_or_else(|| "JPEG block row count overflow".to_string())?;
+                    let total_blks = bx_stride
+                        .checked_mul(by_rows)
+                        .ok_or_else(|| "JPEG block count overflow".to_string())?;
+                    let blk_bytes = total_blks
+                        .checked_mul(std::mem::size_of::<[i16; 64]>())
+                        .ok_or_else(|| "JPEG coefficient buffer overflow".to_string())?;
+                    total_block_bytes = total_block_bytes
+                        .checked_add(blk_bytes)
+                        .ok_or_else(|| "JPEG total coefficient buffer overflow".to_string())?;
+                    if total_block_bytes > MAX_JPEG_COEFF_BYTES {
+                        return Err("JPEG coefficient buffer exceeds safety limit".into());
+                    }
+                    comp_counts.push((bx_stride, total_blks));
+                }
+                for (c, (bx_stride, total_blks)) in comps.iter_mut().zip(comp_counts) {
+                    c.bx_stride = bx_stride;
                     c.blocks = vec![[0i16; 64]; total_blks];
                 }
             }
             0xDA => {
                 // SOS
                 if comps.is_empty() || seg.is_empty() { return Err("SOS before SOF".into()); }
+                sos_count += 1;
+                if sos_count > MAX_JPEG_SOS_SCANS {
+                    return Err(format!("JPEG exceeds maximum scan count ({MAX_JPEG_SOS_SCANS})"));
+                }
                 let ns = seg[0] as usize;
                 if ns == 0 || ns > 4 { return Err(format!("invalid JPEG SOS component count {ns}")); }
                 if seg.len() < 1 + ns * 2 + 3 { return Err("truncated SOS".into()); }
@@ -1826,6 +1883,159 @@ mod tests {
         let mut over_limit = input;
         over_limit[21..25].copy_from_slice(&0x0fff_ffff_u32.to_le_bytes());
         assert!(decode_image_rgb8(&over_limit).unwrap_err().contains("dimensions out of bounds"));
+    }
+
+    fn make_webp_chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len() + (payload.len() & 1));
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if (payload.len() & 1) != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn make_webp_container(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let body_len: usize = 4 + chunks.iter().map(Vec::len).sum::<usize>();
+        let mut out = Vec::with_capacity(8 + body_len);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(body_len as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        for ch in chunks {
+            out.extend_from_slice(ch);
+        }
+        out
+    }
+
+    fn make_vp8x_chunk(w: u32, h: u32) -> Vec<u8> {
+        let w1 = w - 1;
+        let h1 = h - 1;
+        let payload = [
+            0u8, 0, 0, 0,
+            (w1 & 0xFF) as u8, ((w1 >> 8) & 0xFF) as u8, ((w1 >> 16) & 0xFF) as u8,
+            (h1 & 0xFF) as u8, ((h1 >> 8) & 0xFF) as u8, ((h1 >> 16) & 0xFF) as u8,
+        ];
+        make_webp_chunk(b"VP8X", &payload)
+    }
+
+    fn make_vp8l_header_chunk(w: u32, h: u32) -> Vec<u8> {
+        let bits = (w - 1) | ((h - 1) << 14);
+        let b = bits.to_le_bytes();
+        let payload = [0x2F, b[0], b[1], b[2], b[3]];
+        make_webp_chunk(b"VP8L", &payload)
+    }
+
+    #[test]
+    fn test_webp_rejects_vp8x_missing_frame_duplicate_and_dim_mismatch() {
+        // 30-byte VP8X(4096x4096) with no VP8/VP8L bitstream must fail before allocating 48 MiB.
+        let vp8x_only = make_webp_container(&[make_vp8x_chunk(4096, 4096)]);
+        assert_eq!(vp8x_only.len(), 30);
+        let err_missing = parse_static_webp_dims(&vp8x_only).unwrap_err();
+        assert!(err_missing.contains("missing VP8/VP8L"), "unexpected error: {err_missing}");
+
+        // Duplicate VP8X chunk must be rejected.
+        let dup_vp8x = make_webp_container(&[
+            make_vp8x_chunk(4, 4),
+            make_vp8x_chunk(4, 4),
+            make_vp8l_header_chunk(4, 4),
+        ]);
+        let err_dup = parse_static_webp_dims(&dup_vp8x).unwrap_err();
+        assert!(err_dup.contains("duplicate WebP VP8X"), "unexpected error: {err_dup}");
+
+        // Canvas vs bitstream dimension mismatch must be rejected.
+        let mismatch = make_webp_container(&[
+            make_vp8x_chunk(8, 8),
+            make_vp8l_header_chunk(4, 4),
+        ]);
+        let err_mis = parse_static_webp_dims(&mismatch).unwrap_err();
+        assert!(err_mis.contains("do not match"), "unexpected error: {err_mis}");
+
+        // Matching VP8X + VP8L succeeds and returns exact RIFF total_len.
+        let mut valid = make_webp_container(&[
+            make_vp8x_chunk(4, 4),
+            make_vp8l_header_chunk(4, 4),
+        ]);
+        let expected_len = valid.len();
+        valid.extend_from_slice(&[0xAA, 0xBB, 0xCC]); // trailing bytes outside RIFF length
+        assert_eq!(parse_static_webp_dims(&valid).unwrap(), (4, 4, expected_len));
+    }
+
+    #[test]
+    fn test_jpeg_rejects_excessive_blocks_and_repeated_sos_and_idct_exact() {
+        // 1. SOF0 4096x4096 nf=4 hv=0x44 -> 128 MiB coefficient blocks (> MAX_DECODED_BYTES).
+        let big_blocks = vec![
+            0xFF, 0xD8,
+            0xFF, 0xC0, 0x00, 0x14, // len=20 (2 + 6 + 4*3)
+            8, 0x10, 0x00, 0x10, 0x00, 4,
+            1, 0x44, 0,
+            2, 0x44, 0,
+            3, 0x44, 0,
+            4, 0x44, 0,
+            0xFF, 0xD9,
+        ];
+        let err_blk = decode_image_rgb8(&big_blocks).unwrap_err();
+        assert!(err_blk.contains("coefficient buffer exceeds"), "unexpected error: {err_blk}");
+
+        // 2. Minimal 8x8 grayscale JPEG with MAX_JPEG_SOS_SCANS + 1 SOS segments.
+        let mut many_sos = vec![0xFF, 0xD8];
+        // DQT id=0 (8-bit, all 1s)
+        many_sos.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        many_sos.extend(std::iter::repeat(1u8).take(64));
+        // DHT DC0 & AC0: single 1-bit symbol '0' -> code 0
+        many_sos.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1]);
+        many_sos.extend(std::iter::repeat(0u8).take(15));
+        many_sos.push(0x00);
+        many_sos.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10, 1]);
+        many_sos.extend(std::iter::repeat(0u8).take(15));
+        many_sos.push(0x00);
+        // SOF0 8x8 nf=1 id=1 hv=0x11 qt=0
+        many_sos.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 8, 0x00, 0x08, 0x00, 0x08, 1, 1, 0x11, 0]);
+        for _ in 0..=MAX_JPEG_SOS_SCANS {
+            many_sos.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 0, 63, 0]);
+        }
+        many_sos.extend_from_slice(&[0xFF, 0xD9]);
+        let err_sos = decode_image_rgb8(&many_sos).unwrap_err();
+        assert!(err_sos.contains("exceeds maximum scan count"), "unexpected error: {err_sos}");
+
+        // 3. Cached IDCT cosine table matches reference formula bit-for-bit.
+        let mut block = [0i16; 64];
+        let mut qt = [1u16; 64];
+        for i in 0..64 {
+            block[i] = ((i as i32 * 7 - 120) % 256) as i16;
+            qt[i] = ((i % 8) + 1) as u16;
+        }
+        let mut got = [0u8; 64];
+        idct_8x8(&block, &qt, &mut got);
+
+        let mut c_ref = [[0.0f32; 8]; 8];
+        for u in 0..8 {
+            let cu = if u == 0 { 0.70710678f32 } else { 1.0f32 };
+            for x in 0..8 {
+                c_ref[u][x] = cu * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
+            }
+        }
+        let mut tmp = [0.0f32; 64];
+        for y in 0..8 {
+            for x in 0..8 {
+                let mut s = 0.0f32;
+                for u in 0..8 {
+                    s += (block[y * 8 + u] as f32) * (qt[y * 8 + u] as f32) * c_ref[u][x];
+                }
+                tmp[y * 8 + x] = s * 0.5;
+            }
+        }
+        let mut want = [0u8; 64];
+        for x in 0..8 {
+            for y in 0..8 {
+                let mut s = 0.0f32;
+                for v in 0..8 {
+                    s += tmp[v * 8 + x] * c_ref[v][y];
+                }
+                want[y * 8 + x] = (s * 0.5 + 128.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        assert_eq!(got, want);
     }
 
     #[cfg(target_os = "linux")]

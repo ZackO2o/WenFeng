@@ -671,12 +671,12 @@ impl WfCopySam {
             self.states[p as usize].set_edge(tok, cur as u32);
             p = self.states[p as usize].link;
         }
-        if p == -1 {
-            self.states[cur].link = 0;
+        let link_target = if p == -1 {
+            0usize
         } else {
             let q = self.states[p as usize].get_edge(tok).unwrap() as usize;
             if self.states[p as usize].len + 1 == self.states[q].len {
-                self.states[cur].link = q as i32;
+                q
             } else {
                 let clone = self.states.len();
                 let mut cloned = self.states[q].clone();
@@ -687,8 +687,25 @@ impl WfCopySam {
                     p = self.states[p as usize].link;
                 }
                 self.states[q].link = clone as i32;
-                self.states[cur].link = clone as i32;
+                clone
             }
+        };
+        self.states[cur].link = link_target as i32;
+        // Refresh endpos along suffix-link ancestors so repeated structures return the latest
+        // occurrence instead of the oldest first match. When a clone is created, link_target is
+        // the clone (skipping q, whose strings are strictly longer). Bound traversal depth and
+        // stop once a state is already at/past endpos_after to avoid O(len) degradation.
+        const MAX_ENDPOS_WALK: usize = 64;
+        let mut u = link_target as i32;
+        let mut steps = 0usize;
+        while u > 0 && steps < MAX_ENDPOS_WALK {
+            let st = &mut self.states[u as usize];
+            if st.endpos >= endpos_after {
+                break;
+            }
+            st.endpos = endpos_after;
+            u = st.link;
+            steps += 1;
         }
         self.last = cur;
     }
@@ -888,13 +905,18 @@ impl PldIndex {
             return None;
         }
         self.sync(history);
-        // Wave C WF-CopySAM: exact longest-suffix automaton match (arbitrary len 5..32) wins over fixed n-grams!
+        // Wave C WF-CopySAM: exact longest-suffix automaton match (arbitrary len 5..32) wins over fixed n-grams
+        // when it yields a full-length or >= 4-token continuation; a short SAM hit must not shadow longer candidates.
+        let mut best: Option<Vec<i32>> = None;
         let sam_min = min_order.max(5);
         if let Some((_mlen, cont)) = self.sam.query_longest(history, extra, sam_min, max_out) {
-            return Some(cont);
+            if cont.len() >= max_out || cont.len() >= 4 {
+                return Some(cont);
+            }
+            best = Some(cont);
         }
         if self.t4.is_empty() {
-            return None;
+            return best;
         }
         let total = history.len() + extra.len();
         let mut tail = [0i32; 12];
@@ -923,13 +945,19 @@ impl PldIndex {
                 let pos = p32 as usize;
                 if pos >= n && pos < max_pos && history[pos - n..pos] == *needle {
                     let avail = (history.len() - pos).min(max_out);
-                    if avail > 0 {
+                    if avail == max_out {
                         return Some(history[pos..pos + avail].to_vec());
+                    }
+                    if avail > 0 && best.as_ref().map_or(true, |b| avail > b.len()) {
+                        best = Some(history[pos..pos + avail].to_vec());
                     }
                 }
             }
+            if best.as_ref().map_or(false, |b| b.len() >= 4) {
+                return best;
+            }
         }
-        None
+        best
     }
 }
 
@@ -1028,6 +1056,7 @@ impl SharedBatchPld {
             };
         }
         let rlen = self.ring.len();
+        let mut best: Option<Vec<i32>> = None;
         for &(n, tbl) in &[(8usize, &self.t8), (6usize, &self.t6), (4usize, &self.t4)] {
             if n < min_order || want < n {
                 continue;
@@ -1047,13 +1076,19 @@ impl SharedBatchPld {
                         out.push(tok);
                         cur += 1;
                     }
-                    if !out.is_empty() {
+                    if out.len() == max_out {
                         return Some(out);
+                    }
+                    if !out.is_empty() && best.as_ref().map_or(true, |b| out.len() > b.len()) {
+                        best = Some(out);
                     }
                 }
             }
+            if best.as_ref().map_or(false, |b| b.len() >= 4) {
+                return best;
+            }
         }
-        None
+        best
     }
 }
 
@@ -6394,6 +6429,117 @@ mod fatal_tests {
         hist.extend_from_slice(&pat7);
         let hit = pld.match_longest(&hist, &[], 5, 10);
         assert_eq!(hit.as_deref(), Some(&cont10[..]), "WF-CopySAM must recall exact arbitrary-length suffix continuation");
+    }
+
+    #[test]
+    fn test_wf_copysam_refreshes_latest_endpos_and_clone() {
+        let mut sam = super::WfCopySam::new();
+        // Repeated structured pattern: first occurrence followed by old tokens, second by new tokens.
+        let pat5 = [301, 302, 303, 304, 305];
+        let old_cont = [401, 402, 403, 404, 405, 406];
+        let new_cont = [501, 502, 503, 504, 505, 506];
+        let mut hist = vec![900]; // distinct prefix so first state q has len 6 (900 + pat5)
+        hist.extend_from_slice(&pat5);
+        hist.extend_from_slice(&old_cont);
+        hist.push(901); // distinct prefix forces clone of q -> clone(len=5) on second pat5
+        hist.extend_from_slice(&pat5);
+        hist.extend_from_slice(&new_cont);
+        hist.push(902); // third query prefix matches clone (len=5), not q (len=6)
+        hist.extend_from_slice(&pat5);
+
+        sam.sync(&hist);
+        let hit_clone = sam.query_longest(&hist, &[], 5, 6);
+        assert_eq!(
+            hit_clone.as_ref().map(|(l, v)| (*l, v.as_slice())),
+            Some((5, &new_cont[..])),
+            "cloned state must expose the latest endpos instead of the oldest first match"
+        );
+
+        // Distinct prefix matching q (len=6) must retain q's own latest endpos (old_cont).
+        let mut hist_q = hist.clone();
+        hist_q.push(900);
+        hist_q.extend_from_slice(&pat5);
+        sam.sync(&hist_q);
+        let hit_q = sam.query_longest(&hist_q, &[], 5, 6);
+        assert_eq!(
+            hit_q.as_ref().map(|(l, v)| (*l, v.as_slice())),
+            Some((6, &old_cont[..])),
+            "unmerged longer state q must keep its own endpos"
+        );
+    }
+
+    #[test]
+    fn test_wf_copysam_third_occurrence_updates_existing_endpos() {
+        let mut pld = super::PldIndex::new();
+        let pat6 = [610, 611, 612, 613, 614, 615];
+        let c1 = [701, 702, 703, 704, 705];
+        let c2 = [801, 802, 803, 804, 805];
+        let c3 = [901, 902, 903, 904, 905];
+        let mut hist = vec![10, 11];
+        hist.extend_from_slice(&pat6);
+        hist.extend_from_slice(&c1);
+        hist.extend_from_slice(&[20, 21]);
+        hist.extend_from_slice(&pat6);
+        hist.extend_from_slice(&c2);
+        hist.extend_from_slice(&[30, 31]);
+        hist.extend_from_slice(&pat6);
+        hist.extend_from_slice(&c3);
+        hist.extend_from_slice(&[40, 41]);
+        hist.extend_from_slice(&pat6);
+
+        let hit = pld.match_longest(&hist, &[], 4, 5);
+        assert_eq!(
+            hit.as_deref(),
+            Some(&c3[..]),
+            "repeated pattern must return latest continuation rather than earliest occurrence"
+        );
+    }
+
+    #[test]
+    fn test_pld_and_shared_pld_short_hit_does_not_shadow_longer_candidate() {
+        // 1. PldIndex: bucket[0] (newer) matches pat4 near tail with only 2 tokens available,
+        //    while bucket[1] (older) has a full 6-token continuation.
+        let mut pld = super::PldIndex::new();
+        let pat4 = [1101, 1102, 1103, 1104];
+        let long_cont = [1201, 1202, 1203, 1204, 1205, 1206];
+        let short_cont = [1301, 1302];
+        let mut hist = vec![100, 101];
+        hist.extend_from_slice(&pat4);
+        hist.extend_from_slice(&long_cont);
+        hist.extend_from_slice(&[200, 201, 202]);
+        // Place the second occurrence at the tail of `history` (passing `pat4` via `extra`) so
+        // bucket[0] only has 2 tokens remaining (`short_cont`) while bucket[1] has all 6 tokens.
+        hist.extend_from_slice(&pat4);
+        hist.extend_from_slice(&short_cont);
+
+        let got_local = pld.match_longest(&hist, &pat4, 4, 6);
+        assert_eq!(
+            got_local.as_deref(),
+            Some(&long_cont[..]),
+            "short newer bucket hit must not shadow a longer continuation candidate in PldIndex"
+        );
+
+        // 2. SharedBatchPld: newer record ends with only 2 tokens after pat4 before sentinel,
+        //    while older record has a full 6-token continuation.
+        let mut shared = super::SharedBatchPld::new();
+        let mut rec_long = vec![300, 301];
+        rec_long.extend_from_slice(&pat4);
+        rec_long.extend_from_slice(&long_cont);
+        shared.record_tail(&rec_long, rec_long.len());
+
+        let mut rec_short = vec![400, 401];
+        rec_short.extend_from_slice(&pat4);
+        rec_short.extend_from_slice(&short_cont);
+        shared.record_tail(&rec_short, rec_short.len());
+        // Append another unrelated record so `rec_short` is explicitly terminated by `i32::MIN`.
+        shared.record_tail(&[500, 501, 502, 503, 504, 505], 6);
+
+        let got_shared = shared.match_longest(&pat4, &[], 4, 6);
+        assert_eq!(
+            got_shared.as_deref(),
+            Some(&long_cont[..]),
+            "short sentinel-truncated hit must not shadow a longer candidate in SharedBatchPld"
+        );
     }
 
     #[test]

@@ -936,41 +936,6 @@ pub(crate) fn find_next_dsml_tag(s: &str, from: usize, close: bool) -> Option<(u
     best
 }
 
-fn find_matching_dsml_close(s: &str, from: usize, tag_aliases: &[&str]) -> Option<(usize, usize)> {
-    let mut pos = from;
-    let mut depth = 0usize;
-    while pos < s.len() {
-        let next_open = find_next_dsml_tag(s, pos, false);
-        let next_close = find_next_dsml_tag(s, pos, true);
-        let (is_close, t_start, after_pfx) = match (next_open, next_close) {
-            (Some((os, oa)), Some((cs, ca))) => {
-                if os < cs { (false, os, oa) } else { (true, cs, ca) }
-            }
-            (Some((os, oa)), None) => (false, os, oa),
-            (None, Some((cs, ca))) => (true, cs, ca),
-            (None, None) => break,
-        };
-        let Some(gt_rel) = s[after_pfx..].find('>') else { break; };
-        let tag_end = after_pfx + gt_rel + 1;
-        let hdr = s[after_pfx..after_pfx + gt_rel].trim();
-        let word_end = hdr.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(hdr.len());
-        let tname = hdr[..word_end].to_ascii_lowercase();
-        if tag_aliases.iter().any(|a| *a == tname) {
-            if !is_close {
-                if !hdr.ends_with('/') {
-                    depth += 1;
-                }
-            } else if depth == 0 {
-                return Some((t_start, tag_end));
-            } else {
-                depth -= 1;
-            }
-        }
-        pos = tag_end;
-    }
-    None
-}
-
 fn dsml_param_value_to_json(raw_val: &str, string_attr: Option<&str>) -> String {
     match string_attr.map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("true") => format!("\"{}\"", json_escape(raw_val)),
@@ -1004,18 +969,57 @@ fn dsml_param_value_to_json(raw_val: &str, string_attr: Option<&str>) -> String 
 }
 
 /// Strips all hallucinated DSML / `<tool_call>` / legacy `<｜tool▁call...｜>` tool-call blocks
-/// and orphan opening/closing wrappers from **answer** output when no tools are enabled (`!has_tools`).
-/// Guarantees ZERO DSML markup ever leaks into prose (even inside backticks or truncated at EOS)
-/// while never swallowing unrelated trailing prose after an isolated bare mention.
-pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
+/// and orphan opening/closing wrappers from **answer** output while preserving surrounding prose
+/// and boundary whitespace verbatim. Uses the scope-aware `DsmlScanner` (R1/R2/R2a/R2b) so literal
+/// tags inside parameter values never leak payloads, and guarantees ZERO DSML markup ever leaks
+/// into prose (even inside backticks or truncated at EOS) while never swallowing unrelated
+/// trailing prose after an isolated bare mention.
+pub(crate) fn strip_dsml_tool_blocks_preserve_ws(s: &str) -> String {
     strip_dsml_markup(s, true)
 }
 
-/// Bounded DSML/tool-marker scrubber for **reasoning** (`<think>`) text: complete blocks are
-/// dropped whole, while unmatched/inline mentions neutralize only their own tag bytes instead of
-/// swallowing subsequent reasoning analysis to EOS.
-pub(crate) fn strip_reasoning_tool_blocks(s: &str) -> String {
+/// Bounded DSML/tool-marker scrubber for **reasoning** (`<think>`) text that preserves
+/// surrounding prose and boundary whitespace verbatim (for streaming `scrub_reasoning_tail`).
+/// Complete blocks are dropped whole via the scope-aware `DsmlScanner`, while unmatched/inline
+/// mentions neutralize only their own tag bytes instead of swallowing subsequent reasoning prose.
+pub(crate) fn strip_reasoning_tool_blocks_preserve_ws(s: &str) -> String {
     strip_dsml_markup(s, false)
+}
+
+/// Non-streaming bounded DSML/tool-marker scrubber for **reasoning** (`<think>`) text: trims
+/// outer whitespace when at least one span was removed so pure DSML + newlines becomes `""`
+/// instead of `"\n\n"` (preventing blank thinking blocks in Messages/Responses handlers).
+pub(crate) fn strip_reasoning_tool_blocks(s: &str) -> String {
+    let out = strip_reasoning_tool_blocks_preserve_ws(s);
+    if out.len() == s.len() {
+        out
+    } else {
+        out.trim().to_string()
+    }
+}
+
+/// Depth-matched closing DSML tag end offset (exclusive) for `matches_alias`, starting after an
+/// opening tag's `>`. Used as a strip-mode fallback when `scan_param_value_one` rejects a
+/// standalone closed parameter tag followed by ordinary prose.
+fn find_depth_matched_dsml_end(s: &str, from: usize, matches_alias: fn(&str) -> bool) -> Option<usize> {
+    let mut pos = from;
+    let mut depth = 0usize;
+    while let Some(ts) = find_next_dsml_tag_any(s, pos) {
+        let Some(t) = dsml_tag_at(s, ts) else { break };
+        if matches_alias(&t.word) {
+            if !t.is_close {
+                if !t.self_closing {
+                    depth += 1;
+                }
+            } else if depth == 0 {
+                return Some(t.header_end);
+            } else {
+                depth -= 1;
+            }
+        }
+        pos = t.header_end;
+    }
+    None
 }
 
 fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
@@ -1039,7 +1043,6 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
     }
     let mut out = String::with_capacity(s.len());
     let mut pos = 0usize;
-    let mut stripped_any = false;
     while pos < s.len() {
         // Find the earliest tool-call / DSML marker (open or orphan close) from `pos`.
         let mut best: Option<(usize, u8)> = None; // (idx, kind: 0=dsml_open, 1=dsml_close, 2=xml_tc_open, 3=xml_tc_close, 4=legacy)
@@ -1096,12 +1099,10 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
             break;
         };
         out.push_str(&s[pos..idx]);
-        stripped_any = true;
         match kind {
             0 => {
-                // Open DSML tag: ALWAYS strip DSML markup (0% leak guarantee!), consuming through
-                // the matching closing tag, or to end-of-string ONLY if a real truncated tool-call
-                // structure follows (never swallowing unrelated trailing prose after a bare tag).
+                // Open DSML tag: delegate closed invoke/container spans to scope-aware `DsmlScanner`
+                // while keeping the 0%-leak / 0-prose-swallow guarantee for bare or truncated tags.
                 let Some((_, after_pfx)) = find_next_dsml_tag(s, idx, false) else {
                     break;
                 };
@@ -1120,21 +1121,17 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
                 let imm_dsml = find_next_dsml_tag(s, after_ws, false).map_or(false, |(i, _)| i == after_ws);
                 if self_closing {
                     pos = body_start;
-                } else if matches!(tag_word.as_str(), "function_calls" | "calls" | "tool_calls") {
-                    if let Some((_, nxt)) =
-                        find_matching_dsml_close(s, body_start, &["function_calls", "calls", "tool_calls"])
-                    {
-                        pos = nxt;
+                } else if is_container_alias(&tag_word) {
+                    if let Some(end) = scan_dsml_block_end(s, idx) {
+                        pos = end;
                     } else if swallow_unclosed && imm_dsml {
                         pos = s.len();
                     } else {
                         pos = body_start;
                     }
-                } else if matches!(tag_word.as_str(), "invoke" | "call" | "function") {
-                    if let Some((_, nxt)) =
-                        find_matching_dsml_close(s, body_start, &["invoke", "call", "function"])
-                    {
-                        pos = nxt;
+                } else if is_invoke_alias(&tag_word) {
+                    if let Some(end) = scan_dsml_block_end(s, idx) {
+                        pos = end;
                     } else if swallow_unclosed
                         && (trimmed_hdr.contains('=') || imm_dsml || s[after_ws..].starts_with('{'))
                     {
@@ -1142,16 +1139,14 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
                     } else {
                         pos = body_start;
                     }
-                } else if matches!(tag_word.as_str(), "parameter" | "param" | "arg") {
-                    if let Some((_, nxt)) =
-                        find_matching_dsml_close(s, body_start, &["parameter", "param", "arg"])
-                    {
-                        pos = nxt;
+                } else if is_param_alias(&tag_word) {
+                    pos = if let Some(close_end) = find_depth_matched_dsml_end(s, body_start, is_param_alias) {
+                        close_end
                     } else if swallow_unclosed && trimmed_hdr.contains('=') {
-                        pos = s.len();
+                        s.len()
                     } else {
-                        pos = body_start;
-                    }
+                        body_start
+                    };
                 } else {
                     pos = body_start;
                 }
@@ -1281,16 +1276,22 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
             let st = trim_end - k;
             if out.is_char_boundary(st) && &ob[st..trim_end] == &tb[..k] {
                 trim_end = st;
-                stripped_any = true;
                 break;
             }
         }
     }
     out.truncate(trim_end);
-    if stripped_any {
-        out.trim().to_string()
-    } else {
+    out
+}
+
+/// Non-streaming wrapper that strips DSML / tool-call blocks and trims outer whitespace when
+/// at least one span was removed. Streaming paths must call `strip_dsml_tool_blocks_preserve_ws`.
+pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
+    let out = strip_dsml_tool_blocks_preserve_ws(s);
+    if out.len() == s.len() {
         out
+    } else {
+        out.trim().to_string()
     }
 }
 
@@ -1586,6 +1587,16 @@ pub(crate) struct DsmlScanner {
     hdr_pending: Option<(usize, usize)>,
     hybrid_inner: Option<(usize, usize)>,
     container_emitted_structural: bool,
+    /// When true, finds the scope-aware end offset of a DSML block without validating/parsing
+    /// parameter bodies (used by `strip_dsml_tool_blocks_preserve_ws`).
+    strip_mode: bool,
+    /// Set in `strip_mode` when a block finishes only because `Eof` arrived without a matching
+    /// closing tag, so `scan_dsml_block_end` can distinguish truncated/bare tags from real blocks.
+    eof_unclosed: bool,
+    /// Strip-mode nesting counters preventing repeated same-class opening tags (e.g.
+    /// `<calls> keep <calls> inner </calls>`) from closing the outer tag early and swallowing prose.
+    container_depth: usize,
+    invoke_depth: usize,
 }
 
 impl DsmlScanner {
@@ -1603,6 +1614,10 @@ impl DsmlScanner {
             hdr_pending: None,
             hybrid_inner: None,
             container_emitted_structural: false,
+            strip_mode: false,
+            eof_unclosed: false,
+            container_depth: 0,
+            invoke_depth: 0,
         }
     }
 
@@ -1763,8 +1778,33 @@ impl DsmlScanner {
                     };
                     self.hdr_pending = None;
                     self.cursor = t.header_end;
-                    if t.is_close && (is_invoke_alias(&t.word) || (is_container_alias(&t.word) && !self.in_container)) {
+                    if self.strip_mode && !t.is_close && !t.self_closing {
+                        if is_invoke_alias(&t.word) {
+                            self.invoke_depth += 1;
+                            continue;
+                        }
+                        if is_container_alias(&t.word) && self.in_container {
+                            self.container_depth += 1;
+                            continue;
+                        }
+                    }
+                    if t.is_close
+                        && (is_invoke_alias(&t.word)
+                            || (is_container_alias(&t.word) && !self.in_container && !self.strip_mode))
+                    {
+                        if self.strip_mode && is_invoke_alias(&t.word) && self.invoke_depth > 0 {
+                            self.invoke_depth -= 1;
+                            continue;
+                        }
                         // R3: invoke close at a structural position -> complete.
+                        if self.strip_mode {
+                            self.invoke_depth = 0;
+                            if self.in_container {
+                                self.phase = DsmlPhase::ContainerBody;
+                                return DsmlStep::Step { drain_to: t.header_end, calls: vec![], block_done: false };
+                            }
+                            return DsmlStep::Step { drain_to: t.header_end, calls: vec![], block_done: true };
+                        }
                         if !valid_tool_names.is_empty() && !dsml_name_allowed(&self.fname, valid_tool_names) {
                             if self.in_container {
                                 self.phase = DsmlPhase::ContainerBody;
@@ -1788,8 +1828,16 @@ impl DsmlScanner {
                         };
                     }
                     if t.is_close && is_container_alias(&t.word) && self.in_container {
+                        if self.strip_mode && self.container_depth > 0 {
+                            self.container_depth -= 1;
+                            continue;
+                        }
                         // Defensive container end while inside an invoke body:
                         // accept the invoke as complete and end the block.
+                        if self.strip_mode {
+                            self.invoke_depth = 0;
+                            return DsmlStep::Step { drain_to: t.header_end, calls: vec![], block_done: true };
+                        }
                         if !valid_tool_names.is_empty() && !dsml_name_allowed(&self.fname, valid_tool_names) {
                             return DsmlStep::Step { drain_to: t.header_end, calls: vec![], block_done: true };
                         }
@@ -1828,6 +1876,10 @@ impl DsmlScanner {
                                     continue;
                                 }
                                 None => {
+                                    if self.strip_mode {
+                                        self.eof_unclosed = true;
+                                        return DsmlStep::Step { drain_to: s.len(), calls: vec![], block_done: true };
+                                    }
                                     if !valid_tool_names.is_empty() && !dsml_name_allowed(&self.fname, valid_tool_names) {
                                         return DsmlStep::Step { drain_to: s.len(), calls: vec![], block_done: true };
                                     }
@@ -1852,6 +1904,10 @@ impl DsmlScanner {
                                     continue;
                                 }
                                 None => {
+                                    if self.strip_mode {
+                                        self.eof_unclosed = true;
+                                        return DsmlStep::Step { drain_to: s.len(), calls: vec![], block_done: true };
+                                    }
                                     if !valid_tool_names.is_empty() && !dsml_name_allowed(&self.fname, valid_tool_names) {
                                         return DsmlStep::Step { drain_to: s.len(), calls: vec![], block_done: true };
                                     }
@@ -1917,6 +1973,7 @@ impl DsmlScanner {
                             // still yields whatever complete invokes it held
                             // (plus a hybrid JSON body), matching the legacy
                             // parser's tolerance.
+                            self.eof_unclosed = true;
                             self.hybrid_inner = Some((self.container_body_start, s.len()));
                             return DsmlStep::Step { drain_to: s.len(), calls: vec![], block_done: true };
                         }
@@ -1927,6 +1984,7 @@ impl DsmlScanner {
                     let Some(t) = dsml_tag_at(s, ts) else {
                         self.hdr_pending = Some((ts, ts));
                         return if mode == DsmlScanMode::Eof {
+                            self.eof_unclosed = true;
                             self.hybrid_inner = Some((self.container_body_start, s.len()));
                             DsmlStep::Step { drain_to: s.len(), calls: vec![], block_done: true }
                         } else {
@@ -1935,7 +1993,15 @@ impl DsmlScanner {
                     };
                     self.hdr_pending = None;
                     self.cursor = t.header_end;
+                    if self.strip_mode && !t.is_close && !t.self_closing && is_container_alias(&t.word) {
+                        self.container_depth += 1;
+                        continue;
+                    }
                     if t.is_close && is_container_alias(&t.word) {
+                        if self.strip_mode && self.container_depth > 0 {
+                            self.container_depth -= 1;
+                            continue;
+                        }
                         // Container complete.
                         let inner = (self.container_body_start, ts);
                         return DsmlStep::Step { drain_to: t.header_end, calls: vec![], block_done: true }
@@ -1949,13 +2015,16 @@ impl DsmlScanner {
                         self.fname = name_attr;
                         self.body_start = t.header_end;
                         if t.self_closing {
-                            if !valid_tool_names.is_empty() && !dsml_name_allowed(&self.fname, valid_tool_names) {
+                            if self.strip_mode
+                                || (!valid_tool_names.is_empty() && !dsml_name_allowed(&self.fname, valid_tool_names))
+                            {
                                 return DsmlStep::Step { drain_to: t.header_end, calls: vec![], block_done: false };
                             }
                             self.container_emitted_structural = true;
                             let call = ParsedToolCall { name: self.fname.clone(), arguments_json: "{}".to_string() };
                             return DsmlStep::Step { drain_to: t.header_end, calls: vec![call], block_done: false };
                         }
+                        self.invoke_depth = 0;
                         self.phase = DsmlPhase::InvokeBody;
                         continue;
                     }
@@ -1988,6 +2057,30 @@ impl DsmlStep {
     fn with_hybrid(self, sc: &mut DsmlScanner, inner: (usize, usize)) -> DsmlStep {
         sc.hybrid_inner = Some(inner);
         self
+    }
+}
+
+/// Scope-aware end offset (exclusive) for stripping a closed DSML invoke/container block starting
+/// at `start`. Reuses `DsmlScanner` (R1/R2/R2a/R2b) so literal tags inside parameter values never
+/// truncate or swallow surrounding prose; returns `None` when no matching structural close tag was
+/// found so callers can distinguish bare/truncated tags from real blocks.
+fn scan_dsml_block_end(s: &str, start: usize) -> Option<usize> {
+    let mut sc = DsmlScanner::new();
+    sc.strip_mode = true;
+    sc.cursor = start;
+    loop {
+        match sc.feed_allowed(s, DsmlScanMode::Eof, &[]) {
+            DsmlStep::Wait | DsmlStep::Failed { .. } => return None,
+            DsmlStep::Step { drain_to, block_done, .. } => {
+                if block_done {
+                    return if sc.eof_unclosed {
+                        None
+                    } else {
+                        Some(drain_to.min(s.len()))
+                    };
+                }
+            }
+        }
     }
 }
 
@@ -4634,9 +4727,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     in_think = false;
                     return true;
                 }
-                let raw_b = state.tok.decode_token_bytes(tok);
+                let raw_b = state.tok.decode_token_bytes_slice(tok);
                 if in_think { reasoning_toks += 1; }
-                let piece_s = if in_think { think_dec.push_bytes(&raw_b) } else { ans_dec.push_bytes(&raw_b) };
+                let piece_s = if in_think { think_dec.push_bytes(raw_b) } else { ans_dec.push_bytes(raw_b) };
                 if piece_s.is_empty() { return true; }
                 if in_think {
                     let (t_emit, calls) = tool_parser.push_reasoning(&piece_s);
@@ -4697,8 +4790,8 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             return Ok(());
         }
         let mut wire_ok = true;
-        let hit_length = !hit_stop && comp_toks >= params.max_tokens;
         if in_think {
+            let hit_length = !hit_stop && comp_toks >= params.max_tokens;
             let raw_tail = think_dec.finish();
             let (t1, c1) = tool_parser.push_reasoning(&raw_tail);
             let (t2, c2) = tool_parser.finish_with_length(hit_length);
@@ -4726,6 +4819,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     wire_ok = emit_openai_calls(stream, &c1, &mut tool_parser.next_call_idx, &mut role_sent);
                 }
             }
+            let hit_length = !hit_stop && comp_toks >= params.max_tokens;
             let flt_tail = stop_flt.finish();
             let (p1, c1) = tool_parser.push_content(&flt_tail);
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
@@ -4824,13 +4918,13 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     in_think = false;
                     return true;
                 }
-                let raw_b = state.tok.decode_token_bytes(tok);
+                let raw_b = state.tok.decode_token_bytes_slice(tok);
                 if in_think {
                     reasoning_toks += 1;
-                    reasoning.push_str(&think_dec.push_bytes(&raw_b));
+                    reasoning.push_str(&think_dec.push_bytes(raw_b));
                     true
                 } else {
-                    let piece = ans_dec.push_bytes(&raw_b);
+                    let piece = ans_dec.push_bytes(raw_b);
                     if piece.is_empty() { return true; }
                     let (emit, stopped) = stop_flt.push(&piece);
                     content.push_str(&emit);
@@ -5095,8 +5189,8 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
                     lp_vals.push(lps.get(i).copied().flatten());
                 }
                 let mut gen_dec = Utf8StreamDecoder::default();
-                let gen_b = state.tok.decode_token_bytes(next_tok);
-                let mut gen_txt = gen_dec.push_bytes(&gen_b);
+                let gen_b = state.tok.decode_token_bytes_slice(next_tok);
+                let mut gen_txt = gen_dec.push_bytes(gen_b);
                 gen_txt.push_str(&gen_dec.finish());
                 if include_next {
                     tok_pieces.push(state.tok.decode_token(next_tok));
@@ -5194,8 +5288,8 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
             false,
             |tok| {
                 if tok == TOKEN_THINK_END { return true; }
-                let raw_b = state.tok.decode_token_bytes(tok);
-                let piece = dec.push_bytes(&raw_b);
+                let raw_b = state.tok.decode_token_bytes_slice(tok);
+                let piece = dec.push_bytes(raw_b);
                 if piece.is_empty() { return true; }
                 let (emit, stopped) = stop_flt.push(&piece);
                 if stopped { hit_stop = true; }
@@ -5279,8 +5373,8 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
         let mut text = String::new();
         let (comp_toks, aborted) = run_generation(stream, state, lease, prompt_ids, Vec::new(), &params, 0, false, |tok| {
             if tok == TOKEN_THINK_END { return true; }
-            let raw_b = state.tok.decode_token_bytes(tok);
-            let piece = dec.push_bytes(&raw_b);
+            let raw_b = state.tok.decode_token_bytes_slice(tok);
+            let piece = dec.push_bytes(raw_b);
             if piece.is_empty() { return true; }
             let (emit, stopped) = stop_flt.push(&piece);
             text.push_str(&emit);
@@ -5668,9 +5762,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                     in_think = false;
                     return true;
                 }
-                let raw_b = state.tok.decode_token_bytes(tok);
+                let raw_b = state.tok.decode_token_bytes_slice(tok);
                 if in_think {
-                    let piece = think_dec.push_bytes(&raw_b);
+                    let piece = think_dec.push_bytes(raw_b);
                     if !piece.is_empty() {
                         let (t_emit, calls) = tool_parser.push_reasoning(&piece);
                         if !t_emit.is_empty() {
@@ -5714,7 +5808,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                     }
                     true
                 } else {
-                    let piece = ans_dec.push_bytes(&raw_b);
+                    let piece = ans_dec.push_bytes(raw_b);
                     if piece.is_empty() { return true; }
                     let (emit, stopped) = stop_flt.push(&piece);
                     if stopped { hit_stop = true; }
@@ -5769,8 +5863,8 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        let hit_length = !hit_stop && comp_toks >= params.max_tokens;
         if in_think {
+            let hit_length = !hit_stop && comp_toks >= params.max_tokens;
             let raw_tail = think_dec.finish();
             let (t1, c1) = tool_parser.push_reasoning(&raw_tail);
             let (t2, c2) = tool_parser.finish_with_length(hit_length);
@@ -5824,6 +5918,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                     let _ = emit_anth_calls(stream, &c1, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
                 }
             }
+            let hit_length = !hit_stop && comp_toks >= params.max_tokens;
             let flt_tail = stop_flt.finish();
             let (p1, c1) = tool_parser.push_content(&flt_tail);
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
@@ -5909,12 +6004,12 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                     in_think = false;
                     return true;
                 }
-                let raw_b = state.tok.decode_token_bytes(tok);
+                let raw_b = state.tok.decode_token_bytes_slice(tok);
                 if in_think {
-                    think_text.push_str(&think_dec.push_bytes(&raw_b));
+                    think_text.push_str(&think_dec.push_bytes(raw_b));
                     true
                 } else {
-                    let piece = ans_dec.push_bytes(&raw_b);
+                    let piece = ans_dec.push_bytes(raw_b);
                     if piece.is_empty() { return true; }
                     let (emit, stopped) = stop_flt.push(&piece);
                     out_text.push_str(&emit);
@@ -6419,9 +6514,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     in_think = false;
                     return true;
                 }
-                let raw_b = state.tok.decode_token_bytes(tok);
+                let raw_b = state.tok.decode_token_bytes_slice(tok);
                 if in_think {
-                    let piece = think_dec.push_bytes(&raw_b);
+                    let piece = think_dec.push_bytes(raw_b);
                     if !piece.is_empty() {
                         let (t_emit, calls) = tool_parser.push_reasoning(&piece);
                         think_text.push_str(&t_emit);
@@ -6441,7 +6536,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     }
                     return true;
                 }
-                let piece = ans_dec.push_bytes(&raw_b);
+                let piece = ans_dec.push_bytes(raw_b);
                 if piece.is_empty() { return true; }
                 let (emit, stopped) = stop_flt.push(&piece);
                 if stopped { hit_stop = true; }
@@ -6513,7 +6608,6 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        let hit_length = !hit_stop && comp_toks >= params.max_tokens;
         let ensure_msg_idx = |msg_idx: &mut Option<usize>, next_idx: &mut usize, seq_ref: &mut usize, s: &mut TcpStream| -> usize {
             if let Some(i) = *msg_idx {
                 return i;
@@ -6529,6 +6623,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             i
         };
         if in_think {
+            let hit_length = !hit_stop && comp_toks >= params.max_tokens;
             let raw_t = think_dec.finish();
             let (t1, c1) = tool_parser.push_reasoning(&raw_t);
             let (t2, c2) = tool_parser.finish_with_length(hit_length);
@@ -6547,6 +6642,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 if st1 { hit_stop = true; }
                 tail.push_str(&e1);
             }
+            let hit_length = !hit_stop && comp_toks >= params.max_tokens;
             tail.push_str(&stop_flt.finish());
             let (p1, c1) = tool_parser.push_content(&tail);
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
@@ -6679,11 +6775,11 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 in_think = false;
                 return true;
             }
-            let raw_b = state.tok.decode_token_bytes(tok);
+            let raw_b = state.tok.decode_token_bytes_slice(tok);
             if in_think {
-                think_text.push_str(&think_dec.push_bytes(&raw_b));
+                think_text.push_str(&think_dec.push_bytes(raw_b));
             } else {
-                let piece = ans_dec.push_bytes(&raw_b);
+                let piece = ans_dec.push_bytes(raw_b);
                 if !piece.is_empty() {
                     let (e, st) = stop_flt.push(&piece);
                     out_text.push_str(&e);
@@ -6718,7 +6814,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         if !think_text.is_empty() {
             think_text = strip_reasoning_tool_blocks(&think_text);
         }
-        let hit_length = comp_toks >= params.max_tokens;
+        let hit_length = !hit_stop && comp_toks >= params.max_tokens;
         let mut tool_parse_failure: Option<ToolParseFailure> = None;
         match parse_model_tool_calls_ex(&out_text, &valid_tool_names) {
             ToolParseOutcome::Parsed { output: parsed } => {
@@ -7738,7 +7834,7 @@ fn compute_confidence_audit_for_reply(
         return Some(build_confidence_audit(gen_tokens, &lps, 0.25, 8, |sl| {
             let mut b = Vec::new();
             for &t in sl {
-                b.extend_from_slice(&state.tok.decode_token_bytes(t));
+                b.extend_from_slice(state.tok.decode_token_bytes_slice(t));
             }
             String::from_utf8_lossy(&b).into_owned()
         }));
@@ -7777,7 +7873,7 @@ fn compute_confidence_audit_for_reply(
     Some(build_confidence_audit(gen_tokens, gen_lps, 0.25, 8, |sl| {
         let mut b = Vec::new();
         for &t in sl {
-            b.extend_from_slice(&state.tok.decode_token_bytes(t));
+            b.extend_from_slice(state.tok.decode_token_bytes_slice(t));
         }
         String::from_utf8_lossy(&b).into_owned()
     }))
@@ -8551,13 +8647,13 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                                 in_think = false;
                                 return true;
                             }
-                            let raw_b = state.tok.decode_token_bytes(tok);
+                            let raw_b = state.tok.decode_token_bytes_slice(tok);
                             if in_think {
                                 reasoning_toks += 1;
-                                reasoning.push_str(&think_dec.push_bytes(&raw_b));
+                                reasoning.push_str(&think_dec.push_bytes(raw_b));
                                 true
                             } else {
-                                let piece = ans_dec.push_bytes(&raw_b);
+                                let piece = ans_dec.push_bytes(raw_b);
                                 if piece.is_empty() {
                                     return true;
                                 }
@@ -10703,5 +10799,103 @@ mod tests {
             validation_error_code("max_tokens", "max_tokens exceeds maximum allowed output tokens"),
             "invalid_parameter"
         );
+    }
+
+    #[test]
+    fn test_strip_dsml_scope_aware_and_preserves_boundary_whitespace() {
+        // 1. Literal close-invoke tag inside a parameter value must NOT leak trailing payload text.
+        let lit_close = "Before <｜DSML｜ invoke name=\"x\"><｜DSML｜ parameter name=\"doc\">example </｜DSML｜ invoke> payload</｜DSML｜ parameter></｜DSML｜ invoke> After";
+        let cleaned_ws = strip_dsml_tool_blocks_preserve_ws(lit_close);
+        assert_eq!(cleaned_ws, "Before  After");
+        assert!(!cleaned_ws.contains("payload"));
+
+        // 2. Unpaired literal open-invoke tag inside a parameter value must NOT swallow trailing prose.
+        let lit_open = "Start <｜DSML｜ invoke name=\"x\"><｜DSML｜ parameter name=\"doc\">```xml\n<｜DSML｜ invoke name=\"ghost\">\n```</｜DSML｜ parameter></｜DSML｜ invoke> End";
+        assert_eq!(strip_dsml_tool_blocks_preserve_ws(lit_open), "Start  End");
+
+        // 3. Nested parameter tags inside a parameter value are scoped cleanly by R2a.
+        let nested_param = "A <｜DSML｜ invoke name=\"x\"><｜DSML｜ parameter name=\"doc\"><｜DSML｜ parameter name=\"inner\">v</｜DSML｜ parameter></｜DSML｜ parameter></｜DSML｜ invoke> B";
+        assert_eq!(strip_dsml_tool_blocks_preserve_ws(nested_param), "A  B");
+
+        // 4. Streaming boundary whitespace is preserved (no `.trim()` gluing across chunks).
+        assert_eq!(
+            strip_dsml_tool_blocks_preserve_ws("hello <｜DSML｜ invoke name=\"ping\"/>"),
+            "hello "
+        );
+        assert_eq!(
+            strip_dsml_tool_blocks_preserve_ws("<｜DSML｜ invoke name=\"ping\"/> world"),
+            " world"
+        );
+        // Non-streaming wrapper still trims outer whitespace when markup was stripped.
+        assert_eq!(
+            strip_dsml_tool_blocks("hello <｜DSML｜ invoke name=\"ping\"/>"),
+            "hello"
+        );
+
+        // 5. Truncated unclosed invoke consumes cleanly to end of input.
+        let trunc = "Prefix:\n<｜DSML｜ invoke name=\"x\"><｜DSML｜ parameter name=\"p\">partial";
+        assert_eq!(strip_dsml_tool_blocks_preserve_ws(trunc), "Prefix:\n");
+        assert_eq!(strip_dsml_tool_blocks(trunc), "Prefix:");
+
+        // 6. Malformed-but-closed invoke still stops at its real closing tag.
+        let malformed_closed = "Head <｜DSML｜ invoke name=\"x\"><｜DSML｜ parameter>missing name</｜DSML｜ parameter></｜DSML｜ invoke> Tail";
+        assert_eq!(strip_dsml_tool_blocks_preserve_ws(malformed_closed), "Head  Tail");
+    }
+
+    #[test]
+    fn test_strip_dsml_mf1_mf2_mf3_reasoning_equivalence() {
+        // MF-1: standalone closed parameter followed by prose (including a later invoke/parameter).
+        let standalone_param = "Use <｜DSML｜ parameter name=\"x\">secret</｜DSML｜ parameter> to set x. Done.";
+        assert_eq!(strip_dsml_tool_blocks_preserve_ws(standalone_param), "Use  to set x. Done.");
+        assert_eq!(strip_dsml_tool_blocks(standalone_param), "Use  to set x. Done.");
+        assert_eq!(strip_reasoning_tool_blocks_preserve_ws(standalone_param), "Use  to set x. Done.");
+        assert_eq!(strip_reasoning_tool_blocks(standalone_param), "Use  to set x. Done.");
+        // MF-1b: standalone closed parameter followed by prose AND a later closed invoke with parameter
+        // must stop at the first depth-matched closing parameter tag (never jump across boundaries via r2b).
+        let standalone_then_invoke = "Use <｜DSML｜ parameter name=\"x\">secret</｜DSML｜ parameter> to set x. Ex: <｜DSML｜ invoke name=\"f\"><｜DSML｜ parameter name=\"y\">v</｜DSML｜ parameter></｜DSML｜ invoke> End.";
+        assert_eq!(strip_dsml_tool_blocks_preserve_ws(standalone_then_invoke), "Use  to set x. Ex:  End.");
+        assert_eq!(strip_dsml_tool_blocks(standalone_then_invoke), "Use  to set x. Ex:  End.");
+        assert_eq!(strip_reasoning_tool_blocks_preserve_ws(standalone_then_invoke), "Use  to set x. Ex:  End.");
+        assert_eq!(strip_reasoning_tool_blocks(standalone_then_invoke), "Use  to set x. Ex:  End.");
+        // Genuinely unclosed parameter with '=' still swallows in answer mode and stays bounded in reasoning.
+        let unclosed_param = "Use <｜DSML｜ parameter name=\"x\">partial";
+        assert_eq!(strip_dsml_tool_blocks_preserve_ws(unclosed_param), "Use ");
+        assert_eq!(strip_reasoning_tool_blocks_preserve_ws(unclosed_param), "Use partial");
+
+        // MF-2a: strip_mode must not cross-pair an inline `<invoke>` with an unrelated later `</calls>`.
+        let cross_close = "Before <｜DSML｜ invoke> keep prose </｜DSML｜ calls> after.";
+        let cross_out = strip_reasoning_tool_blocks_preserve_ws(cross_close);
+        assert_eq!(cross_out, "Before  keep prose  after.");
+        assert!(!cross_out.contains("DSML"));
+
+        // MF-2b: repeated same-class opening tags without matching outer close must not swallow `keep`.
+        let dup_calls = "<｜DSML｜ calls> keep <｜DSML｜ calls> inner </｜DSML｜ calls>";
+        assert_eq!(strip_reasoning_tool_blocks_preserve_ws(dup_calls), " keep ");
+        assert_eq!(strip_reasoning_tool_blocks(dup_calls), "keep");
+        assert_eq!(strip_dsml_tool_blocks_preserve_ws(dup_calls), " keep ");
+        let dup_invokes = "<｜DSML｜ invoke> keep <｜DSML｜ invoke> inner </｜DSML｜ invoke>";
+        assert_eq!(strip_reasoning_tool_blocks_preserve_ws(dup_invokes), " keep ");
+        assert_eq!(strip_reasoning_tool_blocks(dup_invokes), "keep");
+        // MF-2d: outer container close inside repeated unclosed invokes must still close the container
+        // (matching v1.18.6) instead of swallowing trailing prose `B`.
+        let calls_dup_invokes_close = "<｜DSML｜ calls><｜DSML｜ invoke name=\"a\"><｜DSML｜ invoke name=\"b\"></｜DSML｜ calls> B";
+        assert_eq!(strip_reasoning_tool_blocks_preserve_ws(calls_dup_invokes_close), " B");
+        assert_eq!(strip_reasoning_tool_blocks(calls_dup_invokes_close), "B");
+        assert_eq!(strip_dsml_tool_blocks_preserve_ws(calls_dup_invokes_close), " B");
+        assert_eq!(strip_dsml_tool_blocks(calls_dup_invokes_close), "B");
+
+        // MF-2c: properly nested same-class container still strips cleanly end-to-end.
+        let nested_calls = "A <｜DSML｜ calls> x <｜DSML｜ calls> inner </｜DSML｜ calls> y </｜DSML｜ calls> B";
+        assert_eq!(strip_reasoning_tool_blocks_preserve_ws(nested_calls), "A  B");
+
+        // MF-3: non-streaming `strip_reasoning_tool_blocks` trims when stripped so pure DSML + newlines
+        // becomes `""` (no blank thinking block), while `strip_reasoning_tool_blocks_preserve_ws` keeps ws.
+        let pure_dsml_nl = "\n<｜DSML｜ invoke name=\"ping\"/>\n";
+        assert_eq!(strip_reasoning_tool_blocks(pure_dsml_nl), "");
+        assert_eq!(strip_reasoning_tool_blocks_preserve_ws(pure_dsml_nl), "\n\n");
+        assert_eq!(strip_reasoning_tool_blocks_preserve_ws("hi <｜DSML｜ invoke name=\"ping\"/>"), "hi ");
+        assert_eq!(strip_reasoning_tool_blocks("hi <｜DSML｜ invoke name=\"ping\"/>"), "hi");
+        // Untouched whitespace-padded reasoning without DSML is returned verbatim.
+        assert_eq!(strip_reasoning_tool_blocks("  plain thought  "), "  plain thought  ");
     }
 }

@@ -634,7 +634,8 @@ static int post_dual_write_and_flag(
         if ((int)bytes1 <= r->max_inline) {
             ibv_wr_set_inline_data(r->qpx, slab + local_off1, bytes1);
         } else {
-            ibv_wr_set_sge(r->qpx, r->mr->lkey, (uintptr_t)(slab + local_off1), (uint32_t)bytes1);
+            uint32_t data_lkey = r->mr_ro ? r->mr_ro->lkey : r->mr->lkey;
+            ibv_wr_set_sge(r->qpx, data_lkey, (uintptr_t)(slab + local_off1), (uint32_t)bytes1);
         }
     }
     if (bytes2 > 0) {
@@ -644,7 +645,8 @@ static int post_dual_write_and_flag(
         if ((int)bytes2 <= r->max_inline) {
             ibv_wr_set_inline_data(r->qpx, slab + local_off2, bytes2);
         } else {
-            ibv_wr_set_sge(r->qpx, r->mr->lkey, (uintptr_t)(slab + local_off2), (uint32_t)bytes2);
+            uint32_t data_lkey = r->mr_ro ? r->mr_ro->lkey : r->mr->lkey;
+            ibv_wr_set_sge(r->qpx, data_lkey, (uintptr_t)(slab + local_off2), (uint32_t)bytes2);
         }
     }
     r->qpx->wr_id = epoch | (1ULL << 62);
@@ -2132,6 +2134,7 @@ typedef struct {
 /* Clean-room dynamic CUDA Driver VMM HOST_NUMA allocator (zero -lcuda link dep!).
  * Unlocks full 236 GB/s GPU read bandwidth on GB10 UMA RDMA slab vs 163 GB/s cudaHostRegisterMapped. */
 typedef int (*wf_cuInit_fn)(unsigned int);
+typedef int (*wf_cuCtxGetDevice_fn)(int*);
 typedef int (*wf_cuMemGetGran_fn)(size_t*, const void*, int);
 typedef int (*wf_cuMemCreate_fn)(uint64_t*, size_t, const void*, unsigned long long);
 typedef int (*wf_cuMemAddressReserve_fn)(uint64_t*, size_t, size_t, uint64_t, unsigned long long);
@@ -2172,6 +2175,7 @@ static void* ring4_try_alloc_host_numa_slab(size_t bytes, uint64_t* out_handle, 
     void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) return NULL;
     wf_cuInit_fn              p_init    = (wf_cuInit_fn)dlsym(lib, "cuInit");
+    wf_cuCtxGetDevice_fn      p_get_dev = (wf_cuCtxGetDevice_fn)dlsym(lib, "cuCtxGetDevice");
     wf_cuMemGetGran_fn        p_gran    = (wf_cuMemGetGran_fn)dlsym(lib, "cuMemGetAllocationGranularity");
     wf_cuMemCreate_fn         p_create  = (wf_cuMemCreate_fn)dlsym(lib, "cuMemCreate");
     wf_cuMemAddressReserve_fn p_reserve = (wf_cuMemAddressReserve_fn)dlsym(lib, "cuMemAddressReserve");
@@ -2180,29 +2184,41 @@ static void* ring4_try_alloc_host_numa_slab(size_t bytes, uint64_t* out_handle, 
     wf_cuMemUnmap_fn          p_unmap   = (wf_cuMemUnmap_fn)dlsym(lib, "cuMemUnmap");
     wf_cuMemRelease_fn        p_release = (wf_cuMemRelease_fn)dlsym(lib, "cuMemRelease");
     wf_cuMemAddressFree_fn    p_afree   = (wf_cuMemAddressFree_fn)dlsym(lib, "cuMemAddressFree");
+    void* out_ptr = NULL;
     if (!p_init || !p_gran || !p_create || !p_reserve || !p_map || !p_access || !p_unmap || !p_release || !p_afree) {
-        return NULL;
+        goto out_close;
     }
-    if (p_init(0) != 0) return NULL;
+    if (p_init(0) != 0) goto out_close;
+    int dev_id = 0;
+    if (p_get_dev) {
+        int cur_rc = p_get_dev(&dev_id);
+        if (cur_rc != 0 || dev_id < 0) {
+            fprintf(stderr, "[WenFeng Ring4] WARNING: cuCtxGetDevice failed (rc=%d dev=%d), falling back to device 0\n",
+                    cur_rc, dev_id);
+            dev_id = 0;
+        }
+    } else {
+        fprintf(stderr, "[WenFeng Ring4] WARNING: cuCtxGetDevice symbol unavailable, falling back to device 0\n");
+    }
     WfCuMemAllocationProp prop;
     memset(&prop, 0, sizeof(prop));
     prop.type = 1; /* CU_MEM_ALLOCATION_TYPE_PINNED */
     prop.location.type = 3; /* CU_MEM_LOCATION_TYPE_HOST_NUMA */
     prop.location.id = 0;
     size_t gran = 2ULL * 1024ULL * 1024ULL;
-    if (p_gran(&gran, &prop, 0 /* CU_MEM_ALLOC_GRANULARITY_MINIMUM */) != 0 || gran == 0) return NULL;
+    if (p_gran(&gran, &prop, 0 /* CU_MEM_ALLOC_GRANULARITY_MINIMUM */) != 0 || gran == 0) goto out_close;
     size_t aligned = ((bytes + gran - 1ULL) / gran) * gran;
     uint64_t handle = 0;
-    if (p_create(&handle, aligned, &prop, 0) != 0) return NULL;
+    if (p_create(&handle, aligned, &prop, 0) != 0) goto out_close;
     uint64_t ptr = 0;
     if (p_reserve(&ptr, aligned, gran, 0, 0) != 0) {
         p_release(handle);
-        return NULL;
+        goto out_close;
     }
     if (p_map(ptr, aligned, 0, handle, 0) != 0) {
         p_afree(ptr, aligned);
         p_release(handle);
-        return NULL;
+        goto out_close;
     }
     WfCuMemAccessDesc desc[2];
     memset(desc, 0, sizeof(desc));
@@ -2210,17 +2226,20 @@ static void* ring4_try_alloc_host_numa_slab(size_t bytes, uint64_t* out_handle, 
     desc[0].location.id = 0;
     desc[0].flags = 3; /* CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
     desc[1].location.type = 1; /* CU_MEM_LOCATION_TYPE_DEVICE */
-    desc[1].location.id = 0;
+    desc[1].location.id = dev_id;
     desc[1].flags = 3;
     if (p_access(ptr, aligned, desc, 2) != 0) {
         p_unmap(ptr, aligned);
         p_afree(ptr, aligned);
         p_release(handle);
-        return NULL;
+        goto out_close;
     }
     *out_handle = handle;
     *out_mapped_bytes = aligned;
-    return (void*)(uintptr_t)ptr;
+    out_ptr = (void*)(uintptr_t)ptr;
+out_close:
+    dlclose(lib);
+    return out_ptr;
 }
 
 static void ring4_free_slab(WenfengRing4Handle* h) {
@@ -2235,12 +2254,15 @@ static void ring4_free_slab(WenfengRing4Handle* h) {
             if (p_unmap)   p_unmap(ptr, h->slab_cumem_size);
             if (p_afree)   p_afree(ptr, h->slab_cumem_size);
             if (p_release) p_release(h->slab_cumem_handle);
+            dlclose(lib);
         }
     } else {
         free(h->slab);
     }
     h->slab = NULL;
     h->slab_is_cumem = 0;
+    h->slab_cumem_handle = 0;
+    h->slab_cumem_size = 0;
 }
 
 static inline void ring4_latch_fault(WenfengRing4Handle* h, int code) {
@@ -2371,9 +2393,29 @@ void* wenfeng_ring4_open(
 
     int unique_hcas = 4;
     if (init_all_rails(h->next_r, h->prev_r, next0, next1, prev0, prev1, h->slab, h->slab_bytes, gid_index, &unique_hcas) != 0) {
-        fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: init_all_rails failed (next=%s,%s prev=%s,%s gid=%d)\n",
-                rank, next0, next1, prev0, prev1, gid_index);
-        goto fail;
+        if (h->slab_is_cumem) {
+            fprintf(stderr, "[WenFeng Ring4 rank=%d] WARNING: init_all_rails failed on HOST_NUMA slab; releasing VMM slab and falling back to posix_memalign\n", rank);
+            ring4_free_slab(h);
+            int pm_rc = posix_memalign(&raw, 4096, h->slab_bytes);
+            if (pm_rc != 0) {
+                fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: posix_memalign(%zu bytes) fallback failed (rc=%d: %s)\n",
+                        rank, h->slab_bytes, pm_rc, strerror(pm_rc));
+                free(h);
+                return NULL;
+            }
+            memset(raw, 0, h->slab_bytes);
+            h->slab = (uint8_t*)raw;
+            unique_hcas = 4;
+            if (init_all_rails(h->next_r, h->prev_r, next0, next1, prev0, prev1, h->slab, h->slab_bytes, gid_index, &unique_hcas) != 0) {
+                fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: init_all_rails failed after posix_memalign fallback (next=%s,%s prev=%s,%s gid=%d)\n",
+                        rank, next0, next1, prev0, prev1, gid_index);
+                goto fail;
+            }
+        } else {
+            fprintf(stderr, "[WenFeng Ring4 rank=%d] ERROR: init_all_rails failed (next=%s,%s prev=%s,%s gid=%d)\n",
+                    rank, next0, next1, prev0, prev1, gid_index);
+            goto fail;
+        }
     }
     const RoceLinkConfig rcfg = load_roce_link_config(unique_hcas < 4);
 

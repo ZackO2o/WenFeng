@@ -2652,7 +2652,7 @@ void ntc_gemm_bf16_m16_n16_sm121_kernel(
 
 // 90x Faster 32-CTA Split-M BF16 Indexer Weight Projection (`[M, 5120] @ [32, 5120]^T -> [M, 32]`, 0-ULP, 0 spills!)
 // Replaces 1-CTA ntc_gemm_bf16_sm121_kernel (131-158 us -> ~2 us -> saves -1.02 to -1.24 ms/step!)
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(256, 2)
 void ntc_idx_wproj_bf16_m16_kernel(
     const __nv_bfloat16* __restrict__ X, // [M, 5120]
     const __nv_bfloat16* __restrict__ W, // [32, 5120]
@@ -2679,28 +2679,34 @@ void ntc_idx_wproj_bf16_m16_kernel(
         const float2 wf1 = __bfloat1622float2(pw[1]);
         const float2 wf2 = __bfloat1622float2(pw[2]);
         const float2 wf3 = __bfloat1622float2(pw[3]);
-        for (int i = 0; i < m_cnt; ++i) {
-            const uint4 xv = __ldg(reinterpret_cast<const uint4*>(X + static_cast<size_t>(m0 + i) * 5120ULL) + k8);
-            const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
-            const float2 xf0 = __bfloat1622float2(px[0]);
-            const float2 xf1 = __bfloat1622float2(px[1]);
-            const float2 xf2 = __bfloat1622float2(px[2]);
-            const float2 xf3 = __bfloat1622float2(px[3]);
-            float s = acc[i];
-            s = fmaf(xf0.x, wf0.x, fmaf(xf0.y, wf0.y, s));
-            s = fmaf(xf1.x, wf1.x, fmaf(xf1.y, wf1.y, s));
-            s = fmaf(xf2.x, wf2.x, fmaf(xf2.y, wf2.y, s));
-            s = fmaf(xf3.x, wf3.x, fmaf(xf3.y, wf3.y, s));
-            acc[i] = s;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (i < m_cnt) {
+                const uint4 xv = __ldg(reinterpret_cast<const uint4*>(X + static_cast<size_t>(m0 + i) * 5120ULL) + k8);
+                const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                const float2 xf0 = __bfloat1622float2(px[0]);
+                const float2 xf1 = __bfloat1622float2(px[1]);
+                const float2 xf2 = __bfloat1622float2(px[2]);
+                const float2 xf3 = __bfloat1622float2(px[3]);
+                float s = acc[i];
+                s = fmaf(xf0.x, wf0.x, fmaf(xf0.y, wf0.y, s));
+                s = fmaf(xf1.x, wf1.x, fmaf(xf1.y, wf1.y, s));
+                s = fmaf(xf2.x, wf2.x, fmaf(xf2.y, wf2.y, s));
+                s = fmaf(xf3.x, wf3.x, fmaf(xf3.y, wf3.y, s));
+                acc[i] = s;
+            }
         }
     }
 
     __shared__ float sm_red[8][16];
-    for (int i = 0; i < m_cnt; ++i) {
-        float v = acc[i];
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-        if (lane == 0) sm_red[wid][i] = v;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i < m_cnt) {
+            float v = acc[i];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+            if (lane == 0) sm_red[wid][i] = v;
+        }
     }
     __syncthreads();
     if (tid < m_cnt) {
@@ -5207,7 +5213,7 @@ __device__ __forceinline__ float2 ntc_cvt_e4m3x2_f32(uint32_t u16) {
 // 128 threads = 4 warps (4 rows/CTA), 2 lanes/block-32 = 512B contiguous DRAM burst/warp,
 // evict_first on W_q, hardware cvt.rn.f16x2.e4m3x2 -> FP32 FMA (zero FP16 overflow!), 0 SMEM, 0 spills!
 // ============================================================================
-__global__ __launch_bounds__(128, 4)
+__global__ __launch_bounds__(128, 2)
 void ntc_gemv_mxfp8_fp8_multi_kernel(
     const uint8_t* __restrict__ A_q,      // [M, a_stride]
     const uint8_t* __restrict__ A_s,      // [M, a_stride/32]
@@ -5300,13 +5306,24 @@ void ntc_gemv_mxfp8_fp8_multi_kernel(
         if (mt > 11) a11 += __shfl_down_sync(0xFFFFFFFFu, a11, off);
     }
     if (lane == 0) {
-        const float vals[12] = {a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11};
         const int yc = grp * y_grp_off + row;
-        for (int t = 0; t < mt; ++t) {
+        auto write_tok = [&](int t, float v) {
             const size_t yi = static_cast<size_t>(m0 + t) * y_stride + yc;
-            if (Y_bf16) Y_bf16[yi] = __float2bfloat16(vals[t]);
-            if (Y_f32)  Y_f32[yi]  = accum ? (Y_f32[yi] + vals[t]) : vals[t];
-        }
+            if (Y_bf16) Y_bf16[yi] = __float2bfloat16(v);
+            if (Y_f32)  Y_f32[yi]  = accum ? (Y_f32[yi] + v) : v;
+        };
+        write_tok(0, a0);
+        if (mt > 1)  write_tok(1, a1);
+        if (mt > 2)  write_tok(2, a2);
+        if (mt > 3)  write_tok(3, a3);
+        if (mt > 4)  write_tok(4, a4);
+        if (mt > 5)  write_tok(5, a5);
+        if (mt > 6)  write_tok(6, a6);
+        if (mt > 7)  write_tok(7, a7);
+        if (mt > 8)  write_tok(8, a8);
+        if (mt > 9)  write_tok(9, a9);
+        if (mt > 10) write_tok(10, a10);
+        if (mt > 11) write_tok(11, a11);
     }
     nr_pdl_launch_dependents();
 }
@@ -5315,7 +5332,7 @@ void ntc_gemv_mxfp8_fp8_multi_kernel(
 // 3b2. Blackwell sm_121a Direct-FP8 x VEC16_UE4M3 NVFP4 Warp-GEMV (M = 1..12, 1.83x less DRAM, 0 spills!)
 // 256B contiguous weight burst/warp + linear FP8 E4M3 micro-scales, zero activation re-quant loss!
 // ============================================================================
-__global__ __launch_bounds__(128, 4)
+__global__ __launch_bounds__(128, 2)
 void ntc_gemv_nvfp4_fp8_multi_kernel(
     const uint8_t* __restrict__ A_q,      // [M, a_stride] FP8 E4M3
     const uint8_t* __restrict__ A_s,      // [M, a_stride/32] UE8M0
@@ -5411,13 +5428,24 @@ void ntc_gemv_nvfp4_fp8_multi_kernel(
         if (mt > 11) a11 += __shfl_down_sync(0xFFFFFFFFu, a11, off);
     }
     if (lane == 0) {
-        const float vals[12] = {a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11};
         const int yc = grp * y_grp_off + row;
-        for (int t = 0; t < mt; ++t) {
+        auto write_tok = [&](int t, float v) {
             const size_t yi = static_cast<size_t>(m0 + t) * y_stride + yc;
-            if (Y_bf16) Y_bf16[yi] = __float2bfloat16(vals[t]);
-            if (Y_f32)  Y_f32[yi]  = accum ? (Y_f32[yi] + vals[t]) : vals[t];
-        }
+            if (Y_bf16) Y_bf16[yi] = __float2bfloat16(v);
+            if (Y_f32)  Y_f32[yi]  = accum ? (Y_f32[yi] + v) : v;
+        };
+        write_tok(0, a0);
+        if (mt > 1)  write_tok(1, a1);
+        if (mt > 2)  write_tok(2, a2);
+        if (mt > 3)  write_tok(3, a3);
+        if (mt > 4)  write_tok(4, a4);
+        if (mt > 5)  write_tok(5, a5);
+        if (mt > 6)  write_tok(6, a6);
+        if (mt > 7)  write_tok(7, a7);
+        if (mt > 8)  write_tok(8, a8);
+        if (mt > 9)  write_tok(9, a9);
+        if (mt > 10) write_tok(10, a10);
+        if (mt > 11) write_tok(11, a11);
     }
     nr_pdl_launch_dependents();
 }
@@ -5514,12 +5542,23 @@ void ntc_gemv_nvfp4_fp8_dual_qkv_kernel(
         if (mt > 11) a11 += __shfl_down_sync(0xFFFFFFFFu, a11, off);
     }
     if (lane == 0) {
-        const float vals[12] = {a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11};
         __nv_bfloat16* Y_dst = is_kv ? Y_kv : Y_qa;
         const int y_st = is_kv ? 512 : 1280;
-        for (int t = 0; t < mt; ++t) {
-            Y_dst[static_cast<size_t>(m0 + t) * y_st + row] = __float2bfloat16(vals[t]);
-        }
+        auto write_tok = [&](int t, float v) {
+            Y_dst[static_cast<size_t>(m0 + t) * y_st + row] = __float2bfloat16(v);
+        };
+        write_tok(0, a0);
+        if (mt > 1)  write_tok(1, a1);
+        if (mt > 2)  write_tok(2, a2);
+        if (mt > 3)  write_tok(3, a3);
+        if (mt > 4)  write_tok(4, a4);
+        if (mt > 5)  write_tok(5, a5);
+        if (mt > 6)  write_tok(6, a6);
+        if (mt > 7)  write_tok(7, a7);
+        if (mt > 8)  write_tok(8, a8);
+        if (mt > 9)  write_tok(9, a9);
+        if (mt > 10) write_tok(10, a10);
+        if (mt > 11) write_tok(11, a11);
     }
     nr_pdl_launch_dependents();
 }
@@ -5763,10 +5802,21 @@ void ntc_gemv_mxfp8_fp8_dual_qkv_kernel(
         if (mt > 11) a11 += __shfl_down_sync(0xFFFFFFFFu, a11, off);
     }
     if (lane == 0) {
-        const float vals[12] = {a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11};
-        for (int t = 0; t < mt; ++t) {
-            Y[static_cast<size_t>(m0 + t) * y_str + row] = __float2bfloat16(vals[t]);
-        }
+        auto write_tok = [&](int t, float v) {
+            Y[static_cast<size_t>(m0 + t) * y_str + row] = __float2bfloat16(v);
+        };
+        write_tok(0, a0);
+        if (mt > 1)  write_tok(1, a1);
+        if (mt > 2)  write_tok(2, a2);
+        if (mt > 3)  write_tok(3, a3);
+        if (mt > 4)  write_tok(4, a4);
+        if (mt > 5)  write_tok(5, a5);
+        if (mt > 6)  write_tok(6, a6);
+        if (mt > 7)  write_tok(7, a7);
+        if (mt > 8)  write_tok(8, a8);
+        if (mt > 9)  write_tok(9, a9);
+        if (mt > 10) write_tok(10, a10);
+        if (mt > 11) write_tok(11, a11);
     }
     nr_pdl_launch_dependents();
 }
