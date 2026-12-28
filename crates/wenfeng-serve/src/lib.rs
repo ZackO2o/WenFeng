@@ -630,11 +630,25 @@ fn write_sse_data(stream: &mut TcpStream, payload: &str) -> std::io::Result<()> 
     write_http_chunk(stream, &frame)
 }
 
+/// Wire-silence watermark before an Issue #73 data-level SSE heartbeat may fire: an actively
+/// streaming connection (last `data:` write < 4.5s ago) never gets redundant heartbeats, so the
+/// "0 heartbeats on an active stream" semantics of Issue #73 are preserved.
+const SSE_WIRE_IDLE_THRESHOLD: Duration = Duration::from_millis(4500);
+
+/// Cadence at which streaming loops re-evaluate the SSE data-heartbeat idle check.
+/// The check itself only emits when [`sse_wire_is_idle`] passes (>= `SSE_WIRE_IDLE_THRESHOLD` of
+/// wire silence), so re-evaluating every 500ms costs nothing on active streams while guaranteeing
+/// the first heartbeat after any silence onset lands within ~5.0s
+/// (`SSE_WIRE_IDLE_THRESHOLD + SSE_KEEPALIVE_CHECK_INTERVAL`). The previous 5s re-evaluation
+/// cadence could defer the first heartbeat to ~10s when the last real frame arrived 1.5-4.5s
+/// before a check point (live-measured 8.47s first data gap during long prefill/tool buffering).
+const SSE_KEEPALIVE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
 /// Returns `true` when no SSE frame has been written on this connection for at least `4.5s`.
 fn sse_wire_is_idle() -> bool {
     CONN_SSE_LAST_WRITE.with(|c| {
         c.borrow()
-            .map(|t| t.elapsed() >= Duration::from_millis(4500))
+            .map(|t| t.elapsed() >= SSE_WIRE_IDLE_THRESHOLD)
             .unwrap_or(true)
     })
 }
@@ -4232,7 +4246,8 @@ fn send_acquire_error_anthropic(stream: &mut TcpStream, err: AcquireError) -> st
 /// Unified token stream driver: runs either live 4-node GPU coordinator (`gpu_tx = Some`)
 /// or deterministic `--dry-verify` mode (`gpu_tx = None`), calling `on_tok(tok)` for each emitted token,
 /// `check_alive()` every 250ms/500ms for instant client-disconnect cancellation (including during `<think>`,
-/// `StreamToolParser` buffering, and long prefills!), and `on_idle()` every 5s for SSE `: keepalive`.
+/// `StreamToolParser` buffering, and long prefills!), and `on_idle()` every `SSE_KEEPALIVE_CHECK_INTERVAL`
+/// (500ms) so the first Issue #73 data heartbeat lands within ~5.0s of any wire-silence onset.
 fn run_generation_with_idle<F, I, A>(
     state: &AppState,
     lease: SlotLease,
@@ -4391,8 +4406,10 @@ where
                         }
                     }
                     // Periodic SSE keepalive even while tokens arrive (prevents client/proxy idle
-                    // timeouts during long buffered DSML write_file calls or `/v1/responses` `<think>`).
-                    if last_keepalive.elapsed() >= Duration::from_secs(5) {
+                    // timeouts during long buffered DSML tool calls or Responses-API buffering).
+                    // 500ms cadence: `on_idle` stays silent while the wire is active (<4.5s), but a
+                    // silence onset is never deferred past ~5.0s to the next heartbeat.
+                    if last_keepalive.elapsed() >= SSE_KEEPALIVE_CHECK_INTERVAL {
                         last_keepalive = Instant::now();
                         if !on_idle() {
                             return (comp_toks, true);
@@ -4419,7 +4436,7 @@ where
                     if !check_alive() {
                         return (comp_toks, true);
                     }
-                    if last_keepalive.elapsed() >= Duration::from_secs(5) {
+                    if last_keepalive.elapsed() >= SSE_KEEPALIVE_CHECK_INTERVAL {
                         last_keepalive = Instant::now();
                         if !on_idle() {
                             return (comp_toks, true);
@@ -12880,5 +12897,27 @@ mod tests {
         let j_resp = parse_json(&data_lines[2]["data: ".len()..]).expect("valid Responses in_progress JSON");
         assert_eq!(j_resp.get("type").and_then(|v| v.as_str()), Some("response.in_progress"));
         assert_eq!(j_resp.get("sequence_number").and_then(|v| v.as_i64()), Some(7));
+    }
+
+    #[test]
+    fn test_issue73_heartbeat_cadence_bounds_first_data_gap() {
+        // Issue #73 follow-up: with the old 5s check cadence, a last real frame landing 1.5-4.5s
+        // before a check point deferred the first data heartbeat to the NEXT 5s multiple while
+        // `sse_wire_is_idle()` was still <4.5s (live-measured 8.47s first gap). Tightening the
+        // check cadence to 500ms bounds the worst-case first gap at
+        // SSE_WIRE_IDLE_THRESHOLD + SSE_KEEPALIVE_CHECK_INTERVAL = 5.0s. The end-to-end timing is
+        // verified by live re-probe (hb-probe-protocols); this test pins the constants/semantics.
+        assert_eq!(SSE_KEEPALIVE_CHECK_INTERVAL, Duration::from_millis(500));
+        assert_eq!(SSE_WIRE_IDLE_THRESHOLD, Duration::from_millis(4500));
+        assert!(
+            SSE_WIRE_IDLE_THRESHOLD + SSE_KEEPALIVE_CHECK_INTERVAL <= Duration::from_millis(5_000),
+            "worst-case first-heartbeat gap must stay <= ~5.0s"
+        );
+        // "0 heartbeats on an active stream" semantics: a fresh wire write is NOT idle.
+        CONN_SSE_LAST_WRITE.with(|c| {
+            let prev = c.borrow_mut().replace(Instant::now());
+            assert!(!sse_wire_is_idle(), "active stream must report not-idle (no redundant heartbeat)");
+            *c.borrow_mut() = prev;
+        });
     }
 }
