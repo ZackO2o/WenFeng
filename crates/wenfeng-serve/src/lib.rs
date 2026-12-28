@@ -4009,6 +4009,51 @@ fn extract_multimodal_content(
             images.push(prep);
             continue;
         }
+        // Native Multi-Frame Video input (`video_url` / `input_video` / `{"type":"video","frames":[...]}`):
+        // expands up to 16 keyframes (default 8) directly into the 32L BF16 Vision Engine pipeline!
+        let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if ptype == "video_url" || ptype == "input_video" || ptype == "video" || part.get("video_url").is_some() {
+            if !allow_vision {
+                return Err("Video/vision inputs are not supported by this deployment (vision tensors not loaded).".into());
+            }
+            let max_frames = part
+                .get("max_frames")
+                .or_else(|| part.get("video_url").and_then(|vu| vu.get("max_frames")))
+                .and_then(|v| v.as_i64())
+                .map(|n| n.clamp(1, 16) as usize)
+                .unwrap_or(8);
+            let frame_srcs: Vec<ImageSource> = if let Some(frames_arr) = part.get("frames").and_then(|v| v.as_arr()) {
+                let mut srcs = Vec::new();
+                for f in frames_arr.iter().take(max_frames) {
+                    if let Some(u) = f.as_str() {
+                        srcs.push(parse_image_url_str(u));
+                    } else if let Some(s) = extract_image_source_from_part(f) {
+                        srcs.push(s);
+                    }
+                }
+                if srcs.is_empty() {
+                    return Err("video 'frames' array contains no valid image URLs or data URIs".into());
+                }
+                srcs
+            } else {
+                let vurl = part
+                    .get("video_url")
+                    .and_then(|vu| vu.as_str().or_else(|| vu.get("url").and_then(|x| x.as_str())))
+                    .or_else(|| part.get("url").and_then(|x| x.as_str()))
+                    .ok_or_else(|| "video content block missing 'video_url.url' or 'frames'".to_string())?;
+                let vsrc = parse_image_url_str(vurl);
+                vision::extract_video_keyframes(&vsrc, max_frames)?
+            };
+            for fsrc in &frame_srcs {
+                let prep = prepare_image(fsrc, &vc)?;
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                out.push_str(IMG_SENTINEL);
+                images.push(prep);
+            }
+            continue;
+        }
         if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
             if has_image_special_token(t) {
                 return Err("Text block contains image placeholder '[图像]': images must be provided as image content blocks.".into());
@@ -4433,11 +4478,12 @@ fn handle_health(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
     // live-GPU head has dead ranks.
     let workers_alive = m.cluster_workers_alive.load(Ordering::Relaxed);
     let (status_line, status_word) = health_status(live_gpu, workers_alive);
+    let pressure = state.sched.update_pressure_level(used_p, total_pages, active, waiting as usize);
     let body = format!(
-        "{{\"status\":\"{status_word}\",\"engine\":\"WenFeng\",\"version\":\"{}\",\"live_gpu\":{},\"workers_alive\":{},\"gpu_name\":\"{}\",\"gpu_temp_c\":{},\"gpu_clock_mhz\":{},\"vision\":{},\"mode\":\"{}\",\"max_concurrency\":{},\"active_slots\":{},\"waiting_requests\":{},\"kv_pages_used\":{},\"kv_pages_free\":{},\"kv_pool_used_pages\":{},\"kv_pool_total_pages\":{},\"prefix_cached_blocks\":{},\"prefix_hits\":{},\"swa_bridge_hits\":{},\"prefix_tokens_saved\":{},\"radix_leaves\":{},\"watchdog_tripped\":{},\"watchdog_total_trips\":{},\"mem_available_mib\":{},\"swap_used_mib\":{},\"vocab_size\":{}}}",
+        "{{\"status\":\"{status_word}\",\"engine\":\"WenFeng\",\"version\":\"{}\",\"live_gpu\":{},\"workers_alive\":{},\"gpu_name\":\"{}\",\"gpu_temp_c\":{},\"gpu_clock_mhz\":{},\"vision\":{},\"mode\":\"{}\",\"pressure_level\":\"{}\",\"max_concurrency\":{},\"active_slots\":{},\"waiting_requests\":{},\"kv_pages_used\":{},\"kv_pages_free\":{},\"kv_pool_used_pages\":{},\"kv_pool_total_pages\":{},\"prefix_cached_blocks\":{},\"prefix_hits\":{},\"swa_bridge_hits\":{},\"prefix_tokens_saved\":{},\"radix_leaves\":{},\"watchdog_tripped\":{},\"watchdog_total_trips\":{},\"mem_available_mib\":{},\"swap_used_mib\":{},\"vocab_size\":{}}}",
         env!("CARGO_PKG_VERSION"),
         live_gpu, workers_alive, json_escape(&gt.gpu_name), temp_json, clk_json,
-        state.has_vision, state.sched.cfg.mode.label(), state.sched.cfg.max_concurrency,
+        state.has_vision, state.sched.cfg.mode.label(), pressure.as_str(), state.sched.cfg.max_concurrency,
         active, waiting, used_p, free_p, used_p, total_pages, cached_blks, p_hits, bridge_hits, p_saved, radix_leaves,
         wd_tripped, wd_trips, avail_mib, swap_mib, state.tok.vocab_size()
     );
@@ -4919,18 +4965,25 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             if text.is_empty() {
                 return true;
             }
-            let role_pfx = if !*role_sent {
-                *role_sent = true;
-                "\"role\":\"assistant\","
-            } else {
-                ""
-            };
-            let chunk = format!(
-                "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{{role_pfx}\"{field}\":\"{}\"}},\"finish_reason\":null}}]}}",
-                unix_ts(),
-                json_escape(text)
-            );
-            write_sse_data(st, &chunk).is_ok()
+            // Split large buffered text/reasoning flushes into <= 4 KiB UTF-8-safe SSE chunks so NO
+            // single `data: {...}` line ever exceeds downstream 64 KiB line scanners!
+            for slice in split_utf8_chunks(text, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                let role_pfx = if !*role_sent {
+                    *role_sent = true;
+                    "\"role\":\"assistant\","
+                } else {
+                    ""
+                };
+                let chunk = format!(
+                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{{role_pfx}\"{field}\":\"{}\"}},\"finish_reason\":null}}]}}",
+                    unix_ts(),
+                    json_escape(slice)
+                );
+                if write_sse_data(st, &chunk).is_err() {
+                    return false;
+                }
+            }
+            true
         };
 
         let (comp_toks, aborted) = run_generation_with_idle(
@@ -5961,6 +6014,24 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             write_anthropic_sse(st, "content_block_start", &blk)
         };
 
+        let emit_anth_text = |st: &mut TcpStream, bidx: usize, is_t: bool, text: &str| -> std::io::Result<()> {
+            for slice in split_utf8_chunks(text, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                let ev = if is_t {
+                    format!(
+                        "{{\"type\":\"content_block_delta\",\"index\":{bidx},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{}\"}}}}",
+                        json_escape(slice)
+                    )
+                } else {
+                    format!(
+                        "{{\"type\":\"content_block_delta\",\"index\":{bidx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
+                        json_escape(slice)
+                    )
+                };
+                write_anthropic_sse(st, "content_block_delta", &ev)?;
+            }
+            Ok(())
+        };
+
         let emit_anth_calls = |st: &mut TcpStream,
                                calls: &[ParsedToolCall],
                                bidx: &mut usize,
@@ -6032,11 +6103,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                             }
                             block_open = true;
                         }
-                        let ev = format!(
-                            "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{}\"}}}}",
-                            json_escape(&combined)
-                        );
-                        if write_anthropic_sse(&mut stream_cell.borrow_mut(), "content_block_delta", &ev).is_err() {
+                        if emit_anth_text(&mut stream_cell.borrow_mut(), block_idx, true, &combined).is_err() {
                             io_failed.set(true);
                             return false;
                         }
@@ -6084,11 +6151,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                                 }
                                 block_open = true;
                             }
-                            let ev = format!(
-                                "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{}\"}}}}",
-                                json_escape(&t_emit)
-                            );
-                            if write_anthropic_sse(&mut stream_cell.borrow_mut(), "content_block_delta", &ev).is_err() {
+                            if emit_anth_text(&mut stream_cell.borrow_mut(), block_idx, true, &t_emit).is_err() {
                                 io_failed.set(true);
                                 return false;
                             }
@@ -6130,11 +6193,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                             }
                             block_open = true;
                         }
-                        let ev = format!(
-                            "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
-                            json_escape(&prose_now)
-                        );
-                        if write_anthropic_sse(&mut stream_cell.borrow_mut(), "content_block_delta", &ev).is_err() {
+                        if emit_anth_text(&mut stream_cell.borrow_mut(), block_idx, false, &prose_now).is_err() {
                             io_failed.set(true);
                             return false;
                         }
@@ -6185,11 +6244,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                     let _ = open_block(stream, block_idx, true);
                     block_open = true;
                 }
-                let ev = format!(
-                    "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{}\"}}}}",
-                    json_escape(&think_tail)
-                );
-                let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
+                let _ = emit_anth_text(stream, block_idx, true, &think_tail);
             }
             if block_open {
                 let sig = format!("{sig_prefix}_{block_idx}");
@@ -6216,11 +6271,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                         let _ = open_block(stream, block_idx, false);
                         block_open = true;
                     }
-                    let ev = format!(
-                        "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
-                        json_escape(&p1)
-                    );
-                    let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
+                    let _ = emit_anth_text(stream, block_idx, false, &p1);
                 }
                 if !c1.is_empty() {
                     emitted_tool_use = true;
@@ -6237,11 +6288,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                     let _ = open_block(stream, block_idx, false);
                     block_open = true;
                 }
-                let ev = format!(
-                    "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}",
-                    json_escape(&rem_prose)
-                );
-                let _ = write_anthropic_sse(stream, "content_block_delta", &ev);
+                let _ = emit_anth_text(stream, block_idx, false, &rem_prose);
             }
             let mut rem_calls = c1;
             rem_calls.extend(c2);
@@ -6897,14 +6944,16 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                         }
                     };
                     full_text.push_str(&prose);
-                    let s_td = next_seq(&mut seq_no);
-                    let d_ev = format!(
-                        "{{\"type\":\"response.output_text.delta\",\"sequence_number\":{s_td},\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"delta\":\"{}\"}}",
-                        json_escape(&prose)
-                    );
-                    if write_anthropic_sse(&mut stream_cell.borrow_mut(), "response.output_text.delta", &d_ev).is_err() {
-                        io_failed.set(true);
-                        return false;
+                    for slice in split_utf8_chunks(&prose, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                        let s_td = next_seq(&mut seq_no);
+                        let d_ev = format!(
+                            "{{\"type\":\"response.output_text.delta\",\"sequence_number\":{s_td},\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"delta\":\"{}\"}}",
+                            json_escape(slice)
+                        );
+                        if write_anthropic_sse(&mut stream_cell.borrow_mut(), "response.output_text.delta", &d_ev).is_err() {
+                            io_failed.set(true);
+                            return false;
+                        }
                     }
                 }
                 if !calls.is_empty()
@@ -6987,12 +7036,14 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             if !rem.is_empty() {
                 let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, &mut seq_no, stream);
                 full_text.push_str(&rem);
-                let s_td = next_seq(&mut seq_no);
-                let d_ev = format!(
-                    "{{\"type\":\"response.output_text.delta\",\"sequence_number\":{s_td},\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"delta\":\"{}\"}}",
-                    json_escape(&rem)
-                );
-                let _ = write_anthropic_sse(stream, "response.output_text.delta", &d_ev);
+                for slice in split_utf8_chunks(&rem, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                    let s_td = next_seq(&mut seq_no);
+                    let d_ev = format!(
+                        "{{\"type\":\"response.output_text.delta\",\"sequence_number\":{s_td},\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"delta\":\"{}\"}}",
+                        json_escape(slice)
+                    );
+                    let _ = write_anthropic_sse(stream, "response.output_text.delta", &d_ev);
+                }
             }
             let mut all_c = c1;
             all_c.extend(c2);
@@ -9535,20 +9586,22 @@ fn handle_chat_completions_swarm_slash(
             if text.is_empty() || io_failed.get() {
                 return !io_failed.get();
             }
-            let role_pfx = if !*role_sent {
-                *role_sent = true;
-                "\"role\":\"assistant\","
-            } else {
-                ""
-            };
-            let chunk = format!(
-                "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{{role_pfx}\"{field}\":\"{}\"}},\"finish_reason\":null}}]}}",
-                unix_ts(),
-                json_escape(text)
-            );
-            if write_sse_data(&mut stream_cell.borrow_mut(), &chunk).is_err() {
-                io_failed.set(true);
-                return false;
+            for slice in split_utf8_chunks(text, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                let role_pfx = if !*role_sent {
+                    *role_sent = true;
+                    "\"role\":\"assistant\","
+                } else {
+                    ""
+                };
+                let chunk = format!(
+                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{{role_pfx}\"{field}\":\"{}\"}},\"finish_reason\":null}}]}}",
+                    unix_ts(),
+                    json_escape(slice)
+                );
+                if write_sse_data(&mut stream_cell.borrow_mut(), &chunk).is_err() {
+                    io_failed.set(true);
+                    return false;
+                }
             }
             true
         };
@@ -9559,8 +9612,8 @@ fn handle_chat_completions_swarm_slash(
             Ok(r) => r,
             Err(e) => {
                 let err_ev = format!(
-                    "{{\"error\":{{\"message\":\"Swarm dispatch failed: {:?}\",\"type\":\"server_error\",\"code\":\"swarm_error\"}}}}",
-                    e
+                    "{{\"error\":{{\"message\":\"Swarm dispatch failed: {}\",\"type\":\"server_error\",\"code\":\"swarm_error\"}}}}",
+                    json_escape(&format!("{e:?}"))
                 );
                 let _ = write_sse_data(&mut stream_cell.borrow_mut(), &err_ev);
                 let _ = finish_sse(&mut stream_cell.borrow_mut());
@@ -9583,8 +9636,8 @@ fn handle_chat_completions_swarm_slash(
             Ok(l) => l,
             Err(e) => {
                 let err_ev = format!(
-                    "{{\"error\":{{\"message\":\"Coordinator slot unavailable: {:?}\",\"type\":\"server_error\",\"code\":\"swarm_error\"}}}}",
-                    e
+                    "{{\"error\":{{\"message\":\"Coordinator slot unavailable: {}\",\"type\":\"server_error\",\"code\":\"swarm_error\"}}}}",
+                    json_escape(&format!("{e:?}"))
                 );
                 let _ = write_sse_data(&mut stream_cell.borrow_mut(), &err_ev);
                 let _ = finish_sse(&mut stream_cell.borrow_mut());
@@ -10328,16 +10381,23 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         let _ = thread::Builder::new().name("wenfeng-telemetry".into()).spawn(move || {
             let mut stuck_clk_streak = 0u32;
             let mut last_relock = Instant::now() - Duration::from_secs(60);
+            let mut idle_ticks = 0u32;
             loop {
-                thread::sleep(Duration::from_secs(2));
+                let sleep_secs = if idle_ticks >= 5 { 15 } else { 2 };
+                thread::sleep(Duration::from_secs(sleep_secs));
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let snap = probe_gpu_telemetry_once();
                     let tot = metrics_bg.requests_total.load(Ordering::Relaxed);
                     let fin = metrics_bg
                         .requests_completed
                         .load(Ordering::Relaxed)
                         .saturating_add(metrics_bg.requests_aborted.load(Ordering::Relaxed));
                     let active_now = tot.saturating_sub(fin);
+                    if active_now > 0 {
+                        idle_ticks = 0;
+                    } else {
+                        idle_ticks = idle_ticks.saturating_add(1).min(100);
+                    }
+                    let snap = probe_gpu_telemetry_once();
                     // Detect GB10 EC-mailbox stuck GPU clock bug (500-850 MHz under active load) & auto-relock!
                     if active_now > 0 {
                         if let Some(clk) = snap.gpu_clock_mhz {
@@ -11964,5 +12024,34 @@ mod tests {
             "response_format"
         );
         assert_eq!(responses_json_schema_error_param(&p("{}")), "response_format");
+    }
+
+    #[test]
+    fn test_sse_large_text_chunking_and_video_frames_expansion() {
+        // 1. Verify 128 KiB UTF-8 text chunks cleanly into <= 4 KiB slices with lossless reassembly
+        let big = "中文测试ABC\n".repeat(12_000);
+        assert!(big.len() > 100_000);
+        let chunks = split_utf8_chunks(&big, SSE_TOOL_ARGS_CHUNK_BYTES);
+        assert!(chunks.len() > 20);
+        for c in &chunks {
+            assert!(c.len() <= SSE_TOOL_ARGS_CHUNK_BYTES);
+            let payload = format!(r#"{{"delta":{{"content":"{}"}}}}"#, json_escape(c));
+            assert!(payload.len() < 16_384, "every SSE JSON line must stay well under 64 KiB");
+            assert!(parse_json(&payload).is_ok(), "every chunked SSE payload must be valid JSON");
+        }
+        assert_eq!(chunks.concat(), big);
+
+        // 2. Verify native multi-frame video (`{"type":"video","frames":[...]}`) expands into Vision frames
+        // 1x1 valid PNG (67 bytes, red pixel) base64
+        const PNG_1X1: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+        let msg = parse_json(&format!(
+            r#"[{{"type":"text","text":"Describe motion"}},{{"type":"video","max_frames":2,"frames":["{PNG_1X1}","{PNG_1X1}","{PNG_1X1}"]}}]"#
+        ))
+        .unwrap();
+        let (txt, imgs) = extract_multimodal_content(Some(&msg), true).expect("video frames must expand");
+        assert_eq!(imgs.len(), 2, "max_frames=2 must cap expanded video frames");
+        assert_eq!(txt.matches(IMG_SENTINEL).count(), 2);
+        // When vision is disabled, video blocks fail closed with a clear error
+        assert!(extract_multimodal_content(Some(&msg), false).is_err());
     }
 }

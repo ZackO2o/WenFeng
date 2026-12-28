@@ -755,6 +755,7 @@ pub struct ResidentClusterEngine {
     tiered_kv: TieredKvStore,
     tree_active: bool,
     active_batch_has_plugins: bool,
+    active_batch_has_lora: bool,
     last_uniform_plugins: Option<(i32, u32, i32, u32, usize)>,
     hidden_probe_active: bool,
     vocab_mask_set: bool,
@@ -1357,6 +1358,7 @@ impl ResidentClusterEngine {
                 },
                 tree_active: false,
                 active_batch_has_plugins: false,
+                active_batch_has_lora: false,
                 last_uniform_plugins: None,
                 hidden_probe_active: false,
                 vocab_mask_set: false,
@@ -2055,13 +2057,24 @@ impl ResidentClusterEngine {
             let kv_key = PrefixHash128::from_tokens(&key_toks);
             let path = format!("{}/{snap_name}/rank{}.kvbin", default_state_snapshot_dir(), self.rank);
             let cached_blob = self.tiered_kv.get(kv_key).map(|(_, _, b)| b);
+            let from_tiered_cache = cached_blob.is_some();
+            let mut disk_blob_opt: Option<Vec<u8>> = None;
             let mut reader_box: Box<dyn Read> = if let Some(blob) = cached_blob {
                 Box::new(std::io::Cursor::new(blob))
             } else {
-                Box::new(std::io::BufReader::with_capacity(
-                    4 * 1024 * 1024,
-                    std::fs::File::open(&path).map_err(|e| format!("open {path}: {e}"))?,
-                ))
+                // Populate L2 1 MiB Slab / L3 O_DIRECT NVMe cache for snapshots <= 64 MiB so repeated
+                // `/v1/states` loads bypass filesystem overhead on all 4 ranks.
+                let fmeta_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
+                if fmeta_len <= 64 * 1024 * 1024 {
+                    let raw = std::fs::read(&path).map_err(|e| format!("read {path}: {e}"))?;
+                    disk_blob_opt = Some(raw.clone());
+                    Box::new(std::io::Cursor::new(raw))
+                } else {
+                    Box::new(std::io::BufReader::with_capacity(
+                        4 * 1024 * 1024,
+                        std::fs::File::open(&path).map_err(|e| format!("open {path}: {e}"))?,
+                    ))
+                }
             };
             let mut csum = 0xcbf2_9ce4_8422_2325u64;
             let mut read_bytes = 0u64;
@@ -2145,6 +2158,12 @@ impl ResidentClusterEngine {
             };
             if rc != 0 {
                 return Err(format!("import_slot_swa_state rc={rc}"));
+            }
+            if !from_tiered_cache {
+                if let Some(raw) = disk_blob_opt {
+                    let total_pages: usize = page_tables.iter().map(|pt| pt.len()).sum();
+                    let _ = self.tiered_kv.put(kv_key, total_pages, &raw);
+                }
             }
             Ok(read_bytes)
         }
@@ -2891,7 +2910,8 @@ impl ResidentClusterEngine {
         glp_ids: &[i32],
         glp_alphas: &[f32],
     ) -> Result<(), String> {
-        let now_active = lora_ids.iter().any(|&x| x > 0) || glp_ids.iter().any(|&x| x > 0);
+        let now_has_lora = lora_ids.iter().any(|&x| x > 0);
+        let now_active = now_has_lora || glp_ids.iter().any(|&x| x > 0);
         if !now_active && !self.active_batch_has_plugins {
             return Ok(());
         }
@@ -2954,6 +2974,7 @@ impl ResidentClusterEngine {
             }
         }
         self.active_batch_has_plugins = now_active;
+        self.active_batch_has_lora = now_has_lora;
         self.last_uniform_plugins = if now_active && is_uniform {
             Some((lora_ids[0], lora_scales[0].to_bits(), glp_ids[0], glp_alphas[0].to_bits(), m_upload))
         } else {
@@ -4002,6 +4023,7 @@ impl ResidentClusterEngine {
                             (lids, lscs, gids, gals)
                         };
                         self.active_batch_has_plugins = true;
+                        self.active_batch_has_lora = lora_ids.iter().any(|&x| x > 0);
                         #[cfg(target_os = "linux")]
                         unsafe {
                             let rc = wenfeng_kernels::nr_engine_set_batch_plugins(
@@ -4016,6 +4038,7 @@ impl ResidentClusterEngine {
                         }
                     } else {
                         self.active_batch_has_plugins = false;
+                        self.active_batch_has_lora = false;
                         #[cfg(target_os = "linux")]
                         unsafe {
                             let rc = wenfeng_kernels::nr_engine_set_batch_plugins(
@@ -4800,7 +4823,13 @@ impl ResidentClusterEngine {
         #[cfg(target_os = "linux")]
         {
             let b = slots.len();
-            let blk_eff = match blk { 9 => 9usize, 7 => 7usize, _ => DSPARK_BLOCK_SIZE };
+            let blk_eff = match blk {
+                2 => 2usize,
+                3 => 3usize,
+                9 => 9usize,
+                7 => 7usize,
+                _ => DSPARK_BLOCK_SIZE,
+            };
             let steps_eff = if max_steps == 0 || max_steps > blk_eff { blk_eff } else { max_steps };
             if b == 1 {
                 let it = inv_temps.and_then(|v| v.first().copied()).unwrap_or(0.0);
@@ -4855,20 +4884,21 @@ impl ResidentClusterEngine {
                 if rc != 0 { return Err(format!("dspark_base_logits_multi_k rc={rc}")); }
             }
 
-            // Wide-Batch ForeSpark Cumulative Survival Pruning (`j >= 1` floor)!
-            // Lets high-acceptance Code/JSON/Swarm slots sail through 5..7 neural tokens while pruning hard prose early!
+            // Analytical MoE Marginal-Cost Survival Pruning (`j >= 1` floor across C=2..C=32):
+            // Cuts low-probability tail draft rows whose unique MoE expert DRAM cost exceeds expected
+            // token yield, while keeping high-confidence Code/JSON chains at full depth (0-ULP lossless!).
             let is_sampled = inv_temps.map(|its| its.iter().any(|&v| v > 0.0)).unwrap_or(false);
             let surv_min_j: usize = if b <= 4 {
                 rcfg.surv_min_j_c2.or(rcfg.surv_min_j).unwrap_or(1)
             } else {
-                rcfg.surv_min_j.unwrap_or(if is_sampled { 1 } else { 2 })
+                rcfg.surv_min_j.unwrap_or(1)
             };
-            let surv_tau: f32 = if b >= 24 {
-                rcfg.surv_tau_c16.or(rcfg.surv_tau).unwrap_or(if is_sampled { 0.22 } else { 0.10 })
+            let surv_tau: f32 = if b >= 16 {
+                rcfg.surv_tau_c16.or(rcfg.surv_tau).unwrap_or(if is_sampled { 0.22 } else { 0.11 })
             } else if b >= 6 {
-                rcfg.surv_tau.unwrap_or(if is_sampled { 0.20 } else { 0.08 })
+                rcfg.surv_tau.unwrap_or(if is_sampled { 0.24 } else { 0.20 })
             } else {
-                rcfg.surv_tau_c2.unwrap_or(if is_sampled { 0.20 } else { 0.14 })
+                rcfg.surv_tau_c2.or(rcfg.surv_tau).unwrap_or(if is_sampled { 0.24 } else { 0.22 })
             };
             let mut drafts: Vec<Vec<i32>> = vec![Vec::with_capacity(steps_eff); b];
             let mut slot_pruned = vec![false; b];
@@ -5208,9 +5238,10 @@ impl ResidentClusterEngine {
                     } else {
                         0i32
                     };
-                    // Unlock FULL 1M-Context SEG_GRAPH (including M=1 for 100% BINV=1 T=0 cold vs cached parity!)
+                    // Unlock FULL 1M-Context SEG_GRAPH (including GLP-only batches like DeepSeek-V4.1-Flash-uncensored!
+                    // Only PEFT LoRA adapters fall back to eager per-layer projection hooks).
                     let seg_graph_on = use_bf16 == 2
-                        && !self.active_batch_has_plugins
+                        && !self.active_batch_has_lora
                         && !self.hidden_probe_active
                         && m >= 1
                         && m <= 512

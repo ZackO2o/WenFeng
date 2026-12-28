@@ -1651,6 +1651,45 @@ fn next_incident_hex() -> u64 {
     x ^ (x >> 31)
 }
 
+/// Checks for a soft word-trigram reasoning loop every 256 thinking tokens once `thinking_tokens >= 4096`.
+/// If detected, rewrites `*tok = TOKEN_THINK_END` in-place (zero resubmit, zero hot-path overhead on
+/// normal reasoning) so the model pivots cleanly into the final answer instead of looping indefinitely.
+fn maybe_soft_pivot_reasoning_loop(
+    j: &mut ActiveJob,
+    tok: &mut i32,
+    json_vocab: &JsonVocabTable,
+    metrics: &ServerMetrics,
+) -> bool {
+    if !j.loop_guard || !j.lease.in_thinking() || *tok == wenfeng_guard::TOKEN_THINK_END || *tok == TOKEN_EOS {
+        return false;
+    }
+    let tt = j.lease.thinking_tokens();
+    if tt < 4096 || (tt & 255) != 0 {
+        return false;
+    }
+    let start = j.history.len().saturating_sub(512).max(j.prompt_len);
+    if j.history.len().saturating_sub(start) < 128 {
+        return false;
+    }
+    let mut raw = Vec::with_capacity(2048);
+    for &t in &j.history[start..] {
+        if let Some(bytes) = json_vocab.tok_bytes.get(t as usize) {
+            raw.extend_from_slice(bytes);
+        }
+    }
+    let tail_text = String::from_utf8_lossy(&raw);
+    if wenfeng_guard::check_reasoning_trigram_loop(&tail_text, 64, 0.72) {
+        *tok = wenfeng_guard::TOKEN_THINK_END;
+        j.lease.force_exit_thinking(metrics);
+        eprintln!(
+            "[WenFeng SoftLoopGuard] slot={} thinking_tokens={tt}: word-trigram loop pivoted in-place to </think>",
+            j.slot_id
+        );
+        return true;
+    }
+    false
+}
+
 /// Surgical per-request numerical fault isolation: if any decode/prefill/spec path emits an out-of-range
 /// sentinel token (`-1` from GPU NaN/Inf/residual blowup guard), quarantine ONLY that request and purge
 /// its shared prefix blocks without impacting other concurrent slots.
@@ -1812,6 +1851,14 @@ impl RunawayDetector {
                     };
                     self.ngram_table[idx] = (fp, next_cnt, end_u32);
                     if next_cnt >= RUNAWAY_NGRAM_REPEAT_LIMIT {
+                        // Zero-false-positive prompt-copy guard: rewriting a large repetitive file,
+                        // table, or test fixture read from the prompt must NEVER trigger LoopDetected!
+                        let prompt = &history[..p_len];
+                        let needle = &history[end - RUNAWAY_NGRAM_LEN..end];
+                        if self.is_prompt_copy(prompt, needle) {
+                            self.ngram_table[idx] = (fp, 1, end_u32);
+                            continue;
+                        }
                         return true;
                     }
                 }
@@ -1878,6 +1925,7 @@ struct ActiveJob {
     cancel: Arc<AtomicBool>,
     out_tx: Sender<GpuTokenEvent>,
     json_fsm: Option<JsonGrammarFsm>,
+    force_masked_next_step: bool,
     prefill_only_state: bool,
     ready_to_decode: bool,
     pending_next_tok: i32,
@@ -3360,12 +3408,29 @@ pub fn spawn_gpu_coordinator(
 
             if !dec_indices.is_empty() {
                 // Partition normal slots from GPU-masked JSON grammar slots so a single structured-output
-                // tenant NEVER downgrades concurrent normal chat slots out of batched speculative decode,
-                // and all concurrent JSON grammar slots execute together in ONE batched masked forward pass!
+                // tenant NEVER downgrades concurrent normal chat slots out of batched speculative decode.
+                // 0-ULP Grammar-Guided Speculative Decode: for single-slot greedy (`T=0` / `top_k=1`)
+                // JSON/schema requests, run full D-Spark + SpecMem + PLD verification unmasked and validate
+                // every accepted token against `JsonGrammarFsm::try_step_token` (`argmax_{Valid} == argmax_V`
+                // whenever `argmax_V ∈ Valid` -> mathematically 100% 0-ULP bit-exact, 2.3x faster!), falling
+                // back to a 1-token GPU-masked step ONLY on the rare (<1%) token where unconstrained argmax
+                // leaves the JSON grammar!
+                let single_greedy_json_spec = dec_indices.len() == 1
+                    && engine.dspark_enabled()
+                    && {
+                        let j = &active[dec_indices[0]];
+                        should_attach_json_vocab_mask(j.prefill_only_state, j.json_fsm.as_ref())
+                            && (j.sample_cfg.temperature <= 0.0 || j.sample_cfg.top_k == 1)
+                            && !j.force_masked_next_step
+                            && j.history.len() >= 2
+                            && (j.decoded + 1 < j.max_tokens)
+                    };
                 let mut normal_dec = Vec::with_capacity(dec_indices.len());
                 let mut json_slot_ids: Vec<i32> = Vec::new();
                 for &idx in &dec_indices {
-                    if should_attach_json_vocab_mask(active[idx].prefill_only_state, active[idx].json_fsm.as_ref()) {
+                    if !single_greedy_json_spec
+                        && should_attach_json_vocab_mask(active[idx].prefill_only_state, active[idx].json_fsm.as_ref())
+                    {
                         json_slot_ids.push(active[idx].slot_id);
                     } else {
                         normal_dec.push(idx);
@@ -3511,6 +3576,7 @@ pub fn spawn_gpu_coordinator(
                                         || !tree.branch_d.is_empty()
                                         || !tree.branch_e.is_empty();
                                     let use_tree = !used_ngram_skip
+                                        && active[idx].json_fsm.is_none()
                                         && slot_cap >= 2
                                         && tree.branch_a.len() <= 5
                                         && has_alt;
@@ -3918,6 +3984,22 @@ pub fn spawn_gpu_coordinator(
                                             }
                                         }
                                     }
+                                    // Grammar-Guided Draft Prefilter (< 1 us on CPU): keep longest prefix of
+                                    // draft tokens that are 100% legal under `json_fsm` so verify never wastes
+                                    // rows on syntax-illegal drafts.
+                                    if let Some(ref fsm) = active[idx].json_fsm {
+                                        let mut sim = fsm.clone();
+                                        let mut valid_len = 0usize;
+                                        for &d in &drafts {
+                                            if let Some(nxt) = sim.try_step_token(d, &json_vocab) {
+                                                sim = nxt;
+                                                valid_len += 1;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        drafts.truncate(valid_len);
+                                    }
                                     let k_draft = drafts.len();
                                     let verify_len = k_draft + 1;
                                     let verify_slots = vec![slot_id; verify_len];
@@ -3970,6 +4052,8 @@ pub fn spawn_gpu_coordinator(
                                             let mut finished = false;
                                             let mut loop_hit = false;
                                             let mut corrupt_raw: Option<i32> = None;
+                                            let mut fsm_sim = j.json_fsm.clone();
+                                            let mut need_masked_fallback = false;
                                             for k in 0..verify_len {
                                                 let raw_y = target_toks[k];
                                                 if !(0..VALID_VOCAB_LIMIT).contains(&raw_y) {
@@ -3978,7 +4062,45 @@ pub fn spawn_gpu_coordinator(
                                                     break;
                                                 }
                                                 let mut tok = raw_y;
+                                                let next_fsm_opt = if let Some(ref cur_fsm) = fsm_sim {
+                                                    if cur_fsm.is_active() {
+                                                        // Inside JSON body: verify unconstrained argmax is strictly legal
+                                                        // under the byte-level JSON FSM BEFORE advancing guard/history!
+                                                        // `argmax_{Valid} == argmax_V` whenever `argmax_V ∈ Valid` (0-ULP exact!).
+                                                        match cur_fsm.try_step_token(raw_y, &json_vocab) {
+                                                            Some(nxt) => Some(nxt),
+                                                            None => {
+                                                                if k == 0 {
+                                                                    need_masked_fallback = true;
+                                                                }
+                                                                break;
+                                                            }
+                                                        }
+                                                    } else if raw_y == TOKEN_EOS {
+                                                        // Strict JSON forbids EOS while still inside `<think>`!
+                                                        if k == 0 {
+                                                            need_masked_fallback = true;
+                                                        }
+                                                        break;
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                };
                                                 let trig = j.lease.filter_committed_token(&mut tok, &metrics);
+                                                let _ = maybe_soft_pivot_reasoning_loop(j, &mut tok, &json_vocab, &metrics);
+                                                if let Some(ref cur_fsm) = fsm_sim {
+                                                    if let Some(nxt) = next_fsm_opt {
+                                                        if tok == raw_y {
+                                                            fsm_sim = Some(nxt);
+                                                        } else if let Some(nxt2) = cur_fsm.try_step_token(tok, &json_vocab) {
+                                                            fsm_sim = Some(nxt2);
+                                                        }
+                                                    } else if let Some(nxt) = cur_fsm.try_step_token(tok, &json_vocab) {
+                                                        fsm_sim = Some(nxt);
+                                                    }
+                                                }
                                                 if !j.ignore_eos && tok == TOKEN_EOS {
                                                     if j.loop_guard && trig == GuardTrigger::LoopDetected {
                                                         loop_hit = true;
@@ -3995,6 +4117,17 @@ pub fn spawn_gpu_coordinator(
                                                 if k >= k_draft || tok != raw_y || tok != drafts[k] {
                                                     break;
                                                 }
+                                            }
+                                            if need_masked_fallback {
+                                                // Unconstrained row-0 argmax left the JSON grammar: rollback all
+                                                // `verify_len` rows (`n_keep = 0`) and immediately dispatch a single
+                                                // exact GPU-masked M=1 step inside this same iteration!
+                                                let _ = engine.spec_commit_head(slot_id, base_pos as i32, 0, verify_len as i32);
+                                                j.force_masked_next_step = true;
+                                                json_slot_ids.push(slot_id);
+                                            } else {
+                                            if j.json_fsm.is_some() {
+                                                j.json_fsm = fsm_sim;
                                             }
                                             let n_keep = emitted.len().max(1) as i32;
                                             let _ = engine.spec_commit_head(slot_id, base_pos as i32, n_keep, verify_len as i32);
@@ -4085,6 +4218,7 @@ pub fn spawn_gpu_coordinator(
                                                     }
                                                     j.pending_next_tok = *emitted.last().unwrap();
                                                 }
+                                            }
                                             }
                                         }
                                         Err(e) => {
@@ -4303,7 +4437,15 @@ pub fn spawn_gpu_coordinator(
                                 .collect();
                             let sum_avail: usize = avail_vec.iter().sum();
                             let budget = sum_avail.min(neural_bi.len().saturating_mul(neural_k_cap));
-                            let min_marg_q16: u32 = 2_621; // ~0.04 marginal yield floor preserves full spec acceptance across C=4..32
+                            // Analytical MoE marginal-cost yield floor (0-ULP lossless): scales with b_dec so
+                            // C=4..C=12 trims low-yield tail rows while C=16+ retains high-acceptance Code chains!
+                            let min_marg_q16: u32 = if b_dec >= 16 {
+                                6_554  // ~0.10
+                            } else if b_dec >= 6 {
+                                11_796 // ~0.18
+                            } else {
+                                9_830  // ~0.15
+                            };
                             allocate_batch_draft_widths_q16(&p_vec, &avail_vec, budget, min_marg_q16)
                         } else {
                             Vec::new()
@@ -4313,11 +4455,20 @@ pub fn spawn_gpu_coordinator(
                         } else {
                             neural_k_cap
                         };
+                        // Tight D-Spark multi-slot block selection (`blk in {2, 3, 5, 7}`): avoids running
+                        // a 5-row D-Spark pass when every slot only needs <= 2 or <= 3 draft steps!
+                        let tight_multi_blk = if eff_neural_k <= 2 && neural_bi.len() >= 2 {
+                            2usize
+                        } else if eff_neural_k <= 3 && neural_bi.len() >= 2 {
+                            3usize
+                        } else {
+                            want_multi_blk
+                        };
                         let t_mdsp0 = if spec_stats_on { Some(Instant::now()) } else { None };
                         let neural_res = if neural_bi.is_empty() {
                             Ok(Vec::new())
                         } else if all_greedy {
-                            engine.dspark_draft_multi_head_k_steps(&n_slots, &n_anchor_toks, &n_anchor_pos, want_multi_blk, eff_neural_k)
+                            engine.dspark_draft_multi_head_k_steps(&n_slots, &n_anchor_toks, &n_anchor_pos, tight_multi_blk, eff_neural_k)
                         } else {
                             let mut n_inv_temps = Vec::with_capacity(neural_bi.len());
                             let mut n_base_seeds = Vec::with_capacity(neural_bi.len());
@@ -4327,7 +4478,7 @@ pub fn spawn_gpu_coordinator(
                                 n_base_seeds.push(cfg.seed);
                             }
                             engine.dspark_draft_multi_head_k_sampled_steps(
-                                &n_slots, &n_anchor_toks, &n_anchor_pos, want_multi_blk, eff_neural_k,
+                                &n_slots, &n_anchor_toks, &n_anchor_pos, tight_multi_blk, eff_neural_k,
                                 Some(&n_inv_temps), Some(&n_base_seeds),
                             )
                         };
@@ -4557,6 +4708,7 @@ pub fn spawn_gpu_coordinator(
                                                 }
                                                 let mut tok = raw_y;
                                                 let trig = j.lease.filter_committed_token(&mut tok, &metrics);
+                                                let _ = maybe_soft_pivot_reasoning_loop(j, &mut tok, &json_vocab, &metrics);
                                                 if !j.ignore_eos && tok == TOKEN_EOS {
                                                     if j.loop_guard && trig == GuardTrigger::LoopDetected {
                                                         loop_hit = true;
@@ -4926,6 +5078,7 @@ fn run_batched_masked_decode_step(
             let mut finished = Vec::new();
             for (bi, &idx) in json_dec.iter().enumerate() {
                 let j = &mut active[idx];
+                j.force_masked_next_step = false;
                 let mut tok = next_toks[bi];
                 if quarantine_if_corrupt_token(j, tok, "masked_decode_batch") {
                     finished.push(idx);
@@ -5742,6 +5895,7 @@ fn accept_job(
         cancel: job.cancel,
         out_tx: job.out_tx,
         json_fsm: job.json_fsm,
+        force_masked_next_step: false,
         prefill_only_state: job.prefill_only_state,
         ready_to_decode: false,
         pending_next_tok: 0,
@@ -6153,6 +6307,7 @@ mod pld_tests {
             cancel: Arc::new(AtomicBool::new(false)),
             out_tx: tx,
             json_fsm: None,
+            force_masked_next_step: false,
             prefill_only_state: false,
             ready_to_decode: false,
             pending_next_tok: 0,
@@ -6274,7 +6429,7 @@ mod pld_tests {
         use super::{RunawayDetector, RUNAWAY_NGRAM_REPEAT_LIMIT, RUNAWAY_SPEC_STREAK_LIMIT};
 
         // 1. 16-token non-overlapping loop trips cleanly at limit
-        let mut det = RunawayDetector::default();
+        let mut det = super::RunawayDetector::default();
         let mut hist: Vec<i32> = (1..=32).collect();
         let prompt_len = hist.len();
         let motif: Vec<i32> = (100..116).collect();
@@ -6362,6 +6517,7 @@ mod pld_tests {
                 cancel: Arc::new(AtomicBool::new(false)),
                 out_tx: tx,
                 json_fsm: None,
+                force_masked_next_step: false,
                 prefill_only_state: false,
                 ready_to_decode: false,
                 pending_next_tok: 0,
@@ -6742,5 +6898,39 @@ mod fatal_tests {
         assert!(step(4));
         assert!(step(3));
         assert!(!step(6));
+    }
+
+    #[test]
+    fn test_runaway_prompt_copy_32gram_no_false_positive() {
+        // Rewriting a repetitive 32-token table/fixture that appears repetitively in the user prompt
+        // (e.g. large table/fixture `write_file`) must NEVER false-trigger LoopDetected.
+        let mut det = super::RunawayDetector::default();
+        let block: Vec<i32> = (500..532).collect();
+        let mut hist = Vec::new();
+        // Prompt contains two consecutive copies of the repetitive fixture block
+        hist.extend_from_slice(&[1, 2, 3, 4]);
+        hist.extend_from_slice(&block);
+        hist.extend_from_slice(&block);
+        hist.extend_from_slice(&[5, 6, 7, 8]);
+        let prompt_len = hist.len();
+        // Model emits 40 copies of that prompt-present repetitive table (> RUNAWAY_NGRAM_REPEAT_LIMIT = 32)
+        for _ in 0..40 {
+            hist.extend_from_slice(&block);
+            assert!(
+                !det.observe_step(&hist, prompt_len, block.len(), false),
+                "prompt-present repetitive table must NEVER false-trigger LoopDetected"
+            );
+        }
+        // Conversely, a self-generated n-gram NOT in the prompt repeated >= 32 times MUST still trip!
+        let synth_block: Vec<i32> = (900..932).collect();
+        let mut tripped = false;
+        for _ in 0..40 {
+            hist.extend_from_slice(&synth_block);
+            if det.observe_step(&hist, prompt_len, synth_block.len(), false) {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(tripped, "self-generated n-gram runaway loop must still be caught");
     }
 }

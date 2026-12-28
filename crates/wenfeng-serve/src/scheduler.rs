@@ -916,6 +916,25 @@ impl SlotLease {
         }
         trig
     }
+
+    #[inline]
+    pub fn in_thinking(&self) -> bool {
+        self.guard.in_thinking()
+    }
+
+    #[inline]
+    pub fn thinking_tokens(&self) -> u32 {
+        self.guard.thinking_tokens()
+    }
+
+    /// Forces a soft exit out of `<think>` into the final answer phase (used by the
+    /// word-trigram reasoning loop guard once `thinking_tokens >= 4096`).
+    pub fn force_exit_thinking(&mut self, metrics: &ServerMetrics) {
+        let mut t = wenfeng_guard::TOKEN_THINK_END;
+        let _ = self.guard.filter_token(&mut t);
+        metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+        metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Drop for SlotLease {
@@ -1387,6 +1406,71 @@ impl Drop for PriorityWaitGuard<'_> {
     }
 }
 
+/// 5-State Hysteresis Pressure Level (prevents admission flapping on transient KV/slot spikes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PressureLevel {
+    Normal = 0,
+    Elevated = 1,
+    High = 2,
+    Critical = 3,
+    Emergency = 4,
+}
+
+impl PressureLevel {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Normal,
+            1 => Self::Elevated,
+            2 => Self::High,
+            3 => Self::Critical,
+            _ => Self::Emergency,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Elevated => "elevated",
+            Self::High => "high",
+            Self::Critical => "critical",
+            Self::Emergency => "emergency",
+        }
+    }
+
+    /// Computes the next hysteresis pressure level from combined KV/slot utilization `pct` (0..=100)
+    /// and wait-queue depth `waiting` using deadbands (`60/50%`, `75/65%`, `85/75%`, `95/88%`).
+    pub fn transition(self, util_pct: u32, waiting: usize) -> Self {
+        let eff = if waiting >= 16 {
+            util_pct.max(96)
+        } else if waiting >= 8 {
+            util_pct.max(86)
+        } else if waiting >= 2 {
+            util_pct.max(76)
+        } else {
+            util_pct
+        };
+        let mut cur = self;
+        loop {
+            let next = match cur {
+                Self::Normal if eff >= 60 => Self::Elevated,
+                Self::Elevated if eff >= 75 => Self::High,
+                Self::Elevated if eff < 50 => Self::Normal,
+                Self::High if eff >= 85 => Self::Critical,
+                Self::High if eff < 65 => Self::Elevated,
+                Self::Critical if eff >= 95 => Self::Emergency,
+                Self::Critical if eff < 75 => Self::High,
+                Self::Emergency if eff < 88 => Self::Critical,
+                _ => cur,
+            };
+            if next == cur {
+                return cur;
+            }
+            cur = next;
+        }
+    }
+}
+
 pub struct BatchScheduler {
     pub cfg: ServerConfig,
     pub kv_pool: Arc<Mutex<PagedKvPool>>,
@@ -1408,6 +1492,7 @@ pub struct BatchScheduler {
     /// RAII in-flight active slot reference counts per LoRA adapter / GLP profile slot ID (`#24`).
     lora_inflight: Arc<[AtomicUsize; MAX_LORA_ADAPTERS]>,
     glp_inflight: Arc<[AtomicUsize; MAX_GLP_PROFILES]>,
+    pressure_state: std::sync::atomic::AtomicU8,
 }
 
 #[cfg(target_os = "linux")]
@@ -1487,7 +1572,35 @@ impl BatchScheduler {
             reclaim_waker: Mutex::new(None),
             lora_inflight: Arc::new(std::array::from_fn(|_| AtomicUsize::new(0))),
             glp_inflight: Arc::new(std::array::from_fn(|_| AtomicUsize::new(0))),
+            pressure_state: std::sync::atomic::AtomicU8::new(PressureLevel::Normal as u8),
         }
+    }
+
+    /// Updates and returns the 5-state hysteresis `PressureLevel` from live KV pool & slot utilization.
+    pub fn update_pressure_level(
+        &self,
+        used_pages: usize,
+        total_pages: usize,
+        active_slots: usize,
+        waiting: usize,
+    ) -> PressureLevel {
+        let kv_pct = if total_pages > 0 {
+            ((used_pages as u64 * 100) / (total_pages as u64)).min(100) as u32
+        } else {
+            0
+        };
+        let slot_pct = if self.cfg.max_concurrency > 0 {
+            ((active_slots as u64 * 100) / (self.cfg.max_concurrency as u64)).min(100) as u32
+        } else {
+            0
+        };
+        let util_pct = kv_pct.max(slot_pct);
+        let prev = PressureLevel::from_u8(self.pressure_state.load(Ordering::Relaxed));
+        let next = prev.transition(util_pct, waiting);
+        if next != prev {
+            self.pressure_state.store(next as u8, Ordering::Relaxed);
+        }
+        next
     }
 
     /// Number of currently active GPU inference slots holding `lora_id` (`#24` unload guard).
@@ -3318,5 +3431,25 @@ mod tests {
             sched.get_state_export_lease(&sid).is_err(),
             "expired state must not be granted a new export lease"
         );
+    }
+
+    #[test]
+    fn test_five_state_hysteresis_pressure_monitor() {
+        let sched = BatchScheduler::new(ServerConfig {
+            max_concurrency: 10,
+            max_kv_pages: 100,
+            ..ServerConfig::default()
+        });
+        assert_eq!(sched.update_pressure_level(40, 100, 2, 0), PressureLevel::Normal);
+        assert_eq!(sched.update_pressure_level(62, 100, 2, 0), PressureLevel::Elevated);
+        // Inside 50..60% deadband stays Elevated (no flapping!)
+        assert_eq!(sched.update_pressure_level(55, 100, 2, 0), PressureLevel::Elevated);
+        assert_eq!(sched.update_pressure_level(49, 100, 2, 0), PressureLevel::Normal);
+        assert_eq!(sched.update_pressure_level(88, 100, 9, 0), PressureLevel::Critical);
+        assert_eq!(sched.update_pressure_level(96, 100, 10, 0), PressureLevel::Emergency);
+        // Inside 88..95% deadband stays Emergency
+        assert_eq!(sched.update_pressure_level(90, 100, 9, 0), PressureLevel::Emergency);
+        assert_eq!(sched.update_pressure_level(80, 100, 8, 0), PressureLevel::Critical);
+        assert_eq!(sched.update_pressure_level(20, 100, 1, 0), PressureLevel::Normal);
     }
 }

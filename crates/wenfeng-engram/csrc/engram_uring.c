@@ -448,8 +448,8 @@ static void* engram_apst_keepalive_main(void* arg) {
         uint64_t last = __atomic_load_n(&r->last_io_ms, __ATOMIC_RELAXED);
         uint64_t idle_ms = (now >= last) ? (now - last) : 0ULL;
         /* Active: 5 ms keepalive defeats both PM9C1a (100 ms) and ESL01TBTLCZ (10 ms) APST cliffs;
-         * Deep idle (> 2 s without inference): relax to 50 ms polling. */
-        usleep(idle_ms > 2000ULL ? 50000 : 5000);
+         * Medium idle (> 2 s): 50 ms; Deep idle (> 30 s): 500 ms so NVMe can enter low-power idle. */
+        usleep(idle_ms > 30000ULL ? 500000 : (idle_ms > 2000ULL ? 50000 : 5000));
         if (__atomic_load_n(&r->ka_stop, __ATOMIC_ACQUIRE)) break;
         now = now_ms_u64();
         last = __atomic_load_n(&r->last_io_ms, __ATOMIC_RELAXED);

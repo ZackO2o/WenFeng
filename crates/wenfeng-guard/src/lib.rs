@@ -50,7 +50,11 @@ impl RequestThinkingGuard {
         let mut budget = 0u32;
         if thinking_enabled && max_tokens > 0 {
             let reserve_budget = if cfg.answer_reserve_tokens > 0 {
-                if max_tokens > 32 {
+                if max_tokens >= 8192 {
+                    let min_res = 2048u32.min(max_tokens / 4);
+                    let eff_res = cfg.answer_reserve_tokens.max(min_res).min(max_tokens / 3);
+                    max_tokens.saturating_sub(eff_res).max(1)
+                } else if max_tokens > 32 {
                     let min_res = 64u32.min(max_tokens / 2);
                     let eff_res = cfg.answer_reserve_tokens.min(min_res.max(max_tokens / 3));
                     max_tokens.saturating_sub(eff_res).max(1)
@@ -512,4 +516,69 @@ mod tests {
         assert_eq!(budget_hits, 1);
         assert!(!g_rep.in_thinking());
     }
+
+    #[test]
+    fn test_reasoning_word_trigram_soft_loop_detector() {
+        let mut normal = String::new();
+        for i in 0..120 {
+            normal.push_str(&format!(
+                "Step {i} verifies invariant alpha_{i} against module beta_{} with checksum {}. ",
+                i * 3 + 1,
+                i * 17 + 5
+            ));
+        }
+        assert!(!check_reasoning_trigram_loop(&normal, 300, 0.55));
+
+        let mut spiral = String::new();
+        for i in 0..80 {
+            spiral.push_str(&format!(
+                "Wait let me double check the constraint carefully before writing output variant {i}. \
+                 Actually let me double check the constraint carefully before writing output again. "
+            ));
+        }
+        assert!(check_reasoning_trigram_loop(&spiral, 300, 0.55));
+    }
+}
+
+/// Zero-dependency paraphrased soft-loop detector for `<think>` reasoning spirals:
+/// returns `true` when `text` has at least `min_words` alphanumeric words and the fraction of
+/// repeated word-trigrams is `>= max_dup_ratio` (e.g., `0.55`).
+pub fn check_reasoning_trigram_loop(text: &str, min_words: usize, max_dup_ratio: f64) -> bool {
+    let mut word_hashes: Vec<u64> = Vec::with_capacity(512);
+    let mut cur_hash: u64 = 0xCBF2_9CE4_8422_2325;
+    let mut in_word = false;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            in_word = true;
+            for lc in ch.to_lowercase() {
+                let mut buf = [0u8; 4];
+                for &b in lc.encode_utf8(&mut buf).as_bytes() {
+                    cur_hash ^= b as u64;
+                    cur_hash = cur_hash.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+            }
+        } else if in_word {
+            word_hashes.push(cur_hash);
+            cur_hash = 0xCBF2_9CE4_8422_2325;
+            in_word = false;
+        }
+    }
+    if in_word {
+        word_hashes.push(cur_hash);
+    }
+    if word_hashes.len() < min_words.max(3) {
+        return false;
+    }
+    let total_trigrams = word_hashes.len() - 2;
+    let mut seen = std::collections::HashSet::with_capacity(total_trigrams);
+    let mut dups = 0usize;
+    for w in word_hashes.windows(3) {
+        let key = w[0]
+            ^ w[1].rotate_left(21).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ w[2].rotate_left(42).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        if !seen.insert(key) {
+            dups += 1;
+        }
+    }
+    (dups as f64) / (total_trigrams as f64) >= max_dup_ratio
 }

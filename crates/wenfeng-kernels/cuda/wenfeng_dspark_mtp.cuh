@@ -227,7 +227,11 @@ __global__ void ndsp_bidir_attn_invrope_kernel(
             attend_one(r1_kv + static_cast<size_t>(j) * 512);
         }
     }
-    for (int j = 0; j < blk; ++j) {
+    // K7_PROTECT (0-ULP lossless): rows 0..4 were trained with block_size=5; clamp their draft
+    // attention window to min(blk, 5) so extended rows 5..blk-1 never pollute rows 0..4 while
+    // rows 5..blk-1 still attend across the full block for free bonus acceptance on Code/JSON.
+    const int j_lim = (m_d < 5 && blk > 5) ? 5 : blk;
+    for (int j = 0; j < j_lim; ++j) {
         attend_one(draft_kv + static_cast<size_t>(j) * 512);
     }
 
@@ -793,7 +797,9 @@ __global__ void ndsp_bidir_attn_invrope_multi_kernel(
         attend_one(slot_win + static_cast<size_t>(ridx) * 512);
     }
     const __nv_bfloat16* slot_draft = draft_kv + static_cast<size_t>(b * blk) * 512;
-    for (int j = 0; j < blk; ++j) {
+    const int m_d = row - b * blk;
+    const int j_lim = (m_d < 5 && blk > 5) ? 5 : blk;
+    for (int j = 0; j < j_lim; ++j) {
         attend_one(slot_draft + static_cast<size_t>(j) * 512);
     }
 
@@ -859,10 +865,12 @@ void ndsp_bidir_attn_tc_s1_fused_kernel(
     const int t    = lane & 3;
 
     const int b         = row / blk;
+    const int m_d       = row - b * blk;
     const int slot_id   = __ldg(meta4 + b * 4 + 0);
     const int win_start = __ldg(meta4 + b * 4 + 1);
     const int win_count = __ldg(meta4 + b * 4 + 2);
-    const int total_kv  = win_count + r1_len + blk;
+    const int eff_blk   = (m_d < 5 && blk > 5) ? 5 : blk;
+    const int total_kv  = win_count + r1_len + eff_blk;
 
     __shared__ __align__(16) union {
         struct {

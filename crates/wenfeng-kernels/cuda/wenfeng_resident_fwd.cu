@@ -329,9 +329,9 @@ struct NrEngineCtx {
     cudaGraphExec_t dspark_attn_graph[2][kNDsparkLayers]; // [0]=blk5, [1]=blk7
     cudaGraphExec_t dspark_ffn_graph[2][kNDsparkLayers];  // [0]=blk5, [1]=blk7
     cudaGraphExec_t dspark_full_graph[4];                 // [0]=R1 blk5, [1]=R1 blk7, [2]=R2(CHAIN2) blk5, [3]=R2 blk7
-    cudaGraphExec_t dspark_multi_full_graph[3][65];       // [gidx: 0=blk5, 1=blk7, 2=blk9][B=2..64] 1-graph multi-slot D-Spark + base_logits!
+    cudaGraphExec_t dspark_multi_full_graph[5][65];       // [gidx: 0=blk2, 1=blk3, 2=blk5, 3=blk7, 4=blk9][B=2..64] 1-graph multi-slot D-Spark + base_logits!
     cudaGraphExec_t ffn_post_m1_graph;
-    // 3-Segment Multi-Layer In-Graph RDMA Mailbox Cache (L0, L1..L13, L14..L39, 1M-ready!)
+    // 3-Segment Multi-Layer In-Graph RDMA Mailbox Cache (L0, L1..L13, L14..L39, 1M-ready + GLP-aware!)
     static constexpr int kNrSegGraphCap = 256;
     struct NrSegGraphEntry {
         int seg_id;
@@ -339,6 +339,7 @@ struct NrEngineCtx {
         int is_same_slot;
         int spec_active;
         int need_idx;
+        int glp_on;
         int n_ops;
         cudaGraphExec_t exec;
     } seg_graphs[kNrSegGraphCap];
@@ -489,6 +490,7 @@ struct NrEngineCtx {
     int            sp4_local_comp;
     int            sp4_edge66k_swa;
     int            sp4_qnorm_pending;
+    int            sp4_idxq_prepped_layer;
     // WF-SplitMoE-AG: overlap Router + Shared Expert with x_fp8 RDMA, then tiny 393 KiB meta AG!
     int            sp4_split_moe_ag;
     size_t         sp4_moe_x_bytes;
@@ -570,6 +572,16 @@ static inline void nr_maybe_apply_glp_ptr(NrEngineCtx* c, int layer_id, __nv_bfl
     if (!any) return;
     nr_glp_steer_h4_kernel<<<dim3(4, M), 256, 0, stream>>>(
         h4_ptr, c->d_row_glp_id, c->d_row_glp_alpha, pos_ptr, ptrs, M);
+}
+
+static inline bool nr_glp_active_on_layer(const NrEngineCtx* c, int layer_id) {
+    if (!c || !c->batch_has_glp || layer_id < 0 || layer_id >= kNLayers) return false;
+    for (int g = 1; g < kNMaxGlpProfiles; ++g) {
+        if (!c->glps[g].active) continue;
+        const auto& gl = c->glps[g].layers[layer_id];
+        if (gl.rank > 0 && gl.W && gl.V) return true;
+    }
+    return false;
 }
 
 static inline void nr_maybe_apply_glp(NrEngineCtx* c, int layer_id, int M, cudaStream_t stream) {
@@ -1025,7 +1037,7 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     c->dspark_diet = (diet_env && diet_env[0] == '1') ? 1 : 0;
     const char* fp4tc_env = std::getenv("WENFENG_DSPARK_FP4_TC");
     c->dspark_fp4_tc = (fp4tc_env && fp4tc_env[0] == '1') ? 1 : 0;
-    // Strict 100% Batch-Invariant (BINV=1) M range (default 16: 100% bit-exact C=1..C=4 small-M + full-speed C=8 cuBLASLt!)
+    // Strict 100% Batch-Invariant (BINV=1) M range (default 16: 100% bit-exact C=1..C=4 small-M + full-speed C=8..16 cuBLASLt!).
     const char* binv_env = std::getenv("WENFENG_BINV_MAX_M");
     c->binv_max_m = (binv_env && binv_env[0]) ? std::max(0, std::min(256, std::atoi(binv_env))) : 16;
     const char* ltm_env = std::getenv("WENFENG_LT_MIN_M");
@@ -3792,11 +3804,12 @@ extern "C" int nr_engine_launch_segment_ag4(
     const int seg_start = (seg_id == 0) ? 0 : ((seg_id == 1) ? 1 : 14);
     const int seg_end   = (seg_id == 0) ? 1 : ((seg_id == 1) ? 14 : kNLayers);
     if (seg_id == 1 || seg_id == 2) c->idxk_cache_slot = -1;
+    const int glp_on = (c->batch_has_glp != 0) ? 1 : 0;
 
     for (int i = 0; i < NrEngineCtx::kNrSegGraphCap; ++i) {
         auto& e = c->seg_graphs[i];
         if (e.exec && e.seg_id == seg_id && e.M == M && e.is_same_slot == is_same_slot
-            && e.spec_active == spec_active && e.need_idx == need_idx) {
+            && e.spec_active == spec_active && e.need_idx == need_idx && e.glp_on == glp_on) {
             WENFENG_CHECK(cudaGraphLaunch(e.exec, c->stream));
             return e.n_ops;
         }
@@ -3842,8 +3855,13 @@ extern "C" int nr_engine_launch_segment_ag4(
             ndsp_capture_mhc_mean_tap_kernel<<<dim3((kNH + 255) / 256, n_tap), 256, 0, c->stream>>>(
                 c->d_h4, c->d_dspark_taps, m_off, n_tap, lid - 37);
         }
+        // 0a. Optional GLP v1-v4 steering captured natively inside SEG_GRAPH (0-ULP bit-identical to eager!)
+        const bool glp_this = (glp_on != 0) && nr_glp_active_on_layer(c, lid);
+        if (glp_this) {
+            nr_maybe_apply_glp(c, lid, M, c->stream);
+        }
         // 1. Attn pre-mix + norm (SKIPPED if previous layer fused ffn_post4way + next attn pre-norm!)
-        const bool prev_fused_attn = (lid > seg_start) && !(lid >= 37 && lid <= 39);
+        const bool prev_fused_attn = (lid > seg_start) && !(lid >= 37 && lid <= 39) && !glp_this;
         if (!prev_fused_attn) {
             nr_mhc_pre_rmsnorm_quant_batch_kernel<<<M, 256, 0, c->stream>>>(
                 c->d_h4, c->d_pre_mix, L.attn_norm, c->d_x_bf16,
@@ -4568,8 +4586,9 @@ extern "C" int nr_engine_launch_segment_ag4(
             cudaStreamWaitEvent(c->stream, c->ev_mhc_done, 0);
         }
 
-        // 12. FUSED FFN 4-Way Post-Update + Next Layer Attn Pre-Norm (or plain post-update before taps/segment end)!
-        const bool fuse_next_attn = (lid + 1 < seg_end) && !(lid + 1 >= 37 && lid + 1 <= 39);
+        // 12. FUSED FFN 4-Way Post-Update + Next Layer Attn Pre-Norm (or plain post-update before taps/GLP/segment end)!
+        const bool glp_next = (glp_on != 0) && (lid + 1 < seg_end) && nr_glp_active_on_layer(c, lid + 1);
+        const bool fuse_next_attn = (lid + 1 < seg_end) && !(lid + 1 >= 37 && lid + 1 <= 39) && !glp_next;
         if (fuse_next_attn) {
             const auto& NL = c->layers[lid + 1];
             nr_mhc_post4way_pre_rmsnorm_quant_kernel<<<M, 640, 0, c->stream>>>(
@@ -4606,7 +4625,7 @@ extern "C" int nr_engine_launch_segment_ag4(
     int slot = c->seg_graph_next % NrEngineCtx::kNrSegGraphCap;
     c->seg_graph_next = (slot + 1) % NrEngineCtx::kNrSegGraphCap;
     if (c->seg_graphs[slot].exec) cudaGraphExecDestroy(c->seg_graphs[slot].exec);
-    c->seg_graphs[slot] = {seg_id, M, is_same_slot, spec_active, need_idx, n_ops, exec};
+    c->seg_graphs[slot] = {seg_id, M, is_same_slot, spec_active, need_idx, glp_on, n_ops, exec};
     WENFENG_CHECK(cudaGraphLaunch(exec, c->stream));
     return n_ops;
 }
@@ -6558,7 +6577,7 @@ extern "C" int nr_engine_dspark_embed_multi_k(
     void* handle, const int32_t* h_slots, const int32_t* h_anchor_toks, const int32_t* h_anchor_pos, int B, int blk
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || !c->dspark_loaded || B <= 0 || B > c->max_slots || (blk != 5 && blk != 7 && blk != 9)) return -1;
+    if (!c || !c->dspark_loaded || B <= 0 || B > c->max_slots || (blk != 2 && blk != 3 && blk != 5 && blk != 7 && blk != 9)) return -1;
     const int M = B * blk;
     if (M > kNMaxSmallBatch || M > 512 || B > 64) return -2;
     int32_t h_stack[2048];
@@ -6590,7 +6609,7 @@ extern "C" int nr_engine_dspark_layer_attn_multi_k(
     void* handle, int mtp_idx, int B, int blk, void* h_attn_partial
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || !c->dspark_loaded || mtp_idx < 0 || mtp_idx >= kNDsparkLayers || B <= 0 || B > c->max_slots || (blk != 5 && blk != 7 && blk != 9)) return -1;
+    if (!c || !c->dspark_loaded || mtp_idx < 0 || mtp_idx >= kNDsparkLayers || B <= 0 || B > c->max_slots || (blk != 2 && blk != 3 && blk != 5 && blk != 7 && blk != 9)) return -1;
     const int gidx = (blk == 7) ? 1 : 0;
     if (B == 1 && blk != 9 && c->d_rdma_mapped && h_attn_partial == c->h_rdma_pinned && c->dspark_attn_graph[gidx][mtp_idx] != nullptr) {
         WENFENG_CHECK(cudaGraphLaunch(c->dspark_attn_graph[gidx][mtp_idx], c->stream));
@@ -6737,7 +6756,7 @@ extern "C" int nr_engine_dspark_layer_ffn_multi_k(
     void* handle, int mtp_idx, int B, int blk, const void* h_attn_reduced, void* h_ffn_partial
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || !c->dspark_loaded || mtp_idx < 0 || mtp_idx >= kNDsparkLayers || B <= 0 || B > c->max_slots || (blk != 5 && blk != 7 && blk != 9)) return -1;
+    if (!c || !c->dspark_loaded || mtp_idx < 0 || mtp_idx >= kNDsparkLayers || B <= 0 || B > c->max_slots || (blk != 2 && blk != 3 && blk != 5 && blk != 7 && blk != 9)) return -1;
     if (B == 1) return nr_engine_dspark_layer_ffn_k(handle, mtp_idx, blk, h_attn_reduced, h_ffn_partial);
     const auto& D = c->dspark[mtp_idx];
     const int M = B * blk;
@@ -6915,7 +6934,7 @@ extern "C" int nr_engine_dspark_layer_ffn_multi_k(
 
 extern "C" int nr_engine_dspark_base_logits_multi_k(void* handle, int B, int blk) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || !c->dspark_loaded || B <= 0 || B > c->max_slots || (blk != 5 && blk != 7 && blk != 9)) return -1;
+    if (!c || !c->dspark_loaded || B <= 0 || B > c->max_slots || (blk != 2 && blk != 3 && blk != 5 && blk != 7 && blk != 9)) return -1;
     if (B == 1) return nr_engine_dspark_base_logits_k(handle, blk);
     const int M = B * blk;
     const bool use_hot_m = (c->dspark_hot_v > 0 && c->dspark_hot_fp4 != nullptr);
@@ -7005,10 +7024,11 @@ static void nr_warmup_dspark_lt_plans_for_m(NrEngineCtx* c, int M) {
 extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || !c->dspark_loaded || !c->d_rdma_mapped
-        || B < 2 || B > 64 || B > c->max_slots || (blk != 5 && blk != 7 && blk != 9)) {
+        || B < 2 || B > 64 || B > c->max_slots
+        || (blk != 2 && blk != 3 && blk != 5 && blk != 7 && blk != 9)) {
         return -99;
     }
-    const int gidx = (blk == 9) ? 2 : ((blk == 7) ? 1 : 0);
+    const int gidx = (blk == 2) ? 0 : ((blk == 3) ? 1 : ((blk == 5) ? 2 : ((blk == 7) ? 3 : 4)));
     if (c->dspark_multi_full_graph[gidx][B] != nullptr) {
         WENFENG_CHECK(cudaGraphLaunch(c->dspark_multi_full_graph[gidx][B], c->stream));
         return 0;
@@ -7448,7 +7468,7 @@ extern "C" int nr_engine_dspark_markov_step_multi_conf_sampled_k(
     int32_t* h_out_local_ids, float* h_out_local_logits, float* h_out_conf_probs
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
-    if (!c || !c->dspark_loaded || B <= 0 || B > c->max_slots || (blk != 5 && blk != 7 && blk != 9) || step_j < 0 || step_j >= blk) return -1;
+    if (!c || !c->dspark_loaded || B <= 0 || B > c->max_slots || (blk != 2 && blk != 3 && blk != 5 && blk != 7 && blk != 9) || step_j < 0 || step_j >= blk) return -1;
     if (B == 1) {
         return nr_engine_dspark_markov_step_conf_sampled(
             handle, blk, step_j, h_prev_toks[0],
@@ -8337,7 +8357,31 @@ extern "C" int nr_engine_sp4_layer_wqb_rope(void* handle, int layer_id, int M_fu
     if (c->batch_has_lora) {
         nr_maybe_apply_lora_sp4_bf16(c, layer_id, kLoraTgtWqB, c->d_sh_act, nullptr, q_f16, M_sp, kNQLora, 32768, 32768, 0, 0, c->stream);
     }
-    (void)m_off; (void)tok_off;
+    // OVERLAP #1B (0-ULP bit-exact): Pre-compute Indexer Q projections (`idx_wqb` + `idx_wproj` + `idx_q_rope`)
+    // on GPU while `kv_ag` RDMA transfers on CX-7! Zero dependency on remote KV.
+    c->sp4_idxq_prepped_layer = -1;
+    if (nr_is_idx_source_layer(layer_id) && L.idx_wqb_w && c->sp4_contig && !c->prefill_mxfp4) {
+        const int ratio = nr_compress_ratio_for_layer(layer_id);
+        const int est_cl = (c->sp4_pos0 + m_off + M_sp) / ratio;
+        if (est_cl > kNIdxTopK && est_cl <= 1048576) {
+            const int sp_off = c->ab_sp_off;
+            __nv_bfloat16* xbf_p = c->d_x_bf16 + static_cast<size_t>(sp_off) * kNH;
+            const float* freqs = c->d_freqs + ((layer_id < 2) ? 0 : 32);
+            if (!np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
+                    L.idx_wqb_w, L.idx_wqb_swz, reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc,
+                    swz_qa ? c->d_qa_sc : c->d_lt_a_swz,
+                    c->d_iq, M_sp, 4096, 1280, 1280, 4096, 0, 0.0f, swz_qa)) {
+                ntc_gemm_mxfp8_sm121_kernel<<<dim3((4096 + 127) / 128, (M_sp + 63) / 64, 1), 256, 0, c->stream>>>(
+                    reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M_sp, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
+            }
+            if (!np4_cublaslt_bf16_f32(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.idx_wproj, xbf_p, c->d_iw, M_sp, 32, kNH)) {
+                ntc_gemm_bf16_sm121_kernel<<<dim3(1, (M_sp + 31) / 32), 256, 0, c->stream>>>(xbf_p, L.idx_wproj, c->d_iw, M_sp, 32, kNH);
+            }
+            np4_idx_tail64_rope_quant_mxfp8_kernel<<<M_sp, 256, 0, c->stream>>>(
+                c->d_iq, freqs, c->d_pos + tok_off + m_off, c->d_iq_fp4, c->d_iq_sc4, M_sp, 1);
+            c->sp4_idxq_prepped_layer = layer_id;
+        }
+    }
     return 0;
 }
 
@@ -8444,6 +8488,8 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
 
     // 2. Optional CSA2 Sparse Indexer on ONLY M_sp rows (Q=8 cp.async dbuf + cached d_idxk_flat across L20/24/28/32/36!)
     det_tick(0, det_t);
+    const bool idxq_prepped = (c->sp4_idxq_prepped_layer == layer_id);
+    c->sp4_idxq_prepped_layer = -1;
     if (nr_is_idx_source_layer(layer_id) && L.idx_wqb_w) {
         int max_cl = 0;
         for (int i = 0; i < M_sp; ++i) {
@@ -8451,16 +8497,18 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
             if (cl > max_cl) max_cl = cl;
         }
         if (max_cl > kNIdxTopK && max_cl <= 1048576) {
-            const bool swz_qa = ((M_sp & 127) == 0);
-            if (!np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
-                    L.idx_wqb_w, L.idx_wqb_swz, reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc,
-                    swz_qa ? c->d_qa_sc : c->d_lt_a_swz,
-                    c->d_iq, M_sp, 4096, 1280, 1280, 4096, 0, 0.0f, swz_qa)) {
-                ntc_gemm_mxfp8_sm121_kernel<<<dim3((4096 + 127) / 128, (M_sp + 63) / 64, 1), 256, 0, c->stream>>>(
-                    reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M_sp, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
-            }
-            if (!np4_cublaslt_bf16_f32(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.idx_wproj, xbf_p, c->d_iw, M_sp, 32, kNH)) {
-                ntc_gemm_bf16_sm121_kernel<<<dim3(1, (M_sp + 31) / 32), 256, 0, c->stream>>>(xbf_p, L.idx_wproj, c->d_iw, M_sp, 32, kNH);
+            if (!idxq_prepped) {
+                const bool swz_qa = ((M_sp & 127) == 0);
+                if (!np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
+                        L.idx_wqb_w, L.idx_wqb_swz, reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc,
+                        swz_qa ? c->d_qa_sc : c->d_lt_a_swz,
+                        c->d_iq, M_sp, 4096, 1280, 1280, 4096, 0, 0.0f, swz_qa)) {
+                    ntc_gemm_mxfp8_sm121_kernel<<<dim3((4096 + 127) / 128, (M_sp + 63) / 64, 1), 256, 0, c->stream>>>(
+                        reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M_sp, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
+                }
+                if (!np4_cublaslt_bf16_f32(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.idx_wproj, xbf_p, c->d_iw, M_sp, 32, kNH)) {
+                    ntc_gemm_bf16_sm121_kernel<<<dim3(1, (M_sp + 31) / 32), 256, 0, c->stream>>>(xbf_p, L.idx_wproj, c->d_iw, M_sp, 32, kNH);
+                }
             }
             det_tick(1, det_t);
             if (!c->prefill_mxfp4) {
@@ -8481,8 +8529,10 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
                     c->idxk_cache_src  = src_idx;
                     c->idxk_cache_len  = max_cl;
                 }
-                np4_idx_tail64_rope_quant_mxfp8_kernel<<<M_sp, 256, 0, c->stream>>>(
-                    c->d_iq, freqs, c->d_pos + tok_off + m_off, c->d_iq_fp4, c->d_iq_sc4, M_sp, 1);
+                if (!idxq_prepped) {
+                    np4_idx_tail64_rope_quant_mxfp8_kernel<<<M_sp, 256, 0, c->stream>>>(
+                        c->d_iq, freqs, c->d_pos + tok_off + m_off, c->d_iq_fp4, c->d_iq_sc4, M_sp, 1);
+                }
                 if (M_sp >= 768 || max_cl > c->idx_kslab) {
                     const int idx_grid = min(48, (M_sp + 15) / 16);
                     float*   topv_buf = c->d_idx_blk_scores;
@@ -9739,7 +9789,7 @@ extern "C" void nr_engine_destroy(void* handle) {
     for (int g = 0; g < 4; ++g) {
         if (c->dspark_full_graph[g]) cudaGraphExecDestroy(c->dspark_full_graph[g]);
     }
-    for (int g = 0; g < 3; ++g) {
+    for (int g = 0; g < 5; ++g) {
         for (int b = 0; b <= 64; ++b) {
             if (c->dspark_multi_full_graph[g][b]) cudaGraphExecDestroy(c->dspark_multi_full_graph[g][b]);
         }
@@ -9888,6 +9938,12 @@ static inline void nr_invalidate_spec_graphs(NrEngineCtx* c) {
                 cudaGraphExecDestroy(c->ffn_spec_graph[s][l]);
                 c->ffn_spec_graph[s][l] = nullptr;
             }
+        }
+    }
+    for (int i = 0; i < NrEngineCtx::kNrSegGraphCap; ++i) {
+        if (c->seg_graphs[i].exec) {
+            cudaGraphExecDestroy(c->seg_graphs[i].exec);
+            c->seg_graphs[i].exec = nullptr;
         }
     }
 }

@@ -207,6 +207,79 @@ pub enum ImageSource {
     DataUrl(String),
     Base64(String),
     HttpUrl(String),
+    RawBytes(Vec<u8>),
+}
+
+/// Extracts up to `max_frames` (clamped `1..=16`) evenly-sampled JPEG keyframes from a video
+/// source (`data:video/...;base64,...` or SSRF-validated `http(s)://` URL) using `ffmpeg`.
+/// Enforces a strict 32 MiB download cap and RAII temp-directory cleanup.
+pub fn extract_video_keyframes(src: &ImageSource, max_frames: usize) -> Result<Vec<ImageSource>, String> {
+    const MAX_VIDEO_BYTES: usize = 32 * 1024 * 1024;
+    let raw = fetch_image_bytes(src)?;
+    if raw.is_empty() {
+        return Err("video payload is empty".into());
+    }
+    if raw.len() > MAX_VIDEO_BYTES {
+        return Err(format!(
+            "video payload exceeds 32 MiB safety cap ({} bytes)",
+            raw.len()
+        ));
+    }
+    let cap = max_frames.clamp(1, 16);
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "wenfeng_vid_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("video tempdir create failed: {e}"))?;
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = DirGuard(tmp_dir.clone());
+    let in_path = tmp_dir.join("input.bin");
+    std::fs::write(&in_path, &raw).map_err(|e| format!("video temp write failed: {e}"))?;
+    let out_pat = tmp_dir.join("frame_%02d.jpg");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-i",
+        ])
+        .arg(&in_path)
+        .args([
+            "-vf",
+            "fps=1,scale='min(1024,iw)':-2",
+            "-frames:v",
+            &cap.to_string(),
+            "-q:v",
+            "3",
+        ])
+        .arg(&out_pat)
+        .status()
+        .map_err(|e| format!("video decoding requires ffmpeg on PATH (or pass pre-extracted frames[]): {e}"))?;
+    if !status.success() {
+        return Err(format!("ffmpeg video keyframe extraction failed (exit={status})"));
+    }
+    let mut frames = Vec::new();
+    for idx in 1..=cap {
+        let fp = tmp_dir.join(format!("frame_{idx:02}.jpg"));
+        if let Ok(bytes) = std::fs::read(&fp) {
+            if !bytes.is_empty() {
+                frames.push(ImageSource::RawBytes(bytes));
+            }
+        }
+    }
+    if frames.is_empty() {
+        return Err("ffmpeg extracted 0 video frames".into());
+    }
+    Ok(frames)
 }
 
 #[inline]
@@ -525,6 +598,7 @@ fn fetch_http_direct_pinned(addr: SocketAddr, host: &str, path: &str) -> Result<
 
 pub fn fetch_image_bytes(src: &ImageSource) -> Result<Vec<u8>, String> {
     match src {
+        ImageSource::RawBytes(b) => Ok(b.clone()),
         ImageSource::Base64(b64) => decode_base64(b64),
         ImageSource::DataUrl(url) => {
             let (hdr, payload) = url
@@ -695,6 +769,7 @@ fn image_source_cache_key(src: &ImageSource, vc: &VisionConfig) -> Option<[u64; 
     let bytes = match src {
         ImageSource::DataUrl(s) => s.as_bytes(),
         ImageSource::Base64(s) => s.as_bytes(),
+        ImageSource::RawBytes(b) => b.as_slice(),
         ImageSource::HttpUrl(_) => return None,
     };
     let mut h0: u64 = 0x517C_C1B7_2722_0A95

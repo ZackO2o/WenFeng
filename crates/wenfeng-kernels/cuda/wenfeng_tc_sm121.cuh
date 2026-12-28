@@ -7099,8 +7099,8 @@ void ntc_swa_csa2_mqa16_tc_split4_sm121_kernel(
                         }
                     }
                     if (kp_fp4 != nullptr) {
-                        pf.f4[ki] = __ldg(reinterpret_cast<const uint2*>(kp_fp4 + lane * 8));
-                        pf.sc[ki] = __ldg(kp_fp4 + 256 + lane);
+                        pf.f4[ki] = __ldcs(reinterpret_cast<const uint2*>(kp_fp4 + lane * 8));
+                        pf.sc[ki] = __ldcs(kp_fp4 + 256 + lane);
                         pf.flags[ki] = 3u;
                     }
                 }
