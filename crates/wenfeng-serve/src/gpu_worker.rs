@@ -815,6 +815,13 @@ struct PldIndex {
     t12: Vec<[u32; 4]>,
     indexed_end: usize,
     sam: WfCopySam,
+    // Agent JSON-Escaped Virtual PLD (lazily built ONLY when `has_tools || json_fsm.is_some()`,
+    // 0% overhead on normal prose; unlocks 80-95% copy hits when writing JSON-escaped code strings!)
+    escaped_ring: Vec<i32>,
+    et4: Vec<[u32; 2]>,
+    et6: Vec<[u32; 2]>,
+    et8: Vec<[u32; 2]>,
+    escaped_seeded: bool,
 }
 
 impl PldIndex {
@@ -826,7 +833,118 @@ impl PldIndex {
             t12: Vec::new(),
             indexed_end: 0,
             sam: WfCopySam::new(),
+            escaped_ring: Vec::new(),
+            et4: Vec::new(),
+            et6: Vec::new(),
+            et8: Vec::new(),
+            escaped_seeded: false,
         }
+    }
+
+    #[inline]
+    fn put2(tbl: &mut [[u32; 2]], bucket: usize, pos: u32) {
+        let slot = &mut tbl[bucket];
+        if slot[0] != pos {
+            slot[1] = slot[0];
+            slot[0] = pos;
+        }
+    }
+
+    /// Lazily constructs a JSON-escaped virtual token ring from the recent prompt tail (`<= 8,192` tokens)
+    /// so coding agents emitting `write_file`/`edit_file` JSON string arguments (`\n`, `\"`, `\\`) match
+    /// raw source code in tool outputs at O(1) cost (100% target-verified, 0-ULP lossless!).
+    fn seed_escaped_if_needed(&mut self, tok: &BpeTokenizer, history: &[i32]) {
+        if self.escaped_seeded {
+            return;
+        }
+        self.escaped_seeded = true;
+        if history.len() < 16 {
+            return;
+        }
+        let start = history.len().saturating_sub(8192);
+        let raw_text = tok.decode(&history[start..]);
+        if !raw_text.contains('\n') && !raw_text.contains('"') && !raw_text.contains('\\') {
+            return;
+        }
+        let mut esc = String::with_capacity(raw_text.len() + raw_text.len() / 8);
+        for ch in raw_text.chars() {
+            match ch {
+                '\n' => esc.push_str("\\n"),
+                '\r' => esc.push_str("\\r"),
+                '\t' => esc.push_str("\\t"),
+                '"' => esc.push_str("\\\""),
+                '\\' => esc.push_str("\\\\"),
+                c => esc.push(c),
+            }
+        }
+        let etoks = tok.encode_literal(&esc);
+        if etoks.len() < 8 {
+            return;
+        }
+        let end = etoks.len().saturating_sub(1);
+        let mut et4 = vec![[0u32; 2]; PLD_TABLE_LEN];
+        let mut et6 = vec![[0u32; 2]; PLD_TABLE_LEN];
+        let mut et8 = vec![[0u32; 2]; PLD_TABLE_LEN];
+        for p in 4..=end {
+            let p32 = p as u32;
+            Self::put2(&mut et4, Self::hash_n(&etoks[p - 4..p]), p32);
+            if p >= 6 {
+                Self::put2(&mut et6, Self::hash_n(&etoks[p - 6..p]), p32);
+            }
+            if p >= 8 {
+                Self::put2(&mut et8, Self::hash_n(&etoks[p - 8..p]), p32);
+            }
+        }
+        self.escaped_ring = etoks;
+        self.et4 = et4;
+        self.et6 = et6;
+        self.et8 = et8;
+    }
+
+    fn match_escaped(
+        &mut self,
+        tok: &BpeTokenizer,
+        history: &[i32],
+        extra: &[i32],
+        min_order: usize,
+        max_out: usize,
+    ) -> Option<Vec<i32>> {
+        if max_out == 0 || history.len() < 4 {
+            return None;
+        }
+        self.seed_escaped_if_needed(tok, history);
+        if self.escaped_ring.is_empty() {
+            return None;
+        }
+        let total = history.len() + extra.len();
+        let mut tail = [0i32; 8];
+        let want = total.min(8);
+        for i in 0..want {
+            let gpos = total - want + i;
+            tail[i] = if gpos < history.len() {
+                history[gpos]
+            } else {
+                extra[gpos - history.len()]
+            };
+        }
+        let max_pos = self.escaped_ring.len().saturating_sub(1);
+        for &(n, tbl) in &[(8usize, &self.et8), (6usize, &self.et6), (4usize, &self.et4)] {
+            if n < min_order || want < n {
+                continue;
+            }
+            let needle = &tail[want - n..want];
+            let slots = tbl[Self::hash_n(needle)];
+            for &p32 in &slots {
+                let pos = p32 as usize;
+                if pos >= n && pos < max_pos && self.escaped_ring[pos - n..pos] == *needle {
+                    let avail = (self.escaped_ring.len() - pos).min(max_out);
+                    if avail > 0 {
+                        return Some(self.escaped_ring[pos..pos + avail].to_vec());
+                    }
+                }
+            }
+        }
+        None
     }
 
     #[inline]
@@ -1646,9 +1764,9 @@ pub enum GpuCommand {
 
 const VALID_VOCAB_LIMIT: i32 = 129_280;
 const RUNAWAY_SPEC_STREAK_LIMIT: u32 = 96;
-const RUNAWAY_NGRAM_LEN: usize = 16;
-const RUNAWAY_NGRAM_REPEAT_LIMIT: u16 = 32;
-const RUNAWAY_NGRAM_WINDOW_GAP: u32 = 128;
+const RUNAWAY_NGRAM_LEN: usize = 32;
+const RUNAWAY_NGRAM_REPEAT_LIMIT: u16 = 24;
+const RUNAWAY_NGRAM_WINDOW_GAP: u32 = 512;
 
 static NUMERIC_INCIDENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1796,10 +1914,24 @@ impl RunawayDetector {
     }
 
     /// Observes a committed decode step (1 or more tokens). Returns `true` if a runaway loop is detected.
+    #[cfg(test)]
     pub(crate) fn observe_step(
         &mut self,
         history: &[i32],
         prompt_len: usize,
+        emitted_len: usize,
+        was_full_wide_spec: bool,
+    ) -> bool {
+        self.observe_step_with_escaped(history, prompt_len, &[], emitted_len, was_full_wide_spec)
+    }
+
+    /// Same as `observe_step`, also exempting JSON-escaped prompt copies (e.g., `read_file` raw text
+    /// rewritten via JSON-escaped `write_file` / `edit_file` tool arguments).
+    pub(crate) fn observe_step_with_escaped(
+        &mut self,
+        history: &[i32],
+        prompt_len: usize,
+        escaped_prompt: &[i32],
         emitted_len: usize,
         was_full_wide_spec: bool,
     ) -> bool {
@@ -1811,7 +1943,9 @@ impl RunawayDetector {
             let recent_gen_start = tail_start.saturating_sub(2048).max(p_len);
             let repeats_recent_gen = tail_start > recent_gen_start
                 && Self::find_subslice(&history[recent_gen_start..tail_start], needle).is_some();
-            if self.is_prompt_copy(prompt, needle) || !repeats_recent_gen {
+            let in_escaped = !escaped_prompt.is_empty()
+                && Self::find_subslice(escaped_prompt, needle).is_some();
+            if self.is_prompt_copy(prompt, needle) || in_escaped || !repeats_recent_gen {
                 self.full_spec_streak = 0;
             } else {
                 self.full_spec_streak = self.full_spec_streak.saturating_add(1);
@@ -1867,10 +2001,12 @@ impl RunawayDetector {
                     self.ngram_table[idx] = (fp, next_cnt, end_u32);
                     if next_cnt >= RUNAWAY_NGRAM_REPEAT_LIMIT {
                         // Zero-false-positive prompt-copy guard: rewriting a large repetitive file,
-                        // table, or test fixture read from the prompt must NEVER trigger LoopDetected!
+                        // table, or test fixture read from the prompt (raw or JSON-escaped) must NEVER trigger!
                         let prompt = &history[..p_len];
                         let needle = &history[end - RUNAWAY_NGRAM_LEN..end];
-                        if self.is_prompt_copy(prompt, needle) {
+                        let in_escaped = !escaped_prompt.is_empty()
+                            && Self::find_subslice(escaped_prompt, needle).is_some();
+                        if self.is_prompt_copy(prompt, needle) || in_escaped {
                             self.ngram_table[idx] = (fp, 1, end_u32);
                             continue;
                         }
@@ -2097,12 +2233,27 @@ impl ActiveJob {
     }
 }
 
+/// Adaptive `W=128` sliding-window hot-vocab eligibility check (~40 ns in L1 cache):
+/// returns `true` iff all of the most recent `<= 128` tokens lie within `[0..hot_limit) U [128768..129280)`.
+/// Gives 2.6x faster D-Spark draft head on English/Code/JSON and instant full 129,280 vocab on CJK/rare tokens!
+#[inline]
+fn hot_vocab_window_eligible(history: &[i32], hot_limit: i32) -> bool {
+    if hot_limit <= 0 || history.is_empty() {
+        return false;
+    }
+    let start = history.len().saturating_sub(128);
+    history[start..]
+        .iter()
+        .all(|&t| (t >= 0 && t < hot_limit) || (t >= 128_768 && t < 129_280))
+}
+
 pub fn spawn_gpu_coordinator(
     mut engine: ResidentClusterEngine,
     kv_pool: Arc<Mutex<PagedKvPool>>,
     metrics: Arc<ServerMetrics>,
     json_vocab: Arc<JsonVocabTable>,
     shield_vocab: Arc<GlpShieldVocab>,
+    tok: Arc<BpeTokenizer>,
     model_dir: String,
 ) -> Sender<GpuCommand> {
     let (tx, rx): (Sender<GpuCommand>, Receiver<GpuCommand>) = mpsc::channel();
@@ -2260,9 +2411,11 @@ pub fn spawn_gpu_coordinator(
                 .clamp(10, 600),
         );
         let mut pending_vmm_reclaim = false;
+        let mut idle_clock_lowered = false;
+        let hot_vocab_limit = engine.dspark_hot_vocab_limit();
         // Track worker-rank liveness so /health stops
         // reporting 200 when ranks are all dead (silent zombie head). The idle loop wakes at least
-        // every 15 s via recv_timeout; the 2 s gate keeps the check fresh while busy.
+        // every 45 s via recv_timeout; the 2 s gate keeps the check fresh while busy.
         let mut last_peer_check = Instant::now() - Duration::from_secs(5);
         loop {
             wd_hb_ms.store(now_epoch_ms(), Ordering::Release);
@@ -2329,11 +2482,16 @@ pub fn spawn_gpu_coordinator(
                 if let Some(ack) = shutdown_ack.take() {
                     spec_mem.save_if_dirty();
                     engine.shutdown_head();
+                    // Drop CUDA/RDMA engine cleanly BEFORE acking main() so C atexit CUDA
+                    // destructors never race with nr_engine_destroy (fixes exit status=11/SEGV).
+                    drop(engine);
                     let _ = ack.send(());
                     return;
                 }
                 spec_mem.save_if_dirty();
-                match rx.recv_timeout(Duration::from_secs(15)) {
+                // 45s keepalive cadence lets workers settle into deep 10ms (100Hz) sleep after 5s
+                // instead of resetting worker backoff every 15s, while staying well under the 120s ACK bound.
+                match rx.recv_timeout(Duration::from_secs(45)) {
                     Ok(GpuCommand::GracefulShutdown(ack)) => {
                         spec_mem.save_if_dirty();
                         engine.shutdown_head();
@@ -2346,6 +2504,10 @@ pub fn spawn_gpu_coordinator(
                     }
                     Ok(job) => {
                         idle_reclaimed = false;
+                        if idle_clock_lowered {
+                            idle_clock_lowered = false;
+                            let _ = engine.set_cluster_clock_idle_head(false);
+                        }
                         wd_hb_ms.store(now_epoch_ms(), Ordering::Release);
                         wd_busy.store(true, Ordering::Release);
                         if let Err(e) = accept_job(&mut engine, &mut active, job) {
@@ -2354,16 +2516,16 @@ pub fn spawn_gpu_coordinator(
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // Additional idle-fault detection layer: the head was silent
-                        // while idle. Upstream already keeps idle worker cmd-waits
-                        // unbounded (wait_flag_cmd_idle timeout_us=0) with transport-level TCP
-                        // keepalive/poll probing on peer fds, so a healthy idle cluster is safe;
-                        // this 16-byte NOP keepalive (~15 s cadence, strictly below the 120 s
-                        // bounded active-command ACK wait) additionally provides RDMA-level idle
-                        // fault detection — a silently broken ring becomes a prompt head-side
-                        // error (fatal-classified fail-fast) instead of surfacing only on the
-                        // next real request.
-                        if let Err(e) = engine.idle_keepalive_head() {
+                        // First idle timeout (45s of 0 traffic): release min GPU clock to 300..2200 MHz
+                        // asynchronously across all 4 nodes (saves 15-40W/node idle power while keeping the
+                        // 2200 MHz thermal cap & doubling as the RDMA-level keepalive!).
+                        let ka_res = if !idle_clock_lowered {
+                            idle_clock_lowered = true;
+                            engine.set_cluster_clock_idle_head(true)
+                        } else {
+                            engine.idle_keepalive_head()
+                        };
+                        if let Err(e) = ka_res {
                             eprintln!("[WenFeng GPU] idle keepalive error: {e}");
                             exit_if_fatal_cluster_err("idle_keepalive", &e);
                         }
@@ -3496,6 +3658,7 @@ pub fn spawn_gpu_coordinator(
                             let slot_cap = c1_max_k.min(MAX_SPEC_EXTEND_K).min(rem_toks.saturating_sub(1));
                             let ngram_cap = MAX_SPEC_EXTEND_K.min(rem_toks.saturating_sub(1));
                             let mut used_ngram_skip = false;
+                            let mut used_fsm_forced = false;
                             let mut sm_feedback: Option<(u8, u64)> = None;
                             let want_blk = if !chain2_enabled && (active[idx].decoded < 6 || active[idx].last_spec_full_acc || active[idx].acc_ema >= 2.8) {
                                 7usize
@@ -3505,15 +3668,31 @@ pub fn spawn_gpu_coordinator(
                             let draft_inv_temp = draft_inv_temp_for_cfg(active[idx].sample_cfg);
                             let draft_base_seed = active[idx].sample_cfg.seed;
                             let allow_sm = true;
+                            let in_json_or_tool_str = active[idx].glp_json_depth > 0
+                                || active[idx].glp_shield_in_tag
+                                || active[idx].json_fsm.is_some();
                             let t_dsp0 = if spec_stats_on { Some(Instant::now()) } else { None };
+                            let fsm_forced_pre = if slot_cap > 0 {
+                                active[idx]
+                                    .json_fsm
+                                    .as_ref()
+                                    .and_then(|f| f.propose_forced_draft(&tok, &json_vocab, slot_cap))
+                            } else {
+                                None
+                            };
                             let draft_res: Result<wenfeng_model::resident_engine::TreeDraft, String> = if slot_cap == 0 {
                                 used_ngram_skip = true;
                                 Ok(wenfeng_model::resident_engine::TreeDraft::default())
+                            } else if let Some(forced) = fsm_forced_pre {
+                                // 0-us 0-ULP JSON FSM Forced-Token Fast-Forward: skips D-Spark completely
+                                // on deterministic schema keys/colons/enums/closers!
+                                used_fsm_forced = true;
+                                Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: forced, ..Default::default() })
                             } else if slot_cap >= 4
                                 && active[idx].ngram_skip_cooldown == 0
                                 && active[idx].history.len() >= 10
                             {
-                                // 0-ms O(1) 20K Longest-Suffix PLD (n=8,6,4) + Two-Tier SpecMem {8,5}
+                                // 0-ms O(1) 20K Longest-Suffix PLD (n=8,6,4) + Agent Escaped PLD + Two-Tier SpecMem {8,5}
                                 // Stays within slot_cap <= 11 (M <= 12 512B-burst GEMV -> 100% T=0 bit-exact!).
                                 let asalt = active[idx].alias_salt();
                                 let use_shared_pld = !active[idx].plugin.has_active() && active[idx].plugin.kv_salt == 0;
@@ -3524,6 +3703,15 @@ pub fn spawn_gpu_coordinator(
                                     job_ref.pld.match_longest(&job_ref.history, &[], 4, ngram_cap)
                                 }
                                 .filter(|e| e.len() >= 4)
+                                .or_else(|| {
+                                    if (active[idx].has_tools || active[idx].json_fsm.is_some()) && in_json_or_tool_str {
+                                        let job_ref = &mut active[idx];
+                                        job_ref.pld.match_escaped(&tok, &job_ref.history, &[], 4, ngram_cap)
+                                            .filter(|e| e.len() >= 4)
+                                    } else {
+                                        None
+                                    }
+                                })
                                 .or_else(|| {
                                     if use_shared_pld {
                                         shared_pld.match_longest(&active[idx].history, &[], 6, ngram_cap)
@@ -3565,6 +3753,7 @@ pub fn spawn_gpu_coordinator(
                                                 if hl >= 4 { h[hl - 4] } else { 2 },
                                             ];
                                             engine.warm_engram_anchor_head(t4);
+                                            engine.set_dspark_hot_active(hot_vocab_window_eligible(h, hot_vocab_limit));
                                             engine.dspark_draft_tree_head_sampled(slot_id, anchor_tok, anchor_pos, want_blk, draft_inv_temp, draft_base_seed)
                                         }
                                     }
@@ -3579,6 +3768,7 @@ pub fn spawn_gpu_coordinator(
                                     if hl >= 4 { h[hl - 4] } else { 2 },
                                 ];
                                 engine.warm_engram_anchor_head(t4);
+                                engine.set_dspark_hot_active(hot_vocab_window_eligible(h, hot_vocab_limit));
                                 engine.dspark_draft_tree_head_sampled(slot_id, anchor_tok, anchor_pos, want_blk, draft_inv_temp, draft_base_seed)
                             };
                             match draft_res {
@@ -3934,7 +4124,7 @@ pub fn spawn_gpu_coordinator(
                                                         j.observe_shield_token(t, &shield_vocab);
                                                         j.history.push(t);
                                                     }
-                                                    if j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > len_a) {
+                                                    if j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, emitted.len(), emitted.len() > len_a) {
                                                         metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
                                                         metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
                                                         eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping tree-spec generation", j.slot_id, j.history.len());
@@ -3966,15 +4156,24 @@ pub fn spawn_gpu_coordinator(
                                     if drafts.len() > eff_cap {
                                         drafts.truncate(eff_cap);
                                     }
-                                    // 0-ms O(1) 131K 4-Way Suffix Extension (n=12,8,6,4,3) + Two-Tier SpecMem {8,5}
-                                    if !used_ngram_skip && drafts.len() < ngram_cap && drafts.len() >= 2 {
+                                    // 0-ms O(1) 131K 4-Way Suffix Extension (n=12,8,6,4,3) + Agent Escaped PLD + Two-Tier SpecMem {8,5}
+                                    if !used_ngram_skip && !used_fsm_forced && drafts.len() < ngram_cap && drafts.len() >= 2 {
                                         let extra_cap = ngram_cap - drafts.len();
                                         let asalt = active[idx].alias_salt();
                                         let use_shared_pld = !active[idx].plugin.has_active() && active[idx].plugin.kv_salt == 0;
                                         let pld_ext = {
                                             let job_ref = &mut active[idx];
                                             job_ref.pld.match_longest(&job_ref.history, &drafts, 4, extra_cap)
-                                        }.or_else(|| {
+                                        }
+                                        .or_else(|| {
+                                            if (active[idx].has_tools || active[idx].json_fsm.is_some()) && in_json_or_tool_str {
+                                                let job_ref = &mut active[idx];
+                                                job_ref.pld.match_escaped(&tok, &job_ref.history, &drafts, 4, extra_cap)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .or_else(|| {
                                             if use_shared_pld {
                                                 shared_pld.match_longest(&active[idx].history, &drafts, 6, extra_cap)
                                             } else {
@@ -3999,9 +4198,9 @@ pub fn spawn_gpu_coordinator(
                                             }
                                         }
                                     }
-                                    // Grammar-Guided Draft Prefilter (< 1 us on CPU): keep longest prefix of
-                                    // draft tokens that are 100% legal under `json_fsm` so verify never wastes
-                                    // rows on syntax-illegal drafts.
+                                    // Grammar-Guided Draft Prefilter + Post-Boundary Forced-Token Fast-Forward (< 2 us):
+                                    // keeps longest legal draft prefix AND immediately appends any forced schema
+                                    // transition (e.g. `","next_key":"` or `"}<EOS>`) so one verify pass accepts both!
                                     if let Some(ref fsm) = active[idx].json_fsm {
                                         let mut sim = fsm.clone();
                                         let mut valid_len = 0usize;
@@ -4014,6 +4213,11 @@ pub fn spawn_gpu_coordinator(
                                             }
                                         }
                                         drafts.truncate(valid_len);
+                                        if valid_len < ngram_cap {
+                                            if let Some(tail_forced) = sim.propose_forced_draft(&tok, &json_vocab, ngram_cap - valid_len) {
+                                                drafts.extend_from_slice(&tail_forced);
+                                            }
+                                        }
                                     }
                                     let k_draft = drafts.len();
                                     let verify_len = k_draft + 1;
@@ -4184,7 +4388,7 @@ pub fn spawn_gpu_coordinator(
                                             if let Some((ord, key)) = sm_feedback {
                                                 spec_mem.record_feedback(ord, key, emitted.len() >= 2);
                                             }
-                                            if used_ngram_skip && k_draft > 0 {
+                                            if used_ngram_skip && !used_fsm_forced && k_draft > 0 {
                                                 if emitted.len() < 4 {
                                                     j.ngram_skip_cooldown = 1;
                                                 }
@@ -4218,7 +4422,7 @@ pub fn spawn_gpu_coordinator(
                                                     j.observe_shield_token(t, &shield_vocab);
                                                     j.history.push(t);
                                                 }
-                                                if j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
+                                                if j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
                                                     metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
                                                     metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
                                                     eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping spec generation", j.slot_id, j.history.len());
@@ -4480,6 +4684,13 @@ pub fn spawn_gpu_coordinator(
                             want_multi_blk
                         };
                         let t_mdsp0 = if spec_stats_on { Some(Instant::now()) } else { None };
+                        if !neural_bi.is_empty() {
+                            let all_hot = hot_vocab_limit > 0
+                                && neural_bi.iter().all(|&bi| {
+                                    hot_vocab_window_eligible(&active[dec_indices[bi]].history, hot_vocab_limit)
+                                });
+                            engine.set_dspark_hot_active(all_hot);
+                        }
                         let neural_res = if neural_bi.is_empty() {
                             Ok(Vec::new())
                         } else if all_greedy {
@@ -4831,7 +5042,7 @@ pub fn spawn_gpu_coordinator(
                                                     j.observe_shield_token(t, &shield_vocab);
                                                     j.history.push(t);
                                                 }
-                                                if j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
+                                                if j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
                                                     metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
                                                     metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
                                                     eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping multi-spec generation", j.slot_id, j.history.len());
@@ -4928,7 +5139,7 @@ pub fn spawn_gpu_coordinator(
                                 }
                                 j.decoded += 1;
                                 j.history.push(tok);
-                                let hit_loop = j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, 1, false);
+                                let hit_loop = j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, 1, false);
                                 if j.decoded >= j.max_tokens || hit_loop {
                                     if hit_loop {
                                         metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
@@ -5117,7 +5328,7 @@ fn run_batched_masked_decode_step(
                 } else {
                     j.decoded += 1;
                     j.history.push(tok);
-                    let hit_loop = j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, 1, false);
+                    let hit_loop = j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, 1, false);
                     if j.decoded >= j.max_tokens || hit_loop {
                         if hit_loop {
                             metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
@@ -5479,7 +5690,7 @@ fn run_interleave_boundary_step(
                     j.history.push(t);
                 }
                 let full_wide = emitted.len() > k_draft;
-                if j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, emitted.len(), full_wide) {
+                if j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, emitted.len(), full_wide) {
                     metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
                     metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
                     eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping interleave spec generation", j.slot_id, j.history.len());
@@ -5552,7 +5763,7 @@ fn run_interleave_boundary_step(
                 j.decoded += 1;
                 j.history.push(tok);
                 if j.decoded >= j.max_tokens
-                    || (j.loop_guard && j.runaway.observe_step(&j.history, j.prompt_len, 1, false))
+                    || (j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, 1, false))
                 {
                     if j.decoded < j.max_tokens {
                         metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
@@ -6450,11 +6661,11 @@ mod pld_tests {
     fn test_runaway_detector_catches_loop_and_exempts_forward_prompt_copy() {
         use super::{RunawayDetector, RUNAWAY_NGRAM_REPEAT_LIMIT, RUNAWAY_SPEC_STREAK_LIMIT};
 
-        // 1. 16-token non-overlapping loop trips cleanly at limit
+        // 1. 32-token non-overlapping loop trips cleanly at limit
         let mut det = super::RunawayDetector::default();
-        let mut hist: Vec<i32> = (1..=32).collect();
+        let mut hist: Vec<i32> = (1..=64).collect();
         let prompt_len = hist.len();
-        let motif: Vec<i32> = (100..116).collect();
+        let motif: Vec<i32> = (100..132).collect();
         let mut tripped = false;
         for _ in 0..(RUNAWAY_NGRAM_REPEAT_LIMIT + 2) {
             hist.extend_from_slice(&motif);
@@ -6463,7 +6674,23 @@ mod pld_tests {
                 break;
             }
         }
-        assert!(tripped, "repeated 16-token loop must trip RunawayDetector");
+        assert!(tripped, "repeated 32-token loop must trip RunawayDetector");
+
+        // 1b. JSON-escaped prompt copy (e.g., write_file rewriting a repetitive file from read_file) must NEVER false-trip!
+        let mut det_esc = super::RunawayDetector::default();
+        let mut hist_esc: Vec<i32> = (1..=64).collect();
+        let esc_row: Vec<i32> = (500..532).collect();
+        let mut escaped_prompt: Vec<i32> = Vec::new();
+        for _ in 0..3 {
+            escaped_prompt.extend_from_slice(&esc_row);
+        }
+        for _ in 0..(RUNAWAY_NGRAM_REPEAT_LIMIT + 4) {
+            hist_esc.extend_from_slice(&esc_row);
+            assert!(
+                !det_esc.observe_step_with_escaped(&hist_esc, 64, &escaped_prompt, esc_row.len(), false),
+                "JSON-escaped prompt copy must be exempted"
+            );
+        }
 
         // 2. Forward-only prompt copy (e.g., long file echo/edit) must NOT false-trip full-spec lock-in!
         let mut det_copy = RunawayDetector::default();

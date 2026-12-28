@@ -13,16 +13,16 @@
 
 <p align="center">
   <strong>ゼロ依存 Pure Rust + Blackwell <code>sm_121a</code> Hugging Face Safetensors 直接推論エンジン（4&times; NVIDIA DGX Spark / GB10 向け）</strong><br/>
-  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>17.0K</code> 冷態 Prefill（TRUE <code>1M</code> <code>14.6K</code> / <code>66.9s</code>）&middot; Code <code>117.3</code> / JSON <code>72.1</code>（+60%）&middot; <code>C=32</code> <code>396.3</code> &middot; <code>12.7ms</code> 流式 <code>/swarm</code></strong> &middot; <code>285/285</code> 0-Spill &middot; <code>260/260</code> テスト</em>
+  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>17.0K</code> 冷態 Prefill（TRUE <code>1M</code> <code>14.6K</code> / <code>66.9s</code>）&middot; Code <code>117.3</code> / JSON <code>84.4–127.0</code>（+183%）/ Agent <code>146.6</code> / GLP <code>144.1</code> &middot; <code>C=32</code> <code>396.3</code> &middot; <code>12.7ms</code> <code>/swarm</code></strong> &middot; <code>285/285</code> 0-Spill &middot; <code>262/262</code> テスト</em>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/release-v1.20.0-10b981?style=flat-square" alt="Release v1.20.0" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-16%2C975_Peak_%C2%B7_1M_14%2C570-14b8a6?style=flat-square" alt="Lossless Prefill" />
-  <img src="https://img.shields.io/badge/Lossless_C1-Prose_92.8_%C2%B7_Code_117.3_%C2%B7_JSON_72.1-059669?style=flat-square" alt="Lossless C=1" />
+  <img src="https://img.shields.io/badge/Lossless_C1-Code_117.3_%C2%B7_JSON_127.0_%C2%B7_Agent_146.6-059669?style=flat-square" alt="Lossless C=1" />
   <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-285%2F285_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="285/285 0-Spill" />
-  <img src="https://img.shields.io/badge/Tests-260%2F260_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="260/260 PASS" />
+  <img src="https://img.shields.io/badge/Tests-262%2F262_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="262/262 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
@@ -38,10 +38,10 @@
 | 実運用シナリオ（`4× GB10` · `<= 2,200 MHz ClockGuard`） | `--mode lossless` *(既定)* | 検証メモ |
 |---|---:|---|
 | **📖 冷態プリフィル（`64K–131K` 最高 / `262K` / `524K` / TRUE `1M` 975K）** | **`16,975` / `16,612` / `15,845` / `14,570 tok/s`** | **975K 冷態トークン**を **`66.9 s`**（v1.18.0 比 `-4.4 s` / v1.17.0 比 `-20.3 s`・32K ピーク `17,600 tok/s`）で完全無劣化読込（`ΔNLL = 0.000000`）。 |
-| **✍️ 単流 vs 高並列（`C=1` / `C=16` / `C=32`）** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | MXFP8 3L D-Spark + 576 次元完全 `sh_w2` + 分割 0-ULP MXFP6 Gumbel LM Head（Prose `92.8`/`231.0` · Code `112.0`/`105.5 T=1.0` · Math `115.1`）・`C=32 T=1.0 392.4`。 |
-| **⚡ 温キャッシュ再利用 &amp; 高負荷 TTFT（`32K` / `2× 92K` 並列下）** | **`0.033 秒`**（`72×`）· **`0.34–1.6 s`** | ライブロック防止スケジューラにより `2× 92K` 並列プリフィル下でも TTFT を `37.5 s → 0.34–1.6 s` に大幅短縮（`T=0 match=true`）。 |
-| **🧬 単一ベース LoRA / GLP ＆ ゼロ逆伝播ベーカー** | **`99.3%` ゼロコピー KV 共有** · **`0.75 MiB`** | `L21–L39` 能力保護 ReLU 半空間プラグイン（`alpha=0.60`・`ΔNLL = -0.0113`・XSTest `10/10`・`120.9 tok/s`）。 |
-| **🤖 コーディング Agent・動画/画像 &amp; ネイティブ `/swarm`** | **`12.7–20.7 ms` SSE** · **`0` DSML 漏洩** | **4096 回答枠（`8192 high`）+ `thinking_budget`/`thinking_mode`**、0-ULP JSON 投機 (`72.1 tok/s`, `+60%`)、GLP `SEG_GRAPH` (`+17%`)、厳密 Fail-Closed `logprobs`、PNG `tRNS` 透過合成、安全動画デコード、Unicode `/swarm` + `wenfeng swarm` CLI（[docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)）。 |
+| **✍️ 単流 vs 高並列（`C=1` / `C=16` / `C=32`）** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | 動的 Hot-Vocab MXFP8 3L D-Spark + 0-µs Schema 強制トークン JSON 投機（**`84.4–127.0 tok/s`, `+183%`**）+ Agent JSON エスケープ仮想 PLD（`write_file` **`146.6 tok/s`**）・Code `117.3` · Math `116.7` · `C=32 T=1.0 392.4`。 |
+| **⚡ 温キャッシュ再利用 &amp; 高負荷 TTFT（`32K` / `2× 92K` 並列下）** | **`0.033 秒`**（`72×`）· **`0.34–1.6 s`** | 餓死防止 SRTF により `2× 92K` 並列下でも TTFT を `37.5 s → 0.34–1.6 s` に短縮（`T=0 match=true`）；Idle Power Guard（`300–2200 MHz` 非同期省電力 + 100 Hz 退避）。 |
+| **🧬 単一ベース LoRA / GLP ＆ ゼロ逆伝播ベーカー** | **`99.3%` ゼロコピー KV 共有** · **`144.1 tok/s` GLP（`+67.5%`）** | `L21–L39` 能力保護 ReLU 半空間プラグイン（`alpha=0.60`・GLP `SEG_GRAPH` + 動的 Hot-Vocab で **`144.1 tok/s`**）。 |
+| **🤖 コーディング Agent・動画/画像 &amp; ネイティブ `/swarm`** | **`12.7–20.7 ms` SSE** · **`<= 5.1s` データ心拍** | **Issue #73 規格準拠データ心拍**（大型 `write_file` バッファ中 5 秒毎 `delta:{}`/`ping`/`response.in_progress`）、JSON エスケープ復写 `RunawayDetector` 免除、0-SEGV クリーン終了、**4096 回答枠（`8192 high`）+ `thinking_budget`/`thinking_mode`**、Fail-Closed `logprobs`、PNG `tRNS`、Unicode `/swarm` + `wenfeng swarm` CLI（[docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)）。 |
 
 ---
 

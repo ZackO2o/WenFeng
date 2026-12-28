@@ -1155,6 +1155,240 @@ impl JsonGrammarFsm {
         }
     }
 
+    /// Computes the next deterministic (or schema-ordered) literal suffix forced by the JSON grammar
+    /// and tokenizes it into up to `max_k` verified legal draft tokens (`0` GPU cost, 100% 0-ULP target-verified!).
+    /// Returns `None` when in free-form text/number generation where D-Spark/PLD should draft instead.
+    pub fn propose_forced_draft(
+        &self,
+        tok: &BpeTokenizer,
+        vocab: &JsonVocabTable,
+        max_k: usize,
+    ) -> Option<Vec<i32>> {
+        if self.in_think || max_k == 0 {
+            return None;
+        }
+        let mut sim = self.clone();
+        let mut out: Vec<i32> = Vec::new();
+        let mut guard_iters = 0usize;
+        while out.len() < max_k && guard_iters < 8 {
+            guard_iters += 1;
+            if sim.phase == Phase::Done {
+                if sim.try_step_token(TOK_EOS, vocab).is_some() {
+                    out.push(TOK_EOS);
+                }
+                break;
+            }
+            let Some(lit) = sim.next_forced_literal() else {
+                break;
+            };
+            if lit.is_empty() {
+                break;
+            }
+            let tids = tok.encode_literal(&lit);
+            if tids.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for tid in tids {
+                if out.len() >= max_k {
+                    break;
+                }
+                if let Some(nxt) = sim.try_step_token(tid, vocab) {
+                    sim = nxt;
+                    out.push(tid);
+                    progressed = true;
+                } else {
+                    break;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    fn value_prefix_for_prop(ps: &SchemaPropSpec) -> String {
+        if ps.allowed_types == SCHEMA_TYPE_STRING {
+            if ps.str_enums.len() == 1 {
+                let mut s = String::from("\"");
+                if let Ok(ev) = std::str::from_utf8(&ps.str_enums[0]) {
+                    s.push_str(&crate::json::json_escape(ev));
+                    s.push('"');
+                }
+                s
+            } else {
+                "\"".to_string()
+            }
+        } else if ps.allowed_types == SCHEMA_TYPE_NULL {
+            "null".to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    fn next_unseen_root_prop<'a>(&self, sc: &'a JsonSchemaSpec) -> Option<&'a SchemaPropSpec> {
+        // Prefer next unseen required property in schema order; if all required are seen and
+        // additionalProperties=false, propose the next unseen optional property only when uniquely 1 remains.
+        for (i, p) in sc.props.iter().enumerate() {
+            let bit = 1u64 << i;
+            if (sc.required_mask & bit) != 0 && (self.seen_req_mask & bit) == 0 {
+                return Some(p);
+            }
+        }
+        if !sc.additional_properties {
+            let mut unseen = sc
+                .props
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (self.seen_req_mask & (1u64 << *i)) == 0);
+            if let (Some((_, only)), None) = (unseen.next(), unseen.next()) {
+                return Some(only);
+            }
+        }
+        None
+    }
+
+    fn all_root_props_seen(&self, sc: &JsonSchemaSpec) -> bool {
+        let all_mask = if sc.props.len() >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << sc.props.len()) - 1
+        };
+        (self.seen_req_mask & all_mask) == all_mask
+    }
+
+    /// Returns the next forced or schema-canonical literal string in the current FSM state.
+    fn next_forced_literal(&self) -> Option<String> {
+        let at_root_obj = self.stack.len() == 1 && self.stack[0] == Container::Object;
+        match self.phase {
+            Phase::InLiteral { lit, pos } => {
+                let p = pos as usize;
+                if p < lit.len() {
+                    std::str::from_utf8(&lit[p..]).ok().map(str::to_string)
+                } else {
+                    None
+                }
+            }
+            Phase::ExpectValue => {
+                if self.stack.is_empty() && self.require_object {
+                    let mut s = String::from("{");
+                    if let Some(ref sc) = self.schema {
+                        if let Some(p) = self.next_unseen_root_prop(sc) {
+                            if let Ok(name) = std::str::from_utf8(&p.name) {
+                                s.push('"');
+                                s.push_str(&crate::json::json_escape(name));
+                                s.push_str("\":");
+                                s.push_str(&Self::value_prefix_for_prop(p));
+                            }
+                        }
+                    }
+                    Some(s)
+                } else if let Some(ps) = self.active_root_prop_spec() {
+                    let pfx = Self::value_prefix_for_prop(ps);
+                    if pfx.is_empty() { None } else { Some(pfx) }
+                } else {
+                    None
+                }
+            }
+            Phase::ExpectObjKeyOrClose | Phase::ExpectObjKey => {
+                if !at_root_obj {
+                    return None;
+                }
+                let sc = self.schema.as_ref()?;
+                if let Some(p) = self.next_unseen_root_prop(sc) {
+                    let name = std::str::from_utf8(&p.name).ok()?;
+                    let esc = crate::json::json_escape(name);
+                    let mut s = String::with_capacity(esc.len() + 8);
+                    s.push('"');
+                    s.push_str(&esc);
+                    s.push_str("\":");
+                    s.push_str(&Self::value_prefix_for_prop(p));
+                    Some(s)
+                } else if self.phase == Phase::ExpectObjKeyOrClose
+                    && !sc.additional_properties
+                    && self.all_root_props_seen(sc)
+                {
+                    Some("}".to_string())
+                } else {
+                    None
+                }
+            }
+            Phase::InString { in_key: true, escaped: false, hex_rem: 0 } => {
+                if !at_root_obj {
+                    return None;
+                }
+                let sc = self.schema.as_ref()?;
+                if sc.additional_properties {
+                    return None;
+                }
+                let mut matches = sc.props.iter().enumerate().filter(|(i, p)| {
+                    (self.seen_req_mask & (1u64 << *i)) == 0 && p.name.starts_with(&self.cur_key_buf)
+                });
+                if let (Some((_, p)), None) = (matches.next(), matches.next()) {
+                    let rest = std::str::from_utf8(&p.name[self.cur_key_buf.len()..]).ok()?;
+                    let esc = crate::json::json_escape(rest);
+                    let mut s = String::with_capacity(esc.len() + 8);
+                    s.push_str(&esc);
+                    s.push_str("\":");
+                    s.push_str(&Self::value_prefix_for_prop(p));
+                    Some(s)
+                } else {
+                    None
+                }
+            }
+            Phase::ExpectColon => {
+                let mut s = String::from(":");
+                if let Some(ps) = self.active_root_prop_spec() {
+                    s.push_str(&Self::value_prefix_for_prop(ps));
+                }
+                Some(s)
+            }
+            Phase::InString { in_key: false, escaped: false, hex_rem: 0 } => {
+                let ps = self.active_root_prop_spec()?;
+                if ps.str_enums.is_empty() {
+                    return None;
+                }
+                let mut matches = ps
+                    .str_enums
+                    .iter()
+                    .filter(|ev| ev.starts_with(&self.cur_enum_buf));
+                if let (Some(ev), None) = (matches.next(), matches.next()) {
+                    let rest = std::str::from_utf8(&ev[self.cur_enum_buf.len()..]).ok()?;
+                    let esc = crate::json::json_escape(rest);
+                    let mut s = String::with_capacity(esc.len() + 2);
+                    s.push_str(&esc);
+                    s.push('"');
+                    Some(s)
+                } else {
+                    None
+                }
+            }
+            Phase::ExpectCommaOrClose => {
+                if !at_root_obj {
+                    return None;
+                }
+                let sc = self.schema.as_ref()?;
+                if !sc.additional_properties && self.all_root_props_seen(sc) {
+                    return Some("}".to_string());
+                }
+                if let Some(p) = self.next_unseen_root_prop(sc) {
+                    let name = std::str::from_utf8(&p.name).ok()?;
+                    let esc = crate::json::json_escape(name);
+                    let mut s = String::with_capacity(esc.len() + 9);
+                    s.push_str(",\"");
+                    s.push_str(&esc);
+                    s.push_str("\":");
+                    s.push_str(&Self::value_prefix_for_prop(p));
+                    Some(s)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Tests whether emitting `tok` is valid in the current FSM state, returning the next state.
     pub fn try_step_token(&self, tok: i32, vocab: &JsonVocabTable) -> Option<Self> {
         if self.in_think {
@@ -1680,5 +1914,33 @@ mod tests {
             r#"{"type":"object","properties":{"meta":{"type":"object","additionalProperties":false}}}"#
         ))
         .is_err());
+    }
+
+    #[test]
+    fn test_next_forced_literal_schema_fast_forward_and_escaping() {
+        let sc = Arc::new(
+            JsonSchemaSpec::validate_strict(&schema_val(
+                r#"{"type":"object","properties":{"status":{"type":"string","enum":["ok"]},"name":{"type":"string"},"count":{"type":"integer"}},"required":["status","name","count"],"additionalProperties":false}"#,
+            ))
+            .expect("valid schema"),
+        );
+        let mut fsm = JsonGrammarFsm::with_schema(sc, false);
+        assert_eq!(fsm.next_forced_literal().as_deref(), Some("{\"status\":\"ok\""));
+        for b in b"{\"status\":\"ok\"" {
+            assert!(fsm.step_byte(*b), "step status byte {}", *b as char);
+        }
+        assert_eq!(fsm.next_forced_literal().as_deref(), Some(",\"name\":\""));
+        for b in b",\"name\":\"alice\"" {
+            assert!(fsm.step_byte(*b), "step name byte {}", *b as char);
+        }
+        assert_eq!(fsm.next_forced_literal().as_deref(), Some(",\"count\":"));
+        for b in b",\"count\":42" {
+            assert!(fsm.step_byte(*b), "step count byte {}", *b as char);
+        }
+        // Still inside InNumber (more digits like 420 are legal) -> must NOT prematurely force `}`!
+        assert_eq!(fsm.next_forced_literal(), None);
+        // Once whitespace terminates the number -> ExpectCommaOrClose with all props seen forces `}`!
+        assert!(fsm.step_byte(b' '));
+        assert_eq!(fsm.next_forced_literal().as_deref(), Some("}"));
     }
 }

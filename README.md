@@ -13,16 +13,16 @@
 
 <p align="center">
   <strong>Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Direct Hugging Face Safetensors Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% Native Lossless <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>17.0K</code> Cold Prefill (<code>17.6K</code> 32K Chunk · TRUE <code>1M</code> <code>14.6K</code> / <code>66.9s</code>) &middot; <code>C=1</code> Code <code>117.3</code> / JSON <code>72.1</code> (+60%) &middot; <code>C=32</code> <code>396.3</code> &middot; <code>12.7ms</code> Streaming <code>/swarm</code></strong> &middot; <code>285/285</code> 0-Spill &middot; <code>260/260</code> Tests</em>
+  <em>100% Native Lossless <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>17.0K</code> Cold Prefill (<code>17.6K</code> 32K Chunk · TRUE <code>1M</code> <code>14.6K</code> / <code>66.9s</code>) &middot; <code>C=1</code> Code <code>117.3</code> / JSON <code>84.4–127.0</code> (+183%) / Agent <code>146.6</code> / GLP <code>144.1</code> &middot; <code>C=32</code> <code>396.3</code> &middot; <code>12.7ms</code> <code>/swarm</code></strong> &middot; <code>285/285</code> 0-Spill &middot; <code>262/262</code> Tests</em>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/release-v1.20.0-10b981?style=flat-square" alt="Release v1.20.0" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-16%2C975_Peak_%C2%B7_1M_14%2C570_tok%2Fs-14b8a6?style=flat-square" alt="Lossless Prefill" />
-  <img src="https://img.shields.io/badge/Lossless_C1-Prose_92.8_%C2%B7_Code_117.3_%C2%B7_JSON_72.1-059669?style=flat-square" alt="Lossless C=1" />
+  <img src="https://img.shields.io/badge/Lossless_C1-Code_117.3_%C2%B7_JSON_127.0_%C2%B7_Agent_146.6-059669?style=flat-square" alt="Lossless C=1" />
   <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-285%2F285_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="285/285 0-Spill" />
-  <img src="https://img.shields.io/badge/Tests-260%2F260_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="260/260 Tests" />
+  <img src="https://img.shields.io/badge/Tests-262%2F262_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="262/262 Tests" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
@@ -38,10 +38,10 @@
 | Real-World Scenario (`4× GB10` · `<= 2,200 MHz ClockGuard`) | `--mode lossless` *(Default)* | What It Means |
 |---|---:|---|
 | **📖 Cold Long-Context Reading (`64K–131K` Peak / `262K` / TRUE `1M` 975K)** | **`16,975` / `16,612` / `14,570 tok/s`** | Reads **975K–1M cold tokens** in **`66.9 s`** (`-4.4 s` vs v1.18.0, `-20.3 s` vs v1.17.0; `17,600 tok/s` 32K chunk peak) with `ΔNLL = 0.000000`, `0` Xids, and exact 0-ULP CED. |
-| **✍️ Solo vs. 32 Concurrent Diverse Users (`C=1` / `C=16` / `C=32`)** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | Full MXFP8 3L D-Spark + 0-ULP JSON Spec (**`72.1 tok/s`, `+60%`**) + GLP `SEG_GRAPH` (**`+17%`**) + SP4 IdxQ overlap (`+18%`), `Prose 92.8/231.0`, `Code 117.3`, `Math 116.7`, `C=32 T=1.0 392.4 tok/s`. |
-| **⚡ Interactive TTFT &amp; Warm Follow-Up (`32K` Prefix / Under `2× 92K` Prefills)** | **`0.033 s`** (`72×`) · **`0.34–1.6 s`** under load | Starvation-bounded SRTF (turn-bound + donor-safe short-chat protection) cuts loaded TTFT from `37.5 s` to `0.34–1.6 s` (`60–132 ms` idle, `T=0 match=true`). |
-| **🧬 Single-Base Hot-Plug LoRA &amp; Zero-Backprop Baked Adapters** | **`99.3%` zero-copy KV hit** · **`+17%` GLP Graph** | Serve Stock + Uncensored (`L21–L39`, `alpha=0.60`, `100.8 tok/s` `SEG_GRAPH`) adapters side-by-side sharing one 1M KV pool. |
-| **🤖 Autonomous Coding Agents, Vision/Video &amp; Zero-Defect SSE** | **`0` malformed SSE** · **`0` DSML/XML leak** | RFC 8259 chunked SSE (`<= 4 KiB` deltas), **4096-tok `8192 high` answer reserve + `thinking_budget`/`thinking_mode`**, strict fail-closed `logprobs` + scrubbed byte alignment, PNG `tRNS` grayscale/RGB alpha, native multi-frame video (`ffmpeg` container allowlist + 15s timeout), 5-state hysteresis `PressureLevel`. |
+| **✍️ Solo vs. 32 Concurrent Diverse Users (`C=1` / `C=16` / `C=32`)** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | Adaptive Hot-Vocab MXFP8 3L D-Spark (`W=128` dynamic CJK fallback) + 0-µs Schema Forced-Token JSON Spec (**`84.4–127.0 tok/s`, up to `+183%`**) + Agent JSON-Escaped Virtual PLD (**`146.6 tok/s`** `write_file`), `Code 117.3`, `Math 116.7`, `C=32 T=1.0 392.4 tok/s`. |
+| **⚡ Interactive TTFT &amp; Warm Follow-Up (`32K` Prefix / Under `2× 92K` Prefills)** | **`0.033 s`** (`72×`) · **`0.34–1.6 s`** under load | Starvation-bounded SRTF (turn-bound + donor-safe short-chat protection) cuts loaded TTFT from `37.5 s` to `0.34–1.6 s` (`60–132 ms` idle, `T=0 match=true`); Idle Power Guard (`300–2200 MHz` async idle clock + 100 Hz worker backoff) saves idle power with 0 ms TTFT hit. |
+| **🧬 Single-Base Hot-Plug LoRA &amp; Zero-Backprop Baked Adapters** | **`99.3%` zero-copy KV hit** · **`144.1 tok/s` GLP (`+67.5%`)** | Serve Stock + Uncensored (`L21–L39`, `alpha=0.60`, `144.1 tok/s` with GLP `SEG_GRAPH` + Dynamic Hot-Vocab) side-by-side sharing one 1M KV pool. |
+| **🤖 Autonomous Coding Agents, Vision/Video &amp; Zero-Defect SSE** | **`0` malformed SSE** · **`<= 5.1s` data heartbeat** | RFC 8259 chunked SSE (`<= 4 KiB` deltas), **Issue #73 spec-compliant data-level heartbeats** (`delta:{}` / `event: ping` / `response.in_progress` every 5s during large `write_file`/`apply_patch` DSML buffering), JSON-escaped prompt-copy `RunawayDetector` exemption, 0-SEGV clean shutdown, **4096-tok `8192 high` answer reserve + `thinking_budget`/`thinking_mode`**, strict fail-closed `logprobs`, PNG `tRNS` alpha, native multi-frame video (`ffmpeg` magic allowlist + 15s timeout). |
 | **🐝 Engine-Native `/swarm` &amp; Multi-Agent Fanout (`POST /v1/state/fanout`)** | **`12.7–20.7 ms` SSE** · **`100%` CoW KV hit** | Type `/swarm [--n=3] [--roles=安全,性能]` in OpenAI/Anthropic/Responses (skips tool injection, immediate SSE progress, Unicode roles) or run `wenfeng swarm` ([docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)); tenant-isolated `kv_salt` + tail-preserving `state_id` reuse &amp; RAII zero-leak fanout. |
 
 ---

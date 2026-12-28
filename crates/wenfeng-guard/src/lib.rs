@@ -187,16 +187,16 @@ impl RequestThinkingGuard {
             if *tok == TOKEN_EOS || self.loop_ngram == 0 {
                 return GuardTrigger::None;
             }
-            const ANS_IDENTICAL_RUN: usize = 64;
-            const ANS_MIN_PERIOD: usize = 24;
+            const ANS_IDENTICAL_RUN: usize = 128;
+            const ANS_MIN_PERIOD: usize = 32;
             const ANS_MAX_PERIOD: usize = 256;
-            const ANS_PERIOD_REPS: usize = 4; // 4 back-to-back contiguous copies (>= 96..1024 tokens)
-            if self.ans_hist.len() >= 2048 {
-                self.ans_hist.drain(0..1024);
+            const ANS_PERIOD_REPS: usize = 8; // 8 back-to-back contiguous copies (>= 256..2048 tokens)
+            if self.ans_hist.len() >= 4096 {
+                self.ans_hist.drain(0..2048);
             }
             self.ans_hist.push(*tok);
             let sz = self.ans_hist.len();
-            // 1. Single identical token repeated 64 consecutive times
+            // 1. Single identical token repeated 128 consecutive times
             if sz >= ANS_IDENTICAL_RUN {
                 let last = self.ans_hist[sz - 1];
                 if self.ans_hist[sz - ANS_IDENTICAL_RUN..sz].iter().all(|&t| t == last) {
@@ -205,7 +205,7 @@ impl RequestThinkingGuard {
                     return GuardTrigger::LoopDetected;
                 }
             }
-            // 2. Strictly contiguous periodic suffix: 4 consecutive identical blocks of length p in 24..=256
+            // 2. Strictly contiguous periodic suffix: 8 consecutive identical blocks of length p in 32..=256
             let max_p = (sz / ANS_PERIOD_REPS).min(ANS_MAX_PERIOD);
             if max_p >= ANS_MIN_PERIOD {
                 let last = self.ans_hist[sz - 1];
@@ -214,14 +214,19 @@ impl RequestThinkingGuard {
                     if self.ans_hist[sz - 1 - p] != last
                         || self.ans_hist[sz - 1 - 2 * p] != last
                         || self.ans_hist[sz - 1 - 3 * p] != last
+                        || self.ans_hist[sz - 1 - 7 * p] != last
                     {
                         continue;
                     }
-                    let b3 = &self.ans_hist[sz - p..sz];
-                    let b2 = &self.ans_hist[sz - 2 * p..sz - p];
-                    let b1 = &self.ans_hist[sz - 3 * p..sz - 2 * p];
-                    let b0 = &self.ans_hist[sz - 4 * p..sz - 3 * p];
-                    if b3 == b2 && b2 == b1 && b1 == b0 {
+                    let tail_blk = &self.ans_hist[sz - p..sz];
+                    let mut all_eq = true;
+                    for r in 1..ANS_PERIOD_REPS {
+                        if &self.ans_hist[sz - (r + 1) * p..sz - r * p] != tail_blk {
+                            all_eq = false;
+                            break;
+                        }
+                    }
+                    if all_eq {
                         *tok = TOKEN_EOS;
                         self.ans_hist.clear();
                         return GuardTrigger::LoopDetected;
@@ -493,15 +498,15 @@ mod tests {
             let mut sep = 9000 + rep;
             assert_eq!(g.filter_token(&mut sep), GuardTrigger::None);
         }
-        // 3 contiguous repeats of a 24-token block must NOT trigger
-        let block2: Vec<i32> = (3000..3024).collect();
-        for _ in 0..3 {
+        // 7 contiguous repeats of a 32-token block must NOT trigger (protects repetitive code/tables)
+        let block2: Vec<i32> = (3000..3032).collect();
+        for _ in 0..7 {
             for &t in &block2 {
                 let mut tok = t;
                 assert_eq!(g.filter_token(&mut tok), GuardTrigger::None);
             }
         }
-        // 4th back-to-back contiguous repeat of a 24-token block MUST trigger EOS cleanly!
+        // 8th back-to-back contiguous repeat of a 32-token block (>= 256 looped tokens) MUST trigger EOS cleanly!
         let mut triggered = GuardTrigger::None;
         for &t in &block2 {
             let mut tok = t;
@@ -514,10 +519,10 @@ mod tests {
         }
         assert_eq!(triggered, GuardTrigger::LoopDetected);
 
-        // Single-token 64-consecutive stall must trigger cleanly
+        // Single-token 128-consecutive stall must trigger cleanly
         let mut g_single = RequestThinkingGuard::new(false, 1024, 50, None, &cfg);
         let mut single_hit = GuardTrigger::None;
-        for _ in 0..64 {
+        for _ in 0..128 {
             let mut tok = 4242;
             single_hit = g_single.filter_token(&mut tok);
             if single_hit != GuardTrigger::None {

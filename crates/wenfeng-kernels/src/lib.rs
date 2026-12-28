@@ -223,6 +223,10 @@ extern "C" {
         h_head_bf16: *const u8,
         h_mk_head_bf16: *const u8,
     ) -> i32;
+    pub fn nr_engine_set_dspark_hot_active(
+        handle: *mut std::ffi::c_void,
+        active: i32,
+    ) -> i32;
     pub fn nr_engine_load_dspark_layer(
         handle: *mut std::ffi::c_void,
         mtp_idx: i32,

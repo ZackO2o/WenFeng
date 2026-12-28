@@ -594,7 +594,7 @@ pub struct SamplingParams {
     pub priority: RequestPriority,
     /// Optional 0-ULP post-decode logprob confidence audit for adversarial verifiers.
     pub confidence_audit: bool,
-    /// Enable runaway / n-gram loop circuit breaker (`finish_reason: "loop_detected"`).
+    /// Enable runaway / n-gram loop circuit breaker (mapped to standard OpenAI `finish_reason`).
     pub loop_guard: bool,
 }
 

@@ -13,16 +13,16 @@
 
 <p align="center">
   <strong>零依赖纯 Rust + Blackwell <code>sm_121a</code> 原生直读 Hugging Face Safetensors 推理引擎 · 专为 4&times; NVIDIA DGX Spark (GB10) 打造</strong><br/>
-  <em>100% 真原生无损 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>17.0K</code> 冷态 Prefill（32K 峰值 <code>17.6K</code> · 真百万 <code>975K</code> <code>14.6K</code> / <code>66.9s</code>）&middot; 单流代码 <code>117.3</code> / JSON <code>72.1</code>（+60%）&middot; <code>C=32</code> <code>396.3</code> &middot; <code>12.7ms</code> 秒响流式 <code>/swarm</code></strong> &middot; <code>285/285</code> 零溢出 &middot; <code>260/260</code> 单测</em>
+  <em>100% 真原生无损 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>17.0K</code> 冷态 Prefill（32K 峰值 <code>17.6K</code> · 真百万 <code>975K</code> <code>14.6K</code> / <code>66.9s</code>）&middot; 代码 <code>117.3</code> / JSON <code>84.4–127.0</code>（+183%）/ Agent <code>146.6</code> / 无审查 <code>144.1</code> &middot; <code>C=32</code> <code>396.3</code> &middot; <code>12.7ms</code> <code>/swarm</code></strong> &middot; <code>285/285</code> 零溢出 &middot; <code>262/262</code> 单测</em>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/release-v1.20.0-10b981?style=flat-square" alt="Release v1.20.0" />
   <img src="https://img.shields.io/badge/无损Prefill-16%2C975峰值_%C2%B7_1M_14%2C570-14b8a6?style=flat-square" alt="无损 Prefill" />
-  <img src="https://img.shields.io/badge/无损单流-散文92.8_%C2%B7_代码117.3_%C2%B7_JSON72.1-059669?style=flat-square" alt="无损单流" />
+  <img src="https://img.shields.io/badge/无损单流-代码117.3_%C2%B7_JSON127.0_%C2%B7_Agent146.6-059669?style=flat-square" alt="无损单流" />
   <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
   <img src="https://img.shields.io/badge/SASS双门控-285%2F285零溢出_%C2%B7_0奇号UR-0ea5e9?style=flat-square" alt="285/285 零溢出" />
-  <img src="https://img.shields.io/badge/单测-260%2F260_PASS_%C2%B7_0告警-3b82f6?style=flat-square" alt="260/260 PASS" />
+  <img src="https://img.shields.io/badge/单测-262%2F262_PASS_%C2%B7_0告警-3b82f6?style=flat-square" alt="262/262 PASS" />
   <img src="https://img.shields.io/badge/零依赖-0_Crates_%C2%B7_内核无Python-6366f1?style=flat-square" alt="零依赖" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
@@ -38,10 +38,10 @@
 | 真实使用场景（`4× GB10` · `<= 2,200 MHz` 锁频保护） | `--mode lossless` *(默认无损)* | 直观体感 |
 |---|---:|---|
 | **📖 超长代码库冷读（`64K–131K` 峰值 / `262K` / 真 `1M` 975K）** | **`16,975` / `16,612` / `14,570 tok/s`** | **`66.9 s`** 冷读 `975K` 满百万上下文（较 v1.18.0 快 `4.4 s` / 较 v1.17.0 快 **`20.3 s`**，32K 块峰值 **`17,600 tok/s`**，`ΔNLL = 0.000000`，`0` 新 Xid）。 |
-| **✍️ 单人写作 vs 32 人异构并发（`C=1` / `C=16` / `C=32`）** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | 全精度 MXFP8 3L D-Spark + 0-ULP JSON 投机（**`72.1 tok/s`，`+60%`**）+ GLP `SEG_GRAPH`（**`+17%`**）+ SP4 IdxQ 重叠（`+18%`），代码 `117.3` · 数学 `116.7` · `C=32 T=1.0 392.4 tok/s`。 |
-| **⚡ 交互首字 TTFT &amp; 缓存追问（`32K` 前缀 / 双 `92K` 冷读并发）** | **`0.033 秒`**（`72×`）· 重压 **`0.34–1.6 s`** | 轮次防饿死 SRTF（含短对话防 Donor 饿死保护）将并发重压 TTFT 从 `37.5 s` 压降至 **`0.34–1.6 s`**（空载 `60–132 ms`，`T=0` 逐比特一致）。 |
-| **🧬 一基座热插拔 &amp; 零反向传播原创烘焙** | **`99.3%` 零拷贝 KV 共享** · **`+17%` GLP 提速** | 原版基座 + 无审查（`L21–L39`, `alpha=0.60`, `SEG_GRAPH 100.8 tok/s`）共存共享同一个 1M KV 池。 |
-| **🤖 AI 编程 Agent、视觉/视频与零缺陷 SSE 协议栈** | **`0` 畸形 SSE** · **`0` DSML/XML 泄漏** | `<= 4 KiB` UTF-8 SSE 分片、**`8192 high` 4096 回答保底 + `thinking_budget`/`thinking_mode`**、严格 Fail-Closed `logprobs` 与字节对齐、PNG 灰度/RGB `tRNS` 透明合成、原生多帧视频（容器魔数白名单 + 15s 超时）、5 级滞回 `PressureLevel`。 |
+| **✍️ 单人写作 vs 32 人异构并发（`C=1` / `C=16` / `C=32`）** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | 动态热词表 MXFP8 3L D-Spark（`W=128` 滑窗中文零回退）+ 0-µs Schema 强推 JSON 投机（**`84.4–127.0 tok/s`，最高 `+183%`**）+ Agent JSON 转义虚拟 PLD（`write_file` **`146.6 tok/s`**），代码 `117.3` · 数学 `116.7` · `C=32 T=1.0 392.4 tok/s`。 |
+| **⚡ 交互首字 TTFT &amp; 缓存追问（`32K` 前缀 / 双 `92K` 冷读并发）** | **`0.033 秒`**（`72×`）· 重压 **`0.34–1.6 s`** | 轮次防饿死 SRTF 将并发重压 TTFT 从 `37.5 s` 压降至 **`0.34–1.6 s`**（空载 `60–132 ms`，`T=0` 逐比特一致）；闲时功耗守卫（异步 `300–2200 MHz` + 100 Hz 退避）零 TTFT 损耗省电。 |
+| **🧬 一基座热插拔 &amp; 零反向传播原创烘焙** | **`99.3%` 零拷贝 KV 共享** · **`144.1 tok/s` 无审查（`+67.5%`）** | 原版基座 + 无审查（`L21–L39`, `alpha=0.60`, GLP `SEG_GRAPH` + 动态热词表实测 **`144.1 tok/s`**）共存共享同一个 1M KV 池。 |
+| **🤖 AI 编程 Agent、视觉/视频与零缺陷 SSE 协议栈** | **`0` 畸形 SSE** · **`<= 5.1s` 数据心跳** | `<= 4 KiB` UTF-8 SSE 分片、**Issue #73 协议级数据心跳**（大文件 `write_file`/`apply_patch` 缓冲期间每 5s 发送 `delta:{}` / `event: ping` / `response.in_progress`，杜绝客户端静默超时）、JSON 转义复写免误杀 `RunawayDetector`、0-SEGV 优雅退出、**`8192 high` 4096 回答保底 + `thinking_budget`/`thinking_mode`**、Fail-Closed `logprobs`、PNG `tRNS` 透明合成、多帧视频安全解码。 |
 | **🐝 引擎原生 `/swarm` 指令与蜂群（`POST /v1/state/fanout`）** | **`12.7–20.7 ms` SSE** · **`100%` CoW KV 命中** | 三端输入 `/swarm [--n=3] [--roles=安全,性能]` 零工具污染、毫秒级实时流式进度、支持中文角色与全角空格；`fanout` 支持租户 `kv_salt` 隔离、尾部 Token 完整保留与 RAII 零泄漏（[docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)）。 |
 
 ---

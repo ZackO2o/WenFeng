@@ -2916,9 +2916,9 @@ static int wait_flag_cmd_idle(volatile uint64_t* flag_ptr, uint64_t epoch, int t
         if (__atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE) >= epoch) return 0;
     }
     /* 3-tier off-hot-path idle backoff after the 25 ms hot spin:
-     *   0..5 s   -> 200 us (5 kHz)
-     *   5..20 s  -> 1000 us (1 kHz)
-     *   > 20 s   -> 4000 us (250 Hz, ~25x fewer worker wakeups at deep idle, 0.00% active impact). */
+     *   0..1 s   -> 200 us (5 kHz)
+     *   1..5 s   -> 1000 us (1 kHz)
+     *   > 5 s    -> 10000 us (100 Hz, ~50x fewer worker wakeups at deep idle, 0.00% active impact). */
     const double idle_t0 = now_us();
     double last_poll_us = idle_t0;
     for (;;) {
@@ -2927,7 +2927,7 @@ static int wait_flag_cmd_idle(volatile uint64_t* flag_ptr, uint64_t epoch, int t
         const double elapsed_us = cur_us - idle_t0;
         const useconds_t slp = (timeout_us > 0.0)
             ? 200u
-            : ((elapsed_us > 20000000.0) ? 4000u : ((elapsed_us > 5000000.0) ? 1000u : 200u));
+            : ((elapsed_us > 5000000.0) ? 10000u : ((elapsed_us > 1000000.0) ? 1000u : 200u));
         usleep(slp);
         if ((cur_us - last_poll_us) >= 100000.0) {
             last_poll_us = cur_us;
