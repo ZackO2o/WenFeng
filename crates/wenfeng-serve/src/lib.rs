@@ -4770,8 +4770,14 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             "{\"error\":{\"message\":\"messages must be a non-empty array\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"empty_messages\"}}",
         );
     }
+    // `/swarm` is a meta-command: its specialists and Coordinator must not inherit
+    // the request's tool directive. A forced `tool_choice` ("required" / specific
+    // function) would otherwise inject a "you MUST invoke a tool" preamble into
+    // the Coordinator prompt, making it emit tool calls (or refuse) instead of
+    // the synthesized swarm answer. Detect it before injecting tools.
     // Native OpenAI `tools` + `tool_choice` (`none` / `auto` / `required` / specific function)
-    let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
+    let (has_tools, valid_tool_names, swarm_slash_early) =
+        configure_tools_unless_swarm(&val, &mut messages);
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let include_usage = val
         .get("stream_options")
@@ -4849,7 +4855,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
-    if let Some(swarm_spec) = detect_swarm_slash_request(&messages) {
+    if let Some(swarm_spec) = swarm_slash_early.or_else(|| detect_swarm_slash_request(&messages)) {
         return handle_chat_completions_swarm_slash(
             stream,
             state,
@@ -5937,13 +5943,14 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         );
         return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
-    let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
+    let (has_tools, valid_tool_names, swarm_slash_early) =
+        configure_tools_unless_swarm(&val, &mut messages);
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let (mut params, effort_str) = extract_sampling(&val, state, false);
     params.has_tools = has_tools;
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
-    if let Some(swarm_spec) = detect_swarm_slash_request(&messages) {
+    if let Some(swarm_spec) = swarm_slash_early.or_else(|| detect_swarm_slash_request(&messages)) {
         match run_swarm_slash_workers(state, plugin, &messages, &swarm_spec, &params, |_| {}) {
             Ok(wres) => {
                 messages = wres.synth_messages;
@@ -6667,7 +6674,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
     let clean_messages = if should_store { Some(messages.clone()) } else { None };
-    let (has_tools, valid_tool_names) = configure_tools_for_request(&val, &mut messages);
+    let (has_tools, valid_tool_names, swarm_slash_early) =
+        configure_tools_unless_swarm(&val, &mut messages);
     let is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let (mut params, effort_str) = extract_sampling(&val, state, false);
     params.has_tools = has_tools;
@@ -6724,7 +6732,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
-    if let Some(swarm_spec) = detect_swarm_slash_request(&messages) {
+    if let Some(swarm_spec) = swarm_slash_early.or_else(|| detect_swarm_slash_request(&messages)) {
         match run_swarm_slash_workers(state, plugin, &messages, &swarm_spec, &params, |_| {}) {
             Ok(wres) => {
                 messages = wres.synth_messages;
@@ -9263,6 +9271,26 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
         branch_jsons.join(",")
     );
     send_http(stream, "200 OK", "application/json", &resp)
+}
+
+/// Applies the request's `tools` / `tool_choice` prompt unless the final user
+/// turn is an engine-native `/swarm` command.
+///
+/// `/swarm` specialists and the Coordinator are plain-text generators. Injecting
+/// a forced `tool_choice` preamble ("you MUST invoke a tool") would make the
+/// Coordinator emit tool calls (or refuse) instead of the synthesized swarm
+/// answer, and the behavior differed by protocol. `/swarm` therefore runs
+/// without request tools; normal requests still go through the regular path.
+fn configure_tools_unless_swarm(
+    val: &JsonVal,
+    messages: &mut Vec<ChatMessage>,
+) -> (bool, Vec<String>, Option<SwarmSlashSpec>) {
+    let swarm_spec = detect_swarm_slash_request(messages);
+    if swarm_spec.is_some() {
+        return (false, Vec::new(), swarm_spec);
+    }
+    let (has_tools, names) = configure_tools_for_request(val, messages);
+    (has_tools, names, None)
 }
 
 /// Detects an opt-in engine-native `/swarm ...` slash command on the final text-only user turn.
@@ -12053,5 +12081,29 @@ mod tests {
         assert_eq!(txt.matches(IMG_SENTINEL).count(), 2);
         // When vision is disabled, video blocks fail closed with a clear error
         assert!(extract_multimodal_content(Some(&msg), false).is_err());
+    }
+
+    #[test]
+    fn test_swarm_slash_skips_tools_prompt_and_preserves_forced_tool_choice() {
+        let req = parse_json(
+            r#"{"tools":[{"type":"function","function":{"name":"bash","description":"Run a command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}],"tool_choice":"required"}"#,
+        )
+        .unwrap();
+        // `/swarm` with forced tool_choice: tools are suppressed and no tool
+        // preamble is injected, so the Coordinator is not told to call a tool.
+        let mut msgs = vec![ChatMessage::text("user", "/swarm --n=2 Explain this")];
+        let (has_tools, names, spec) = configure_tools_unless_swarm(&req, &mut msgs);
+        assert!(!has_tools);
+        assert!(names.is_empty());
+        assert_eq!(spec.as_ref().map(|s| s.roles.len()), Some(2));
+        assert!(!msgs[0].content.contains("## Tools"));
+        assert_eq!(msgs.len(), 1);
+        // Normal requests are unchanged: tools are configured and parsed.
+        let mut normal = vec![ChatMessage::text("user", "Explain this")];
+        let (has_tools2, names2, spec2) = configure_tools_unless_swarm(&req, &mut normal);
+        assert!(has_tools2);
+        assert_eq!(names2, vec!["bash".to_string()]);
+        assert!(spec2.is_none());
+        assert!(normal.iter().any(|m| m.content.contains("## Tools")));
     }
 }
