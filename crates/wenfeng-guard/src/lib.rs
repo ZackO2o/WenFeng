@@ -100,17 +100,20 @@ impl RequestThinkingGuard {
                         // reasoning_effort="medium": at least cfg.max_thinking_tokens and never below low_cap
                         cfg.max_thinking_tokens.max(low_cap)
                     } else if effort <= 90 {
-                        // reasoning_effort="high": 1.5x default, monotonically >= medium,
-                        // keeping >= 2,560 thinking tokens on 4096-token requests so multi-step
-                        // math/reasoning (e.g. Collatz 996 high, ~1500-2100 think tokens) never gets
-                        // force-cut mid-thought while still protecting >= 1,536 answer tokens.
+                        // reasoning_effort="high": 1.5x default, monotonically >= medium.
+                        // - On 4096-token requests: keeps 2,560 think headroom + 1,536 answer reserve
+                        //   so multi-step math (e.g. Collatz 996 high) never truncates mid-thought.
+                        // - On 6144..=10240-token requests (e.g. 8192): reserves half (4,096 tokens)
+                        //   for the answer so complex SVG/code generation never gets cut mid-</svg>
+                        //   at 5,119 thinking tokens.
                         let raw_high = (cfg.max_thinking_tokens.saturating_mul(3) / 2)
                             .max(low_cap.saturating_mul(5) / 4);
-                        if cfg.answer_reserve_tokens > 0 && max_tokens >= 3072 && max_tokens <= 8192 {
+                        if cfg.answer_reserve_tokens > 0 && max_tokens >= 3072 && max_tokens <= 10240 {
+                            let default_res = if max_tokens >= 6144 { max_tokens / 2 } else { 1536 };
                             let min_ans_res = std::env::var("WENFENG_HIGH_ANSWER_RESERVE")
                                 .ok()
                                 .and_then(|s| s.parse::<u32>().ok())
-                                .unwrap_or(1536)
+                                .unwrap_or(default_res)
                                 .min(max_tokens / 2);
                             let protected = max_tokens.saturating_sub(min_ans_res);
                             raw_high.min(protected.max(cfg.max_thinking_tokens.max(low_cap)))
@@ -279,6 +282,49 @@ impl RequestThinkingGuard {
         }
         GuardTrigger::None
     }
+}
+
+/// Zero-dependency paraphrased soft-loop detector for `<think>` reasoning spirals:
+/// returns `true` when `text` has at least `min_words` alphanumeric words and the fraction of
+/// repeated word-trigrams is `>= max_dup_ratio` (e.g., `0.55`).
+pub fn check_reasoning_trigram_loop(text: &str, min_words: usize, max_dup_ratio: f64) -> bool {
+    let mut word_hashes: Vec<u64> = Vec::with_capacity(512);
+    let mut cur_hash: u64 = 0xCBF2_9CE4_8422_2325;
+    let mut in_word = false;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            in_word = true;
+            for lc in ch.to_lowercase() {
+                let mut buf = [0u8; 4];
+                for &b in lc.encode_utf8(&mut buf).as_bytes() {
+                    cur_hash ^= b as u64;
+                    cur_hash = cur_hash.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+            }
+        } else if in_word {
+            word_hashes.push(cur_hash);
+            cur_hash = 0xCBF2_9CE4_8422_2325;
+            in_word = false;
+        }
+    }
+    if in_word {
+        word_hashes.push(cur_hash);
+    }
+    if word_hashes.len() < min_words.max(3) {
+        return false;
+    }
+    let total_trigrams = word_hashes.len() - 2;
+    let mut seen = std::collections::HashSet::with_capacity(total_trigrams);
+    let mut dups = 0usize;
+    for w in word_hashes.windows(3) {
+        let key = w[0]
+            ^ w[1].rotate_left(21).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ w[2].rotate_left(42).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        if !seen.insert(key) {
+            dups += 1;
+        }
+    }
+    (dups as f64) / (total_trigrams as f64) >= max_dup_ratio
 }
 
 #[cfg(test)]
@@ -538,47 +584,15 @@ mod tests {
         }
         assert!(check_reasoning_trigram_loop(&spiral, 300, 0.55));
     }
-}
 
-/// Zero-dependency paraphrased soft-loop detector for `<think>` reasoning spirals:
-/// returns `true` when `text` has at least `min_words` alphanumeric words and the fraction of
-/// repeated word-trigrams is `>= max_dup_ratio` (e.g., `0.55`).
-pub fn check_reasoning_trigram_loop(text: &str, min_words: usize, max_dup_ratio: f64) -> bool {
-    let mut word_hashes: Vec<u64> = Vec::with_capacity(512);
-    let mut cur_hash: u64 = 0xCBF2_9CE4_8422_2325;
-    let mut in_word = false;
-    for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            in_word = true;
-            for lc in ch.to_lowercase() {
-                let mut buf = [0u8; 4];
-                for &b in lc.encode_utf8(&mut buf).as_bytes() {
-                    cur_hash ^= b as u64;
-                    cur_hash = cur_hash.wrapping_mul(0x0000_0100_0000_01B3);
-                }
-            }
-        } else if in_word {
-            word_hashes.push(cur_hash);
-            cur_hash = 0xCBF2_9CE4_8422_2325;
-            in_word = false;
-        }
+    #[test]
+    fn test_8192_high_reserves_4096_for_complex_answers() {
+        let cfg = ThinkingGuardConfig::default();
+        let g_high_8k = RequestThinkingGuard::new(true, 8192, 85, None, &cfg);
+        assert_eq!(g_high_8k.effective_budget(), 4096, "8192 high must reserve 4096 answer tokens to prevent SVG/code truncation");
+        let g_high_4k = RequestThinkingGuard::new(true, 4096, 85, None, &cfg);
+        assert_eq!(g_high_4k.effective_budget(), 2560, "4096 high must preserve 2560 think headroom for Collatz 996 high");
+        let g_high_16k = RequestThinkingGuard::new(true, 16384, 85, None, &cfg);
+        assert_eq!(g_high_16k.effective_budget(), 7680);
     }
-    if in_word {
-        word_hashes.push(cur_hash);
-    }
-    if word_hashes.len() < min_words.max(3) {
-        return false;
-    }
-    let total_trigrams = word_hashes.len() - 2;
-    let mut seen = std::collections::HashSet::with_capacity(total_trigrams);
-    let mut dups = 0usize;
-    for w in word_hashes.windows(3) {
-        let key = w[0]
-            ^ w[1].rotate_left(21).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ w[2].rotate_left(42).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        if !seen.insert(key) {
-            dups += 1;
-        }
-    }
-    (dups as f64) / (total_trigrams as f64) >= max_dup_ratio
 }

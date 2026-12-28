@@ -837,11 +837,11 @@ fn val_contains_image_part(v: Option<&JsonVal>) -> bool {
     if let Some(arr) = val.as_arr() {
         for part in arr {
             if let Some(t) = part.get("type").and_then(|x| x.as_str()) {
-                if matches!(t, "image_url" | "input_image" | "image") {
+                if matches!(t, "image_url" | "input_image" | "image" | "video_url" | "input_video" | "video") {
                     return true;
                 }
             }
-            if part.get("image_url").is_some() {
+            if part.get("image_url").is_some() || part.get("video_url").is_some() {
                 return true;
             }
             if val_contains_image_part(part.get("content")) {
@@ -3817,10 +3817,22 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
             })
         })
         .or_else(|| val.get("enable_thinking").and_then(|v| v.as_bool()))
+        .or_else(|| {
+            val.get("thinking_mode").and_then(|v| {
+                v.as_bool().or_else(|| {
+                    v.as_str().and_then(|s| match s.to_ascii_lowercase().as_str() {
+                        "thinking" | "enabled" | "on" | "true" | "1" => Some(true),
+                        "none" | "disabled" | "off" | "false" | "0" => Some(false),
+                        _ => None,
+                    })
+                })
+            })
+        })
         .or_else(|| profile_defaults.map(|d| d.thinking));
     let thinking = resolve_thinking_flag(explicit_thinking, effort_str.as_deref(), default_thinking);
     let explicit_budget = val
         .get("max_thinking_tokens")
+        .or_else(|| val.get("thinking_budget"))
         .and_then(|v| v.as_i64())
         .or_else(|| {
             val.get("thinking")

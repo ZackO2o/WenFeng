@@ -244,7 +244,7 @@ pub fn extract_video_keyframes(src: &ImageSource, max_frames: usize) -> Result<V
     let in_path = tmp_dir.join("input.bin");
     std::fs::write(&in_path, &raw).map_err(|e| format!("video temp write failed: {e}"))?;
     let out_pat = tmp_dir.join("frame_%02d.jpg");
-    let status = std::process::Command::new("ffmpeg")
+    let mut child = std::process::Command::new("ffmpeg")
         .args([
             "-hide_banner",
             "-loglevel",
@@ -262,8 +262,27 @@ pub fn extract_video_keyframes(src: &ImageSource, max_frames: usize) -> Result<V
             "3",
         ])
         .arg(&out_pat)
-        .status()
+        .spawn()
         .map_err(|e| format!("video decoding requires ffmpeg on PATH (or pass pre-extracted frames[]): {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("ffmpeg video keyframe extraction timed out after 15s".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("ffmpeg wait error: {e}"));
+            }
+        }
+    };
     if !status.success() {
         return Err(format!("ffmpeg video keyframe extraction failed (exit={status})"));
     }
