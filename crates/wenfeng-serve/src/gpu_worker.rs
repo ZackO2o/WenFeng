@@ -2078,6 +2078,7 @@ struct ActiveJob {
     json_fsm: Option<JsonGrammarFsm>,
     force_masked_next_step: bool,
     prefill_only_state: bool,
+    exact_replay_snap_id: Option<i32>,
     ready_to_decode: bool,
     pending_next_tok: i32,
     last_spec_full_acc: bool,
@@ -2679,6 +2680,83 @@ pub fn spawn_gpu_coordinator(
                 active.remove(idx);
                 exit_if_fatal_cluster_err("pass1_reattach", &e);
             }
+            // 2a-fast. 0-Layer `< 1.5 ms` Exact-Hit `LAST_HIDDEN_REPLAY`:
+            // Any job whose full prompt matched an exact post-`final_norm` hidden snapshot skips all 40 layers!
+            let mut replay_remove: Vec<usize> = Vec::new();
+            for (idx, j) in active.iter_mut().enumerate() {
+                let Some(snap_id) = j.exact_replay_snap_id.take() else {
+                    continue;
+                };
+                if j.cancel.load(Ordering::Acquire) {
+                    replay_remove.push(idx);
+                    continue;
+                }
+                let mask_set = if let Some(ref fsm) = j.json_fsm {
+                    let mask = fsm.build_mask_words_arc(&json_vocab);
+                    if let Err(e) = engine.set_vocab_mask_head(Some(mask.as_slice())) {
+                        eprintln!("[WenFeng GPU] exact_replay set_vocab_mask error slot={}: {e}", j.slot_id);
+                        let _ = j.out_tx.send(GpuTokenEvent::Error);
+                        replay_remove.push(idx);
+                        continue;
+                    }
+                    true
+                } else {
+                    false
+                };
+                let scfg = j.next_sample_cfg();
+                let replay_res = engine.replay_lm_head_snap_head(snap_id, scfg);
+                if mask_set {
+                    let _ = engine.set_vocab_mask_head(None);
+                }
+                match replay_res {
+                    Ok(mut first_tok) => {
+                        if quarantine_if_corrupt_token(j, first_tok, "exact_hidden_replay") {
+                            replay_remove.push(idx);
+                            continue;
+                        }
+                        let asalt = j.alias_salt();
+                        if j.lease.image_spans().is_empty() {
+                            let rec_start = j.history.len().saturating_sub(1024);
+                            spec_mem.record_slice(asalt, &j.history[rec_start..]);
+                            if !j.plugin.has_active() {
+                                shared_pld.record_tail(&j.history, j.history.len().min(128));
+                            }
+                        }
+                        j.lease.filter_committed_token(&mut first_tok, &metrics);
+                        j.observe_shield_token(first_tok, &shield_vocab);
+                        if let Some(ref mut fsm) = j.json_fsm {
+                            fsm.advance_committed(first_tok, &json_vocab);
+                        }
+                        if (!j.ignore_eos && first_tok == TOKEN_EOS) || j.max_tokens == 0 {
+                            let _ = j.out_tx.send(GpuTokenEvent::Done);
+                            replay_remove.push(idx);
+                        } else if j.out_tx.send(GpuTokenEvent::Token(first_tok)).is_err() {
+                            replay_remove.push(idx);
+                        } else {
+                            j.t_first_tok = Some(Instant::now());
+                            j.decoded = 1;
+                            if j.decoded >= j.max_tokens {
+                                let _ = j.out_tx.send(GpuTokenEvent::Done);
+                                replay_remove.push(idx);
+                            } else {
+                                j.history.push(first_tok);
+                                spec_mem.record_tail(asalt, &j.history, 1);
+                                j.pending_next_tok = first_tok;
+                                j.ready_to_decode = true;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[WenFeng GPU] exact_hidden_replay error slot={}: {e}", j.slot_id);
+                        let _ = j.out_tx.send(GpuTokenEvent::Error);
+                        replay_remove.push(idx);
+                        exit_if_fatal_cluster_err("exact_hidden_replay", &e);
+                    }
+                }
+            }
+            for idx in replay_remove.into_iter().rev() {
+                active.remove(idx);
+            }
             // Pack concurrent short/medium prompts into ONE LM_HEAD_SLOT_ENDS forward pass (max_pack_m cached at boot).
             let sched_cands: Vec<PrefillSchedCand> = active
                 .iter()
@@ -2871,6 +2949,24 @@ pub fn spawn_gpu_coordinator(
                                             snap_id,
                                             &pairs[..n_pairs],
                                         );
+                                    }
+                                }
+                            }
+                            if !j.prefill_only_state {
+                                if let Some((ex_sid, ex_pairs, ex_n)) = j.lease.commit_exact_replay(&j.history[..j.prompt_len]) {
+                                    if finish_prefix_snapshot_commit(
+                                        "batched_short_prefill_exact_replay",
+                                        &mut engine,
+                                        &kv_pool,
+                                        j.slot_id,
+                                        ex_sid,
+                                        &ex_pairs[..ex_n],
+                                    ) {
+                                        if let Err(e) = engine.save_last_hidden_snap_head(ex_sid, bi as i32) {
+                                            let _ = kv_pool.lock().map(|mut p| p.rollback_short_prefix(ex_sid));
+                                            eprintln!("[WenFeng GPU] batched_short_prefill save_last_hidden FAILED: {e}");
+                                            exit_if_fatal_cluster_err("batched_short_prefill_save_last_hidden", &e);
+                                        }
                                     }
                                 }
                             }
@@ -3427,6 +3523,24 @@ pub fn spawn_gpu_coordinator(
                                         tail_sid,
                                         &pairs[..n_pairs],
                                     );
+                                }
+                            }
+                            if !job.prefill_only_state {
+                                if let Some((ex_sid, ex_pairs, ex_n)) = job.lease.commit_exact_replay(&job.history[..job.prompt_len]) {
+                                    if finish_prefix_snapshot_commit(
+                                        "prefill_last_chunk_exact_replay",
+                                        &mut engine,
+                                        &kv_pool,
+                                        job.slot_id,
+                                        ex_sid,
+                                        &ex_pairs[..ex_n],
+                                    ) {
+                                        if let Err(e) = engine.save_last_hidden_snap_head(ex_sid, 0) {
+                                            let _ = kv_pool.lock().map(|mut p| p.rollback_short_prefix(ex_sid));
+                                            eprintln!("[WenFeng GPU] prefill_last_chunk save_last_hidden FAILED: {e}");
+                                            exit_if_fatal_cluster_err("prefill_last_chunk_save_last_hidden", &e);
+                                        }
+                                    }
                                 }
                             }
                             let asalt = job.alias_salt();
@@ -6058,6 +6172,11 @@ fn accept_job(
     let prompt_len = job.prompt_ids.len();
     let readonly_kv_end = job.lease.prefix_match.readonly_kv_end;
     let fork_snap_pos = job.lease.prefix_match.fork_snap_pos;
+    let exact_replay_snap_id = if job.lease.prefix_match.exact_hidden_replay && !job.prefill_only_state {
+        job.lease.prefix_match.swa_snap_id
+    } else {
+        None
+    };
     let start_pos = if let Some(snap_id) = job.lease.prefix_match.swa_snap_id {
         let short_n = job.lease.prefix_match.short_kv_copy_len as usize;
         if short_n > 0 {
@@ -6070,7 +6189,11 @@ fn accept_job(
             let _ = job.out_tx.send(GpuTokenEvent::Error);
             return Err(e);
         }
-        job.lease.prefix_match.prefill_start_tokens.min(prompt_len.saturating_sub(1))
+        if exact_replay_snap_id.is_some() {
+            prompt_len
+        } else {
+            job.lease.prefix_match.prefill_start_tokens.min(prompt_len.saturating_sub(1))
+        }
     } else if readonly_kv_end > 0 {
         job.lease.prefix_match.prefill_start_tokens.min(prompt_len.saturating_sub(1))
     } else {
@@ -6123,6 +6246,7 @@ fn accept_job(
         json_fsm: job.json_fsm,
         force_masked_next_step: false,
         prefill_only_state: job.prefill_only_state,
+        exact_replay_snap_id,
         ready_to_decode: false,
         pending_next_tok: 0,
         last_spec_full_acc: false,
@@ -6542,6 +6666,7 @@ mod pld_tests {
             json_fsm: None,
             force_masked_next_step: false,
             prefill_only_state: false,
+            exact_replay_snap_id: None,
             ready_to_decode: false,
             pending_next_tok: 0,
             last_spec_full_acc: false,
@@ -6768,6 +6893,7 @@ mod pld_tests {
                 json_fsm: None,
                 force_masked_next_step: false,
                 prefill_only_state: false,
+                exact_replay_snap_id: None,
                 ready_to_decode: false,
                 pending_next_tok: 0,
                 last_spec_full_acc: false,

@@ -140,6 +140,27 @@ extern "C" {
         h_attn_partial: *mut std::ffi::c_void,
         use_bf16: i32,
     ) -> i32;
+    pub fn nr_engine_layer39_kv_commit_batch(
+        handle: *mut std::ffi::c_void,
+        h_slots: *const i32,
+        h_pos: *const i32,
+        m: i32,
+        slice_last_row: i32,
+    ) -> i32;
+    pub fn nr_engine_last_hidden_snap_save(
+        handle: *mut std::ffi::c_void,
+        snap_id: i32,
+        row_idx: i32,
+    ) -> i32;
+    pub fn nr_engine_lm_head_replay_snap(
+        handle: *mut std::ffi::c_void,
+        snap_id: i32,
+        mode: i32,
+        inv_temp: f32,
+        seed: u64,
+        h_out_ids: *mut i32,
+        h_out_vals: *mut f32,
+    ) -> i32;
     pub fn nr_engine_layer_ffn_batch(
         handle: *mut std::ffi::c_void,
         layer_id: i32,

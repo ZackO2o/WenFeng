@@ -740,3 +740,293 @@ void nr_glp_steer_h4_kernel(
         h8[i] = hv;
     }
 }
+
+// ============================================================================
+// Fused 4-Way Post-Update + Optional Pre-GLP D-Spark Tap + In-Register GLP Steering
+// + Next-Layer Pre-Mix + RMSNorm + MXFP8 Quant!
+// Eliminates 38 launches & 57 full d_h4 DRAM passes/step on Uncensored GLP batches
+// while keeping Stock model's nr_mhc_post4way_pre_rmsnorm_quant_kernel 100% untouched!
+// Grid: (M), Block: 640 (20 warps = exact 640 uint4s, 1-shot, 0-Spill SASS!)
+// ============================================================================
+__global__ __launch_bounds__(640, 1)
+void nr_mhc_post4way_glp_pre_rmsnorm_quant_kernel(
+    __nv_bfloat16* __restrict__ h4,            // [M, 4, 5120]
+    const __nv_bfloat16* __restrict__ r0,      // [M, 5120]
+    const __nv_bfloat16* __restrict__ r1,      // [M, 5120]
+    const __nv_bfloat16* __restrict__ r2,      // [M, 5120]
+    const __nv_bfloat16* __restrict__ r3,      // [M, 5120]
+    const float* __restrict__ hc_post,         // [M, 4]
+    const float* __restrict__ hc_comb,         // [M, 16]
+    const float* __restrict__ next_pre_mix,    // [M, 4]
+    const __nv_bfloat16* __restrict__ norm_w,  // [5120]
+    __nv_bfloat16* __restrict__ x_bf16,        // [M, 5120]
+    __half* __restrict__ x_f16,                // [M, 5120] (nullable)
+    __nv_fp8_e4m3* __restrict__ x_fp8,         // [M, 5120] (nullable)
+    uint8_t* __restrict__ x_sc,                // [M, 160] (nullable)
+    const int32_t* __restrict__ row_gid,       // [M]
+    const float* __restrict__ row_alpha,       // [M]
+    const int32_t* __restrict__ positions,     // [M]
+    NrGlpLayerPtrs ptrs,
+    int M,
+    __nv_bfloat16* __restrict__ tap_out = nullptr,
+    int tap_m_off = 0,
+    int tap_n = 0,
+    int tap_slot = 0
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid  = static_cast<int>(threadIdx.x); // 0..639
+    const int wid  = tid >> 5;                      // 0..19
+    const int lane = tid & 31;
+
+    uint4* h0 = reinterpret_cast<uint4*>(h4 + static_cast<size_t>(m) * kNH4 + 0 * kNH);
+    uint4* h1 = reinterpret_cast<uint4*>(h4 + static_cast<size_t>(m) * kNH4 + 1 * kNH);
+    uint4* h2 = reinterpret_cast<uint4*>(h4 + static_cast<size_t>(m) * kNH4 + 2 * kNH);
+    uint4* h3 = reinterpret_cast<uint4*>(h4 + static_cast<size_t>(m) * kNH4 + 3 * kNH);
+    const size_t row_off = static_cast<size_t>(m) * kNH;
+    const uint4* pr0 = reinterpret_cast<const uint4*>(r0 + row_off);
+    const uint4* pr1 = reinterpret_cast<const uint4*>(r1 + row_off);
+    const uint4* pr2 = reinterpret_cast<const uint4*>(r2 + row_off);
+    const uint4* pr3 = reinterpret_cast<const uint4*>(r3 + row_off);
+
+    const float* hp = hc_post + m * 4;
+    const float* hc = hc_comb + m * 16;
+    const float hp0 = hp[0], hp1 = hp[1], hp2 = hp[2], hp3 = hp[3];
+    const float c00 = hc[0],  c01 = hc[1],  c02 = hc[2],  c03 = hc[3];
+    const float c10 = hc[4],  c11 = hc[5],  c12 = hc[6],  c13 = hc[7];
+    const float c20 = hc[8],  c21 = hc[9],  c22 = hc[10], c23 = hc[11];
+    const float c30 = hc[12], c31 = hc[13], c32 = hc[14], c33 = hc[15];
+
+    __shared__ __align__(16) __nv_bfloat16 sm_x[kNH];
+    __shared__ float sm_sq[20];
+    __shared__ float sm_inv_rms;
+    __shared__ float sm_gred[4][20];
+    __shared__ float sm_gcoeff[4][kNMaxGlpRank];
+    __shared__ int   sm_any_nz;
+
+    const int d8 = tid;
+    uint4 o0, o1, o2, o3;
+    {
+        const uint4 u0 = h0[d8], u1 = h1[d8], u2 = h2[d8], u3 = h3[d8];
+        const uint4 v0 = np4_ld_sys_u4(pr0 + d8);
+        const uint4 v1 = np4_ld_sys_u4(pr1 + d8);
+        const uint4 v2 = np4_ld_sys_u4(pr2 + d8);
+        const uint4 v3 = np4_ld_sys_u4(pr3 + d8);
+        const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&u0);
+        const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&u1);
+        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&u2);
+        const __nv_bfloat162* p3 = reinterpret_cast<const __nv_bfloat162*>(&u3);
+        const __nv_bfloat162* a0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
+        const __nv_bfloat162* a1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
+        const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&v2);
+        const __nv_bfloat162* a3 = reinterpret_cast<const __nv_bfloat162*>(&v3);
+        __nv_bfloat162* q0 = reinterpret_cast<__nv_bfloat162*>(&o0);
+        __nv_bfloat162* q1 = reinterpret_cast<__nv_bfloat162*>(&o1);
+        __nv_bfloat162* q2 = reinterpret_cast<__nv_bfloat162*>(&o2);
+        __nv_bfloat162* q3 = reinterpret_cast<__nv_bfloat162*>(&o3);
+        uint4 tap_u;
+        __nv_bfloat162* pt = reinterpret_cast<__nv_bfloat162*>(&tap_u);
+        const bool do_tap = (tap_out != nullptr) && (m >= tap_m_off) && (m < tap_m_off + tap_n);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 s0 = __bfloat1622float2(p0[k]), s1 = __bfloat1622float2(p1[k]);
+            float2 s2 = __bfloat1622float2(p2[k]), s3 = __bfloat1622float2(p3[k]);
+            float2 f0 = __bfloat1622float2(a0[k]), f1 = __bfloat1622float2(a1[k]);
+            float2 f2 = __bfloat1622float2(a2[k]), f3 = __bfloat1622float2(a3[k]);
+            float sbx = (f0.x + f1.x) + (f2.x + f3.x);
+            float sby = (f0.y + f1.y) + (f2.y + f3.y);
+            __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(
+                fmaf(c00, s0.x, fmaf(c10, s1.x, fmaf(c20, s2.x, fmaf(c30, s3.x, hp0 * sbx)))),
+                fmaf(c00, s0.y, fmaf(c10, s1.y, fmaf(c20, s2.y, fmaf(c30, s3.y, hp0 * sby))))));
+            __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(
+                fmaf(c01, s0.x, fmaf(c11, s1.x, fmaf(c21, s2.x, fmaf(c31, s3.x, hp1 * sbx)))),
+                fmaf(c01, s0.y, fmaf(c11, s1.y, fmaf(c21, s2.y, fmaf(c31, s3.y, hp1 * sby))))));
+            __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(
+                fmaf(c02, s0.x, fmaf(c12, s1.x, fmaf(c22, s2.x, fmaf(c32, s3.x, hp2 * sbx)))),
+                fmaf(c02, s0.y, fmaf(c12, s1.y, fmaf(c22, s2.y, fmaf(c32, s3.y, hp2 * sby))))));
+            __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(
+                fmaf(c03, s0.x, fmaf(c13, s1.x, fmaf(c23, s2.x, fmaf(c33, s3.x, hp3 * sbx)))),
+                fmaf(c03, s0.y, fmaf(c13, s1.y, fmaf(c23, s2.y, fmaf(c33, s3.y, hp3 * sby))))));
+            q0[k] = b0; q1[k] = b1; q2[k] = b2; q3[k] = b3;
+            if (do_tap) {
+                float2 n0 = __bfloat1622float2(b0), n1 = __bfloat1622float2(b1);
+                float2 n2 = __bfloat1622float2(b2), n3 = __bfloat1622float2(b3);
+                pt[k] = __float22bfloat162_rn(make_float2(
+                    0.25f * (((n0.x + n1.x) + n2.x) + n3.x),
+                    0.25f * (((n0.y + n1.y) + n2.y) + n3.y)));
+            }
+        }
+        if (do_tap) {
+            uint4* td8 = reinterpret_cast<uint4*>(
+                tap_out + (static_cast<size_t>(m - tap_m_off) * 3ULL + static_cast<size_t>(tap_slot)) * kNH);
+            td8[d8] = tap_u;
+        }
+    }
+
+    // In-Register 4-Stream GLP v1-v4 Steering (reads W_j and V_j ONCE across all 4 streams!)
+    const bool not_bos = !(positions && __ldg(positions + m) == 0);
+    const int gid = (not_bos && row_gid) ? __ldg(row_gid + m) : 0;
+    const int rank = (gid > 0 && gid < kNMaxGlpProfiles && ptrs.W[gid] && ptrs.V[gid]) ? ptrs.rank[gid] : 0;
+    const float alpha = (rank > 0) ? ((row_alpha ? __ldg(row_alpha + m) : 1.0f) * ptrs.layer_scale[gid]) : 0.0f;
+    if (rank > 0 && isfinite(alpha) && alpha != 0.0f) {
+        if (tid == 0) sm_any_nz = 0;
+        const int relu_mode = ptrs.relu_mode[gid];
+        const __nv_bfloat162* q0 = reinterpret_cast<const __nv_bfloat162*>(&o0);
+        const __nv_bfloat162* q1 = reinterpret_cast<const __nv_bfloat162*>(&o1);
+        const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&o2);
+        const __nv_bfloat162* q3 = reinterpret_cast<const __nv_bfloat162*>(&o3);
+        for (int j = 0; j < rank; ++j) {
+            const uint4 wv = __ldcs(reinterpret_cast<const uint4*>(ptrs.W[gid] + static_cast<size_t>(j) * kNH) + d8);
+            const __nv_bfloat162* pw = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 fw = __bfloat1622float2(pw[k]);
+                auto acc_s = [&](const __nv_bfloat162& b, float& acc) {
+                    float2 fh = __bfloat1622float2(b);
+                    const float hx = (isfinite(fh.x) && fabsf(fh.x) <= 1024.0f) ? fh.x : 0.0f;
+                    const float hy = (isfinite(fh.y) && fabsf(fh.y) <= 1024.0f) ? fh.y : 0.0f;
+                    acc = fmaf(hx, fw.x, fmaf(hy, fw.y, acc));
+                };
+                acc_s(q0[k], d0); acc_s(q1[k], d1); acc_s(q2[k], d2); acc_s(q3[k], d3);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0 += __shfl_down_sync(0xFFFFFFFFu, d0, off);
+                d1 += __shfl_down_sync(0xFFFFFFFFu, d1, off);
+                d2 += __shfl_down_sync(0xFFFFFFFFu, d2, off);
+                d3 += __shfl_down_sync(0xFFFFFFFFu, d3, off);
+            }
+            if (lane == 0) {
+                sm_gred[0][wid] = d0; sm_gred[1][wid] = d1;
+                sm_gred[2][wid] = d2; sm_gred[3][wid] = d3;
+            }
+            __syncthreads();
+            if (wid < 4) {
+                float wv_s = (lane < 20) ? sm_gred[wid][lane] : 0.0f;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) wv_s += __shfl_down_sync(0xFFFFFFFFu, wv_s, off);
+                if (lane == 0) {
+                    const float b = ptrs.bias[gid] ? ptrs.bias[gid][j] : 0.0f;
+                    float x = wv_s - b;
+                    if (relu_mode != 0) {
+                        const float tau = ptrs.tau[gid] ? ptrs.tau[gid][j] : 0.0f;
+                        x = fmaxf(0.0f, x - tau);
+                    }
+                    const float cj = alpha * x;
+                    const float cl = isfinite(cj) ? fmaxf(-65504.0f, fminf(65504.0f, cj)) : 0.0f;
+                    sm_gcoeff[wid][j] = cl;
+                    if (cl != 0.0f) sm_any_nz = 1;
+                }
+            }
+            __syncthreads();
+        }
+        if (sm_any_nz != 0) {
+            __nv_bfloat162* mq0 = reinterpret_cast<__nv_bfloat162*>(&o0);
+            __nv_bfloat162* mq1 = reinterpret_cast<__nv_bfloat162*>(&o1);
+            __nv_bfloat162* mq2 = reinterpret_cast<__nv_bfloat162*>(&o2);
+            __nv_bfloat162* mq3 = reinterpret_cast<__nv_bfloat162*>(&o3);
+            for (int j = 0; j < rank; ++j) {
+                const float c0 = sm_gcoeff[0][j], c1 = sm_gcoeff[1][j];
+                const float c2 = sm_gcoeff[2][j], c3 = sm_gcoeff[3][j];
+                if (c0 == 0.0f && c1 == 0.0f && c2 == 0.0f && c3 == 0.0f) continue;
+                const uint4 vv = __ldcs(reinterpret_cast<const uint4*>(ptrs.V[gid] + static_cast<size_t>(j) * kNH) + d8);
+                const __nv_bfloat162* pv = reinterpret_cast<const __nv_bfloat162*>(&vv);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float2 fv = __bfloat1622float2(pv[k]);
+                    if (c0 != 0.0f) { float2 f = __bfloat1622float2(mq0[k]); mq0[k] = __float22bfloat162_rn(make_float2(fmaf(-c0, fv.x, f.x), fmaf(-c0, fv.y, f.y))); }
+                    if (c1 != 0.0f) { float2 f = __bfloat1622float2(mq1[k]); mq1[k] = __float22bfloat162_rn(make_float2(fmaf(-c1, fv.x, f.x), fmaf(-c1, fv.y, f.y))); }
+                    if (c2 != 0.0f) { float2 f = __bfloat1622float2(mq2[k]); mq2[k] = __float22bfloat162_rn(make_float2(fmaf(-c2, fv.x, f.x), fmaf(-c2, fv.y, f.y))); }
+                    if (c3 != 0.0f) { float2 f = __bfloat1622float2(mq3[k]); mq3[k] = __float22bfloat162_rn(make_float2(fmaf(-c3, fv.x, f.x), fmaf(-c3, fv.y, f.y))); }
+                }
+            }
+        }
+    }
+
+    // Store final steered d_h4 ONCE + fuse next-layer pre_mix + RMSNorm + MXFP8 Quant!
+    h0[d8] = o0; h1[d8] = o1; h2[d8] = o2; h3[d8] = o3;
+    const float w0 = next_pre_mix[m * 4 + 0], w1 = next_pre_mix[m * 4 + 1];
+    const float w2 = next_pre_mix[m * 4 + 2], w3 = next_pre_mix[m * 4 + 3];
+    float sq = 0.0f;
+    {
+        const __nv_bfloat162* q0 = reinterpret_cast<const __nv_bfloat162*>(&o0);
+        const __nv_bfloat162* q1 = reinterpret_cast<const __nv_bfloat162*>(&o1);
+        const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&o2);
+        const __nv_bfloat162* q3 = reinterpret_cast<const __nv_bfloat162*>(&o3);
+        uint4 out_u;
+        __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&out_u);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 n0 = __bfloat1622float2(q0[k]), n1 = __bfloat1622float2(q1[k]);
+            float2 n2 = __bfloat1622float2(q2[k]), n3 = __bfloat1622float2(q3[k]);
+            float rx = fmaf(w0, n0.x, fmaf(w1, n1.x, fmaf(w2, n2.x, w3 * n3.x)));
+            float ry = fmaf(w0, n0.y, fmaf(w1, n1.y, fmaf(w2, n2.y, w3 * n3.y)));
+            __nv_bfloat162 rb = __float22bfloat162_rn(make_float2(rx, ry));
+            po[k] = rb;
+            float2 rf = __bfloat1622float2(rb);
+            sq = fmaf(rf.x, rf.x, fmaf(rf.y, rf.y, sq));
+        }
+        reinterpret_cast<uint4*>(sm_x)[d8] = out_u;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    if (lane == 0) sm_sq[wid] = sq;
+    __syncthreads();
+    if (wid == 0) {
+        float wv = (lane < 20) ? sm_sq[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) wv += __shfl_down_sync(0xFFFFFFFFu, wv, off);
+        if (lane == 0) {
+            sm_inv_rms = (!isfinite(wv) || wv >= 1.0e16f)
+                ? __int_as_float(0x7fc00000)
+                : rsqrtf(wv * (1.0f / static_cast<float>(kNH)) + kNEps);
+        }
+    }
+    __syncthreads();
+    const float inv_rms = sm_inv_rms;
+
+    uint4* xb8 = reinterpret_cast<uint4*>(x_bf16 + row_off);
+    const uint4* nw8 = reinterpret_cast<const uint4*>(norm_w);
+    {
+        const uint4 su = reinterpret_cast<const uint4*>(sm_x)[d8];
+        const uint4 nu = __ldg(nw8 + d8);
+        const __nv_bfloat162* ps = reinterpret_cast<const __nv_bfloat162*>(&su);
+        const __nv_bfloat162* pn = reinterpret_cast<const __nv_bfloat162*>(&nu);
+        uint4 ou;
+        __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&ou);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 fs = __bfloat1622float2(ps[k]), fn = __bfloat1622float2(pn[k]);
+            po[k] = __float22bfloat162_rn(make_float2(fn.x * fs.x * inv_rms, fn.y * fs.y * inv_rms));
+        }
+        reinterpret_cast<uint4*>(sm_x)[d8] = ou;
+        xb8[d8] = ou;
+    }
+    __syncthreads();
+
+    if ((x_fp8 && x_sc) || x_f16) {
+        __nv_fp8_e4m3* xq = x_fp8 ? (x_fp8 + row_off) : nullptr;
+        uint8_t* xs       = x_sc  ? (x_sc  + static_cast<size_t>(m) * (kNH >> 5)) : nullptr;
+        __half*  xh       = x_f16 ? (x_f16 + row_off) : nullptr;
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int b = wid + it * 20;
+            const float v = __bfloat162float(sm_x[b * 32 + lane]);
+            float amax = fabsf(v);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            const uint8_t s = nr_ue8m0_from_amax_fp8(amax);
+            const float inv_s = nr_ue8m0_inv(s);
+            const float scaled = v * inv_s;
+            const uint8_t nan_fp8 = 0x7Fu;
+            const __nv_fp8_e4m3 qv = isfinite(scaled)
+                ? __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, scaled)))
+                : *reinterpret_cast<const __nv_fp8_e4m3*>(&nan_fp8);
+            if (xs && lane == 0) xs[b] = s;
+            if (xq) xq[b * 32 + lane] = qv;
+            if (xh) xh[b * 32 + lane] = __float2half(v);
+        }
+    }
+    nr_pdl_launch_dependents();
+}

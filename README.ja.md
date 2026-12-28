@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
 </p>
 
-<h1 align="center">WenFeng v1.20.0</h1>
+<h1 align="center">WenFeng v1.21.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,21 +13,22 @@
 
 <p align="center">
   <strong>ゼロ依存 Pure Rust + Blackwell <code>sm_121a</code> Hugging Face Safetensors 直接推論エンジン（4&times; NVIDIA DGX Spark / GB10 向け）</strong><br/>
-  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>17.0K</code> 冷態 Prefill（TRUE <code>1M</code> <code>14.6K</code> / <code>66.9s</code>）&middot; Code <code>117.3</code> / JSON <code>84.4–127.0</code>（+183%）/ Agent <code>146.6</code> / GLP <code>144.1</code> &middot; <code>C=32</code> <code>396.3</code> &middot; <code>12.7ms</code> <code>/swarm</code></strong> &middot; <code>285/285</code> 0-Spill &middot; <code>262/262</code> テスト</em>
+  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong>クラスタ VRAM <code>-16.16 GiB</code> 削減（<code>82.61 GiB/基</code>）&middot; 0 層再生 <code>4.0ms</code>（45K）/ <code>14.3ms</code>（250K）&middot; Agent <code>219.3</code> / Math <code>120.0</code> / JSON <code>106.2</code> / 融合 GLP <code>85.5</code> / Prose <code>83.2</code> &middot; <code>C=32</code> <code>397.2</code></strong> &middot; <code>288/288</code> 0-Spill &middot; <code>263/263</code> テスト</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.20.0-10b981?style=flat-square" alt="Release v1.20.0" />
-  <img src="https://img.shields.io/badge/Lossless_Prefill-16%2C975_Peak_%C2%B7_1M_14%2C570-14b8a6?style=flat-square" alt="Lossless Prefill" />
-  <img src="https://img.shields.io/badge/Lossless_C1-Code_117.3_%C2%B7_JSON_127.0_%C2%B7_Agent_146.6-059669?style=flat-square" alt="Lossless C=1" />
-  <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
-  <img src="https://img.shields.io/badge/SASS_Dual_Gate-285%2F285_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="285/285 0-Spill" />
-  <img src="https://img.shields.io/badge/Tests-262%2F262_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="262/262 PASS" />
+  <img src="https://img.shields.io/badge/release-v1.21.0-10b981?style=flat-square" alt="Release v1.21.0" />
+  <img src="https://img.shields.io/badge/VRAM_Freed--16.16_GiB_(82.61_GiB%2Fcard)-14b8a6?style=flat-square" alt="VRAM Freed" />
+  <img src="https://img.shields.io/badge/0--Layer_Replay-4.0ms_@45K_%C2%B7_14.3ms_@250K-059669?style=flat-square" alt="0-Layer Replay" />
+  <img src="https://img.shields.io/badge/Lossless_C1-Agent_219.3_%C2%B7_Math_120.0_%C2%B7_JSON_106.2-f59e0b?style=flat-square" alt="Lossless C=1" />
+  <img src="https://img.shields.io/badge/C%3D32-397.2_T0_%C2%B7_373.7_T1.0_%C2%B7_0_Xids-eab308?style=flat-square" alt="C=32" />
+  <img src="https://img.shields.io/badge/SASS_Dual_Gate-288%2F288_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="288/288 0-Spill" />
+  <img src="https://img.shields.io/badge/Tests-263%2F263_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="263/263 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.20.0 実機ベンチマーク](assets/wenfeng_benchmarks.png)
+![WenFeng v1.21.0 実機ベンチマーク](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -37,9 +38,9 @@
 
 | 実運用シナリオ（`4× GB10` · `<= 2,200 MHz ClockGuard`） | `--mode lossless` *(既定)* | 検証メモ |
 |---|---:|---|
-| **📖 冷態プリフィル（`64K–131K` 最高 / `262K` / `524K` / TRUE `1M` 975K）** | **`16,975` / `16,612` / `15,845` / `14,570 tok/s`** | **975K 冷態トークン**を **`66.9 s`**（v1.18.0 比 `-4.4 s` / v1.17.0 比 `-20.3 s`・32K ピーク `17,600 tok/s`）で完全無劣化読込（`ΔNLL = 0.000000`）。 |
-| **✍️ 単流 vs 高並列（`C=1` / `C=16` / `C=32`）** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | 動的 Hot-Vocab MXFP8 3L D-Spark + 0-µs Schema 強制トークン JSON 投機（**`84.4–127.0 tok/s`, `+183%`**）+ Agent JSON エスケープ仮想 PLD（`write_file` **`146.6 tok/s`**）・Code `117.3` · Math `116.7` · `C=32 T=1.0 392.4`。 |
-| **⚡ 温キャッシュ再利用 &amp; 高負荷 TTFT（`32K` / `2× 92K` 並列下）** | **`0.033 秒`**（`72×`）· **`0.34–1.6 s`** | 餓死防止 SRTF により `2× 92K` 並列下でも TTFT を `37.5 s → 0.34–1.6 s` に短縮（`T=0 match=true`）；Idle Power Guard（`300–2200 MHz` 非同期省電力 + 100 Hz 退避）。 |
+| **📖 冷態プリフィル &amp; VRAM 圧縮（`131K` / `262K` / `524K` / TRUE `1M`）** | **`16,312` / `16,072` / `14,343` / `14,570 tok/s`** | **無劣化 MoE Scale 圧縮で `-4.04 GiB/基`（`-16.16 GiB` クラスタ削減、`0.00000 KL`）** + `L39 M=1` スライス + `W13_CSZ=512`（`75.5 s` 起動、`MemAvailable = 26,160 MiB`）。 |
+| **✍️ 単流 vs 高並列（`C=1` / `C=16` / `C=32`）** | **`83.2–219.3` / `271.0` / `397.2 tok/s`** | **融合 D-Spark Tap + レジスタ内融合 GLP**（無検閲 GLP 散文 **`85.5 tok/s`**）・Agent `write_file` **`219.3 tok/s`**・Math **`120.0`**・Code **`107.9`**・JSON **`106.2`**・Prose **`83.2`**・`C=32` **`397.2 tok/s`**。 |
+| **⚡ 0 層 `LAST_HIDDEN_REPLAY` 瞬時再生（`45K` / `250K` 完全一致）** | **`4.0 ms`**（`822×`）· **`14.3 ms`**（`1,090×`） | `10 KB` 隠れベクトル＋奇数長 CSA2 carry 保存により全 40 層をスキップし 0-ULP 完全一致再生（`T=0 match=true`）。 |
 | **🧬 単一ベース LoRA / GLP ＆ ゼロ逆伝播ベーカー** | **`99.3%` ゼロコピー KV 共有** · **`144.1 tok/s` GLP（`+67.5%`）** | `L21–L39` 能力保護 ReLU 半空間プラグイン（`alpha=0.60`・GLP `SEG_GRAPH` + 動的 Hot-Vocab で **`144.1 tok/s`**）。 |
 | **🤖 コーディング Agent・動画/画像 &amp; ネイティブ `/swarm`** | **`12.7–20.7 ms` SSE** · **`<= 5.1s` データ心拍** | **Issue #73 規格準拠データ心拍**（大型 `write_file` バッファ中 5 秒毎 `delta:{}`/`ping`/`response.in_progress`）、JSON エスケープ復写 `RunawayDetector` 免除、0-SEGV クリーン終了、**4096 回答枠（`8192 high`）+ `thinking_budget`/`thinking_mode`**、Fail-Closed `logprobs`、PNG `tRNS`、Unicode `/swarm` + `wenfeng swarm` CLI（[docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)）。 |
 
@@ -60,7 +61,7 @@
 # 1. 公式重みを Rank 0 のみにダウンロード（Worker は 0 GiB）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. ゼロ警告ビルド・260/260 単体テスト・285/285 SASS 監査
+# 2. ゼロ警告ビルド・263/263 単体テスト・288/288 SASS 監査
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

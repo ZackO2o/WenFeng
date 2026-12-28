@@ -859,6 +859,17 @@ impl SlotLease {
         )
     }
 
+    pub fn commit_exact_replay(&self, prompt_tokens: &[i32]) -> Option<(i32, [(i32, i32); 5], usize)> {
+        let mut p = self.pool.lock().unwrap();
+        p.commit_exact_replay_tagged_mm(
+            self.slot_id,
+            prompt_tokens,
+            self.plugin.kv_salt,
+            self.plugin.swa_tag,
+            &self.image_spans,
+        )
+    }
+
     pub fn reattach_prefix_if_better(&mut self, prompt_tokens: &[i32], allow_bridge: bool) -> Result<Option<PrefixMatch>, &'static str> {
         let mut p = self.pool.lock().unwrap();
         let res = p.reattach_prefix_if_better_tagged_mm(

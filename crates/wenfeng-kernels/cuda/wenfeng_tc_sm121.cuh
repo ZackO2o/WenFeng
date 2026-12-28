@@ -4536,8 +4536,8 @@ void ntc_moe_decode_w1w3_sm121_kernel(
                     const uint8_t* r3 = s3_e + static_cast<size_t>(n0 + tid) * 160ULL + kb0;
                     if (s1_pk_e != nullptr) {
                         uint32_t lo1, hi1, lo3, hi3;
-                        nr_unpack_s8_mxfp4_s2(__ldg(s1_pk_e + static_cast<size_t>(tid) * 20ULL + s_idx), r1, lo1, hi1);
-                        nr_unpack_s8_mxfp4_s2(__ldg(s3_pk_e + static_cast<size_t>(tid) * 20ULL + s_idx), r3, lo3, hi3);
+                        nr_unpack_s8_mxfp4_s2(__ldg(s1_pk_e + static_cast<size_t>(tid) * 20ULL + s_idx), exp_s1, lo1, hi1);
+                        nr_unpack_s8_mxfp4_s2(__ldg(s3_pk_e + static_cast<size_t>(tid) * 20ULL + s_idx), exp_s3, lo3, hi3);
                         smSF1[buf][tid][0] = lo1; smSF1[buf][tid][1] = hi1;
                         smSF3[buf][tid][0] = lo3; smSF3[buf][tid][1] = hi3;
                     } else {
@@ -4766,7 +4766,7 @@ void ntc_moe_decode_w2_fast576_sm121_kernel(
                 const uint8_t* sp = s2_e + static_cast<size_t>(n_cta_base + tid) * 18ULL;
                 if (s2_pk_e != nullptr) {
                     const uint64_t pk = __ldg(s2_pk_e + static_cast<size_t>(n_cta_base + tid));
-                    nr_unpack_s2_mxfp4_s2(pk, sp, &smSFB[tid][0]);
+                    nr_unpack_s2_mxfp4_s2(pk, exp_s2, &smSFB[tid][0]);
                 } else {
                     #pragma unroll
                     for (int grp = 0; grp < 4; ++grp) {

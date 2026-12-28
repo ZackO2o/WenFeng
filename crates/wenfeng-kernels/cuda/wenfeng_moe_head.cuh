@@ -2380,5 +2380,3 @@ void nr_cert_i8_refine_batch_m16_kernel(
         }
     }
 }
-
-

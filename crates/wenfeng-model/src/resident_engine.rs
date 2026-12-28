@@ -188,6 +188,8 @@ pub const CMD_OP_RECLAIM_MEMORY: u32 = 31;
 /// exit_if_fatal_cluster_err) instead of an idle cluster that only fails on the next request.
 pub const CMD_OP_NOP: u32 = 32;
 pub const CMD_OP_APPEND_PT: u32 = 33;
+pub const CMD_OP_LAST_HIDDEN_SAVE: u32 = 34;
+pub const CMD_OP_LM_HEAD_REPLAY: u32 = 35;
 
 /// Exact 129,280-vocab FP64 NLL / Perplexity verification result (`POST /v1/nll`).
 #[derive(Debug, Clone)]
@@ -1456,6 +1458,103 @@ impl ResidentClusterEngine {
             }
         }
         Ok(())
+    }
+
+    /// Saves `c->d_x_bf16[row_idx]` (10 KiB post-`final_norm`) into `d_last_hidden_snap[snap_id]` on all 4 ranks.
+    pub fn save_last_hidden_snap_head(&mut self, snap_id: i32, row_idx: i32) -> Result<(), String> {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_LAST_HIDDEN_SAVE.to_le_bytes());
+        hdr[4..8].copy_from_slice(&snap_id.to_le_bytes());
+        hdr[8..12].copy_from_slice(&row_idx.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd LAST_HIDDEN_SAVE rc={e}"))?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_last_hidden_snap_save(self.gpu, snap_id, row_idx);
+            if rc != 0 { return Err(format!("last_hidden_snap_save rc={rc}")); }
+        }
+        Ok(())
+    }
+
+    /// 0-Layer `< 1.5 ms` Exact-Hit TTFT Replay: runs ONLY the TP4 LM head on `d_last_hidden_snap[snap_id]`!
+    pub fn replay_lm_head_snap_head(&mut self, snap_id: i32, sample_cfg: SlotSampleCfg) -> Result<i32, String> {
+        let mode: i32 = if sample_cfg.temperature <= 0.0 || sample_cfg.top_k == 1 { 0 } else { 1 };
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_LM_HEAD_REPLAY.to_le_bytes());
+        hdr[4..8].copy_from_slice(&snap_id.to_le_bytes());
+        hdr[8..12].copy_from_slice(&mode.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd LM_HEAD_REPLAY rc={e}"))?;
+        self.execute_lm_head_replay_local(snap_id, mode, sample_cfg)
+    }
+
+    fn execute_lm_head_replay_local(&mut self, snap_id: i32, mode: i32, sample_cfg: SlotSampleCfg) -> Result<i32, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (snap_id, mode, sample_cfg);
+            return Err("replay_lm_head_snap requires Linux CUDA build".to_string());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if mode == 1 {
+                let mut loc_ids = [0i32; 64];
+                let mut loc_lgs = [f32::NEG_INFINITY; 64];
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_lm_head_replay_snap(
+                        self.gpu, snap_id, 1, 0.0, 0, loc_ids.as_mut_ptr(), loc_lgs.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 { return Err(format!("lm_head_replay top64 rc={rc}")); }
+                let mut send_b = [0u8; 64 * 8];
+                for k in 0..64 {
+                    let gid = if loc_ids[k] >= 0 { self.rank * (VOCAB_LOCAL as i32) + loc_ids[k] } else { -1 };
+                    send_b[k * 8..k * 8 + 4].copy_from_slice(&gid.to_le_bytes());
+                    send_b[k * 8 + 4..k * 8 + 8].copy_from_slice(&loc_lgs[k].to_le_bytes());
+                }
+                let mut recv_4x = [0u8; 64 * 8 * 4];
+                self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG replay top64 rc={e}"))?;
+                let mut cands = Vec::with_capacity(256);
+                for rr in 0..4 {
+                    let base = rr * 64 * 8;
+                    for k in 0..64 {
+                        let off = base + k * 8;
+                        let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+                        let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+                        if tid >= 0 { cands.push((tid, lg)); }
+                    }
+                }
+                return Ok(sample_top256_exact(&mut cands, sample_cfg));
+            }
+            let mut loc_id = 0i32;
+            let mut loc_lg = 0.0f32;
+            let rc = unsafe {
+                wenfeng_kernels::nr_engine_lm_head_replay_snap(
+                    self.gpu, snap_id, 0, 0.0, 0, &mut loc_id, &mut loc_lg,
+                )
+            };
+            if rc != 0 { return Err(format!("lm_head_replay argmax rc={rc}")); }
+            let mut send_b = [0u8; 8];
+            let global_id = if loc_id >= 0 { self.rank * (VOCAB_LOCAL as i32) + loc_id } else { -1 };
+            send_b[0..4].copy_from_slice(&global_id.to_le_bytes());
+            send_b[4..8].copy_from_slice(&loc_lg.to_le_bytes());
+            let mut recv_4x = [0u8; 32];
+            self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG replay argmax rc={e}"))?;
+            let mut best_id = -1i32;
+            let mut best_lg = f32::NEG_INFINITY;
+            let mut any_bad = false;
+            for rr in 0..4 {
+                let off = rr * 8;
+                let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+                let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+                if tid < 0 || !lg.is_finite() {
+                    any_bad = true;
+                    continue;
+                }
+                if lg > best_lg || (lg == best_lg && (best_id < 0 || tid < best_id)) {
+                    best_lg = lg;
+                    best_id = tid;
+                }
+            }
+            Ok(if any_bad { -1 } else { best_id })
+        }
     }
 
     /// Saves slot's 40-layer SWA-128 ring into snapshot `snap_id` on all 4 ranks (~10 us D2D!).
@@ -3756,6 +3855,20 @@ impl ResidentClusterEngine {
                         if rc != 0 { return Err(format!("worker swa_snap_load rc={rc}")); }
                     }
                 }
+                CMD_OP_LAST_HIDDEN_SAVE => {
+                    let snap_id = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let row_idx = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let rc = wenfeng_kernels::nr_engine_last_hidden_snap_save(self.gpu, snap_id, row_idx);
+                        if rc != 0 { return Err(format!("worker last_hidden_snap_save rc={rc}")); }
+                    }
+                }
+                CMD_OP_LM_HEAD_REPLAY => {
+                    let snap_id = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                    let mode = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    let _ = self.execute_lm_head_replay_local(snap_id, mode, SlotSampleCfg::default())?;
+                }
                 CMD_OP_COPY_KV_PAGES => {
                     let n = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
                     if n > 0 {
@@ -5407,7 +5520,7 @@ impl ResidentClusterEngine {
 
                     let dec_prof = rcfg.dec_prof;
                     let t_s0 = if dec_prof { Some(Instant::now()) } else { None };
-                    // Segment A: L0 (2 RDMA ops)
+                    // Segment A: L0 (2 RDMA ops) — overlaps L1 Engram io_uring on engram_worker!
                     let seg0_synced = run_seg(0, 0, 1, ring)?;
                     let t_e1_beg = if dec_prof { Some(Instant::now()) } else { None };
 
@@ -5435,7 +5548,7 @@ impl ResidentClusterEngine {
                     }
                     let t_s1_beg = if dec_prof { Some(Instant::now()) } else { None };
 
-                    // Segment B: L1..L13 (26 RDMA ops in 1 single CUDA Graph!)
+                    // Segment B: L1..L13 (26 RDMA ops in 1 single CUDA Graph!) — overlaps L14 Engram io_uring!
                     let seg1_synced = run_seg(1, 1, 14, ring)?;
                     let t_e14_beg = if dec_prof { Some(Instant::now()) } else { None };
 
@@ -6712,6 +6825,9 @@ impl ResidentClusterEngine {
             }
 
             // Stage 3: Final L37..L39 in shrinking TP=4 with fast 2-hop AG4 (use_bf16=2 for cur_m<=384)!
+            // At L39: commit SWA-128 K/V on all `cur_m` rows, then slice to `M=1` (LM_HEAD_LAST_ONLY)
+            // or skip Q/MQA/Wo/MoE/RDMA completely (LM_HEAD_SKIP) — 0-ULP exact, saves ~2.1 ms/chunk!
+            let mut lm_m = cur_m;
             for lid in tp4_start_lid..NUM_LAYERS {
                 if lid > tp4_start_lid {
                     let w_in = 128 + 127 * (NUM_LAYERS - 1 - lid);
@@ -6725,18 +6841,38 @@ impl ResidentClusterEngine {
                         if rc != 0 { return Err(format!("ced_shift_rows L{lid} rc={rc}")); }
                         cur_off += delta;
                         cur_m = want_m;
+                        lm_m = cur_m;
                     }
                 }
-                let use_bf16 = if cur_m >= 4 && cur_m <= 512 { 2 } else if cur_m >= 4 { 1 } else { 0 };
-                let n_floats = cur_m * HIDDEN_SIZE;
+                let mut run_off = cur_off;
+                let mut run_m = cur_m;
+                if lid == NUM_LAYERS - 1 && cur_m > 1 && (lm_head_mode == LM_HEAD_LAST_ONLY || lm_head_mode == LM_HEAD_SKIP) {
+                    let slice_last = if lm_head_mode == LM_HEAD_LAST_ONLY { 1 } else { 0 };
+                    let krc = unsafe {
+                        wenfeng_kernels::nr_engine_layer39_kv_commit_batch(
+                            self.gpu, slots[cur_off..].as_ptr(), positions[cur_off..].as_ptr(), cur_m as i32, slice_last,
+                        )
+                    };
+                    if krc < 0 { return Err(format!("ced l39 kv_commit m={cur_m} rc={krc}")); }
+                    if krc == 0 {
+                        if lm_head_mode == LM_HEAD_SKIP {
+                            break;
+                        }
+                        run_off = cur_off + cur_m - 1;
+                        run_m = 1;
+                        lm_m = 1;
+                    }
+                }
+                let use_bf16 = if run_m >= 4 && run_m <= 512 { 2 } else if run_m >= 4 { 1 } else { 0 };
+                let n_floats = run_m * HIDDEN_SIZE;
                 let rc = unsafe {
                     wenfeng_kernels::nr_engine_layer_attn_batch(
                         self.gpu, lid as i32,
-                        slots[cur_off..].as_ptr(), positions[cur_off..].as_ptr(),
-                        cur_m as i32, rdma_ptr, use_bf16,
+                        slots[run_off..].as_ptr(), positions[run_off..].as_ptr(),
+                        run_m as i32, rdma_ptr, use_bf16,
                     )
                 };
-                if rc != 0 { return Err(format!("ced attn L{lid} m={cur_m} rc={rc}")); }
+                if rc != 0 { return Err(format!("ced attn L{lid} m={run_m} rc={rc}")); }
                 if use_bf16 == 2 {
                     self.ring.allgather4_bf16(n_floats, 0).map_err(|e| format!("CED AG4 attn L{lid}: {e}"))?;
                 } else if use_bf16 != 0 {
@@ -6746,10 +6882,10 @@ impl ResidentClusterEngine {
                 }
                 let rc = unsafe {
                     wenfeng_kernels::nr_engine_layer_ffn_batch(
-                        self.gpu, lid as i32, rdma_ptr as *const std::ffi::c_void, cur_m as i32, rdma_ptr, use_bf16,
+                        self.gpu, lid as i32, rdma_ptr as *const std::ffi::c_void, run_m as i32, rdma_ptr, use_bf16,
                     )
                 };
-                if rc != 0 { return Err(format!("ced ffn L{lid} m={cur_m} rc={rc}")); }
+                if rc != 0 { return Err(format!("ced ffn L{lid} m={run_m} rc={rc}")); }
                 if use_bf16 == 2 {
                     self.ring.allgather4_bf16(n_floats, 1).map_err(|e| format!("CED AG4 ffn L{lid}: {e}"))?;
                 } else if use_bf16 != 0 {
@@ -6759,10 +6895,10 @@ impl ResidentClusterEngine {
                 }
                 let rc = unsafe {
                     wenfeng_kernels::nr_engine_layer_ffn_post_batch(
-                        self.gpu, rdma_ptr as *const std::ffi::c_void, cur_m as i32, use_bf16,
+                        self.gpu, rdma_ptr as *const std::ffi::c_void, run_m as i32, use_bf16,
                     )
                 };
-                if rc != 0 { return Err(format!("ced ffn_post L{lid} m={cur_m} rc={rc}")); }
+                if rc != 0 { return Err(format!("ced ffn_post L{lid} m={run_m} rc={rc}")); }
             }
             if self.dspark_enabled {
                 let rc = unsafe {
@@ -6781,7 +6917,7 @@ impl ResidentClusterEngine {
                     };
                 }
             }
-            self.last_lm_head_m = cur_m as i32;
+            self.last_lm_head_m = lm_m as i32;
             if lm_head_mode == LM_HEAD_SKIP {
                 return Ok(Vec::new());
             }
@@ -6790,7 +6926,7 @@ impl ResidentClusterEngine {
                 let mut loc_lgs = [f32::NEG_INFINITY; 64];
                 let rc = unsafe {
                     wenfeng_kernels::nr_engine_lm_head_top64_batch(
-                        self.gpu, cur_m as i32, 1, loc_ids.as_mut_ptr(), loc_lgs.as_mut_ptr(),
+                        self.gpu, lm_m as i32, 1, loc_ids.as_mut_ptr(), loc_lgs.as_mut_ptr(),
                     )
                 };
                 if rc != 0 { return Err(format!("ced lm_head_top64 rc={rc}")); }
@@ -6819,7 +6955,7 @@ impl ResidentClusterEngine {
             let mut loc_lgs = [0.0f32; 1];
             let rc = unsafe {
                 wenfeng_kernels::nr_engine_lm_head_batch(
-                    self.gpu, cur_m as i32, 1, loc_ids.as_mut_ptr(), loc_lgs.as_mut_ptr(),
+                    self.gpu, lm_m as i32, 1, loc_ids.as_mut_ptr(), loc_lgs.as_mut_ptr(),
                 )
             };
             if rc != 0 { return Err(format!("ced lm_head_batch rc={rc}")); }
@@ -7325,6 +7461,7 @@ mod hw4_keepalive_tests {
             CMD_OP_DSPARK_DRAFT_TREE_SAMPLED, CMD_OP_LORA_CLEAR, CMD_OP_LORA_LOAD_TGT,
             CMD_OP_GLP_CLEAR, CMD_OP_GLP_LOAD_LAYER, CMD_OP_SET_BATCH_PLUGINS,
             CMD_OP_COPY_KV_PAGES, CMD_OP_LM_HEAD_NLL, CMD_OP_RECLAIM_MEMORY,
+            CMD_OP_APPEND_PT, CMD_OP_LAST_HIDDEN_SAVE, CMD_OP_LM_HEAD_REPLAY,
         ];
         assert!(all_ops.iter().all(|&op| op != CMD_OP_NOP));
         // Keepalive cadence (15 s idle wake) must stay strictly below the bounded

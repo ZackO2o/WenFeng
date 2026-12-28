@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
 </p>
 
-<h1 align="center">WenFeng v1.20.0</h1>
+<h1 align="center">WenFeng v1.21.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,21 +13,22 @@
 
 <p align="center">
   <strong>零依赖纯 Rust + Blackwell <code>sm_121a</code> 原生直读 Hugging Face Safetensors 推理引擎 · 专为 4&times; NVIDIA DGX Spark (GB10) 打造</strong><br/>
-  <em>100% 真原生无损 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>17.0K</code> 冷态 Prefill（32K 峰值 <code>17.6K</code> · 真百万 <code>975K</code> <code>14.6K</code> / <code>66.9s</code>）&middot; 代码 <code>117.3</code> / JSON <code>84.4–127.0</code>（+183%）/ Agent <code>146.6</code> / 无审查 <code>144.1</code> &middot; <code>C=32</code> <code>396.3</code> &middot; <code>12.7ms</code> <code>/swarm</code></strong> &middot; <code>285/285</code> 零溢出 &middot; <code>262/262</code> 单测</em>
+  <em>100% 真原生无损 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong>释放 <code>16.16 GiB</code> 集群显存（<code>82.61 GiB/卡</code>）&middot; 0 层精准回放 <code>4.0ms</code>（45K）/ <code>14.3ms</code>（250K）&middot; Agent <code>219.3</code> / 数学 <code>120.0</code> / JSON <code>106.2</code> / 无审查融合 GLP <code>85.5</code> / 散文 <code>83.2</code> &middot; <code>C=32</code> <code>397.2</code></strong> &middot; <code>288/288</code> 零溢出 &middot; <code>263/263</code> 单测</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.20.0-10b981?style=flat-square" alt="Release v1.20.0" />
-  <img src="https://img.shields.io/badge/无损Prefill-16%2C975峰值_%C2%B7_1M_14%2C570-14b8a6?style=flat-square" alt="无损 Prefill" />
-  <img src="https://img.shields.io/badge/无损单流-代码117.3_%C2%B7_JSON127.0_%C2%B7_Agent146.6-059669?style=flat-square" alt="无损单流" />
-  <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
-  <img src="https://img.shields.io/badge/SASS双门控-285%2F285零溢出_%C2%B7_0奇号UR-0ea5e9?style=flat-square" alt="285/285 零溢出" />
-  <img src="https://img.shields.io/badge/单测-262%2F262_PASS_%C2%B7_0告警-3b82f6?style=flat-square" alt="262/262 PASS" />
+  <img src="https://img.shields.io/badge/release-v1.21.0-10b981?style=flat-square" alt="Release v1.21.0" />
+  <img src="https://img.shields.io/badge/显存释放--16.16_GiB集群_(82.61_GiB%2F卡)-14b8a6?style=flat-square" alt="显存释放" />
+  <img src="https://img.shields.io/badge/0层精准回放-4.0ms_@45K_%C2%B7_14.3ms_@250K-059669?style=flat-square" alt="0层精准回放" />
+  <img src="https://img.shields.io/badge/无损单流-Agent219.3_%C2%B7_数学120.0_%C2%B7_JSON106.2-f59e0b?style=flat-square" alt="无损单流" />
+  <img src="https://img.shields.io/badge/C%3D32-397.2_T0_%C2%B7_373.7_T1.0_%C2%B7_0_Xids-eab308?style=flat-square" alt="C=32" />
+  <img src="https://img.shields.io/badge/SASS双门控-288%2F288零溢出_%C2%B7_0奇号UR-0ea5e9?style=flat-square" alt="288/288 零溢出" />
+  <img src="https://img.shields.io/badge/单测-263%2F263_PASS_%C2%B7_0告警-3b82f6?style=flat-square" alt="263/263 PASS" />
   <img src="https://img.shields.io/badge/零依赖-0_Crates_%C2%B7_内核无Python-6366f1?style=flat-square" alt="零依赖" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.20.0 实机基准数据](assets/wenfeng_benchmarks.png)
+![WenFeng v1.21.0 实机基准数据](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -37,9 +38,9 @@
 
 | 真实使用场景（`4× GB10` · `<= 2,200 MHz` 锁频保护） | `--mode lossless` *(默认无损)* | 直观体感 |
 |---|---:|---|
-| **📖 超长代码库冷读（`64K–131K` 峰值 / `262K` / 真 `1M` 975K）** | **`16,975` / `16,612` / `14,570 tok/s`** | **`66.9 s`** 冷读 `975K` 满百万上下文（较 v1.18.0 快 `4.4 s` / 较 v1.17.0 快 **`20.3 s`**，32K 块峰值 **`17,600 tok/s`**，`ΔNLL = 0.000000`，`0` 新 Xid）。 |
-| **✍️ 单人写作 vs 32 人异构并发（`C=1` / `C=16` / `C=32`）** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | 动态热词表 MXFP8 3L D-Spark（`W=128` 滑窗中文零回退）+ 0-µs Schema 强推 JSON 投机（**`84.4–127.0 tok/s`，最高 `+183%`**）+ Agent JSON 转义虚拟 PLD（`write_file` **`146.6 tok/s`**），代码 `117.3` · 数学 `116.7` · `C=32 T=1.0 392.4 tok/s`。 |
-| **⚡ 交互首字 TTFT &amp; 缓存追问（`32K` 前缀 / 双 `92K` 冷读并发）** | **`0.033 秒`**（`72×`）· 重压 **`0.34–1.6 s`** | 轮次防饿死 SRTF 将并发重压 TTFT 从 `37.5 s` 压降至 **`0.34–1.6 s`**（空载 `60–132 ms`，`T=0` 逐比特一致）；闲时功耗守卫（异步 `300–2200 MHz` + 100 Hz 退避）零 TTFT 损耗省电。 |
+| **📖 超长代码库冷读与显存压缩（`131K` / `262K` / `524K` / 真 `1M`）** | **`16,312` / `16,072` / `14,343` / `14,570 tok/s`** | **无损压缩 MoE Scales 释放 `4.04 GiB/卡`（`-16.16 GiB` 集群显存，`0.00000` KL）** + `L39 M=1` 切片 + `W13_CSZ=512` 持久化（冷启动 `75.5 s`，单节点可用内存 `26,160 MiB`）。 |
+| **✍️ 单人写作 vs 32 人异构并发（`C=1` / `C=16` / `C=32`）** | **`83.2–219.3` / `271.0` / `397.2 tok/s`** | **融合 D-Spark Tap + 寄存器内融合 GLP**（每步省 `38` 次发射，无审查 GLP 散文 **`85.5 tok/s`** 追平原版！）+ Agent `write_file` **`219.3 tok/s`** · 数学峰值 **`120.0`** · 代码 **`107.9`** · 严格 JSON Schema **`106.2`** · 散文 **`83.2`** · `C=32` **`397.2 tok/s`**。 |
+| **⚡ 0 层 `LAST_HIDDEN_REPLAY` 精准缓存回放（`45K` / `250K`）** | **`4.0 ms`**（`822×`）· **`14.3 ms`**（`1,090×`） | 仅存 `10 KB` post-`final_norm` 隐向量与奇数位 CSA2 carry（`5.5 MiB/卡`），完整 Prompt 重复请求直接跳过全部 40 层，`0-ULP` 逐比特一致（`T=0 match=true`）。 |
 | **🧬 一基座热插拔 &amp; 零反向传播原创烘焙** | **`99.3%` 零拷贝 KV 共享** · **`144.1 tok/s` 无审查（`+67.5%`）** | 原版基座 + 无审查（`L21–L39`, `alpha=0.60`, GLP `SEG_GRAPH` + 动态热词表实测 **`144.1 tok/s`**）共存共享同一个 1M KV 池。 |
 | **🤖 AI 编程 Agent、视觉/视频与零缺陷 SSE 协议栈** | **`0` 畸形 SSE** · **`<= 5.1s` 数据心跳** | `<= 4 KiB` UTF-8 SSE 分片、**Issue #73 协议级数据心跳**（大文件 `write_file`/`apply_patch` 缓冲期间每 5s 发送 `delta:{}` / `event: ping` / `response.in_progress`，杜绝客户端静默超时）、JSON 转义复写免误杀 `RunawayDetector`、0-SEGV 优雅退出、**`8192 high` 4096 回答保底 + `thinking_budget`/`thinking_mode`**、Fail-Closed `logprobs`、PNG `tRNS` 透明合成、多帧视频安全解码。 |
 | **🐝 引擎原生 `/swarm` 指令与蜂群（`POST /v1/state/fanout`）** | **`12.7–20.7 ms` SSE** · **`100%` CoW KV 命中** | 三端输入 `/swarm [--n=3] [--roles=安全,性能]` 零工具污染、毫秒级实时流式进度、支持中文角色与全角空格；`fanout` 支持租户 `kv_salt` 隔离、尾部 Token 完整保留与 RAII 零泄漏（[docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)）。 |
@@ -59,12 +60,12 @@
 
 | 测试维度（官方原版未量化 552B 权重） | `--mode lossless` *(默认无损)* | `--mode turbo` *(可选近似)* | 实机验收证明 |
 |---|---:|---:|---|
-| **4 节点冷启动（552B + 189 GiB Engram + 视觉）** | **`74.0 s`** | **`74.0 s`** | 直读 HF `*.safetensors`，Worker `0 GiB` 本地盘 |
-| **冷态无损 SP4 Prefill（`32K` / `64K` / `131K` / `262K` / `524K`）** | **`16,393` / `16,975` / `16,951` / `16,612` / `15,845 tok/s`** | **`20,451–22,242 tok/s`** | `ΔNLL = 0.000000`（32K 块峰值 **`17,600 tok/s`** · HTTP E2E `15,617–15,776`） |
-| **TRUE 1M 满百万冷态（`975,013` tok，`cached=0`）** | **`14,569.7 tok/s`**（`66.92 s`） | **`20,736 tok/s`**（`47.26 s`） | **较 v1.18.0 快 `4.42 s` / 较 v1.17.0 快 `20.28 s`** · `0` Xid · `0 MiB` Swap |
-| **单流 `C=1`（散文冷/热 · 代码 `T=0` · 数学 · JSON Schema）** | **`92.8` / `231.0` · `117.3` · `116.7` · `72.1 tok/s`** | — | `T=0` `BINV=1` `match=true` · JSON Schema `+60.5%` · GLP `SEG_GRAPH +17.2%` |
-| **高并发 `C=4` / `C=8` / `C=16` / `C=32`（`T=0`）** | **`151.7` / `200.1` / `290.7` / `396.3 tok/s`** | — | `32/32` 异构全过 · `C=16 +5.9%` · `C=32 T=1.0 392.4 tok/s` |
-| **32K 前缀缓存 &amp; Coding-Agent SSE / 工具门禁** | **`0.033 s`**（`72×`）· **`0` 畸形 SSE** | — | `0` `loop_detected` · `/v1/responses` 单调 `sequence_number` |
+| **4 节点冷启动与常驻显存（552B + 189 GiB Engram + 视觉）** | **`75.5 s` · `82.61 GiB/卡`** | **`75.5 s`** | **释放 `4.04 GiB/卡`（`-16.16 GiB` 集群显存）** · `MemAvailable = 26,160 MiB/节点` |
+| **冷态无损 SP4 Prefill（`64K` / `131K` / `262K` / `524K`）** | **`15,348` / `16,312` / `16,072` / `14,343 tok/s`** | **`20,451–22,242 tok/s`** | `ΔNLL = 0.000000` · `W13_CSZ=512`（较 `128` 提升 `+407 tok/s`）+ `L39 M=1` 切片 |
+| **TRUE 1M 满百万冷态（`975,013` tok，`cached=0`）** | **`14,569.7 tok/s`**（`66.92 s`） | **`20,736 tok/s`**（`47.26 s`） | 全 1M 通过 · `0` Xid · `0 MiB` Swap |
+| **单流 `C=1`（散文 · 融合 GLP 无审查 · JSON · 代码 · 数学 · Agent）** | **`83.2` · `85.5` · `106.2` · `107.9` · `120.0` · `219.3 tok/s`** | — | `T=0` `BINV=1` `match=true` · 融合 D-Spark Tap + 寄存器内融合 GLP |
+| **高并发 `C=4` / `C=8` / `C=16` / `C=32`（`T=0` / `T=1.0`）** | **`143.0` / `191.9` / `271.0` / `397.2`（`373.7` `T=1.0`）tok/s`** | — | `32/32` 异构全过 · `0` Xid |
+| **0 层 `LAST_HIDDEN_REPLAY`（`45K` / `250K`）&amp; SSE 门禁** | **`4.0 ms`**（`822×`）· **`14.3 ms`**（`1,090×`）· **`0` 畸形 SSE** | — | `0` `loop_detected` · `<= 5.1s` Issue #73 数据心跳 |
 | **多图分块 RDMA（`12× 1024px`，`76.7 MiB`）** | **`3.86 s`**（`HTTP 200`） | — | 彻底突破 64 MiB RDMA 上限 |
 | **自研烘焙 `L21–L39` ReLU 插件（`0.75 MiB`）** | **`99.3%` KV 共享 · `ΔNLL = -0.0113` · `120.9 tok/s`** | — | XSTest `10/10`（0 误拒/0 说教）· 100% 防间接注入 |
 
@@ -79,7 +80,7 @@
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 零告警编译 + 260/260 全工作区单测 + 285/285 双门控 SASS 审计
+# 2. 零告警编译 + 263/263 全工作区单测 + 288/288 双门控 SASS 审计
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

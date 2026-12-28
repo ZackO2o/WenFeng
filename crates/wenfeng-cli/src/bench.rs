@@ -842,7 +842,7 @@ fn make_unique_source_prompt_with_tail(
     tail: &str,
 ) -> String {
     let eff = target_tokens.min(990_000);
-    let safety = if target_tokens >= 900_000 { 0.84 } else { 0.985 };
+    let safety = if target_tokens >= 900_000 { 0.70 } else { 0.985 };
     let target_chars = ((eff as f64) * cpt * safety) as usize;
     let bytes = corpus.as_bytes();
     let n = bytes.len();

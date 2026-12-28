@@ -25,9 +25,9 @@ struct NrTreeMeta {
 // Layout of packed uint64_t:
 // bits [ 0..35]: 18 x 2-bit deltas (scale[k] - base_exp in {0,1,2,3})
 // bits [48..55]: uint8_t base_exp
-// bit [56] : 0 = exact 2-bit packed; 1 = outlier row (span > 3) -> exact fallback to raw_s2_row!
+// bit [56] : 0 = exact 2-bit packed; 1 = outlier row (span > 3) -> bits [0..31] index compact `exc_base + idx*18`!
 __device__ __forceinline__ void nr_unpack_s2_mxfp4_s2(
-    uint64_t pk, const uint8_t* __restrict__ raw_s2_row, uint32_t* dst5
+    uint64_t pk, const uint8_t* __restrict__ exc_base, uint32_t* dst5
 ) {
     if ((pk & (1ULL << 56)) == 0ULL) {
         const uint32_t base = static_cast<uint32_t>((pk >> 48) & 0xFFULL);
@@ -45,16 +45,17 @@ __device__ __forceinline__ void nr_unpack_s2_mxfp4_s2(
         const uint32_t b2 = base * 0x00000101u;
         dst5[4] = (b2 + ((d4 & 3u) | (((d4 >> 2) & 3u) << 8))) | 0x7F7F0000u;
     } else {
+        const uint8_t* p0 = exc_base + static_cast<size_t>(pk & 0xFFFFFFFFULL) * 18ULL;
         #pragma unroll
         for (int grp = 0; grp < 4; ++grp) {
-            const uint8_t* p = raw_s2_row + grp * 4;
+            const uint8_t* p = p0 + grp * 4;
             dst5[grp] = static_cast<uint32_t>(__ldg(p + 0))
                       | (static_cast<uint32_t>(__ldg(p + 1)) << 8)
                       | (static_cast<uint32_t>(__ldg(p + 2)) << 16)
                       | (static_cast<uint32_t>(__ldg(p + 3)) << 24);
         }
-        dst5[4] = static_cast<uint32_t>(__ldg(raw_s2_row + 16))
-                | (static_cast<uint32_t>(__ldg(raw_s2_row + 17)) << 8)
+        dst5[4] = static_cast<uint32_t>(__ldg(p0 + 16))
+                | (static_cast<uint32_t>(__ldg(p0 + 17)) << 8)
                 | 0x7F7F0000u;
     }
 }
@@ -63,9 +64,9 @@ __device__ __forceinline__ void nr_unpack_s2_mxfp4_s2(
 // Layout of packed uint32_t:
 // bits [ 0..15]: 8 x 2-bit deltas (scale[k] - base_exp in {0,1,2,3})
 // bits [16..23]: uint8_t base_exp
-// bit [24] : 0 = exact 2-bit packed; 1 = outlier group (span > 3) -> exact raw 8-byte fallback!
+// bit [24] : 0 = exact 2-bit packed; 1 = outlier group (span > 3) -> bits [0..23] index compact `exc_base + idx*8`!
 __device__ __forceinline__ void nr_unpack_s8_mxfp4_s2(
-    uint32_t pk, const uint8_t* __restrict__ raw8, uint32_t& lo4, uint32_t& hi4
+    uint32_t pk, const uint8_t* __restrict__ exc_base, uint32_t& lo4, uint32_t& hi4
 ) {
     if ((pk & (1u << 24)) == 0u) {
         const uint32_t b4 = ((pk >> 16) & 0xFFu) * 0x01010101u;
@@ -80,8 +81,9 @@ __device__ __forceinline__ void nr_unpack_s8_mxfp4_s2(
         lo4 = b4 + off0;
         hi4 = b4 + off1;
     } else {
-        lo4 = __ldg(reinterpret_cast<const uint32_t*>(raw8 + 0));
-        hi4 = __ldg(reinterpret_cast<const uint32_t*>(raw8 + 4));
+        const uint8_t* p = exc_base + static_cast<size_t>(pk & 0xFFFFFFu) * 8ULL;
+        lo4 = __ldg(reinterpret_cast<const uint32_t*>(p + 0));
+        hi4 = __ldg(reinterpret_cast<const uint32_t*>(p + 4));
     }
 }
 

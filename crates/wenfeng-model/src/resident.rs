@@ -214,6 +214,9 @@ pub struct ShortPrefixEntry {
     pub lfu_counter: u8,
     pub lfu_decay_tick: u64,
     pub tainted: bool,
+    /// When `true`, `d_last_hidden_snap[swa_snap_id]` holds the 0-ULP post-`final_norm` BF16 hidden
+    /// vector for an exact full-prompt hit (0-layer `<1.5 ms` TTFT replay!).
+    pub has_last_hidden: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -232,6 +235,9 @@ pub struct PrefixMatch {
     /// When `short_kv_copy_len > 0`, D2D `(dst_page, src_page)` pairs to restore a `< 128` token short-prefix snapshot!
     pub short_kv_copy: [(i32, i32); 5],
     pub short_kv_copy_len: u8,
+    /// When `true`, the full prompt matched an exact `LAST_HIDDEN_REPLAY` entry (`prefill_start_tokens == prompt_len`):
+    /// restore KV + SWA/carry snapshot and run ONLY the LM head on `d_last_hidden_snap[swa_snap_id]` (0 layers, `<1.5 ms` TTFT!).
+    pub exact_hidden_replay: bool,
 }
 
 #[inline]
@@ -909,23 +915,27 @@ impl PagedKvPool {
         let (chain_hashes, best_snap_blocks, best_snap) =
             self.probe_prefix_chain_tagged_mm(prompt_tokens, kv_salt, swa_tag, image_spans);
         let exact_blocks = chain_hashes.len();
-        if exact_blocks == 0 && prompt_tokens.len() > MIN_SHORT_PREFIX_TOKENS {
-            let mut best_short: Option<(usize, usize)> = None;
+        if exact_blocks == 0 && !prompt_tokens.is_empty() {
+            let mut best_short: Option<(usize, usize, bool)> = None;
             for (i, e) in self.short_prefixes.iter().enumerate() {
                 let elen = e.tokens.len();
+                let is_exact = e.has_last_hidden && elen == prompt_tokens.len();
+                let is_strict_even_prefix = elen >= MIN_SHORT_PREFIX_TOKENS
+                    && elen < prompt_tokens.len()
+                    && (elen & 1) == 0;
                 if !e.tainted
                     && e.parent_hash == 0
                     && e.kv_salt == kv_salt
                     && e.swa_tag == swa_tag
-                    && elen < prompt_tokens.len()
+                    && (is_exact || is_strict_even_prefix)
                     && e.mm_hash == range_mm_hash(0, elen, image_spans)
                     && prompt_tokens.starts_with(&e.tokens)
-                    && best_short.map_or(true, |(_, bl)| elen > bl)
+                    && best_short.map_or(true, |(_, bl, bex)| (is_exact && !bex) || (is_exact == bex && elen > bl))
                 {
-                    best_short = Some((i, elen));
+                    best_short = Some((i, elen, is_exact));
                 }
             }
-            if let Some((sidx, matched_len)) = best_short {
+            if let Some((sidx, matched_len, is_exact)) = best_short {
                 let (skey, spages, ssnap) = {
                     let e = &mut self.short_prefixes[sidx];
                     e.refcount += 1;
@@ -942,14 +952,17 @@ impl PagedKvPool {
                     return Err(err);
                 }
                 let mut copy_pairs = [(0i32, 0i32); 5];
-                copy_pairs[0] = (self.slot_pages[slot][0][0] as i32, spages[0] as i32);
-                copy_pairs[1] = (self.slot_pages[slot][1][0] as i32, spages[1] as i32);
-                copy_pairs[2] = (self.slot_pages[slot][2][0] as i32, spages[2] as i32);
-                copy_pairs[3] = (self.slot_pages[slot][3][0] as i32, spages[3] as i32);
-                let mut copy_len = 4u8;
-                if spages[4] != u32::MAX && self.slot_pages[slot][3].len() >= 2 {
-                    copy_pairs[4] = (self.slot_pages[slot][3][1] as i32, spages[4] as i32);
-                    copy_len = 5;
+                let mut copy_len = 0u8;
+                if spages[0] != u32::MAX {
+                    copy_pairs[0] = (self.slot_pages[slot][0][0] as i32, spages[0] as i32);
+                    copy_pairs[1] = (self.slot_pages[slot][1][0] as i32, spages[1] as i32);
+                    copy_pairs[2] = (self.slot_pages[slot][2][0] as i32, spages[2] as i32);
+                    copy_pairs[3] = (self.slot_pages[slot][3][0] as i32, spages[3] as i32);
+                    copy_len = 4;
+                    if spages[4] != u32::MAX && self.slot_pages[slot][3].len() >= 2 {
+                        copy_pairs[4] = (self.slot_pages[slot][3][1] as i32, spages[4] as i32);
+                        copy_len = 5;
+                    }
                 }
                 self.prefix_hits_total += 1;
                 self.prefix_tokens_saved += matched_len as u64;
@@ -963,6 +976,7 @@ impl PagedKvPool {
                     fork_snap_pos: 0,
                     short_kv_copy: copy_pairs,
                     short_kv_copy_len: copy_len,
+                    exact_hidden_replay: is_exact,
                 });
             }
         }
@@ -990,35 +1004,35 @@ impl PagedKvPool {
 
         let matched_tokens = pin_blocks * PREFIX_BLOCK_TOKENS;
 
-        // Check for an exact sub-block tail snapshot (`2..=126` even tokens past `matched_tokens`)
-        // pinned directly beneath `chain_hashes[pin_blocks - 1]`. Turns `M=53..127` warm replays into `M=1..4`!
-        // Pin the selected tail BEFORE `reserve_private_tokens` so `evict_lru_unpinned` cannot evict
-        // or swap-remove `short_prefixes` beneath us!
-        let mut pinned_tail: Option<(u64, [u32; 5], i32, usize)> = None;
-        if pin_blocks > 0 && !use_bridge && swa_snap_id.is_some() && total > matched_tokens + 2 {
+        // Check for an exact sub-block tail snapshot (`2..=126` even tokens OR exact full-prompt `LAST_HIDDEN_REPLAY`)
+        // pinned directly beneath `chain_hashes[pin_blocks - 1]`. Turns `M=53..127` warm replays into `M=0..4`!
+        let mut pinned_tail: Option<(u64, [u32; 5], i32, usize, bool)> = None;
+        if pin_blocks > 0 && !use_bridge && swa_snap_id.is_some() && total >= matched_tokens {
             let parent_h = chain_hashes[pin_blocks - 1];
-            let mut best_tail: Option<(usize, usize)> = None;
+            let mut best_tail: Option<(usize, usize, bool)> = None;
             for (i, e) in self.short_prefixes.iter().enumerate() {
                 let elen = e.tokens.len();
+                let is_exact = e.has_last_hidden && matched_tokens + elen == total;
+                let is_strict_even_tail = elen >= 2 && (elen & 1) == 0 && matched_tokens + elen < total;
                 if !e.tainted
                     && e.parent_hash == parent_h
                     && e.kv_salt == kv_salt
                     && e.swa_tag == swa_tag
-                    && matched_tokens + elen < total
+                    && (is_exact || is_strict_even_tail)
                     && e.mm_hash == range_mm_hash(matched_tokens, matched_tokens + elen, image_spans)
                     && prompt_tokens[matched_tokens..matched_tokens + elen] == e.tokens[..]
-                    && best_tail.map_or(true, |(_, bl)| elen > bl)
+                    && best_tail.map_or(true, |(_, bl, bex)| (is_exact && !bex) || (is_exact == bex && elen > bl))
                 {
-                    best_tail = Some((i, elen));
+                    best_tail = Some((i, elen, is_exact));
                 }
             }
-            if let Some((tidx, tail_len)) = best_tail {
+            if let Some((tidx, tail_len, is_exact)) = best_tail {
                 let e = &mut self.short_prefixes[tidx];
                 e.refcount += 1;
                 e.last_used_tick = tick;
                 Self::lfu_touch(&mut e.lfu_counter, &mut e.lfu_decay_tick, tick, e.key);
                 self.slot_pinned_short[slot] = Some(e.key);
-                pinned_tail = Some((e.key, e.pages, e.swa_snap_id, tail_len));
+                pinned_tail = Some((e.key, e.pages, e.swa_snap_id, tail_len, is_exact));
             }
         }
 
@@ -1037,16 +1051,19 @@ impl PagedKvPool {
             return Err(err);
         }
 
-        if let Some((_tkey, tpages, tsnap, tail_len)) = pinned_tail {
+        if let Some((_tkey, tpages, tsnap, tail_len, is_exact)) = pinned_tail {
             let mut copy_pairs = [(0i32, 0i32); 5];
-            copy_pairs[0] = (self.slot_pages[slot][0][0] as i32, tpages[0] as i32);
-            copy_pairs[1] = (self.slot_pages[slot][1][0] as i32, tpages[1] as i32);
-            copy_pairs[2] = (self.slot_pages[slot][2][0] as i32, tpages[2] as i32);
-            copy_pairs[3] = (self.slot_pages[slot][3][0] as i32, tpages[3] as i32);
-            let mut copy_len = 4u8;
-            if tpages[4] != u32::MAX && self.slot_pages[slot][3].len() >= 2 {
-                copy_pairs[4] = (self.slot_pages[slot][3][1] as i32, tpages[4] as i32);
-                copy_len = 5;
+            let mut copy_len = 0u8;
+            if tpages[0] != u32::MAX {
+                copy_pairs[0] = (self.slot_pages[slot][0][0] as i32, tpages[0] as i32);
+                copy_pairs[1] = (self.slot_pages[slot][1][0] as i32, tpages[1] as i32);
+                copy_pairs[2] = (self.slot_pages[slot][2][0] as i32, tpages[2] as i32);
+                copy_pairs[3] = (self.slot_pages[slot][3][0] as i32, tpages[3] as i32);
+                copy_len = 4;
+                if tpages[4] != u32::MAX && self.slot_pages[slot][3].len() >= 2 {
+                    copy_pairs[4] = (self.slot_pages[slot][3][1] as i32, tpages[4] as i32);
+                    copy_len = 5;
+                }
             }
             let full_matched = matched_tokens + tail_len;
             self.prefix_hits_total += 1;
@@ -1061,6 +1078,7 @@ impl PagedKvPool {
                 fork_snap_pos: 0,
                 short_kv_copy: copy_pairs,
                 short_kv_copy_len: copy_len,
+                exact_hidden_replay: is_exact,
             });
         }
 
@@ -1082,6 +1100,7 @@ impl PagedKvPool {
             fork_snap_pos,
             short_kv_copy: [(0, 0); 5],
             short_kv_copy_len: 0,
+            exact_hidden_replay: false,
         })
     }
 
@@ -1103,6 +1122,7 @@ impl PagedKvPool {
             fork_snap_pos: 0,
             short_kv_copy: [(0, 0); 5],
             short_kv_copy_len: 0,
+            exact_hidden_replay: false,
         })
     }
 
@@ -1733,6 +1753,7 @@ impl PagedKvPool {
             lfu_counter: 5,
             lfu_decay_tick: tick,
             tainted: false,
+            has_last_hidden: false,
         });
         let mut pairs = [(0i32, 0i32); 5];
         for i in 0..n_pages {
@@ -1844,6 +1865,128 @@ impl PagedKvPool {
             lfu_counter: 5,
             lfu_decay_tick: tick,
             tainted: false,
+            has_last_hidden: false,
+        });
+        let mut pairs = [(0i32, 0i32); 5];
+        for i in 0..n_pages {
+            pairs[i] = (dst_pages[i] as i32, src_pages[i] as i32);
+        }
+        Some((swa_snap_id, pairs, n_pages))
+    }
+
+    /// Commits a 0-ULP exact full-prompt `LAST_HIDDEN_REPLAY` snapshot (`< 1.5 ms` TTFT on exact repeat!).
+    /// Stores the trailing `0..=128` tokens past the slot's last committed 128-token Radix block along with
+    /// their `0..=5` private KV pages and a `swa_snap_id` (whose GPU slot also stores `d_last_hidden_snap`
+    /// and `d_carry_snap_ckv/csc`).
+    pub fn commit_exact_replay_tagged_mm(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[i32],
+        kv_salt: u64,
+        swa_tag: i32,
+        image_spans: &[ImageSpanHash],
+    ) -> Option<(i32, [(i32, i32); 5], usize)> {
+        if slot >= self.slot_active.len() || !self.slot_active[slot] || prompt_tokens.is_empty() {
+            return None;
+        }
+        let pinned_blocks = self.slot_pinned_prefixes[slot].len();
+        let base = pinned_blocks * PREFIX_BLOCK_TOKENS;
+        if prompt_tokens.len() < base {
+            return None;
+        }
+        let tail_len = prompt_tokens.len() - base;
+        if tail_len > PREFIX_BLOCK_TOKENS {
+            return None;
+        }
+        let parent_h = if pinned_blocks > 0 {
+            *self.slot_pinned_prefixes[slot].last()?
+        } else {
+            0
+        };
+        let tail = &prompt_tokens[base..];
+        let mm_h = range_mm_hash(base, prompt_tokens.len(), image_spans);
+        self.lru_tick += 1;
+        let tick = self.lru_tick;
+        if let Some(existing) = self.short_prefixes.iter_mut().find(|e| {
+            !e.tainted
+                && e.has_last_hidden
+                && e.parent_hash == parent_h
+                && e.kv_salt == kv_salt
+                && e.swa_tag == swa_tag
+                && e.mm_hash == mm_h
+                && e.tokens.as_slice() == tail
+        }) {
+            existing.last_used_tick = tick;
+            Self::lfu_touch(&mut existing.lfu_counter, &mut existing.lfu_decay_tick, tick, existing.key);
+            return None;
+        }
+        let (n_pages, src_pages) = if tail_len == 0 {
+            (0usize, [u32::MAX; 5])
+        } else {
+            let need_hi = tail_len > KV_PAGE_TOKENS;
+            let np = if need_hi { 5usize } else { 4usize };
+            if self.slot_pages[slot][0].is_empty()
+                || self.slot_pages[slot][1].is_empty()
+                || self.slot_pages[slot][2].is_empty()
+                || self.slot_pages[slot][3].len() < (if need_hi { 2 } else { 1 })
+            {
+                return None;
+            }
+            (
+                np,
+                [
+                    self.slot_pages[slot][0][0],
+                    self.slot_pages[slot][1][0],
+                    self.slot_pages[slot][2][0],
+                    self.slot_pages[slot][3][0],
+                    if need_hi { self.slot_pages[slot][3][1] } else { u32::MAX },
+                ],
+            )
+        };
+        if self.short_prefixes.len() >= MAX_SHORT_PREFIX_ENTRIES {
+            let (sidx, _) = self.find_short_evict_victim(tick)?;
+            let old = self.short_prefixes.swap_remove(sidx);
+            for &pg in &old.pages {
+                if pg != u32::MAX {
+                    self.free_page(pg);
+                }
+            }
+            self.free_swa_snaps.push(old.swa_snap_id);
+            self.prefix_evictions += 1;
+        }
+        if n_pages > 0 && self.free_count < n_pages {
+            self.evict_lru_unpinned(n_pages);
+        }
+        if self.free_count < n_pages {
+            return None;
+        }
+        let mut dst_pages = [u32::MAX; 5];
+        for i in 0..n_pages {
+            dst_pages[i] = self.alloc_page()?;
+        }
+        let Some(swa_snap_id) = self.alloc_swa_snap_id() else {
+            for &pg in &dst_pages[..n_pages] {
+                self.free_page(pg);
+            }
+            return None;
+        };
+        let key = self.next_short_key;
+        self.next_short_key = self.next_short_key.wrapping_add(1).max(1);
+        self.short_prefixes.push(ShortPrefixEntry {
+            key,
+            parent_hash: parent_h,
+            kv_salt,
+            swa_tag,
+            mm_hash: mm_h,
+            tokens: tail.to_vec(),
+            pages: dst_pages,
+            swa_snap_id,
+            refcount: 0,
+            last_used_tick: tick,
+            lfu_counter: 6,
+            lfu_decay_tick: tick,
+            tainted: false,
+            has_last_hidden: true,
         });
         let mut pairs = [(0i32, 0i32); 5];
         for i in 0..n_pages {
@@ -3255,5 +3398,57 @@ mod tests {
         let m_anchor = pool.attach_prefix_and_reserve(s2, &anchor_p).unwrap();
         assert_eq!(m_anchor.matched_tokens, 128, "structured anchor block must survive noise eviction");
         pool.free_slot(s2);
+    }
+
+    #[test]
+    fn test_exact_hidden_replay_hit_and_even_only_prefix_continuation() {
+        let mut pool = PagedKvPool::new(4, 256);
+        // Odd-length short prompt (35 tokens) -> commits exact LAST_HIDDEN_REPLAY entry
+        let p35: Vec<i32> = (100..135).collect();
+        let s0 = pool.alloc_slot().unwrap();
+        let m0 = pool.attach_prefix_and_reserve_tagged(s0, &p35, 0, 0).unwrap();
+        assert!(!m0.exact_hidden_replay);
+        let (ex_sid, _pairs, n_pairs) = pool
+            .commit_exact_replay_tagged_mm(s0, &p35, 0, 0, &[])
+            .expect("must commit exact replay for short odd prompt");
+        assert_eq!(n_pairs, 4);
+        pool.free_slot(s0);
+
+        // 1. Exact repeat of p35 MUST hit exact_hidden_replay with matched_tokens == 35!
+        let s1 = pool.alloc_slot().unwrap();
+        let m1 = pool.attach_prefix_and_reserve_tagged(s1, &p35, 0, 0).unwrap();
+        assert!(m1.exact_hidden_replay, "exact full-prompt repeat must trigger 0-layer LAST_HIDDEN_REPLAY");
+        assert_eq!(m1.matched_tokens, 35);
+        assert_eq!(m1.prefill_start_tokens, 35);
+        assert_eq!(m1.swa_snap_id, Some(ex_sid));
+        pool.free_slot(s1);
+
+        // 2. Longer prompt extending odd p35 MUST NOT reuse odd-length snapshot as a non-exact prefix!
+        let mut p40 = p35.clone();
+        p40.extend(135..140);
+        let s2 = pool.alloc_slot().unwrap();
+        let m2 = pool.attach_prefix_and_reserve_tagged(s2, &p40, 0, 0).unwrap();
+        assert!(!m2.exact_hidden_replay);
+        assert_eq!(m2.matched_tokens, 0, "odd-length exact_replay entry must not be reused as non-exact prefix");
+        pool.free_slot(s2);
+
+        // 3. Long prompt (>128 tokens) with committed Radix block + tail -> exact_hidden_replay works too!
+        let p150: Vec<i32> = (500..650).collect();
+        let s3 = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve_tagged(s3, &p150, 0, 0).unwrap();
+        let _ = pool.commit_computed_prefix(s3, &p150, 128);
+        let (ex_long_sid, _, n_long_pairs) = pool
+            .commit_exact_replay_tagged_mm(s3, &p150, 0, 0, &[])
+            .expect("must commit exact replay for >128 prompt");
+        assert_eq!(n_long_pairs, 4);
+        pool.free_slot(s3);
+
+        let s4 = pool.alloc_slot().unwrap();
+        let m4 = pool.attach_prefix_and_reserve_tagged(s4, &p150, 0, 0).unwrap();
+        assert!(m4.exact_hidden_replay, "exact >128 repeat must trigger 0-layer LAST_HIDDEN_REPLAY");
+        assert_eq!(m4.matched_tokens, 150);
+        assert_eq!(m4.prefill_start_tokens, 150);
+        assert_eq!(m4.swa_snap_id, Some(ex_long_sid));
+        pool.free_slot(s4);
     }
 }

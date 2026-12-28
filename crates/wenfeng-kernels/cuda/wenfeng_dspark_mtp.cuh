@@ -36,6 +36,7 @@ struct NrDsparkLayerGpu {
     float *gate_bias;
     uint8_t *sh_w1, *sh_s1, *sh_w3, *sh_s3, *sh_w2, *sh_s2;
     uint8_t *exp_w1, *exp_s1, *exp_w3, *exp_s3, *exp_w2, *exp_s2;
+    uint8_t *exp_s1_exc, *exp_s3_exc, *exp_s2_exc;
     uint32_t *exp_s1_pk, *exp_s3_pk;
     uint64_t *exp_s2_pk;
 };
