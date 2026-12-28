@@ -5943,9 +5943,11 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
     params.has_tools = has_tools;
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
+    let mut swarm_worker_tokens: u32 = 0;
     if let Some(swarm_spec) = detect_swarm_slash_request(&messages) {
         match run_swarm_slash_workers(state, plugin, &messages, &swarm_spec, &params, |_| {}) {
             Ok(wres) => {
+                swarm_worker_tokens = wres.worker_comp_tokens;
                 messages = wres.synth_messages;
                 params.priority = RequestPriority::Critical;
                 params.thinking = false;
@@ -6327,8 +6329,11 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             Some(s) if stop_reason == "stop_sequence" => format!("\"{}\"", json_escape(s)),
             _ => "null".to_string(),
         };
+        // `/swarm` specialists are real generated tokens for this request; count
+        // them in `output_tokens` just like the chat-completions swarm path does.
+        let total_out_toks = comp_toks.saturating_add(swarm_worker_tokens);
         let delta_ev = format!(
-            "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":{stop_seq_json}}},\"usage\":{{\"output_tokens\":{comp_toks}}}}}"
+            "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":{stop_seq_json}}},\"usage\":{{\"output_tokens\":{total_out_toks}}}}}"
         );
         if write_anthropic_sse(stream, "message_delta", &delta_ev).is_ok()
             && write_anthropic_sse(stream, "message_stop", "{\"type\":\"message_stop\"}").is_ok()
@@ -6487,8 +6492,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             _ => "null".to_string(),
         };
         let content_json = blocks.join(",");
+        let total_out_toks = comp_toks.saturating_add(swarm_worker_tokens);
         let resp = format!(
-            "{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model}\",\"content\":[{content_json}],\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":{stop_seq_json},\"usage\":{{\"input_tokens\":{prompt_len},\"cache_read_input_tokens\":{cached_toks},\"output_tokens\":{comp_toks}}}}}"
+            "{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model}\",\"content\":[{content_json}],\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":{stop_seq_json},\"usage\":{{\"input_tokens\":{prompt_len},\"cache_read_input_tokens\":{cached_toks},\"output_tokens\":{total_out_toks}}}}}"
         );
         send_http(stream, "200 OK", "application/json", &resp)
     }
@@ -6724,9 +6730,11 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
+    let mut swarm_worker_tokens: u32 = 0;
     if let Some(swarm_spec) = detect_swarm_slash_request(&messages) {
         match run_swarm_slash_workers(state, plugin, &messages, &swarm_spec, &params, |_| {}) {
             Ok(wres) => {
+                swarm_worker_tokens = wres.worker_comp_tokens;
                 messages = wres.synth_messages;
                 params.priority = RequestPriority::Critical;
                 params.thinking = false;
@@ -7057,9 +7065,11 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             state.sched.metrics.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
             eprintln!("[WenFeng] req={resp_id} tool-parse failure: {}", tool_parse_error_message(&f));
             let s_f = next_seq(&mut seq_no);
+            // Include specialist tokens in swarm usage, matching chat completions.
+            let fail_out_toks = comp_toks.saturating_add(swarm_worker_tokens);
             let fail_ev = format!(
-                "{{\"type\":\"response.failed\",\"sequence_number\":{s_f},\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"failed\",\"error\":{{\"code\":\"{}\",\"message\":\"{}\"}},\"model\":\"{model}\",\"output\":[],\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{}}}}}}}",
-                unix_ts(), TOOL_PARSE_ERROR_CODE, json_escape(&tool_parse_error_message(&f)), prompt_len + comp_toks as usize
+                "{{\"type\":\"response.failed\",\"sequence_number\":{s_f},\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"failed\",\"error\":{{\"code\":\"{}\",\"message\":\"{}\"}},\"model\":\"{model}\",\"output\":[],\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{fail_out_toks},\"total_tokens\":{}}}}}}}",
+                unix_ts(), TOOL_PARSE_ERROR_CODE, json_escape(&tool_parse_error_message(&f)), prompt_len + fail_out_toks as usize
             );
             let _ = write_anthropic_sse(stream, "response.failed", &fail_ev);
             let _ = finish_sse(stream);
@@ -7109,9 +7119,10 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             } else {
                 ("completed", "null")
             };
+        let stream_out_toks = comp_toks.saturating_add(swarm_worker_tokens);
         let resp_json = format!(
-            "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"{status_str}\",\"incomplete_details\":{incomplete_details},\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}",
-            unix_ts(), out_items.join(","), json_escape(&full_text), prompt_len + comp_toks as usize
+            "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"{status_str}\",\"incomplete_details\":{incomplete_details},\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{stream_out_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}",
+            unix_ts(), out_items.join(","), json_escape(&full_text), prompt_len + stream_out_toks as usize
         );
         if let Some(mut stored_msgs) = clean_messages {
             let mut asst = ChatMessage::text("assistant", &full_text);
@@ -7271,9 +7282,10 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         } else {
             ("completed", "null")
         };
+    let final_out_toks = comp_toks.saturating_add(swarm_worker_tokens);
     let resp = format!(
-        "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"{status_str}\",\"incomplete_details\":{incomplete_details},\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{comp_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}",
-        unix_ts(), out_items.join(","), json_escape(&final_txt), prompt_len + comp_toks as usize
+        "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"{status_str}\",\"incomplete_details\":{incomplete_details},\"model\":\"{model}\",\"output\":[{}],\"output_text\":\"{}\",\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{final_out_toks},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{cached_toks}}}}}}}",
+        unix_ts(), out_items.join(","), json_escape(&final_txt), prompt_len + final_out_toks as usize
     );
     if let Some(mut stored_msgs) = clean_messages {
         let mut asst = ChatMessage::text("assistant", &final_txt);
