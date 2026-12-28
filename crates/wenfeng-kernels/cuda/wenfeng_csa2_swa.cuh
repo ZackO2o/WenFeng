@@ -576,31 +576,17 @@ __global__ void nr_swa_kv_commit_staged_batch_kernel(
     const int32_t* __restrict__ positions,     // [M]
     __nv_fp8_e4m3* __restrict__ swa_fp8,       // [max_slots, 40, 128, 512]
     uint8_t* __restrict__ swa_sc,              // [max_slots, 40, 128, 16]
-    int M, int layer_id, int is_same_slot,
-    const NrTreeMeta* __restrict__ tree_meta = nullptr,
-    __nv_fp8_e4m3* __restrict__ tree_swa_fp8 = nullptr, // [40, 16, 512]
-    uint8_t* __restrict__ tree_swa_sc = nullptr         // [40, 16, 16]
+    int M, int layer_id, int is_same_slot
 ) {
     const int m_idx = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x); // 0..31 (16B uint4 each = 512B!)
     if (m_idx >= M) return;
     const uint4 kv_v = reinterpret_cast<const uint4*>(cur_fp8 + static_cast<size_t>(m_idx) * kNHeadD)[tid];
     const uint8_t sc_v = (tid < 16) ? cur_sc[static_cast<size_t>(m_idx) * 16 + tid] : 0u;
-    const int a_end = (tree_meta != nullptr) ? tree_meta->a_end : 0;
-    if (a_end > 0) {
-        if (m_idx < 16 && tree_swa_fp8 != nullptr && tree_swa_sc != nullptr) {
-            const size_t ti = static_cast<size_t>(layer_id) * 16ULL + static_cast<size_t>(m_idx);
-            reinterpret_cast<uint4*>(tree_swa_fp8 + ti * kNHeadD)[tid] = kv_v;
-            if (tid < 16) tree_swa_sc[ti * 16 + tid] = sc_v;
-        }
-        if (m_idx >= a_end) return;
-    }
     const int slot = slots[m_idx];
     const int pos  = positions[m_idx];
-    if (a_end == 0) {
-        if (is_same_slot && m_idx + kNSwaWin < M) return;
-        if (!is_same_slot && m_idx + kNSwaWin < M && slots[m_idx + kNSwaWin] == slot && positions[m_idx + kNSwaWin] == pos + kNSwaWin) return;
-    }
+    if (is_same_slot && m_idx + kNSwaWin < M) return;
+    if (!is_same_slot && m_idx + kNSwaWin < M && slots[m_idx + kNSwaWin] == slot && positions[m_idx + kNSwaWin] == pos + kNSwaWin) return;
     const int rpos = pos & (kNSwaWin - 1);
     const size_t bi = ((static_cast<size_t>(slot) * kNLayers + layer_id) * kNSwaWin + rpos);
     reinterpret_cast<uint4*>(swa_fp8 + bi * kNHeadD)[tid] = kv_v;

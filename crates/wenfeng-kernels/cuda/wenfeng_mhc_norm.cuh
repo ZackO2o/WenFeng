@@ -72,11 +72,6 @@ __global__ void nr_f32_to_bf16_batch_kernel(const float* __restrict__ src, __nv_
     if (i < n) dst[i] = __float2bfloat16(src[i]);
 }
 
-__global__ void nr_bf16_to_f32_batch_kernel(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, int n) {
-    int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (i < n) dst[i] = __bfloat162float(src[i]);
-}
-
 __global__ void nr_embed_batch_kernel(
     const __nv_bfloat16* __restrict__ embed_w,
     const int32_t* __restrict__ tok_ids,

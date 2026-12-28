@@ -1140,18 +1140,6 @@ impl PagedKvPool {
         self.reattach_prefix_if_better_tagged_mm(slot, prompt_tokens, cur_match, allow_bridge, 0, 0, &[])
     }
 
-    pub fn reattach_prefix_if_better_tagged(
-        &mut self,
-        slot: usize,
-        prompt_tokens: &[i32],
-        cur_match: PrefixMatch,
-        allow_bridge: bool,
-        kv_salt: u64,
-        swa_tag: i32,
-    ) -> Result<Option<PrefixMatch>, &'static str> {
-        self.reattach_prefix_if_better_tagged_mm(slot, prompt_tokens, cur_match, allow_bridge, kv_salt, swa_tag, &[])
-    }
-
     pub fn reattach_prefix_if_better_tagged_mm(
         &mut self,
         slot: usize,

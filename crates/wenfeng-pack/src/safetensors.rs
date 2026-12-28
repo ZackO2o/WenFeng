@@ -596,14 +596,6 @@ impl SafetensorsIndex {
         }
     }
 
-    pub fn read_slice(&mut self, name: &str, off: u64, len: usize) -> Result<Vec<u8>, String> {
-        let m = self.meta(name)?;
-        if off.saturating_add(len as u64) > m.data_len {
-            return Err(format!("slice OOB for {name}: off={off} len={len} total={}", m.data_len));
-        }
-        self.read_range(&m.shard_file, m.data_start + off, len)
-    }
-
     /// Reads tensor as tightly-packed BF16 bytes (auto-converting F16/F32 if needed).
     pub fn read_bf16(&mut self, name: &str) -> Result<Vec<u8>, String> {
         let (raw, m) = self.read_raw(name)?;

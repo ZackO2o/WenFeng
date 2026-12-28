@@ -6512,6 +6512,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let mut wire_ok = true;
         if in_think {
             let hit_length = !hit_stop && comp_toks >= params.max_tokens;
             let raw_tail = think_dec.finish();
@@ -6520,43 +6521,47 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             let think_tail = format!("{t1}{t2}");
             let mut think_calls = c1;
             think_calls.extend(c2);
-            if !think_tail.is_empty() && !hit_stop {
+            if wire_ok && !think_tail.is_empty() && !hit_stop {
                 if !block_open {
-                    let _ = open_block(stream, block_idx, true);
+                    wire_ok = open_block(stream, block_idx, true).is_ok();
                     block_open = true;
                 }
-                let _ = emit_anth_text(stream, block_idx, true, &think_tail);
+                if wire_ok {
+                    wire_ok = emit_anth_text(stream, block_idx, true, &think_tail).is_ok();
+                }
             }
-            if block_open {
+            if wire_ok && block_open {
                 let sig = format!("{sig_prefix}_{block_idx}");
                 let sig_ev = format!(
                     "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"{sig}\"}}}}"
                 );
-                let _ = write_anthropic_sse(stream, "content_block_delta", &sig_ev);
-                let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
+                wire_ok = write_anthropic_sse(stream, "content_block_delta", &sig_ev).is_ok()
+                    && write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}")).is_ok();
                 block_idx += 1;
                 block_open = false;
             }
-            if !think_calls.is_empty() {
+            if wire_ok && !think_calls.is_empty() {
                 emitted_tool_use = true;
-                let _ = emit_anth_calls(stream, &think_calls, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
+                wire_ok = emit_anth_calls(stream, &think_calls, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
             }
         } else {
             let ans_tail = ans_dec.finish();
-            if !ans_tail.is_empty() && !hit_stop {
+            if wire_ok && !ans_tail.is_empty() && !hit_stop {
                 let (e1, st1) = stop_flt.push(&ans_tail);
                 if st1 { hit_stop = true; }
                 let (p1, c1) = tool_parser.push_content(&e1);
-                if !p1.is_empty() {
+                if wire_ok && !p1.is_empty() {
                     if !block_open {
-                        let _ = open_block(stream, block_idx, false);
+                        wire_ok = open_block(stream, block_idx, false).is_ok();
                         block_open = true;
                     }
-                    let _ = emit_anth_text(stream, block_idx, false, &p1);
+                    if wire_ok {
+                        wire_ok = emit_anth_text(stream, block_idx, false, &p1).is_ok();
+                    }
                 }
-                if !c1.is_empty() {
+                if wire_ok && !c1.is_empty() {
                     emitted_tool_use = true;
-                    let _ = emit_anth_calls(stream, &c1, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
+                    wire_ok = emit_anth_calls(stream, &c1, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
                 }
             }
             let hit_length = !hit_stop && comp_toks >= params.max_tokens;
@@ -6564,21 +6569,23 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             let (p1, c1) = tool_parser.push_content(&flt_tail);
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
             let rem_prose = format!("{p1}{p2}");
-            if !rem_prose.is_empty() {
+            if wire_ok && !rem_prose.is_empty() {
                 if !block_open {
-                    let _ = open_block(stream, block_idx, false);
+                    wire_ok = open_block(stream, block_idx, false).is_ok();
                     block_open = true;
                 }
-                let _ = emit_anth_text(stream, block_idx, false, &rem_prose);
+                if wire_ok {
+                    wire_ok = emit_anth_text(stream, block_idx, false, &rem_prose).is_ok();
+                }
             }
             let mut rem_calls = c1;
             rem_calls.extend(c2);
-            if !rem_calls.is_empty() {
+            if wire_ok && !rem_calls.is_empty() {
                 emitted_tool_use = true;
-                let _ = emit_anth_calls(stream, &rem_calls, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
+                wire_ok = emit_anth_calls(stream, &rem_calls, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
             }
-            if block_open {
-                let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
+            if wire_ok && block_open {
+                wire_ok = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}")).is_ok();
                 block_open = false;
             }
         }
@@ -6587,11 +6594,12 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         if let Some(f) = tool_parser.take_parse_error() {
             state.sched.metrics.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
             eprintln!("[WenFeng] req={msg_id} tool-parse failure: {}", tool_parse_error_message(&f));
-            if block_open {
-                let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
+            if wire_ok && block_open {
+                wire_ok = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}")).is_ok();
             }
-            let _ = write_anthropic_sse(stream, "error", &anthropic_tool_error_body(&f));
-            let _ = finish_sse(stream);
+            if wire_ok && write_anthropic_sse(stream, "error", &anthropic_tool_error_body(&f)).is_ok() {
+                let _ = finish_sse(stream);
+            }
             state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
@@ -6618,7 +6626,8 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":{stop_seq_json}}},\"usage\":{{\"output_tokens\":{total_out_toks}}}}}"
             )
         };
-        if write_anthropic_sse(stream, "message_delta", &delta_ev).is_ok()
+        if wire_ok
+            && write_anthropic_sse(stream, "message_delta", &delta_ev).is_ok()
             && write_anthropic_sse(stream, "message_stop", "{\"type\":\"message_stop\"}").is_ok()
         {
             let _ = finish_sse(stream);
@@ -7412,7 +7421,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        let ensure_msg_idx = |msg_idx: &mut Option<usize>, next_idx: &mut usize, seq_ref: &std::cell::Cell<usize>, s: &mut TcpStream| -> usize {
+        let mut wire_ok = true;
+        let ensure_msg_idx = |msg_idx: &mut Option<usize>, next_idx: &mut usize, seq_ref: &std::cell::Cell<usize>, s: &mut TcpStream, ok: &mut bool| -> usize {
             if let Some(i) = *msg_idx {
                 return i;
             }
@@ -7423,7 +7433,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             let m_added = format!(
                 "{{\"type\":\"response.output_item.added\",\"sequence_number\":{s_ma},\"output_index\":{i},\"item\":{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}}}"
             );
-            let _ = write_anthropic_sse(s, "response.output_item.added", &m_added);
+            if *ok && write_anthropic_sse(s, "response.output_item.added", &m_added).is_err() {
+                *ok = false;
+            }
             i
         };
         if in_think {
@@ -7435,8 +7447,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             think_text.push_str(&t2);
             let mut all_c = c1;
             all_c.extend(c2);
-            if !all_c.is_empty() {
-                let _ = emit_resp_calls(stream, all_c, &mut tool_parser.next_call_idx, &mut next_output_idx, &seq_no, &mut emitted_calls);
+            if wire_ok && !all_c.is_empty() {
+                wire_ok = emit_resp_calls(stream, all_c, &mut tool_parser.next_call_idx, &mut next_output_idx, &seq_no, &mut emitted_calls);
             }
         } else {
             let mut tail = String::new();
@@ -7451,22 +7463,26 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             let (p1, c1) = tool_parser.push_content(&tail);
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
             let rem = format!("{p1}{p2}");
-            if !rem.is_empty() {
-                let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, &seq_no, stream);
+            if wire_ok && !rem.is_empty() {
+                let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, &seq_no, stream, &mut wire_ok);
                 full_text.push_str(&rem);
                 for slice in split_utf8_chunks(&rem, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                    if !wire_ok { break; }
                     let s_td = next_seq(&seq_no);
                     let d_ev = format!(
                         "{{\"type\":\"response.output_text.delta\",\"sequence_number\":{s_td},\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"delta\":\"{}\"}}",
                         json_escape(slice)
                     );
-                    let _ = write_anthropic_sse(stream, "response.output_text.delta", &d_ev);
+                    if write_anthropic_sse(stream, "response.output_text.delta", &d_ev).is_err() {
+                        wire_ok = false;
+                        break;
+                    }
                 }
             }
             let mut all_c = c1;
             all_c.extend(c2);
-            if !all_c.is_empty() {
-                let _ = emit_resp_calls(stream, all_c, &mut tool_parser.next_call_idx, &mut next_output_idx, &seq_no, &mut emitted_calls);
+            if wire_ok && !all_c.is_empty() {
+                wire_ok = emit_resp_calls(stream, all_c, &mut tool_parser.next_call_idx, &mut next_output_idx, &seq_no, &mut emitted_calls);
             }
         }
         // Explicit tool-parse failure: standard `response.failed` event (same
@@ -7480,13 +7496,14 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 "{{\"type\":\"response.failed\",\"sequence_number\":{s_f},\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{},\"status\":\"failed\",\"error\":{{\"code\":\"{}\",\"message\":\"{}\"}},\"model\":\"{model}\",\"output\":[],\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":{fail_out_toks},\"total_tokens\":{}}}}}}}",
                 unix_ts(), TOOL_PARSE_ERROR_CODE, json_escape(&tool_parse_error_message(&f)), prompt_len + fail_out_toks as usize
             );
-            let _ = write_anthropic_sse(stream, "response.failed", &fail_ev);
-            let _ = finish_sse(stream);
+            if wire_ok && write_anthropic_sse(stream, "response.failed", &fail_ev).is_ok() {
+                let _ = finish_sse(stream);
+            }
             state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        if msg_output_idx.is_some() || emitted_calls.is_empty() {
-            let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, &seq_no, stream);
+        if wire_ok && (msg_output_idx.is_some() || emitted_calls.is_empty()) {
+            let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, &seq_no, stream, &mut wire_ok);
             let s_tdn = next_seq(&seq_no);
             let done_txt = format!(
                 "{{\"type\":\"response.output_text.done\",\"sequence_number\":{s_tdn},\"item_id\":\"{item_id}\",\"output_index\":{midx},\"content_index\":0,\"text\":\"{}\"}}",
@@ -7497,8 +7514,12 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 "{{\"type\":\"response.output_item.done\",\"sequence_number\":{s_mdn},\"output_index\":{midx},\"item\":{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}}}",
                 json_escape(&full_text)
             );
-            let _ = write_anthropic_sse(stream, "response.output_text.done", &done_txt);
-            let _ = write_anthropic_sse(stream, "response.output_item.done", &m_done);
+            if wire_ok && write_anthropic_sse(stream, "response.output_text.done", &done_txt).is_err() {
+                wire_ok = false;
+            }
+            if wire_ok && write_anthropic_sse(stream, "response.output_item.done", &m_done).is_err() {
+                wire_ok = false;
+            }
         }
         // Build `output` array in exact streamed `output_index` order!
         let mut ordered_items: Vec<(usize, String)> = Vec::new();
@@ -7566,7 +7587,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         let done_ev_name = if status_str == "incomplete" { "response.incomplete" } else { "response.completed" };
         let s_cmp = next_seq(&seq_no);
         let comp_ev = format!("{{\"type\":\"{done_ev_name}\",\"sequence_number\":{s_cmp},\"response\":{stream_resp_json}}}");
-        if write_anthropic_sse(stream, done_ev_name, &comp_ev).is_ok() {
+        if wire_ok && write_anthropic_sse(stream, done_ev_name, &comp_ev).is_ok() {
             let _ = finish_sse(stream);
         }
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
@@ -10737,33 +10758,39 @@ fn handle_chat_completions_swarm_slash(
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let mut wire_ok = true;
         let mut tail = ans_dec.finish();
         tail.push_str(&stop_flt.finish());
-        if !tail.is_empty() {
+        if wire_ok && !tail.is_empty() {
             let (prose, _) = tool_parser.push_content(&tail);
-            let _ = emit_delta("content", &prose, &mut role_sent);
+            wire_ok = emit_delta("content", &prose, &mut role_sent);
         }
         let hit_length = !hit_stop && synth_toks >= synth_params.max_tokens;
         let (f_prose, _) = tool_parser.finish_with_length(hit_length);
-        let _ = emit_delta("content", &f_prose, &mut role_sent);
+        if wire_ok {
+            wire_ok = emit_delta("content", &f_prose, &mut role_sent);
+        }
 
         let finish_reason = if hit_length { "length" } else { "stop" };
         let done_chunk = format!(
             "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}",
             unix_ts()
         );
-        let _ = write_sse_data(&mut stream_cell.borrow_mut(), &done_chunk);
-        if include_usage {
+        if wire_ok {
+            wire_ok = write_sse_data(&mut stream_cell.borrow_mut(), &done_chunk).is_ok();
+        }
+        if wire_ok && include_usage {
             let total_comp = wres.worker_comp_tokens.saturating_add(synth_toks);
             let usage_chunk = format!(
                 "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_len},\"completion_tokens\":{total_comp},\"total_tokens\":{}}}}}",
                 unix_ts(),
                 prompt_len + total_comp as usize
             );
-            let _ = write_sse_data(&mut stream_cell.borrow_mut(), &usage_chunk);
+            wire_ok = write_sse_data(&mut stream_cell.borrow_mut(), &usage_chunk).is_ok();
         }
-        let _ = write_sse_data(&mut stream_cell.borrow_mut(), "[DONE]");
-        let _ = finish_sse(&mut stream_cell.borrow_mut());
+        if wire_ok && write_sse_data(&mut stream_cell.borrow_mut(), "[DONE]").is_ok() {
+            let _ = finish_sse(&mut stream_cell.borrow_mut());
+        }
         state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }

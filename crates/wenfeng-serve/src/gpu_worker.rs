@@ -121,7 +121,7 @@ const ENGRAM_PAD_TOK: i32 = 2;
 const DEFAULT_PREFILL_CHUNK: usize = 32768;
 const INTERACTIVE_PREFILL_CHUNK: usize = 16384;
 const INTERACTIVE_DECODE_BURST: usize = 2;
-const MAX_SPEC_EXTEND_K: usize = 15; // C=1: D-Spark blk=5 (3.08ms) + SpecMem/SelfHist/Corpus up to K=15 (M<=16: 1-pass m16 TC + CUDA Graph!)
+const MAX_SPEC_EXTEND_K: usize = 31; // C=1: CopySAM/PLD up to K=31 (M<=32, cuBLASLt + SEG_GRAPH); D-Spark stays <= slot_cap!
 const MAX_SPEC_MULTI_K: usize = 15; // C>=2: D-Spark (blk=5/7) + 4-Way LFU SpecMem/Corpus -> verify_len <= 16 (B<=5 capped at 7 -> M<=40 BINV=1!)
 const SPECMEM_SETS: usize = 1 << 15; // 32,768 sets x 4 ways x 3 orders {5,8,12} = 393,216 entries (~24 MiB RAM, zero C=8/C=32 collision!)
 const SPECMEM_MASK: usize = SPECMEM_SETS - 1;
@@ -807,6 +807,233 @@ impl WfCopySam {
 
 /// Ultra-lightweight O(1) 4-Way Online 64K Tail Multi-Order Suffix Lookup (`n = 12, 8, 6, 4`)
 /// backed by `WfCopySam` exact arbitrary-length Suffix Automaton (`len = 5..32`).
+/// Parse a single record string into alternating non-integer skeleton segments and base-10 integer values.
+/// Rejects zero-padded digit runs (e.g. "007") and records with 0 or >8 integers to avoid false matches.
+fn parse_numeric_record(s: &str) -> Option<(Vec<&str>, Vec<i64>)> {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut skels = Vec::new();
+    let mut vals = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let neg = bytes[i] == b'-'
+            && i + 1 < n
+            && bytes[i + 1].is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
+        if neg || bytes[i].is_ascii_digit() {
+            let num_start = i;
+            if neg {
+                i += 1;
+            }
+            let dig_start = i;
+            while i < n && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let dig_len = i - dig_start;
+            if dig_len > 15 || (dig_len > 1 && bytes[dig_start] == b'0') {
+                return None;
+            }
+            let v = s[num_start..i].parse::<i64>().ok()?;
+            skels.push(&s[seg_start..num_start]);
+            vals.push(v);
+            if vals.len() > 8 {
+                return None;
+            }
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if vals.is_empty() {
+        return None;
+    }
+    skels.push(&s[seg_start..]);
+    Some((skels, vals))
+}
+
+/// 100% original, zero-VRAM structural finite-difference template predictor.
+/// Detects repeating records (JSON objects, CSV/Markdown rows, SQL tuples, Go/Rust test tables)
+/// sharing an identical non-numeric skeleton whose integer fields follow constant/linear/quadratic
+/// progressions, and predicts the continuation bytes (100% target-verified, 0-ULP lossless).
+fn predict_repeating_record_continuation(text: &str, max_bytes: usize) -> Option<String> {
+    if text.len() < 24 || max_bytes == 0 {
+        return None;
+    }
+    for delim in [b'{', b'\n', b'('] {
+        let mut starts = Vec::new();
+        for (idx, &b) in text.as_bytes().iter().enumerate() {
+            if b == delim {
+                starts.push(idx);
+            }
+        }
+        if starts.len() < 3 {
+            continue;
+        }
+        let mut recs: Vec<&str> = Vec::with_capacity(starts.len());
+        for w in 0..starts.len() {
+            let a = starts[w];
+            let b = if w + 1 < starts.len() { starts[w + 1] } else { text.len() };
+            recs.push(&text[a..b]);
+        }
+        // Try both: (a) last record is already complete (cur == ""), or (b) last record is partial.
+        for partial in [false, true] {
+            let need = if partial { 4 } else { 3 };
+            if recs.len() < need {
+                continue;
+            }
+            let end_complete = if partial { recs.len() - 1 } else { recs.len() };
+            let cur = if partial { recs[recs.len() - 1] } else { "" };
+            let r0 = recs[end_complete - 3];
+            let r1 = recs[end_complete - 2];
+            let r2 = recs[end_complete - 1];
+            if r0.len() < 4 || r0.len() > 256 || r1.len() > 256 || r2.len() > 256 {
+                continue;
+            }
+            let (Some((sk0, v0)), Some((sk1, v1)), Some((sk2, v2))) = (
+                parse_numeric_record(r0),
+                parse_numeric_record(r1),
+                parse_numeric_record(r2),
+            ) else {
+                continue;
+            };
+            if sk0 != sk1 || sk1 != sk2 || v0.len() != v1.len() || v1.len() != v2.len() {
+                continue;
+            }
+            let prev_opt = if end_complete >= 4 {
+                parse_numeric_record(recs[end_complete - 4])
+                    .filter(|(skp, vp)| *skp == sk0 && vp.len() == v0.len())
+                    .map(|(_, vp)| vp)
+            } else {
+                None
+            };
+            let nf = v0.len();
+            let mut cur_v = v2.clone();
+            let mut d1 = Vec::with_capacity(nf);
+            let mut d2 = Vec::with_capacity(nf);
+            let mut valid = true;
+            for f in 0..nf {
+                let da = v1[f].checked_sub(v0[f]);
+                let db = v2[f].checked_sub(v1[f]);
+                let (Some(da), Some(db)) = (da, db) else {
+                    valid = false;
+                    break;
+                };
+                let dd = match db.checked_sub(da) {
+                    Some(x) => x,
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                };
+                if da.abs() > 1_000_000 || db.abs() > 1_000_000 || dd.abs() > 1_000_000 {
+                    valid = false;
+                    break;
+                }
+                if dd != 0 {
+                    if let Some(ref vp) = prev_opt {
+                        let dprev = v0[f].saturating_sub(vp[f]);
+                        if da.saturating_sub(dprev) != dd {
+                            valid = false;
+                            break;
+                        }
+                    } else if dd.abs() > 128 {
+                        valid = false;
+                        break;
+                    }
+                }
+                d1.push(db);
+                d2.push(dd);
+            }
+            if !valid {
+                continue;
+            }
+            let mut render_next = |out: &mut String| -> bool {
+                for f in 0..nf {
+                    let Some(nd1) = d1[f].checked_add(d2[f]) else { return false; };
+                    let Some(nv) = cur_v[f].checked_add(nd1) else { return false; };
+                    d1[f] = nd1;
+                    cur_v[f] = nv;
+                }
+                for f in 0..nf {
+                    out.push_str(sk0[f]);
+                    out.push_str(&cur_v[f].to_string());
+                }
+                out.push_str(sk0[nf]);
+                true
+            };
+            let mut first_rec = String::with_capacity(r2.len() + 16);
+            if !render_next(&mut first_rec) || !first_rec.starts_with(cur) {
+                continue;
+            }
+            let mut cont = String::with_capacity(max_bytes + r2.len());
+            cont.push_str(&first_rec[cur.len()..]);
+            while cont.len() < max_bytes {
+                if !render_next(&mut cont) {
+                    break;
+                }
+            }
+            if !cont.is_empty() {
+                return Some(cont);
+            }
+        }
+    }
+    None
+}
+
+/// Pure-CPU zero-VRAM structural template drafter with exact BPE token boundary verification.
+fn propose_template_draft(tok: &BpeTokenizer, history: &[i32], max_out: usize) -> Option<Vec<i32>> {
+    if max_out < 5 || history.len() < 24 {
+        return None;
+    }
+    // Fast-reject (< 100 ns on prose): repeating numeric-record templates require at least one ASCII digit.
+    let probe_start = history.len().saturating_sub(16);
+    let mut has_digit = false;
+    for &id in &history[probe_start..] {
+        if tok.decode_token_bytes_slice(id).iter().any(|b| b.is_ascii_digit()) {
+            has_digit = true;
+            break;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+    let tail_start = history.len().saturating_sub(192);
+    let tail_text = tok.decode(&history[tail_start..]);
+    let cont = predict_repeating_record_continuation(&tail_text, (max_out * 10).max(96))?;
+    let ctx_len = 8.min(history.len());
+    let ctx_toks = &history[history.len() - ctx_len..];
+    let ctx_text = tok.decode(ctx_toks);
+    let mut combined = String::with_capacity(ctx_text.len() + cont.len());
+    combined.push_str(&ctx_text);
+    combined.push_str(&cont);
+    let enc = tok.encode_literal(&combined);
+    let mut draft = if enc.len() > ctx_len && enc[..ctx_len] == *ctx_toks {
+        enc[ctx_len..].to_vec()
+    } else if ctx_len >= 4 {
+        // Fallback if left edge of ctx_toks split differently: verify exact suffix + byte boundary match.
+        let tail4 = &ctx_toks[ctx_len - 4..];
+        let mut found: Option<Vec<i32>> = None;
+        for pos in 4..enc.len() {
+            if &enc[pos - 4..pos] == tail4 && tok.decode(&enc[..pos]) == ctx_text {
+                found = Some(enc[pos..].to_vec());
+                break;
+            }
+        }
+        found?
+    } else {
+        return None;
+    };
+    if draft.len() > max_out {
+        draft.truncate(max_out);
+    }
+    if draft.len() >= 5 {
+        Some(draft)
+    } else {
+        None
+    }
+}
+
 /// Strictly scoped per request (0% cross-request leakage, 0% false positives, 0-ULP lossless).
 struct PldIndex {
     t4: Vec<[u32; 4]>,
@@ -1047,12 +1274,14 @@ impl PldIndex {
             return None;
         }
         self.sync(history);
-        // Wave C WF-CopySAM: exact longest-suffix automaton match (arbitrary len 5..32) wins over fixed n-grams
-        // when it yields a full-length or >= 4-token continuation; a short SAM hit must not shadow longer candidates.
+        // WF-CopySAM: exact longest-suffix automaton match (arbitrary len 5..32) wins over fixed n-grams;
+        // cap extension to <= 10 (M <= 11 ~38ms) unless match_len >= 12 verbatim copy (avoids 52.8ms M=16 misses!).
         let mut best: Option<Vec<i32>> = None;
         let sam_min = min_order.max(5);
-        if let Some((_mlen, cont)) = self.sam.query_longest(history, extra, sam_min, max_out) {
-            if cont.len() >= max_out || cont.len() >= 4 {
+        if let Some((mlen, mut cont)) = self.sam.query_longest(history, extra, sam_min, max_out) {
+            let eff_max = if mlen >= 12 { max_out.min(15) } else { max_out.min(10) };
+            cont.truncate(eff_max);
+            if cont.len() >= eff_max || cont.len() >= 4 {
                 return Some(cont);
             }
             best = Some(cont);
@@ -1086,8 +1315,9 @@ impl PldIndex {
             for &p32 in &slots {
                 let pos = p32 as usize;
                 if pos >= n && pos < max_pos && history[pos - n..pos] == *needle {
-                    let avail = (history.len() - pos).min(max_out);
-                    if avail == max_out {
+                    let cap_n = if n >= 12 { max_out.min(15) } else { max_out.min(10) };
+                    let avail = (history.len() - pos).min(cap_n);
+                    if avail == cap_n {
                         return Some(history[pos..pos + avail].to_vec());
                     }
                     if avail > 0 && best.as_ref().map_or(true, |b| avail > b.len()) {
@@ -1236,7 +1466,7 @@ impl SharedBatchPld {
 
 fn prefill_chunk_size() -> usize {
     let sp4_on = std::env::var("WENFENG_SP4").map(|v| v != "0").unwrap_or(true);
-    let max_chunk = if sp4_on { 32768 } else { 1024 };
+    let max_chunk = if sp4_on { DEFAULT_PREFILL_CHUNK } else { 1024 };
     std::env::var("WENFENG_PREFILL_CHUNK")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -1246,7 +1476,7 @@ fn prefill_chunk_size() -> usize {
 
 fn interactive_prefill_chunk_size() -> usize {
     let sp4_on = std::env::var("WENFENG_SP4").map(|v| v != "0").unwrap_or(true);
-    let max_chunk = if sp4_on { 32768 } else { 1024 };
+    let max_chunk = if sp4_on { DEFAULT_PREFILL_CHUNK } else { 1024 };
     std::env::var("WENFENG_INTERACTIVE_CHUNK")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -1551,36 +1781,6 @@ pub(crate) fn select_srtf_prefill_idx(
             .min_by_key(|c| (c.rem > 1024 && c.donor_waiters == 0, c.priority, c.rem, c.idx))
             .map(|c| c.idx)
     })
-}
-
-/// Computes the chunk end offset, allowing balanced 32K split expansion only when
-/// SP4 large chunks (`pchunk > 8192`) are active and no plugin chunk limit applies.
-#[inline]
-pub(crate) fn compute_balanced_chunk_end(
-    start: usize,
-    prompt_len: usize,
-    pchunk: usize,
-    bal_max_extra: usize,
-    in_swa_bridge: bool,
-    has_ready_decode: bool,
-    job_has_plugins: bool,
-) -> usize {
-    let mut end = (start + pchunk).min(prompt_len);
-    if bal_max_extra > 0
-        && !in_swa_bridge
-        && !has_ready_decode
-        && !job_has_plugins
-        && pchunk > 8192
-        && prompt_len > start + pchunk
-        && prompt_len <= start + pchunk + bal_max_extra
-    {
-        let rem = prompt_len - start;
-        let half = ((rem / 2) & !511).max(8192);
-        if half >= 8192 && half <= pchunk && rem - half >= 8192 {
-            end = start + half;
-        }
-    }
-    end
 }
 
 /// Pure-integer Q16 (1.0 == 65536) Multi-Slot Unequal Draft-Row Allocator (zero floats, NaN-immune).
@@ -2112,8 +2312,6 @@ struct ActiveJob {
     stat_m_sum: u64,
     stat_dsp_us: u64,
     stat_ver_us: u64,
-    stat_tree: u32,
-    stat_alt: u32,
     stat_pld: u32,
     stat_lt512_steps: u32,
     stat_lt512_toks: u32,
@@ -2136,11 +2334,11 @@ impl ActiveJob {
         let ge_st = self.stat_ge512_steps.max(1) as f64;
         let tps = if dec_s > 1e-4 { (self.decoded.saturating_sub(1) as f64) / dec_s } else { 0.0 };
         eprintln!(
-            "[SPEC_STATS] slot={} plen={} start={} ttft={:.1}ms dec={:.2}s toks={} tps={:.1} steps={} acc={:.2} meanM={:.1} dsp={:.2}ms ver={:.2}ms tree={}/{} pld={} lt512=({}st,{:.2}a,{:.2}ms) ge512=({}st,{:.2}a,{:.2}ms)",
+            "[SPEC_STATS] slot={} plen={} start={} ttft={:.1}ms dec={:.2}s toks={} tps={:.1} steps={} acc={:.2} meanM={:.1} dsp={:.2}ms ver={:.2}ms pld={} lt512=({}st,{:.2}a,{:.2}ms) ge512=({}st,{:.2}a,{:.2}ms)",
             self.slot_id, self.prompt_len, self.init_start_pos, ttft_ms, dec_s, self.decoded, tps,
             self.stat_steps, (self.stat_toks as f64) / st, (self.stat_m_sum as f64) / st,
             (self.stat_dsp_us as f64) / (st * 1e3), (self.stat_ver_us as f64) / (st * 1e3),
-            self.stat_tree, self.stat_alt, self.stat_pld,
+            self.stat_pld,
             self.stat_lt512_steps, (self.stat_lt512_toks as f64) / lt_st, (self.stat_lt512_us as f64) / (lt_st * 1e3),
             self.stat_ge512_steps, (self.stat_ge512_toks as f64) / ge_st, (self.stat_ge512_us as f64) / (ge_st * 1e3),
         );
@@ -2269,17 +2467,6 @@ fn pop_vision_microbatch(
     (wave, wave_dups)
 }
 
-#[inline]
-fn hot_vocab_window_eligible(history: &[i32], hot_limit: i32) -> bool {
-    if hot_limit <= 0 || history.is_empty() {
-        return false;
-    }
-    let start = history.len().saturating_sub(128);
-    history[start..]
-        .iter()
-        .all(|&t| (t >= 0 && t < hot_limit) || (t >= 128_768 && t < 129_280))
-}
-
 pub fn spawn_gpu_coordinator(
     mut engine: ResidentClusterEngine,
     kv_pool: Arc<Mutex<PagedKvPool>>,
@@ -2343,39 +2530,9 @@ pub fn spawn_gpu_coordinator(
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| v.clamp(2, MAX_SPEC_MULTI_K))
             .unwrap_or(15);
-        let c8_blk_env: Option<usize> = std::env::var("WENFENG_C8_BLK")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| match v { 9 => 9, 7 => 7, _ => DSPARK_BLOCK_SIZE });
-        let c8_neural_k_env: Option<usize> = std::env::var("WENFENG_C8_K")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| v.clamp(2, 9));
-        let c16_blk_env: Option<usize> = std::env::var("WENFENG_C16_BLK")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| match v { 9 => 9, 7 => 7, _ => DSPARK_BLOCK_SIZE });
-        let c16_neural_k_env: Option<usize> = std::env::var("WENFENG_C16_K")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| v.clamp(2, 9));
-        // Require >=3 hits for 5-gram and >=2 hits for 8-gram before SpecMem can skip D-Spark neural draft!
-        // Prevents cold synthetic/diverse streams from polluting SpecMem and causing long-run decode drift.
-        let sm_hits5: u8 = std::env::var("WENFENG_SM_HITS5")
-            .ok()
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(3);
-        let sm_hits8: u8 = std::env::var("WENFENG_SM_HITS8")
-            .ok()
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(2);
-        let sm_ext_min_ord: usize = std::env::var("WENFENG_SM_EXT_ORD")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| if v <= 5 { 5 } else { 8 })
-            .unwrap_or(5);
-        let straggler_sync_on: bool = std::env::var("WENFENG_STRAGGLER_SYNC").as_deref() == Ok("1");
-        let c8_sync_on: bool = std::env::var("WENFENG_C8_SYNC").as_deref() == Ok("1");
+        let sm_hits5: u8 = 3;
+        let sm_hits8: u8 = 2;
+        let sm_ext_min_ord: usize = 5;
         let spec_stats_on: bool = std::env::var("WENFENG_SPEC_STATS").as_deref() == Ok("1");
         let mut short_prefill_streak = 0usize;
         let base_prefill_chunk = prefill_chunk_size();
@@ -2391,21 +2548,8 @@ pub fn spawn_gpu_coordinator(
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(120)
             .clamp(0, 500);
-        let bal_max_extra: usize = if std::env::var("WENFENG_BALANCED_32K").as_deref() == Ok("1") { 16384 } else { 0 };
-        let c1_max_k: usize = std::env::var("WENFENG_C1_SLOT_CAP")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(11)
-            .clamp(1, 15);
+        let c1_max_k: usize = 11;
         let chain2_enabled: bool = std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0");
-        let c4_m16_en: bool = std::env::var("WENFENG_C4_M16_CAP").as_deref() == Ok("1");
-        let c4_long_m16_en: bool = std::env::var("WENFENG_C4_LONG_M16").as_deref() != Ok("0");
-        let c4_prose_k: usize = std::env::var("WENFENG_C4_PROSE_K")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(3)
-            .clamp(1, 7);
-        let c4_straggler_sync: bool = std::env::var("WENFENG_C4_STRAGGLER_SYNC").as_deref() == Ok("1");
         let sp4_interleave_on: bool = std::env::var("WENFENG_SP4_INTERLEAVE").as_deref() != Ok("0");
         let sp4_interleave_min_rem: usize = std::env::var("WENFENG_INTERLEAVE_MIN_REM")
             .ok()
@@ -2445,7 +2589,6 @@ pub fn spawn_gpu_coordinator(
         );
         let mut pending_vmm_reclaim = false;
         let mut idle_clock_lowered = false;
-        let hot_vocab_limit = engine.dspark_hot_vocab_limit();
         // Track worker-rank liveness so /health stops
         // reporting 200 when ranks are all dead (silent zombie head). The idle loop wakes at least
         // every 45 s via recv_timeout; the 2 s gate keeps the check fresh while busy.
@@ -2614,7 +2757,7 @@ pub fn spawn_gpu_coordinator(
                     .all(|j| j.prompt_len <= 1024 && j.pending_vision_images.is_empty())
             {
                 let burst_start = Instant::now();
-                let max_burst = Duration::from_millis(10.max(burst_hold_ms));
+                let max_burst = Duration::from_millis(burst_hold_ms);
                 let mut first_wait = true;
                 while active.len() < 32 {
                     let elapsed = burst_start.elapsed();
@@ -3215,17 +3358,7 @@ pub fn spawn_gpu_coordinator(
                     // Full 32K SP4 chunks now supported natively for BOTH base AND active LoRA/GLP plugins!
                     base_chunk
                 };
-                // Keep full 32K resonance chunks by default; optional WENFENG_BALANCED_32K=1 splits 33K..48K evenly
-                // only when SP4 large chunks (`pchunk > 8192`) are active and no plugin chunk cap applies.
-                let mut end = compute_balanced_chunk_end(
-                    start,
-                    job.prompt_len,
-                    pchunk,
-                    bal_max_extra,
-                    in_swa_bridge,
-                    has_ready_decode,
-                    job_has_plugins,
-                );
+                let mut end = (start + pchunk).min(job.prompt_len);
                 // SWA-Bridge: end bridge chunk cleanly right at `fork_snap_pos` (exact 128-tok aligned SP4!)
                 // so 40L SWA-128 ring lands bit-exact at `fork_snap_pos` and promotes a permanent fork snapshot!
                 if in_swa_bridge && end > job.fork_snap_pos {
@@ -3302,22 +3435,6 @@ pub fn spawn_gpu_coordinator(
                     && end - start >= 1028
                 {
                     end -= 4;
-                }
-                // For short cold prompts (`17..=128` tokens, no vision/state), step in `<= 16`-token BINV=1
-                // micro-chunks stopping at `target_short = (prompt_len - 1) & !1`, so the final token runs at
-                // `M = 1..=2` through the exact same kernel family as warm `short_prefixes` cache hits (0-ULP
-                // bit-identical Run 1 == Run 2 == Run 3 at T=0 with zero effect on C=4..32 decode throughput!).
-                if !in_swa_bridge
-                    && !job.prefill_only_state
-                    && job.json_fsm.is_none()
-                    && job.vision_spans.is_empty()
-                    && job.prompt_len > 16
-                    && job.prompt_len <= PREFIX_BLOCK_TOKENS
-                {
-                    let target_short = (job.prompt_len - 1) & !1;
-                    if start < target_short {
-                        end = (start + 16).min(target_short);
-                    }
                 }
                 let is_last_chunk = end == job.prompt_len;
                 let hit_fork_snap = in_swa_bridge && end == job.fork_snap_pos;
@@ -3574,27 +3691,6 @@ pub fn spawn_gpu_coordinator(
                                 } else {
                                     job.synced_pt_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
                                 }
-                            }
-                        } else if !in_swa_bridge
-                            && !is_last_chunk
-                            && !job.prefill_only_state
-                            && job.vision_spans.is_empty()
-                            && job.prefix_target == 0
-                            && job.prompt_len > 16
-                            && job.prompt_len <= PREFIX_BLOCK_TOKENS
-                            && end == ((job.prompt_len - 1) & !1)
-                        {
-                            // Capture exact SWA-128 + KV short-prefix snapshot right at `target_short = (prompt_len - 1) & !1`
-                            // before the final `M = 1..=2` tail step advances SWA-128 (0-ULP identical to warm replay!).
-                            if let Some((snap_id, pairs, n_pairs)) = job.lease.commit_short_prefix(&job.history[..job.prompt_len]) {
-                                finish_prefix_snapshot_commit(
-                                    "prefill_short_prefix",
-                                    &mut engine,
-                                    &kv_pool,
-                                    job.slot_id,
-                                    snap_id,
-                                    &pairs[..n_pairs],
-                                );
                             }
                         }
                         if pt_sync_failed {
@@ -3904,29 +4000,31 @@ pub fn spawn_gpu_coordinator(
                             } else {
                                 None
                             };
-                            let draft_res: Result<wenfeng_model::resident_engine::TreeDraft, String> = if slot_cap == 0 {
+                            let draft_res: Result<Vec<i32>, String> = if slot_cap == 0 {
                                 used_ngram_skip = true;
-                                Ok(wenfeng_model::resident_engine::TreeDraft::default())
+                                Ok(Vec::new())
                             } else if let Some(forced) = fsm_forced_pre {
                                 // 0-us 0-ULP JSON FSM Forced-Token Fast-Forward: skips D-Spark completely
                                 // on deterministic schema keys/colons/enums/closers!
                                 used_fsm_forced = true;
-                                Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: forced, ..Default::default() })
+                                Ok(forced)
                             } else if slot_cap >= 4
                                 && active[idx].ngram_skip_cooldown == 0
                                 && active[idx].history.len() >= 10
                             {
-                                // 0-ms O(1) 20K Longest-Suffix PLD (n=8,6,4) + Agent Escaped PLD + Two-Tier SpecMem {8,5}
-                                // Stays within slot_cap <= 11 (M <= 12 512B-burst GEMV -> 100% T=0 bit-exact!).
+                                // 0-ms Structural Template Progression Drafter (JSON/CSV/SQL/test tables, 100% target-verified!)
+                                // + O(1) 20K Longest-Suffix PLD (n=8,6,4) + Agent Escaped PLD + Two-Tier SpecMem {8,5}.
                                 let asalt = active[idx].alias_salt();
                                 let use_shared_pld = !active[idx].plugin.has_active() && active[idx].plugin.kv_salt == 0;
-                                // Filter local PLD hit (>= 4) BEFORE falling back to shared_pld so a short 1..3-token
-                                // local tail match never shadows a longer valid SharedBatchPld hit (Issue #40 #1).
-                                let pld_hit = {
-                                    let job_ref = &mut active[idx];
-                                    job_ref.pld.match_longest(&job_ref.history, &[], 4, ngram_cap)
-                                }
-                                .filter(|e| e.len() >= 4)
+                                // Require >=6-token verbatim suffix to skip D-Spark completely (prevents short 4-5 token
+                                // prefixes like `{"size": ` on structured JSON or `if err != ` on code from hijacking
+                                // D-Spark + CHAIN2!); short 4-5 token matches still extend D-Spark's tail below.
+                                let pld_hit = propose_template_draft(&tok, &active[idx].history, ngram_cap)
+                                    .or_else(|| {
+                                        let job_ref = &mut active[idx];
+                                        job_ref.pld.match_longest(&job_ref.history, &[], 6, ngram_cap)
+                                    })
+                                    .filter(|e| e.len() >= 5)
                                 .or_else(|| {
                                     if (active[idx].has_tools || active[idx].json_fsm.is_some()) && in_json_or_tool_str {
                                         let job_ref = &mut active[idx];
@@ -3946,7 +4044,7 @@ pub fn spawn_gpu_coordinator(
                                 });
                                 if let Some(ext) = pld_hit {
                                     used_ngram_skip = true;
-                                    Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: ext, ..Default::default() })
+                                    Ok(ext)
                                 } else {
                                     let h = &active[idx].history;
                                     let (sm_hi, sm_hi_k) = if allow_sm {
@@ -3957,7 +4055,7 @@ pub fn spawn_gpu_coordinator(
                                     if sm_hi.len() >= 5 {
                                         used_ngram_skip = true;
                                         sm_feedback = sm_hi_k;
-                                        Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: sm_hi, ..Default::default() })
+                                        Ok(sm_hi)
                                     } else {
                                         let (sm_lo, sm_lo_k) = if allow_sm {
                                             spec_mem.propose_chain_tracked_cfg(asalt, h, &[], ngram_cap.min(11), 5, sm_hits8, sm_hits5)
@@ -3967,7 +4065,7 @@ pub fn spawn_gpu_coordinator(
                                         if sm_lo.len() >= 5 {
                                             used_ngram_skip = true;
                                             sm_feedback = sm_lo_k;
-                                            Ok(wenfeng_model::resident_engine::TreeDraft { branch_a: sm_lo, ..Default::default() })
+                                            Ok(sm_lo)
                                         } else {
                                             let hl = h.len();
                                             let t4 = [
@@ -3977,8 +4075,7 @@ pub fn spawn_gpu_coordinator(
                                                 if hl >= 4 { h[hl - 4] } else { 2 },
                                             ];
                                             engine.warm_engram_anchor_head(t4);
-                                            engine.set_dspark_hot_active(hot_vocab_window_eligible(h, hot_vocab_limit));
-                                            engine.dspark_draft_tree_head_sampled(slot_id, anchor_tok, anchor_pos, want_blk, draft_inv_temp, draft_base_seed)
+                                            engine.dspark_draft_head_k_sampled(slot_id, anchor_tok, anchor_pos, want_blk, draft_inv_temp, draft_base_seed)
                                         }
                                     }
                                 }
@@ -3992,390 +4089,11 @@ pub fn spawn_gpu_coordinator(
                                     if hl >= 4 { h[hl - 4] } else { 2 },
                                 ];
                                 engine.warm_engram_anchor_head(t4);
-                                engine.set_dspark_hot_active(hot_vocab_window_eligible(h, hot_vocab_limit));
-                                engine.dspark_draft_tree_head_sampled(slot_id, anchor_tok, anchor_pos, want_blk, draft_inv_temp, draft_base_seed)
+                                engine.dspark_draft_head_k_sampled(slot_id, anchor_tok, anchor_pos, want_blk, draft_inv_temp, draft_base_seed)
                             };
                             match draft_res {
-                                Ok(mut tree) => {
+                                Ok(mut drafts) => {
                                     let dsp_us = t_dsp0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
-                                    // Only enter 5-branch tree mode when `branch_a` fits in `<= 5` tokens;
-                                    // if CHAIN2 produced a high-confidence 6..10-token chain, preserve the full linear chain!
-                                    let has_alt = !tree.branch_b.is_empty()
-                                        || !tree.branch_c.is_empty()
-                                        || !tree.branch_d.is_empty()
-                                        || !tree.branch_e.is_empty();
-                                    let use_tree = !used_ngram_skip
-                                        && active[idx].json_fsm.is_none()
-                                        && slot_cap >= 2
-                                        && tree.branch_a.len() <= 5
-                                        && has_alt;
-                                    if use_tree {
-                                        // 100% Lossless 5-Branch Static-Mask Tree Verify (`A`, `B@0`, `C@1`, `D=Top3@0`, `E@2`, M <= 16)!
-                                        tree.branch_a.truncate(slot_cap.min(5));
-                                        let len_a = tree.branch_a.len();
-                                        let a_end = 1 + len_a;
-                                        let rem_b = 16usize.saturating_sub(a_end);
-                                        tree.branch_b.truncate(slot_cap.min(3).min(rem_b));
-                                        let len_b = tree.branch_b.len();
-                                        let b_start = a_end;
-                                        let rem_c = 16usize.saturating_sub(b_start + len_b);
-                                        if len_a >= 2 && slot_cap >= 2 {
-                                            tree.branch_c.truncate((slot_cap - 1).min(3).min(rem_c));
-                                        } else {
-                                            tree.branch_c.clear();
-                                        }
-                                        let len_c = tree.branch_c.len();
-                                        let c_start = b_start + len_b;
-                                        let rem_d = 16usize.saturating_sub(c_start + len_c);
-                                        tree.branch_d.truncate(slot_cap.min(2).min(rem_d));
-                                        let len_d = tree.branch_d.len();
-                                        let d_start = c_start + len_c;
-                                        let rem_e = 16usize.saturating_sub(d_start + len_d);
-                                        if len_a >= 3 && slot_cap >= 3 {
-                                            tree.branch_e.truncate((slot_cap - 2).min(2).min(rem_e));
-                                        } else {
-                                            tree.branch_e.clear();
-                                        }
-                                        let len_e = tree.branch_e.len();
-                                        let e_start = d_start + len_d;
-                                        let verify_len = e_start + len_e;
-
-                                        let mut verify_slots = vec![slot_id; verify_len];
-                                        let mut verify_toks = Vec::with_capacity(verify_len);
-                                        let mut verify_pos = Vec::with_capacity(verify_len);
-                                        let mut verify_et4 = Vec::with_capacity(verify_len);
-                                        let mut map_256 = [0i8; 256];
-                                        let mut parent_16 = [-1i8; 16];
-                                        let mut br_16 = [0i8; 16];
-                                        let fork_depth_8: [i8; 8] = [0, 1, 2, 1, 3, 0, 0, 0];
-
-                                        // Row 0: anchor
-                                        verify_toks.push(anchor_tok);
-                                        verify_pos.push(base_pos as i32);
-                                        let mut chain_a = Vec::with_capacity(a_end);
-                                        chain_a.push(anchor_tok);
-                                        chain_a.extend_from_slice(&tree.branch_a);
-                                        verify_et4.push(active[idx].spec_toks4(base_pos, &chain_a, 0));
-                                        map_256[0] = 0;
-
-                                        // Branch A (br=0): rows 1..a_end
-                                        for k in 1..a_end {
-                                            verify_toks.push(chain_a[k]);
-                                            verify_pos.push((base_pos + k) as i32);
-                                            verify_et4.push(active[idx].spec_toks4(base_pos, &chain_a, k));
-                                            parent_16[k] = (k - 1) as i8;
-                                            br_16[k] = 0;
-                                            for d in 0..=k {
-                                                map_256[k * 16 + d] = d as i8;
-                                            }
-                                        }
-
-                                        // Branch B (br=1, @pos0 Top-2): rows b_start..c_start
-                                        let mut chain_b = Vec::with_capacity(1 + len_b);
-                                        chain_b.push(anchor_tok);
-                                        chain_b.extend_from_slice(&tree.branch_b);
-                                        for i in 0..len_b {
-                                            let row = b_start + i;
-                                            let k = 1 + i;
-                                            verify_toks.push(chain_b[k]);
-                                            verify_pos.push((base_pos + k) as i32);
-                                            verify_et4.push(active[idx].spec_toks4(base_pos, &chain_b, k));
-                                            parent_16[row] = if i == 0 { 0 } else { (row - 1) as i8 };
-                                            br_16[row] = 1;
-                                            map_256[row * 16 + 0] = 0;
-                                            for di in 0..=i {
-                                                map_256[row * 16 + 1 + di] = (b_start + di) as i8;
-                                            }
-                                        }
-
-                                        // Branch C (br=2, @pos1 Top-2): rows c_start..d_start
-                                        let mut chain_c = Vec::with_capacity(2 + len_c);
-                                        if len_c > 0 {
-                                            chain_c.push(anchor_tok);
-                                            chain_c.push(chain_a[1]);
-                                            chain_c.extend_from_slice(&tree.branch_c);
-                                        }
-                                        for i in 0..len_c {
-                                            let row = c_start + i;
-                                            let k = 2 + i;
-                                            verify_toks.push(chain_c[k]);
-                                            verify_pos.push((base_pos + k) as i32);
-                                            verify_et4.push(active[idx].spec_toks4(base_pos, &chain_c, k));
-                                            parent_16[row] = if i == 0 { 1 } else { (row - 1) as i8 };
-                                            br_16[row] = 2;
-                                            map_256[row * 16 + 0] = 0;
-                                            map_256[row * 16 + 1] = 1;
-                                            for di in 0..=i {
-                                                map_256[row * 16 + 2 + di] = (c_start + di) as i8;
-                                            }
-                                        }
-
-                                        // Branch D (br=3, @pos0 Top-3): rows d_start..e_start
-                                        let mut chain_d = Vec::with_capacity(1 + len_d);
-                                        if len_d > 0 {
-                                            chain_d.push(anchor_tok);
-                                            chain_d.extend_from_slice(&tree.branch_d);
-                                        }
-                                        for i in 0..len_d {
-                                            let row = d_start + i;
-                                            let k = 1 + i;
-                                            verify_toks.push(chain_d[k]);
-                                            verify_pos.push((base_pos + k) as i32);
-                                            verify_et4.push(active[idx].spec_toks4(base_pos, &chain_d, k));
-                                            parent_16[row] = if i == 0 { 0 } else { (row - 1) as i8 };
-                                            br_16[row] = 3;
-                                            map_256[row * 16 + 0] = 0;
-                                            for di in 0..=i {
-                                                map_256[row * 16 + 1 + di] = (d_start + di) as i8;
-                                            }
-                                        }
-
-                                        // Branch E (br=4, @pos2 Top-2): rows e_start..verify_len
-                                        let mut chain_e = Vec::with_capacity(3 + len_e);
-                                        if len_e > 0 {
-                                            chain_e.push(anchor_tok);
-                                            chain_e.push(chain_a[1]);
-                                            chain_e.push(chain_a[2]);
-                                            chain_e.extend_from_slice(&tree.branch_e);
-                                        }
-                                        for i in 0..len_e {
-                                            let row = e_start + i;
-                                            let k = 3 + i;
-                                            verify_toks.push(chain_e[k]);
-                                            verify_pos.push((base_pos + k) as i32);
-                                            verify_et4.push(active[idx].spec_toks4(base_pos, &chain_e, k));
-                                            parent_16[row] = if i == 0 { 2 } else { (row - 1) as i8 };
-                                            br_16[row] = 4;
-                                            map_256[row * 16 + 0] = 0;
-                                            map_256[row * 16 + 1] = 1;
-                                            map_256[row * 16 + 2] = 2;
-                                            for di in 0..=i {
-                                                map_256[row * 16 + 3 + di] = (e_start + di) as i8;
-                                            }
-                                        }
-
-                                        // Prefire NVMe io_uring L1/L14 Engram BEFORE set_tree_meta + CMD_OP_STEP RDMA!
-                                        engine.prefire_engram_decode_pair_head(&verify_et4);
-                                        let _ = engine.set_tree_meta_head(
-                                            a_end as i32, base_pos as i32, &map_256, &parent_16, &br_16, &fork_depth_8,
-                                        );
-                                        {
-                                            let (egid, egal) = active[idx].effective_glp();
-                                            let r_lid = vec![active[idx].plugin.lora_id; verify_len];
-                                            let r_lsc = vec![active[idx].plugin.lora_scale; verify_len];
-                                            let r_gid = vec![egid; verify_len];
-                                            let r_gal = vec![egal; verify_len];
-                                            let _ = engine.set_batch_plugins_head(&r_lid, &r_lsc, &r_gid, &r_gal);
-                                        }
-                                        let t_ver0 = if spec_stats_on { Some(Instant::now()) } else { None };
-                                        let verify_res = if all_greedy {
-                                            engine.forward_spec_verify_head(&verify_slots, &verify_toks, &verify_pos, &verify_et4)
-                                        } else {
-                                            let base_cfg = active[idx].sample_cfg;
-                                            let mut row_cfgs = Vec::with_capacity(verify_len);
-                                            let row_drafts = vec![-1i32; verify_len];
-                                            for r in 0..verify_len {
-                                                let depth = (verify_pos[r] - base_pos as i32).max(0) as u64;
-                                                let mut c = base_cfg;
-                                                c.seed = base_cfg.seed.wrapping_add(depth.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                                                row_cfgs.push(c);
-                                            }
-                                            engine.forward_spec_verify_head_sampled(
-                                                &verify_slots, &verify_toks, &verify_pos, &verify_et4, &row_cfgs, &row_drafts,
-                                            )
-                                        };
-                                        let _ = &mut verify_slots;
-                                        match verify_res {
-                                            Ok(target_toks) => {
-                                                let ver_us = t_ver0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
-                                                let j = &mut active[idx];
-                                                let mut emitted = Vec::with_capacity(6);
-                                                let mut win_rows: Vec<i32> = Vec::with_capacity(6);
-                                                let mut finished = false;
-                                                let mut loop_hit = false;
-                                                let mut corrupt_raw: Option<i32> = None;
-                                                let mut won_alt = false;
-                                                let mut cur_row = 0usize;
-                                                loop {
-                                                    let raw_y = target_toks[cur_row];
-                                                    if !(0..VALID_VOCAB_LIMIT).contains(&raw_y) {
-                                                        corrupt_raw = Some(raw_y);
-                                                        finished = true;
-                                                        break;
-                                                    }
-                                                    let mut tok = raw_y;
-                                                    let trig = j.lease.filter_committed_token(&mut tok, &metrics);
-                                                    win_rows.push(cur_row as i32);
-                                                    if !j.ignore_eos && tok == TOKEN_EOS {
-                                                        if j.loop_guard && trig == GuardTrigger::LoopDetected {
-                                                            loop_hit = true;
-                                                        }
-                                                        finished = true;
-                                                        break;
-                                                    }
-                                                    emitted.push(tok);
-                                                    j.decoded += 1;
-                                                    if j.decoded >= j.max_tokens {
-                                                        finished = true;
-                                                        break;
-                                                    }
-                                                    if tok != raw_y {
-                                                        break;
-                                                    }
-                                                    if cur_row == 0 {
-                                                        if len_a > 0 && tok == verify_toks[1] {
-                                                            cur_row = 1;
-                                                        } else if len_b > 0 && tok == verify_toks[b_start] {
-                                                            cur_row = b_start;
-                                                            won_alt = true;
-                                                        } else if len_d > 0 && tok == verify_toks[d_start] {
-                                                            cur_row = d_start;
-                                                            won_alt = true;
-                                                        } else {
-                                                            break;
-                                                        }
-                                                    } else if cur_row == 1 {
-                                                        if len_a > 1 && tok == verify_toks[2] {
-                                                            cur_row = 2;
-                                                        } else if len_c > 0 && tok == verify_toks[c_start] {
-                                                            cur_row = c_start;
-                                                            won_alt = true;
-                                                        } else {
-                                                            break;
-                                                        }
-                                                    } else if cur_row == 2 {
-                                                        if len_a > 2 && tok == verify_toks[3] {
-                                                            cur_row = 3;
-                                                        } else if len_e > 0 && tok == verify_toks[e_start] {
-                                                            cur_row = e_start;
-                                                            won_alt = true;
-                                                        } else {
-                                                            break;
-                                                        }
-                                                    } else if cur_row < a_end {
-                                                        if cur_row + 1 < a_end && tok == verify_toks[cur_row + 1] {
-                                                            cur_row += 1;
-                                                        } else {
-                                                            break;
-                                                        }
-                                                    } else if cur_row < c_start {
-                                                        if cur_row + 1 < c_start && tok == verify_toks[cur_row + 1] {
-                                                            cur_row += 1;
-                                                        } else {
-                                                            break;
-                                                        }
-                                                    } else if cur_row < d_start {
-                                                        if cur_row + 1 < d_start && tok == verify_toks[cur_row + 1] {
-                                                            cur_row += 1;
-                                                        } else {
-                                                            break;
-                                                        }
-                                                    } else if cur_row < e_start {
-                                                        if cur_row + 1 < e_start && tok == verify_toks[cur_row + 1] {
-                                                            cur_row += 1;
-                                                        } else {
-                                                            break;
-                                                        }
-                                                    } else if cur_row + 1 < verify_len && tok == verify_toks[cur_row + 1] {
-                                                        cur_row += 1;
-                                                    } else {
-                                                        break;
-                                                    }
-                                                }
-                                                let _ = engine.tree_commit_head(slot_id, base_pos as i32, &win_rows, a_end as i32, won_alt);
-                                                let mut send_closed = false;
-                                                let mut bad_tok = false;
-                                                if let Some(bad_raw) = corrupt_raw {
-                                                    let _ = quarantine_if_corrupt_token(j, bad_raw, "spec_tree");
-                                                    bad_tok = true;
-                                                } else {
-                                                    for &tok in &emitted {
-                                                        if quarantine_if_corrupt_token(j, tok, "spec_tree") {
-                                                            bad_tok = true;
-                                                            break;
-                                                        }
-                                                        if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
-                                                            send_closed = true;
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                                if bad_tok {
-                                                    finished = true;
-                                                } else if finished && !send_closed {
-                                                    let ev = if loop_hit { GpuTokenEvent::LoopDetected } else { GpuTokenEvent::Done };
-                                                    let _ = j.out_tx.send(ev);
-                                                }
-                                                if send_closed {
-                                                    finished = true;
-                                                }
-                                                if !all_greedy {
-                                                    j.sample_cfg.seed = j
-                                                        .sample_cfg
-                                                        .seed
-                                                        .wrapping_add((emitted.len().max(1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                                                }
-                                                j.last_spec_full_acc = emitted.len() > len_a;
-                                                j.acc_ema = j.acc_ema * 0.7 + (emitted.len() as f32) * 0.3;
-                                                if j.ngram_skip_cooldown > 0 {
-                                                    j.ngram_skip_cooldown -= 1;
-                                                }
-                                                if spec_stats_on {
-                                                    let step_us = dsp_us + ver_us;
-                                                    let n_em = emitted.len() as u32;
-                                                    j.stat_steps += 1;
-                                                    j.stat_toks += n_em;
-                                                    j.stat_m_sum += verify_len as u64;
-                                                    j.stat_dsp_us += dsp_us;
-                                                    j.stat_ver_us += ver_us;
-                                                    j.stat_tree += 1;
-                                                    if won_alt { j.stat_alt += 1; }
-                                                    if base_pos + verify_len < 512 {
-                                                        j.stat_lt512_steps += 1;
-                                                        j.stat_lt512_toks += n_em;
-                                                        j.stat_lt512_us += step_us;
-                                                    } else {
-                                                        j.stat_ge512_steps += 1;
-                                                        j.stat_ge512_toks += n_em;
-                                                        j.stat_ge512_us += step_us;
-                                                    }
-                                                }
-                                                if finished {
-                                                    j.log_spec_stats(spec_stats_on);
-                                                    active.remove(idx);
-                                                } else {
-                                                    for &t in &emitted {
-                                                        j.observe_shield_token(t, &shield_vocab);
-                                                        j.history.push(t);
-                                                    }
-                                                    if j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, emitted.len(), emitted.len() > len_a) {
-                                                        metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
-                                                        metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
-                                                        eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping tree-spec generation", j.slot_id, j.history.len());
-                                                        let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
-                                                        j.log_spec_stats(spec_stats_on);
-                                                        active.remove(idx);
-                                                    } else {
-                                                        let asalt = j.alias_salt();
-                                                        spec_mem.record_tail(asalt, &j.history, emitted.len());
-                                                        if !j.plugin.has_active() {
-                                                            shared_pld.record_tail(&j.history, emitted.len());
-                                                        }
-                                                        j.pending_next_tok = *emitted.last().unwrap();
-                                                    }
-                                                }
-                                            }
-                                            Err(e) => {
-                                                let _ = engine.set_tree_meta_head(0, 0, &[0; 256], &[-1; 16], &[0; 16], &[0; 8]);
-                                                eprintln!("[WenFeng GPU] spec_verify(tree) error: {e}");
-                                                let _ = active[idx].out_tx.send(GpuTokenEvent::Error);
-                                                active.remove(idx);
-                                                exit_if_fatal_cluster_err("spec_verify_tree", &e);
-                                            }
-                                        }
-                                        continue;
-                                    }
-                                    let mut drafts = tree.branch_a;
                                     let eff_cap = if used_ngram_skip { ngram_cap } else { slot_cap };
                                     if drafts.len() > eff_cap {
                                         drafts.truncate(eff_cap);
@@ -4728,22 +4446,13 @@ pub fn spawn_gpu_coordinator(
                             .iter()
                             .map(|&idx| active[idx].acc_ema)
                             .fold(0.0f32, f32::max);
-                        let min_decoded: u32 = dec_indices
-                            .iter()
-                            .map(|&idx| active[idx].decoded)
-                            .min()
-                            .unwrap_or(0);
                         // With 1-pass M32/M64 BINV=1 TC, M<=32 no longer pays a 2x weight-read penalty.
                         let max_b_pos: i32 = b_base_pos.iter().copied().max().unwrap_or(0);
-                        // At long context (>= 4K), every rejected draft row costs ~3.5ms in CSA2+MoE;
-                        // capping C4 long-context verify batch to M<=16 eliminates 74-93ms M=20..28 spikes
-                        // while leaving short-context C4 (concurrency/4) untouched!
-                        let c4_long_cap = c4_long_m16_en && b_dec == 4 && max_b_pos >= 4096;
-                        let c4_m16_cap = (c4_m16_en && b_dec <= 4 && (min_decoded < 6 || avg_acc_ema < 3.4)) || c4_long_cap;
+                        // At long context (>= 4K), cap C=4 verify batch to M<=32 (K<=7) so it stays
+                        // inside 1-pass M32 BINV=1 TC while `pre_widths` & `surv_tau` trim low-confidence rows!
+                        let c4_long_cap = b_dec == 4 && max_b_pos >= 4096;
                         let slot_k_cap = if c4_long_cap {
-                            c4_prose_k.min(multi_max_k)
-                        } else if c4_m16_cap {
-                            (16 / b_dec).saturating_sub(1).clamp(1, multi_max_k)
+                            7usize.min(multi_max_k)
                         } else {
                             (max_verify_rows / b_dec).saturating_sub(1).clamp(1, multi_max_k)
                         };
@@ -4754,13 +4463,8 @@ pub fn spawn_gpu_coordinator(
                         } else {
                             avg_acc_ema >= 2.8 || max_acc_ema >= 3.4
                         };
-                        let (eff_blk, eff_k) = if b_dec >= 16 {
-                            let def = if high_acc_batch { 7usize } else { DSPARK_BLOCK_SIZE };
-                            (c16_blk_env.unwrap_or(def), c16_neural_k_env.unwrap_or(def))
-                        } else {
-                            let def = if high_acc_batch { 7usize } else { DSPARK_BLOCK_SIZE };
-                            (c8_blk_env.unwrap_or(def), c8_neural_k_env.unwrap_or(def))
-                        };
+                        let def_blk = if high_acc_batch { 7usize } else { DSPARK_BLOCK_SIZE };
+                        let (eff_blk, eff_k) = (def_blk, def_blk);
                         let want_multi_blk = if slot_k_cap >= 7 {
                             eff_blk
                         } else {
@@ -4785,30 +4489,9 @@ pub fn spawn_gpu_coordinator(
                             let j = &active[idx];
                             let rem_toks = (j.max_tokens.saturating_sub(j.decoded)) as usize;
                             let mut sc = slot_k_cap.min(rem_toks.saturating_sub(1));
-                            if b_dec >= 4 && max_rem > rem_toks {
+                            if b_dec == 4 && max_b_pos >= 4096 && max_rem > rem_toks {
                                 let lead = max_rem - rem_toks;
-                                if straggler_sync_on && b_dec >= 16 {
-                                    if lead >= 64 {
-                                        sc = 0;
-                                    } else if lead >= 40 {
-                                        sc = sc.min(2);
-                                    }
-                                } else if (c8_sync_on || straggler_sync_on) && b_dec >= 6 && b_dec <= 12 {
-                                    if lead >= 128 {
-                                        sc = 0;
-                                    } else if lead >= 88 {
-                                        sc = sc.min(2);
-                                    } else if lead >= 56 {
-                                        sc = sc.min(5);
-                                    }
-                                } else if b_dec >= 4 && b_dec <= 5 && c4_straggler_sync {
-                                    if lead >= 112 {
-                                        sc = 0;
-                                    } else if lead >= 64 {
-                                        sc = sc.min(2);
-                                    }
-                                } else if b_dec == 4 && max_b_pos >= 4096 && lead >= 48 {
-                                    // Gentle non-zero trim on C4 long-context leading slots: shrinks M for straggler without stalling leader!
+                                if lead >= 48 {
                                     sc = sc.min(2);
                                 }
                             }
@@ -4887,7 +4570,7 @@ pub fn spawn_gpu_coordinator(
                             } else if b_dec >= 6 {
                                 11_796 // ~0.18
                             } else {
-                                9_830  // ~0.15
+                                5_243  // ~0.08 (keeps C=4 drafting K=3..5 instead of double-pruning!)
                             };
                             allocate_batch_draft_widths_q16(&p_vec, &avail_vec, budget, min_marg_q16)
                         } else {
@@ -4908,13 +4591,6 @@ pub fn spawn_gpu_coordinator(
                             want_multi_blk
                         };
                         let t_mdsp0 = if spec_stats_on { Some(Instant::now()) } else { None };
-                        if !neural_bi.is_empty() {
-                            let all_hot = hot_vocab_limit > 0
-                                && neural_bi.iter().all(|&bi| {
-                                    hot_vocab_window_eligible(&active[dec_indices[bi]].history, hot_vocab_limit)
-                                });
-                            engine.set_dspark_hot_active(all_hot);
-                        }
                         let neural_res = if neural_bi.is_empty() {
                             Ok(Vec::new())
                         } else if all_greedy {
@@ -6380,8 +6056,6 @@ fn accept_job(
         stat_m_sum: 0,
         stat_dsp_us: 0,
         stat_ver_us: 0,
-        stat_tree: 0,
-        stat_alt: 0,
         stat_pld: 0,
         stat_lt512_steps: 0,
         stat_lt512_toks: 0,
@@ -6696,27 +6370,6 @@ mod pld_tests {
     }
 
     #[test]
-    fn test_balanced_32k_chunk_cap_respects_sp4_disabled_and_plugins() {
-        use super::compute_balanced_chunk_end;
-
-        // SP4=0 (pchunk=1024): must NEVER expand end to 8192
-        assert_eq!(
-            compute_balanced_chunk_end(0, 16384, 1024, 16384, false, false, false),
-            1024
-        );
-        // Active plugin (pchunk=1024, job_has_plugins=true): must NEVER expand end to 8192
-        assert_eq!(
-            compute_balanced_chunk_end(0, 16384, 1024, 16384, false, false, true),
-            1024
-        );
-        // Active SP4 (pchunk=32768, no plugins): splits 40960 evenly into 20480 + 20480
-        assert_eq!(
-            compute_balanced_chunk_end(0, 40960, 32768, 16384, false, false, false),
-            20480
-        );
-    }
-
-    #[test]
     fn test_reattach_error_and_sync_failure_terminate_without_dangling_alias() {
         use super::{apply_reattach_with, ActiveJob, GpuTokenEvent, PldIndex};
         use crate::scheduler::{BatchScheduler, PluginBinding, SamplingParams, ServerConfig};
@@ -6801,8 +6454,6 @@ mod pld_tests {
             stat_m_sum: 0,
             stat_dsp_us: 0,
             stat_ver_us: 0,
-            stat_tree: 0,
-            stat_alt: 0,
             stat_pld: 0,
             stat_lt512_steps: 0,
             stat_lt512_toks: 0,
@@ -7029,8 +6680,6 @@ mod pld_tests {
                 stat_m_sum: 0,
                 stat_dsp_us: 0,
                 stat_ver_us: 0,
-                stat_tree: 0,
-                stat_alt: 0,
                 stat_pld: 0,
                 stat_lt512_steps: 0,
                 stat_lt512_toks: 0,
@@ -7469,5 +7118,38 @@ mod fatal_tests {
         spans.sort_by_key(|&(pos, _, _)| pos);
         let positions: Vec<usize> = spans.iter().map(|&(p, _, _)| p).collect();
         assert_eq!(positions, vec![10, 20, 30, 40, 50, 60]);
+    }
+
+    #[test]
+    fn test_predict_repeating_record_continuation_json_csv_and_negative() {
+        use super::predict_repeating_record_continuation;
+
+        // 1. Compact JSON quadratic sequence at record boundary (cur == "")
+        let s1 = r#"[{"size": 12, "area": 144}, {"size": 13, "area": 169}, {"size": 14, "area": 196}, "#;
+        let c1 = predict_repeating_record_continuation(s1, 64).expect("must predict quadratic JSON");
+        assert!(c1.starts_with(r#"{"size": 15, "area": 225}, {"size": 16, "area": 256}, "#), "got: {c1}");
+
+        // 2. Partial mid-record JSON continuation
+        let s2 = r#"[{"value": 1, "squared": 1}, {"value": 2, "squared": 4}, {"value": 3, "squared": 9}, {"value": 4, "squ"#;
+        let c2 = predict_repeating_record_continuation(s2, 64).expect("must predict mid-record JSON");
+        assert!(c2.starts_with(r#"ared": 16}, {"value": 5, "squared": 25}, "#), "got: {c2}");
+
+        // 3. Pretty-printed multiline JSON objects
+        let s3 = "[\n  {\"k\": 10, \"v\": 100},\n  {\"k\": 11, \"v\": 121},\n  {\"k\": 12, \"v\": 144},\n  {\"k\": ";
+        let c3 = predict_repeating_record_continuation(s3, 64).expect("must predict multiline JSON");
+        assert!(c3.starts_with("13, \"v\": 169},\n  {\"k\": 14, \"v\": 196},"), "got: {c3}");
+
+        // 4. Line-oriented CSV / table with linear & quadratic columns
+        let s4 = "id,x,y\n1,10,1\n2,20,4\n3,30,9\n4,";
+        let c4 = predict_repeating_record_continuation(s4, 32).expect("must predict CSV");
+        assert!(c4.starts_with("40,16\n5,50,25\n"), "got: {c4}");
+
+        // 5. Reject non-polynomial / random numbers (4th record breaks d2)
+        let s5 = r#"[{"id": 1, "v": 7}, {"id": 2, "v": 42}, {"id": 3, "v": 19}, {"id": 4, "v": 88}, "#;
+        assert!(predict_repeating_record_continuation(s5, 64).is_none());
+
+        // 6. Reject natural prose
+        let s6 = "First we evaluated 10 options. Then we evaluated 20 options. Finally we evaluated 30 options.";
+        assert!(predict_repeating_record_continuation(s6, 64).is_none());
     }
 }

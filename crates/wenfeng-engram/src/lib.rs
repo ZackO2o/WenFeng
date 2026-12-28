@@ -741,12 +741,6 @@ fn ue8m0_to_f32(exp: u8) -> f32 {
     if exp == 255 { 0.0 } else { f32::from_bits((exp as u32) << 23) }
 }
 
-pub fn f32_slice_to_bf16_u16(src: &[f32]) -> Vec<u16> {
-    let mut dst = vec![0u16; src.len()];
-    f32_slice_to_bf16_into(src, &mut dst);
-    dst
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,7 +776,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_hf_safetensors_engram_direct_uring_and_worker_proxy() {
-        std::env::set_var("WENFENG_ENGRAM_BITS", "16");
         let dir = std::env::temp_dir().join(format!("wenfeng_eng_hf_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

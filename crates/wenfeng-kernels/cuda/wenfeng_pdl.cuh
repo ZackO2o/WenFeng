@@ -11,16 +11,6 @@
 #include <cstring>
 #include <vector>
 
-// 100% Original Lossless 5-Branch Static-Mask Tree-DSpark Metadata (`M <= 16`, 304 bytes, CUDA-Graph-Safe!)
-struct NrTreeMeta {
-    int32_t a_end;            // 0 = linear mode; > 0 = tree mode (Branch A is rows 0..a_end-1)
-    int32_t batch_p0;         // pos[0]
-    int8_t  map[16 * 16];     // map[m * 16 + (tok_pos - batch_p0)] = ancestor batch row bm (0..15)
-    int8_t  parent[16];       // parent batch row of row m (-1 for row 0)
-    int8_t  br[16];           // 0 = Branch A, 1 = B (@pos0 Top2), 2 = C (@pos1 Top2), 3 = D (@pos0 Top3), 4 = E (@pos2 Top2)
-    int8_t  br_fork_depth[8]; // fork depth offset from batch_p0 for each branch id (0, 1, 2, 1, 3, ...)
-};
-
 // Bit-Exact MXFP4-S2 2-Bit Relative UE8M0 Scale Unpacker for W2 (18 scales -> 1 coalesced uint64_t, 0.00000 KL!).
 // Layout of packed uint64_t:
 // bits [ 0..35]: 18 x 2-bit deltas (scale[k] - base_exp in {0,1,2,3})

@@ -237,17 +237,6 @@ extern "C" {
         h_mk_embed: *const u8,
         h_mk_head_loc: *const u8,
     ) -> i32;
-    pub fn nr_engine_load_dspark_hot_vocab(
-        handle: *mut std::ffi::c_void,
-        hot_base_local: i32,
-        hot_v_local: i32,
-        h_head_bf16: *const u8,
-        h_mk_head_bf16: *const u8,
-    ) -> i32;
-    pub fn nr_engine_set_dspark_hot_active(
-        handle: *mut std::ffi::c_void,
-        active: i32,
-    ) -> i32;
     pub fn nr_engine_load_dspark_layer(
         handle: *mut std::ffi::c_void,
         mtp_idx: i32,
@@ -304,52 +293,6 @@ extern "C" {
         blk: i32,
         r1_len: i32,
     ) -> i32;
-    pub fn nr_engine_set_tree_meta(
-        handle: *mut std::ffi::c_void,
-        a_end: i32,
-        batch_p0: i32,
-        h_map_256: *const i8,
-        h_parent_16: *const i8,
-        h_br_16: *const i8,
-        h_fork_depth_8: *const i8,
-    ) -> i32;
-    pub fn nr_engine_dspark_markov_step_top2_conf_sampled(
-        handle: *mut std::ffi::c_void,
-        blk: i32,
-        step_j: i32,
-        prev_tok: i32,
-        inv_temp: f32,
-        gumbel_seed: u64,
-        h_out_id1: *mut i32,
-        h_out_lg1: *mut f32,
-        h_out_id2: *mut i32,
-        h_out_lg2: *mut f32,
-        h_out_conf_prob: *mut f32,
-    ) -> i32;
-    pub fn nr_engine_dspark_markov_step_top3_conf_sampled(
-        handle: *mut std::ffi::c_void,
-        blk: i32,
-        step_j: i32,
-        prev_tok: i32,
-        inv_temp: f32,
-        gumbel_seed: u64,
-        h_out_id1: *mut i32,
-        h_out_lg1: *mut f32,
-        h_out_id2: *mut i32,
-        h_out_lg2: *mut f32,
-        h_out_id3: *mut i32,
-        h_out_lg3: *mut f32,
-        h_out_conf_prob: *mut f32,
-    ) -> i32;
-    pub fn nr_engine_tree_commit(
-        handle: *mut std::ffi::c_void,
-        slot: i32,
-        base_pos: i32,
-        n_keep: i32,
-        a_end: i32,
-        h_win_rows: *const i32,
-        won_alt_branch: i32,
-    ) -> i32;
     pub fn nr_engine_stream_sync(handle: *mut std::ffi::c_void) -> i32;
     pub fn nr_engine_launch_segment_ag4(
         handle: *mut std::ffi::c_void,
@@ -385,18 +328,6 @@ extern "C" {
         h_out_local_id: *mut i32,
         h_out_local_logit: *mut f32,
         h_out_conf_prob: *mut f32,
-    ) -> i32;
-    pub fn nr_engine_dspark_markov_treeq_conf_sampled(
-        handle: *mut std::ffi::c_void,
-        blk: i32,
-        q_cnt: i32,
-        h_step_js: *const i32,
-        h_prev_toks: *const i32,
-        inv_temp: f32,
-        h_gumbel_seeds: *const u64,
-        h_out_local_ids: *mut i32,
-        h_out_local_logits: *mut f32,
-        h_out_conf_probs: *mut f32,
     ) -> i32;
     pub fn nr_engine_spec_snap_save_multi(
         handle: *mut std::ffi::c_void,

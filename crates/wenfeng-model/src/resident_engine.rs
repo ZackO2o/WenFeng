@@ -12,36 +12,9 @@ struct RuntimeEnvCfg {
     dec_prof: bool,
     sp4_prof: bool,
     seg_graph: bool,
-    tree_dspark: bool,
-    dspark_multi_graph: bool,
-    ag4_on: bool,
-    ag4_max_m: usize,
     ced_replay_win: i32,
     prefill_mxfp4_env: Option<bool>,
-    w2_nb10_max_m: usize,
-    w2_f16_band_on: bool,
-    w2_det_i32: bool,
-    w2_nb_override: Option<i32>,
-    w2_2half_f16: bool,
-    w2_2half_f32: bool,
-    surv_min_j_c1: usize,
-    surv_tau_c1: Option<f32>,
-    cum_surv_tau_c1: f32,
-    c1_tree_max_m: usize,
     chain2_on: bool,
-    chain2_tau: Option<f32>,
-    chain2_cum_tau: Option<f32>,
-    chain2_r2_cum_tau: f32,
-    tree_ev_tau: f32,
-    tree_c_on: bool,
-    ratio_gate_on: bool,
-    ratio_step_base_ms: f32,
-    ratio_step_slope_ms: f32,
-    surv_min_j_c2: Option<usize>,
-    surv_min_j: Option<usize>,
-    surv_tau_c16: Option<f32>,
-    surv_tau: Option<f32>,
-    surv_tau_c2: Option<f32>,
 }
 
 fn rt_env() -> &'static RuntimeEnvCfg {
@@ -50,14 +23,6 @@ fn rt_env() -> &'static RuntimeEnvCfg {
         dec_prof: std::env::var("WENFENG_DEC_PROF").as_deref() == Ok("1"),
         sp4_prof: std::env::var("WENFENG_SP4_PROF").as_deref() == Ok("1"),
         seg_graph: std::env::var("WENFENG_SEG_GRAPH").as_deref() != Ok("0"),
-        tree_dspark: std::env::var("WENFENG_TREE_DSPARK").as_deref() != Ok("0"),
-        dspark_multi_graph: std::env::var("WENFENG_DSPARK_MULTI_GRAPH").as_deref() != Ok("0"),
-        ag4_on: std::env::var("WENFENG_AG4").map(|v| v != "0").unwrap_or(true),
-        ag4_max_m: std::env::var("WENFENG_AG4_MAX_M")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| v.clamp(0, 512))
-            .unwrap_or(512),
         ced_replay_win: std::env::var("WENFENG_CED_REPLAY_WIN")
             .ok()
             .and_then(|s| s.parse::<i32>().ok())
@@ -68,73 +33,7 @@ fn rt_env() -> &'static RuntimeEnvCfg {
             Ok("0") => Some(false),
             _ => None,
         },
-        w2_nb10_max_m: std::env::var("WENFENG_W2_NB10_MAX_M")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(16384),
-        w2_f16_band_on: std::env::var("WENFENG_W2_F16_BAND").as_deref() != Ok("0"),
-        w2_det_i32: std::env::var("WENFENG_W2_DET_I32").as_deref() == Ok("1"),
-        w2_nb_override: std::env::var("WENFENG_W2_NB")
-            .ok()
-            .and_then(|s| s.parse::<i32>().ok()),
-        w2_2half_f16: std::env::var("WENFENG_W2_2HALF").as_deref() != Ok("0"),
-        w2_2half_f32: std::env::var("WENFENG_W2_2HALF").as_deref() != Ok("0"),
-        surv_min_j_c1: std::env::var("WENFENG_SURV_MIN_J_C1")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1),
-        surv_tau_c1: std::env::var("WENFENG_SURV_TAU_C1")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok()),
-        cum_surv_tau_c1: std::env::var("WENFENG_C1_CUM_TAU")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.07),
-        c1_tree_max_m: std::env::var("WENFENG_C1_TREE_MAX_M")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(16)
-            .clamp(4, 16),
         chain2_on: std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0"),
-        chain2_tau: std::env::var("WENFENG_CHAIN2_TAU")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok()),
-        chain2_cum_tau: std::env::var("WENFENG_CHAIN2_CUM_TAU")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok()),
-        chain2_r2_cum_tau: std::env::var("WENFENG_CHAIN2_R2_TAU")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.18),
-        tree_ev_tau: std::env::var("WENFENG_TREE_EV_TAU")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.06),
-        tree_c_on: std::env::var("WENFENG_TREE_C").as_deref() != Ok("0"),
-        ratio_gate_on: std::env::var("WENFENG_RATIO_GATE").as_deref() == Ok("1"),
-        ratio_step_base_ms: std::env::var("WENFENG_RATIO_BASE_MS")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(24.5),
-        ratio_step_slope_ms: std::env::var("WENFENG_RATIO_SLOPE_MS")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.30),
-        surv_min_j_c2: std::env::var("WENFENG_SURV_MIN_J_C2")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok()),
-        surv_min_j: std::env::var("WENFENG_SURV_MIN_J")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok()),
-        surv_tau_c16: std::env::var("WENFENG_SURV_TAU_C16")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok()),
-        surv_tau: std::env::var("WENFENG_SURV_TAU")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok()),
-        surv_tau_c2: std::env::var("WENFENG_SURV_TAU_C2")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok()),
     })
 }
 
@@ -168,10 +67,6 @@ pub const CMD_OP_VOCAB_MASK: u32 = 16;
 pub const CMD_OP_DSPARK_DRAFT_SAMPLED: u32 = 17;
 pub const CMD_OP_DSPARK_DRAFT_MULTI_SAMPLED: u32 = 18;
 pub const CMD_OP_SP4_RESUME: u32 = 19;
-pub const CMD_OP_SET_TREE_META: u32 = 20;
-pub const CMD_OP_TREE_COMMIT: u32 = 21;
-pub const CMD_OP_DSPARK_DRAFT_TREE: u32 = 22;
-pub const CMD_OP_DSPARK_DRAFT_TREE_SAMPLED: u32 = 23;
 pub const CMD_OP_LORA_CLEAR: u32 = 24;
 pub const CMD_OP_LORA_LOAD_TGT: u32 = 25;
 pub const CMD_OP_GLP_CLEAR: u32 = 26;
@@ -208,18 +103,6 @@ pub struct NllEvalResult {
     pub top1_acc: f64,
     pub first_pred_id: i32,
     pub first_target_id: i32,
-}
-
-/// 100% Original Lossless 5-Branch Static-Mask Tree-DSpark Proposal (`M <= 16`).
-/// Branches: `A` (Top-1 chain), `B` (Top-2 @ pos0), `C` (Top-2 @ pos1), `D` (Top-3 @ pos0), `E` (Top-2 @ pos2).
-/// When `branch_b..e` are all empty, this is a standard linear / CHAIN2 proposal.
-#[derive(Debug, Clone, Default)]
-pub struct TreeDraft {
-    pub branch_a: Vec<i32>,
-    pub branch_b: Vec<i32>,
-    pub branch_c: Vec<i32>,
-    pub branch_d: Vec<i32>,
-    pub branch_e: Vec<i32>,
 }
 
 pub const KV_PAGE_PACK_BYTES: usize = 64 * (288 + 128 + 4); // 26,880 B/page (comp_fp4 + idxk_fp8 + idxk_sc)
@@ -402,11 +285,7 @@ fn collect_local_agree_fingerprint(cfg: &ClusterNodeConfig) -> ClusterAgreeFinge
     let prefill_mxfp4 = env.prefill_mxfp4_env.unwrap_or(mode_turbo);
     let prefill_quest = std::env::var("WENFENG_PREFILL_QUEST").as_deref() == Ok("1")
         || (mode_turbo && std::env::var("WENFENG_PREFILL_QUEST").as_deref() != Ok("0"));
-    let idx_2lvl = std::env::var("WENFENG_IDX_2LVL").as_deref() != Ok("0");
-    let dspark_diet = std::env::var("WENFENG_DSPARK_DIET").as_deref() != Ok("0");
-    let dspark_fp4_tc = std::env::var("WENFENG_DSPARK_FP4_TC").as_deref() != Ok("0");
-    let smallm_tc = std::env::var("WENFENG_SMALLM_TC").as_deref() != Ok("0");
-    let async_mhc = std::env::var("WENFENG_ASYNC_MHC").as_deref() != Ok("0");
+    let idx_2lvl = std::env::var("WENFENG_IDX_2LVL").as_deref() == Ok("1");
     let vmm_kv = std::env::var("WENFENG_VMM_KV").as_deref() != Ok("0");
     let mut flags = 0u64;
     for (bit, on) in [
@@ -415,17 +294,14 @@ fn collect_local_agree_fingerprint(cfg: &ClusterNodeConfig) -> ClusterAgreeFinge
         (2, prefill_quest),
         (3, idx_2lvl),
         (4, env.seg_graph),
-        (5, env.ag4_on),
-        (6, env.tree_dspark),
-        (7, env.w2_f16_band_on),
-        (8, env.w2_det_i32),
+        (5, true),  // ag4_on
+        (7, true),  // w2_f16_band_on
+        (8, false), // w2_det_i32
         (9, env.chain2_on),
-        (10, dspark_diet),
-        (11, dspark_fp4_tc),
-        (12, smallm_tc),
-        (13, async_mhc),
+        (12, true), // smallm_tc
+        (13, true), // async_mhc
         (14, vmm_kv),
-        (15, env.dspark_multi_graph),
+        (15, true), // dspark_multi_graph
     ] {
         if on {
             flags |= 1u64 << bit;
@@ -445,7 +321,7 @@ fn collect_local_agree_fingerprint(cfg: &ClusterNodeConfig) -> ClusterAgreeFinge
         binv_max_m: local_binv_u32,
         model_index_hash: fnv1a_file_or_zero(&idx_path),
         ced_replay_win: env.ced_replay_win as u32,
-        ag4_max_m: env.ag4_max_m as u32,
+        ag4_max_m: 512,
     }
 }
 
@@ -538,7 +414,7 @@ pub(crate) fn verify_wfc2_frame(rank: i32, agree: &[u8; 64], local: &ClusterAgre
     }
     if head.ag4_max_m != local.ag4_max_m {
         return Err(format!(
-            "rank {rank} WENFENG_AG4_MAX_M mismatch vs rank 0 (local={}, head={})",
+            "rank {rank} AG4 max_m mismatch vs rank 0 (local={}, head={})",
             local.ag4_max_m, head.ag4_max_m
         ));
     }
@@ -724,6 +600,7 @@ pub struct ResidentClusterEngine {
     engram_reader: Option<EngramUringReader>,
     #[cfg(target_os = "linux")]
     engram_worker: Option<PersistentEngramWorker>,
+    last_engram_t4: std::cell::Cell<[i32; 4]>,
     ring: Ring4Session,
     #[cfg(target_os = "linux")]
     gpu: *mut std::ffi::c_void,
@@ -733,8 +610,6 @@ pub struct ResidentClusterEngine {
     pub gpu_bytes_allocated: u64,
     pub boot_sec: f64,
     dspark_enabled: bool,
-    dspark_hot_base_local: i32,
-    dspark_hot_active: bool,
     sp4_enabled: bool,
     pad_slot: i32,
     max_kv_pages: usize,
@@ -759,7 +634,6 @@ pub struct ResidentClusterEngine {
     pending_next_l1: Option<PendingNextL1>,
     prefetched_l1: Option<PrefetchedL1>,
     tiered_kv: TieredKvStore,
-    tree_active: bool,
     active_batch_has_plugins: bool,
     active_batch_has_lora: bool,
     last_uniform_plugins: Option<(i32, u32, i32, u32, usize)>,
@@ -1028,7 +902,6 @@ impl ResidentClusterEngine {
             // 3. Load Built-in 3-Layer D-Spark MTP Speculative Decoder (`mtp.0/1/2` + Markov Head)
             let dspark_want = std::env::var("WENFENG_DSPARK").map(|v| v != "0").unwrap_or(true);
             let mut dspark_enabled = false;
-            let mut dspark_hot_base_local = 0i32;
             if dspark_want && pack.has_optional(&mut ring, "mtp.0.main_proj.weight")? {
                 let mp_w = pack.read_replicated_raw_exact(&mut ring, "mtp.0.main_proj.weight", 5120 * 15360)?;
                 let mp_s = pack.read_replicated_scale_exact(&mut ring, "mtp.0.main_proj.scale", 160 * 480)?;
@@ -1056,50 +929,6 @@ impl ResidentClusterEngine {
                 if rc != 0 {
                     unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
                     return Err(format!("load D-Spark globals failed rc={rc}"));
-                }
-                // Optional Zero-Asset Strided Hot-Vocab Draft Head (opt-in via WENFENG_DSPARK_HOT_VOCAB=49152|65536).
-                // Default is 0 (full 129,280 vocab): DeepSeek-V4.1-Flash places 58.2% of ASCII/English words at
-                // token IDs >= 49,152, so capping D-Spark to 49,152 drops speculative acceptance by ~10-19%!
-                let c1_int8_force = std::env::var("WENFENG_C1_HEAD_INT8").as_deref() == Ok("1");
-                let hot_v_cfg: usize = if c1_int8_force {
-                    0
-                } else {
-                    std::env::var("WENFENG_DSPARK_HOT_VOCAB")
-                        .ok()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(0)
-                };
-                if hot_v_cfg >= 8192 && hot_v_cfg <= 128_768 && (hot_v_cfg & 255) == 0 {
-                    let hot_head_b = pack.read_strided_hot_rows(&mut ring, "head.weight", HIDDEN_SIZE * 2, hot_v_cfg)?;
-                    let hot_mk_b = if mk_hd.is_some() {
-                        Some(pack.read_strided_hot_rows(&mut ring, "mtp.2.markov_head.head.weight", 256 * 2, hot_v_cfg)?)
-                    } else {
-                        None
-                    };
-                    let hot_base_loc = (hot_v_cfg / 4) as i32;
-                    let hot_v_loc = hot_base_loc + 128; // +512 special tokens / 4 ranks
-                    let hrc = unsafe {
-                        wenfeng_kernels::nr_engine_load_dspark_hot_vocab(
-                            gpu,
-                            hot_base_loc,
-                            hot_v_loc,
-                            hot_head_b.as_ptr(),
-                            hot_mk_b.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
-                        )
-                    };
-                    if hrc != 0 {
-                        return Err(format!(
-                            "rank {} failed loading opt-in WENFENG_DSPARK_HOT_VOCAB={} (rc={hrc}); aborting to avoid cross-rank vocab desync",
-                            cfg.rank, hot_v_cfg
-                        ));
-                    }
-                    dspark_hot_base_local = hot_base_loc;
-                    if cfg.rank == 0 {
-                        eprintln!(
-                            "[WenFeng rank=0] Loaded Zero-Asset Strided Hot-Vocab Draft Head ({} + 512 specials = {} rows/rank, 2.6x faster D-Spark, 100% lossless target)",
-                            hot_v_cfg, hot_v_loc
-                        );
-                    }
                 }
                 // Load native DeepSeek-V4.1 `mtp.2.confidence_head` (`[5377] f32`, 21.5 KB) directly from HF Safetensors
                 if let Some(wf) = pack.read_dspark_confidence_head(&mut ring)? {
@@ -1374,6 +1203,7 @@ impl ResidentClusterEngine {
                 engram_hash,
                 engram_reader: engram_reader_opt,
                 engram_worker: engram_worker_opt,
+                last_engram_t4: std::cell::Cell::new([2; 4]),
                 ring,
                 gpu,
                 vision_ctx,
@@ -1381,8 +1211,6 @@ impl ResidentClusterEngine {
                 gpu_bytes_allocated,
                 boot_sec,
                 dspark_enabled,
-                dspark_hot_base_local,
-                dspark_hot_active: false,
                 sp4_enabled,
                 pad_slot: cfg.max_slots as i32,
                 max_kv_pages: cfg.max_kv_pages,
@@ -1422,7 +1250,6 @@ impl ResidentClusterEngine {
                     let id_digest = wenfeng_pack::sha256_bytes(&id_buf);
                     TieredKvStore::new_with_identity(cfg.rank as usize, 4, l2_mib, Some(&l3_dir), l3_mib, id_digest)
                 },
-                tree_active: false,
                 active_batch_has_plugins: false,
                 active_batch_has_lora: false,
                 last_uniform_plugins: None,
@@ -1680,10 +1507,6 @@ impl ResidentClusterEngine {
 
     pub fn dspark_enabled(&self) -> bool {
         self.dspark_enabled
-    }
-
-    pub fn is_lossless(&self) -> bool {
-        self.mode == PrecisionMode::Lossless
     }
 
     pub fn has_vision(&self) -> bool {
@@ -2614,7 +2437,7 @@ impl ResidentClusterEngine {
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok())
                     .map(|ms| ms.clamp(80, 1000).saturating_mul(1000))
-                    .unwrap_or(220_000)
+                    .unwrap_or(620_000)
             });
             select_ilv_plan_code(m, self.ilv_layer_us_ewma_16k, target_us)
         } else {
@@ -2698,25 +2521,6 @@ impl ResidentClusterEngine {
 
     /// Runs 3-layer D-Spark + Markov Head drafting (`blk` = 5 or 7 tokens) with optional Coupled Gumbel-Max (`KL=0`).
     /// Returns the global hot-vocab token ID boundary (e.g. `49152`), or `0` if hot-vocab is disabled.
-    #[inline]
-    pub fn dspark_hot_vocab_limit(&self) -> i32 {
-        if self.dspark_hot_base_local > 0 { self.dspark_hot_base_local * 4 } else { 0 }
-    }
-
-    /// Dynamically toggles D-Spark hot-vocab mode locally (bit 31 of `CMD_OP_DSPARK_DRAFT*` propagates it
-    /// to workers with 0 extra RDMA calls!).
-    #[inline]
-    pub fn set_dspark_hot_active(&mut self, active: bool) {
-        let eff = active && self.dspark_hot_base_local > 0;
-        if self.dspark_hot_active != eff {
-            self.dspark_hot_active = eff;
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let _ = wenfeng_kernels::nr_engine_set_dspark_hot_active(self.gpu, if eff { 1 } else { 0 });
-            }
-        }
-    }
-
     pub fn dspark_draft_head_k_sampled(
         &mut self,
         slot: i32,
@@ -2727,8 +2531,7 @@ impl ResidentClusterEngine {
         base_seed: u64,
     ) -> Result<Vec<i32>, String> {
         let blk_eff = if blk == 7 { 7i32 } else { DSPARK_BLOCK_SIZE as i32 };
-        let hot_bit = if self.dspark_hot_active { 0x8000_0000u32 } else { 0u32 };
-        let packed_slot = ((slot as u32) & 0xFFFF) | (((blk_eff as u32) & 0x7FFF) << 16) | hot_bit;
+        let packed_slot = ((slot as u32) & 0xFFFF) | (((blk_eff as u32) & 0x7FFF) << 16);
         let mut hdr = [0u8; 16];
         if inv_temp > 0.0 {
             hdr[0..4].copy_from_slice(&CMD_OP_DSPARK_DRAFT_SAMPLED.to_le_bytes());
@@ -2751,17 +2554,6 @@ impl ResidentClusterEngine {
         }
     }
 
-    pub fn dspark_draft_head_k(&mut self, slot: i32, anchor_tok: i32, anchor_pos: i32, blk: usize) -> Result<Vec<i32>, String> {
-        self.dspark_draft_head_k_sampled(slot, anchor_tok, anchor_pos, blk, 0.0, 0)
-    }
-
-    pub fn dspark_draft_head(&mut self, slot: i32, anchor_tok: i32, anchor_pos: i32) -> Result<[i32; DSPARK_BLOCK_SIZE], String> {
-        let v = self.dspark_draft_head_k(slot, anchor_tok, anchor_pos, DSPARK_BLOCK_SIZE)?;
-        let mut out = [0i32; DSPARK_BLOCK_SIZE];
-        out.copy_from_slice(&v[..DSPARK_BLOCK_SIZE]);
-        Ok(out)
-    }
-
     /// Commits `n_keep` (1..=verify_len) accepted verify tokens, rolls back rejected SWA/CSA2 KV,
     /// and seeds ONLY the accepted taps into the 3-layer D-Spark window cache across all 4 ranks!
     pub fn spec_commit_head(&mut self, slot: i32, base_pos: i32, n_keep: i32, verify_len: i32) -> Result<(), String> {
@@ -2775,8 +2567,9 @@ impl ResidentClusterEngine {
         self.execute_spec_commit_local(slot, base_pos, n_keep, verify_len)
     }
 
-    /// 3-Branch Static-Mask Tree-DSpark Drafting (`A:5 + B@pos0:3 + C@pos1:3 <= 11`, or `CHAIN2:10`)!
+    /// Pre-warms Rank 0's Engram S3-FIFO cache for anchor/draft tokens during D-Spark Markov steps.
     pub fn warm_engram_anchor_head(&self, toks4: [i32; 4]) {
+        self.last_engram_t4.set(toks4);
         #[cfg(target_os = "linux")]
         if self.rank == 0 {
             if let Some(ref w) = self.engram_worker {
@@ -2786,40 +2579,6 @@ impl ResidentClusterEngine {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = toks4;
-    }
-
-    pub fn dspark_draft_tree_head_sampled(
-        &mut self,
-        slot: i32,
-        anchor_tok: i32,
-        anchor_pos: i32,
-        blk: usize,
-        inv_temp: f32,
-        base_seed: u64,
-    ) -> Result<TreeDraft, String> {
-        let blk_eff = if blk == 7 { 7i32 } else { DSPARK_BLOCK_SIZE as i32 };
-        let hot_bit = if self.dspark_hot_active { 0x8000_0000u32 } else { 0u32 };
-        let packed_slot = ((slot as u32) & 0xFFFF) | (((blk_eff as u32) & 0x7FFF) << 16) | hot_bit;
-        let mut hdr = [0u8; 16];
-        if inv_temp > 0.0 {
-            hdr[0..4].copy_from_slice(&CMD_OP_DSPARK_DRAFT_TREE_SAMPLED.to_le_bytes());
-            hdr[4..8].copy_from_slice(&packed_slot.to_le_bytes());
-            hdr[8..12].copy_from_slice(&anchor_tok.to_le_bytes());
-            hdr[12..16].copy_from_slice(&anchor_pos.to_le_bytes());
-            self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd DSPARK_DRAFT_TREE_SAMPLED hdr rc={e}"))?;
-            let mut extra = [0u8; 12];
-            extra[0..4].copy_from_slice(&inv_temp.to_le_bytes());
-            extra[4..12].copy_from_slice(&base_seed.to_le_bytes());
-            self.ring.bcast_cmd(&mut extra).map_err(|e| format!("bcast_cmd DSPARK_DRAFT_TREE_SAMPLED extra rc={e}"))?;
-            self.execute_dspark_draft_tree_local_sampled(slot, anchor_tok, anchor_pos, blk_eff as usize, inv_temp, base_seed)
-        } else {
-            hdr[0..4].copy_from_slice(&CMD_OP_DSPARK_DRAFT_TREE.to_le_bytes());
-            hdr[4..8].copy_from_slice(&packed_slot.to_le_bytes());
-            hdr[8..12].copy_from_slice(&anchor_tok.to_le_bytes());
-            hdr[12..16].copy_from_slice(&anchor_pos.to_le_bytes());
-            self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd DSPARK_DRAFT_TREE rc={e}"))?;
-            self.execute_dspark_draft_tree_local_sampled(slot, anchor_tok, anchor_pos, blk_eff as usize, 0.0, 0)
-        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2837,7 +2596,7 @@ impl ResidentClusterEngine {
     }
 
     /// Pre-fires Rank 0's `io_uring` L1/L14 Engram reads for the upcoming verify batch BEFORE
-    /// `set_tree_meta_head` / `set_batch_plugins_head` / `CMD_OP_STEP` RDMA broadcast + `embed` + `L0`!
+    /// `set_batch_plugins_head` / `CMD_OP_STEP` RDMA broadcast + `embed` + `L0`!
     pub fn prefire_engram_decode_pair_head(&mut self, engram_toks4: &[[i32; 4]]) {
         #[cfg(target_os = "linux")]
         {
@@ -2884,76 +2643,6 @@ impl ResidentClusterEngine {
         let _ = engram_toks4;
     }
 
-    pub fn set_tree_meta_head(
-        &mut self,
-        a_end: i32,
-        batch_p0: i32,
-        map_256: &[i8; 256],
-        parent_16: &[i8; 16],
-        br_16: &[i8; 16],
-        fork_depth_8: &[i8; 8],
-    ) -> Result<(), String> {
-        let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&CMD_OP_SET_TREE_META.to_le_bytes());
-        hdr[4..8].copy_from_slice(&a_end.to_le_bytes());
-        hdr[8..12].copy_from_slice(&batch_p0.to_le_bytes());
-        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd SET_TREE_META hdr rc={e}"))?;
-        if a_end > 0 {
-            let mut body = [0u8; 296];
-            for i in 0..256 { body[i] = map_256[i] as u8; }
-            for i in 0..16  { body[256 + i] = parent_16[i] as u8; }
-            for i in 0..16  { body[272 + i] = br_16[i] as u8; }
-            for i in 0..8   { body[288 + i] = fork_depth_8[i] as u8; }
-            self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd SET_TREE_META body rc={e}"))?;
-        }
-        self.tree_active = a_end > 0;
-        #[cfg(target_os = "linux")]
-        unsafe {
-            let rc = wenfeng_kernels::nr_engine_set_tree_meta(
-                self.gpu, a_end, batch_p0, map_256.as_ptr(), parent_16.as_ptr(), br_16.as_ptr(), fork_depth_8.as_ptr(),
-            );
-            if rc != 0 { return Err(format!("set_tree_meta rc={rc}")); }
-        }
-        Ok(())
-    }
-
-    pub fn tree_commit_head(
-        &mut self,
-        slot: i32,
-        base_pos: i32,
-        win_rows: &[i32],
-        a_end: i32,
-        won_alt_branch: bool,
-    ) -> Result<(), String> {
-        if win_rows.is_empty() {
-            return Err("tree_commit_head called with empty win_rows".into());
-        }
-        let n_keep = win_rows.len().clamp(1, 16) as i32;
-        let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&CMD_OP_TREE_COMMIT.to_le_bytes());
-        hdr[4..8].copy_from_slice(&slot.to_le_bytes());
-        hdr[8..12].copy_from_slice(&base_pos.to_le_bytes());
-        let packed = (n_keep as u32 & 0xFF)
-            | (((a_end as u32) & 0xFF) << 8)
-            | ((if won_alt_branch { 1u32 } else { 0u32 }) << 16);
-        hdr[12..16].copy_from_slice(&packed.to_le_bytes());
-        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd TREE_COMMIT hdr rc={e}"))?;
-        let mut body = vec![0u8; (n_keep as usize) * 4];
-        for (i, &r) in win_rows.iter().take(n_keep as usize).enumerate() {
-            body[i * 4..(i + 1) * 4].copy_from_slice(&r.to_le_bytes());
-        }
-        self.ring.bcast_cmd(&mut body).map_err(|e| format!("bcast_cmd TREE_COMMIT body rc={e}"))?;
-        self.tree_active = false;
-        #[cfg(target_os = "linux")]
-        unsafe {
-            let rc = wenfeng_kernels::nr_engine_tree_commit(
-                self.gpu, slot, base_pos, n_keep, a_end, win_rows.as_ptr(), if won_alt_branch { 1 } else { 0 },
-            );
-            if rc != 0 { return Err(format!("tree_commit rc={rc}")); }
-        }
-        Ok(())
-    }
-
     /// Multi-Slot Batched 3-Layer D-Spark + Coupled Gumbel-Max (`KL=0`) drafting for `B = 1..32` concurrent slots!
     pub fn dspark_draft_multi_head_k_sampled_steps(
         &mut self,
@@ -2977,8 +2666,7 @@ impl ResidentClusterEngine {
             return Ok(vec![self.dspark_draft_head_k_sampled(slots[0], anchor_toks[0], anchor_pos[0], blk_eff, it, sd)?]);
         }
         let sampled = inv_temps.is_some() && base_seeds.is_some();
-        let hot_bit = if self.dspark_hot_active { 0x8000_0000u32 } else { 0u32 };
-        let blk_wire = (blk_eff as u32) | hot_bit;
+        let blk_wire = blk_eff as u32;
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&(if sampled { CMD_OP_DSPARK_DRAFT_MULTI_SAMPLED } else { CMD_OP_DSPARK_DRAFT_MULTI }).to_le_bytes());
         hdr[4..8].copy_from_slice(&(b as i32).to_le_bytes());
@@ -3032,20 +2720,6 @@ impl ResidentClusterEngine {
         blk: usize,
     ) -> Result<Vec<Vec<i32>>, String> {
         self.dspark_draft_multi_head_k_sampled_steps(slots, anchor_toks, anchor_pos, blk, blk, None, None)
-    }
-
-    pub fn dspark_draft_multi_head(
-        &mut self,
-        slots: &[i32],
-        anchor_toks: &[i32],
-        anchor_pos: &[i32],
-    ) -> Result<Vec<[i32; DSPARK_BLOCK_SIZE]>, String> {
-        let v = self.dspark_draft_multi_head_k(slots, anchor_toks, anchor_pos, DSPARK_BLOCK_SIZE)?;
-        Ok(v.into_iter().map(|r| {
-            let mut a = [0i32; DSPARK_BLOCK_SIZE];
-            a.copy_from_slice(&r[..DSPARK_BLOCK_SIZE]);
-            a
-        }).collect())
     }
 
     /// Multi-Slot Speculative Commit: rolls back rejected SWA/CSA2 KV and seeds accepted taps for all `B` slots!
@@ -3247,8 +2921,8 @@ impl ResidentClusterEngine {
             return Ok(());
         }
         let m = if now_active { lora_ids.len() } else { 0 };
-        if m > 32768 {
-            return Err(format!("set_batch_plugins_head m={m} exceeds max SP4 plugin batch 32768"));
+        if m > MAX_STEP_BATCH {
+            return Err(format!("set_batch_plugins_head m={m} exceeds max SP4 plugin batch {MAX_STEP_BATCH}"));
         }
         let is_uniform = m > 0
             && lora_ids.iter().all(|&x| x == lora_ids[0])
@@ -3901,8 +3575,6 @@ impl ResidentClusterEngine {
                 CMD_OP_DSPARK_DRAFT | CMD_OP_DSPARK_DRAFT_SAMPLED => {
                     let packed = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
                     let slot = (packed & 0xFFFF) as i32;
-                    let want_hot = (packed & 0x8000_0000u32) != 0;
-                    self.set_dspark_hot_active(want_hot);
                     let blk_raw = ((packed >> 16) & 0x7FFF) as usize;
                     let blk = if blk_raw == 7 { 7 } else { DSPARK_BLOCK_SIZE };
                     let anchor_tok = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
@@ -3927,76 +3599,10 @@ impl ResidentClusterEngine {
                     let verify_len = ((packed >> 16) & 0xFFFF) as i32;
                     self.execute_spec_commit_local(slot, base_pos, n_keep, verify_len)?;
                 }
-                CMD_OP_DSPARK_DRAFT_TREE | CMD_OP_DSPARK_DRAFT_TREE_SAMPLED => {
-                    let packed = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-                    let slot = (packed & 0xFFFF) as i32;
-                    let want_hot = (packed & 0x8000_0000u32) != 0;
-                    self.set_dspark_hot_active(want_hot);
-                    let blk_raw = ((packed >> 16) & 0x7FFF) as usize;
-                    let blk = if blk_raw == 7 { 7 } else { DSPARK_BLOCK_SIZE };
-                    let anchor_tok = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
-                    let anchor_pos = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
-                    let (inv_temp, base_seed) = if op == CMD_OP_DSPARK_DRAFT_TREE_SAMPLED {
-                        let mut extra = [0u8; 12];
-                        self.ring.bcast_cmd(&mut extra).map_err(|e| format!("worker recv DSPARK_DRAFT_TREE_SAMPLED extra rc={e}"))?;
-                        (
-                            f32::from_le_bytes(extra[0..4].try_into().unwrap()),
-                            u64::from_le_bytes(extra[4..12].try_into().unwrap()),
-                        )
-                    } else {
-                        (0.0f32, 0u64)
-                    };
-                    let _ = self.execute_dspark_draft_tree_local_sampled(slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed)?;
-                }
-                CMD_OP_SET_TREE_META => {
-                    let a_end = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
-                    let batch_p0 = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
-                    let mut map_256 = [0i8; 256];
-                    let mut parent_16 = [-1i8; 16];
-                    let mut br_16 = [0i8; 16];
-                    let mut fork_depth_8 = [0i8; 8];
-                    if a_end > 0 {
-                        let mut body = [0u8; 296];
-                        self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv SET_TREE_META body rc={e}"))?;
-                        for i in 0..256 { map_256[i] = body[i] as i8; }
-                        for i in 0..16  { parent_16[i] = body[256 + i] as i8; }
-                        for i in 0..16  { br_16[i] = body[272 + i] as i8; }
-                        for i in 0..8   { fork_depth_8[i] = body[288 + i] as i8; }
-                    }
-                    self.tree_active = a_end > 0;
-                    #[cfg(target_os = "linux")]
-                    unsafe {
-                        let rc = wenfeng_kernels::nr_engine_set_tree_meta(
-                            self.gpu, a_end, batch_p0, map_256.as_ptr(), parent_16.as_ptr(), br_16.as_ptr(), fork_depth_8.as_ptr(),
-                        );
-                        if rc != 0 { return Err(format!("worker set_tree_meta rc={rc}")); }
-                    }
-                }
-                CMD_OP_TREE_COMMIT => {
-                    let slot = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
-                    let base_pos = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
-                    let packed = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
-                    let n_keep = (packed & 0xFF) as i32;
-                    let a_end = ((packed >> 8) & 0xFF) as i32;
-                    let won_alt = ((packed >> 16) & 1) as i32;
-                    let mut body = vec![0u8; (n_keep as usize) * 4];
-                    self.ring.bcast_cmd(&mut body).map_err(|e| format!("worker recv TREE_COMMIT body rc={e}"))?;
-                    let win_rows: Vec<i32> = body.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
-                    self.tree_active = false;
-                    #[cfg(target_os = "linux")]
-                    unsafe {
-                        let rc = wenfeng_kernels::nr_engine_tree_commit(
-                            self.gpu, slot, base_pos, n_keep, a_end, win_rows.as_ptr(), won_alt,
-                        );
-                        if rc != 0 { return Err(format!("worker tree_commit rc={rc}")); }
-                    }
-                }
                 CMD_OP_DSPARK_DRAFT_MULTI | CMD_OP_DSPARK_DRAFT_MULTI_SAMPLED => {
                     let sampled = op == CMD_OP_DSPARK_DRAFT_MULTI_SAMPLED;
                     let b = i32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
                     let blk_wire = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-                    let want_hot = (blk_wire & 0x8000_0000u32) != 0;
-                    self.set_dspark_hot_active(want_hot);
                     let blk_raw = (blk_wire & 0x7FFF_FFFFu32) as usize;
                     let steps_raw = i32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
                     let blk = match blk_raw { 2 => 2usize, 3 => 3usize, 9 => 9usize, 7 => 7usize, _ => DSPARK_BLOCK_SIZE };
@@ -4566,21 +4172,7 @@ impl ResidentClusterEngine {
 
     #[inline]
     fn dspark_local_to_global(&self, loc_id: i32) -> i32 {
-        let eff_hot = if self.dspark_hot_active { self.dspark_hot_base_local } else { 0 };
-        Self::dspark_local_to_global_raw(self.rank, eff_hot, loc_id)
-    }
-
-    #[inline]
-    fn dspark_local_to_global_raw(rank: i32, hot_base_local: i32, loc_id: i32) -> i32 {
-        if hot_base_local > 0 {
-            if loc_id < hot_base_local {
-                loc_id * 4 + rank
-            } else {
-                128_768 + (loc_id - hot_base_local) * 4 + rank
-            }
-        } else {
-            rank * (VOCAB_LOCAL as i32) + loc_id
-        }
+        self.rank * (VOCAB_LOCAL as i32) + loc_id
     }
 
     fn execute_dspark_draft_local_k_sampled(
@@ -4615,8 +4207,7 @@ impl ResidentClusterEngine {
             };
             if full_rc == 0 {
                 self.ring.mailbox_serve_ag4(6).map_err(|e| format!("MB dspark full: {e}"))?;
-                let sc = unsafe { wenfeng_kernels::nr_engine_stream_sync(self.gpu) };
-                if sc != 0 { return Err(format!("dspark_full sync rc={sc}")); }
+                // Markov j=0 executes on the same c->stream and syncs on its own D2H; skip redundant pre-Markov sync!
             } else {
                 for mid in 0..3i32 {
                     let rc = unsafe {
@@ -4636,14 +4227,18 @@ impl ResidentClusterEngine {
                 if rc != 0 { return Err(format!("dspark_base_logits_k rc={rc}")); }
             }
 
-            // Per-Step Marginal `mtp.2.confidence_head` Pruning on C=1 (`j >= 3` floor, tau=0.22/0.20)!
-            let surv_tau_c1: f32 = rcfg.surv_tau_c1.unwrap_or(if inv_temp > 0.0 { 0.20 } else { 0.22 });
-            // 2-Round Auto-Chained D-Spark (`CHAIN2`: 5+5 = 10 neural draft tokens on C=1!)
+            // Cumulative-survival `mtp.2.confidence_head` pruning on C=1 (`j >= 1` floor):
+            // empirically verified peak across prose/code/structured on 384-expert Top-6 MoE.
+            let surv_tau_c1: f32 = 0.08;
+            let cum_surv_tau_c1: f32 = if inv_temp > 0.0 { 0.10 } else { 0.08 };
             let chain2_on = rcfg.chain2_on;
-            let chain2_tau: f32 = rcfg.chain2_tau.unwrap_or(if inv_temp > 0.0 { 0.46 } else { 0.38 });
+            let chain2_cum_tau: f32 = if inv_temp > 0.0 { 0.30 } else { 0.24 };
+            let chain2_r2_cum_tau: f32 = 0.14;
+            let anc_t4 = self.last_engram_t4.get();
+            let (anc_p1, anc_p2) = if anc_t4[0] == anchor_tok { (anc_t4[1], anc_t4[2]) } else { (2, 2) };
             let mut drafts = Vec::with_capacity(if blk == DSPARK_BLOCK_SIZE && chain2_on { 10 } else { blk });
             let mut prev_tok = anchor_tok;
-            let mut last_conf = 0.0f32;
+            let mut cum_surv = 1.0f32;
             let mut send_b = [0u8; 12];
             let mut recv_4x = [0u8; 48];
             for j in 0..blk {
@@ -4658,8 +4253,7 @@ impl ResidentClusterEngine {
                 let rc = unsafe {
                     wenfeng_kernels::nr_engine_dspark_markov_step_conf_sampled(
                         self.gpu, blk as i32, j as i32, prev_tok, inv_temp, step_seed,
-                        &mut loc_id, &mut loc_lg,
-                        if surv_tau_c1 > 0.0 || chain2_on { &mut conf_p } else { ptr::null_mut() },
+                        &mut loc_id, &mut loc_lg, &mut conf_p,
                     )
                 };
                 if rc != 0 { return Err(format!("dspark_markov_step_conf_sampled j={j} rc={rc}")); }
@@ -4680,15 +4274,24 @@ impl ResidentClusterEngine {
                     }
                 }
                 let r0_conf = f32::from_le_bytes(recv_4x[8..12].try_into().unwrap()).clamp(0.0, 1.0);
-                last_conf = r0_conf;
-                if j >= 3 && surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1 {
+                let next_surv = cum_surv * r0_conf;
+                if j >= 1 && (next_surv < cum_surv_tau_c1 || r0_conf < surv_tau_c1) {
                     break;
                 }
+                cum_surv = next_surv;
                 drafts.push(best_id);
                 prev_tok = best_id;
+                let dl = drafts.len();
+                let w_t4 = match dl {
+                    1 => [drafts[0], anchor_tok, anc_p1, anc_p2],
+                    2 => [drafts[1], drafts[0], anchor_tok, anc_p1],
+                    3 => [drafts[2], drafts[1], drafts[0], anchor_tok],
+                    _ => [drafts[dl - 1], drafts[dl - 2], drafts[dl - 3], drafts[dl - 4]],
+                };
+                self.warm_engram_anchor_head(w_t4);
             }
             if chain2_on && full_rc == 0 && blk == DSPARK_BLOCK_SIZE && drafts.len() == DSPARK_BLOCK_SIZE
-                && last_conf >= chain2_tau && prev_tok != 1 && prev_tok != 2
+                && cum_surv >= chain2_cum_tau && prev_tok != 1 && prev_tok != 2
             {
                 let rc2 = unsafe {
                     wenfeng_kernels::nr_engine_dspark_embed_k(
@@ -4703,8 +4306,7 @@ impl ResidentClusterEngine {
                     };
                     if f2_rc == 0 {
                         self.ring.mailbox_serve_ag4(6).map_err(|e| format!("MB dspark chain2: {e}"))?;
-                        let sc2 = unsafe { wenfeng_kernels::nr_engine_stream_sync(self.gpu) };
-                        if sc2 != 0 { return Err(format!("dspark_chain2 sync rc={sc2}")); }
+                        let mut cum_r2 = cum_surv;
                         for j in 0..DSPARK_BLOCK_SIZE {
                             let mut loc_id = 0i32;
                             let mut loc_lg = 0.0f32;
@@ -4738,524 +4340,22 @@ impl ResidentClusterEngine {
                                 }
                             }
                             let r0_conf = f32::from_le_bytes(recv_4x[8..12].try_into().unwrap()).clamp(0.0, 1.0);
-                            if j >= 1 && r0_conf < 0.30 {
+                            cum_r2 *= r0_conf;
+                            if j >= 1 && (cum_r2 < chain2_r2_cum_tau || r0_conf < 0.15) {
                                 break;
                             }
                             drafts.push(best_id);
                             prev_tok = best_id;
+                            let dl = drafts.len();
+                            if dl >= 4 {
+                                self.warm_engram_anchor_head([drafts[dl - 1], drafts[dl - 2], drafts[dl - 3], drafts[dl - 4]]);
+                            }
                             if best_id == 1 || best_id == 2 { break; }
                         }
                     }
                 }
             }
             Ok(drafts)
-        }
-    }
-
-    fn execute_dspark_draft_tree_local_sampled(
-        &mut self,
-        slot: i32,
-        anchor_tok: i32,
-        anchor_pos: i32,
-        blk: usize,
-        inv_temp: f32,
-        base_seed: u64,
-    ) -> Result<TreeDraft, String> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed);
-            return Err("requires Linux".into());
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let rcfg = rt_env();
-            let tree_on = rcfg.tree_dspark;
-            if !tree_on || blk != DSPARK_BLOCK_SIZE {
-                let branch_a = self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed)?;
-                return Ok(TreeDraft { branch_a, ..Default::default() });
-            }
-            let t_dsp_beg = if self.rank == 0 && rcfg.dec_prof {
-                Some(Instant::now())
-            } else {
-                None
-            };
-            let rc = unsafe { wenfeng_kernels::nr_engine_dspark_embed_k(self.gpu, anchor_tok, anchor_pos, blk as i32) };
-            if rc != 0 { return Err(format!("dspark_embed_k tree rc={rc}")); }
-            let full_rc = unsafe { wenfeng_kernels::nr_engine_dspark_launch_full_k(self.gpu, slot, anchor_pos, blk as i32) };
-            if full_rc == 0 {
-                self.ring.mailbox_serve_ag4(6).map_err(|e| format!("MB dspark tree: {e}"))?;
-                // Markov j=0 executes on the same c->stream and syncs on its own D2H; skip redundant pre-Markov sync!
-            } else {
-                let branch_a = self.execute_dspark_draft_local_k_sampled(slot, anchor_tok, anchor_pos, blk, inv_temp, base_seed)?;
-                return Ok(TreeDraft { branch_a, ..Default::default() });
-            }
-
-            let t_dsp_3l_end = if t_dsp_beg.is_some() { Some(Instant::now()) } else { None };
-            let surv_min_j_c1: usize = rcfg.surv_min_j_c1;
-            let surv_tau_c1: f32 = rcfg.surv_tau_c1.unwrap_or(0.06);
-            let cum_surv_tau_c1: f32 = rcfg.cum_surv_tau_c1;
-            let c1_tree_max_m: usize = rcfg.c1_tree_max_m;
-            let chain2_on = rcfg.chain2_on;
-            let chain2_cum_tau: f32 = rcfg.chain2_cum_tau.unwrap_or(if inv_temp > 0.0 { 0.40 } else { 0.35 });
-            let chain2_r2_cum_tau: f32 = rcfg.chain2_r2_cum_tau;
-            let tree_ev_tau: f32 = rcfg.tree_ev_tau;
-            let tree_c_on = rcfg.tree_c_on;
-            let ratio_gate_on = rcfg.ratio_gate_on;
-            let step_ms_base = rcfg.ratio_step_base_ms;
-            let step_ms_slope = rcfg.ratio_step_slope_ms;
-            let step_ms_of = |m: usize| -> f32 { step_ms_base + step_ms_slope * (m as f32) };
-            let want_top2 = tree_ev_tau < 0.99;
-
-            let mut branch_a = Vec::with_capacity(10);
-            let mut prev_tok = anchor_tok;
-            let mut conf0 = 1.0f32;
-            let mut conf1 = 1.0f32;
-            let mut conf2 = 1.0f32;
-            let mut cum_surv = 1.0f32;
-            let mut ev_toks = 1.0f32; // anchor always yields 1 verified token
-            let mut top2_id0 = -1i32;
-            let mut delta0 = 100.0f32;
-            let mut top3_id0 = -1i32;
-            let mut delta0_3 = 100.0f32;
-            let mut top2_id1 = -1i32;
-            let mut delta1 = 100.0f32;
-            let mut top2_id2 = -1i32;
-            let mut delta2 = 100.0f32;
-            let mut send28 = [0u8; 28];
-            let mut recv112 = [0u8; 112];
-            let mut send20 = [0u8; 20];
-            let mut recv80 = [0u8; 80];
-            let mut send12 = [0u8; 12];
-            let mut recv48 = [0u8; 48];
-
-            for j in 0..blk {
-                let step_seed = if inv_temp > 0.0 {
-                    base_seed.wrapping_add((j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                } else {
-                    0u64
-                };
-                if want_top2 && j == 0 {
-                    let (mut id1, mut lg1, mut id2, mut lg2, mut id3, mut lg3, mut conf_p) =
-                        (0i32, 0.0f32, 0i32, f32::NEG_INFINITY, 0i32, f32::NEG_INFINITY, 1.0f32);
-                    let rc = unsafe {
-                        wenfeng_kernels::nr_engine_dspark_markov_step_top3_conf_sampled(
-                            self.gpu, blk as i32, 0, prev_tok, inv_temp, step_seed,
-                            &mut id1, &mut lg1, &mut id2, &mut lg2, &mut id3, &mut lg3, &mut conf_p,
-                        )
-                    };
-                    if rc != 0 { return Err(format!("dspark_markov_top3 j=0 rc={rc}")); }
-                    let g1 = self.dspark_local_to_global(id1);
-                    let g2 = self.dspark_local_to_global(id2);
-                    let g3 = self.dspark_local_to_global(id3);
-                    send28[0..4].copy_from_slice(&g1.to_le_bytes());
-                    send28[4..8].copy_from_slice(&lg1.to_le_bytes());
-                    send28[8..12].copy_from_slice(&g2.to_le_bytes());
-                    send28[12..16].copy_from_slice(&lg2.to_le_bytes());
-                    send28[16..20].copy_from_slice(&g3.to_le_bytes());
-                    send28[20..24].copy_from_slice(&lg3.to_le_bytes());
-                    send28[24..28].copy_from_slice(&conf_p.to_le_bytes());
-                    self.ring.allgather_bytes(&send28, &mut recv112).map_err(|e| format!("AG dspark_t3 j=0: {e}"))?;
-                    let mut b1_id = 0i32; let mut b1_lg = f32::NEG_INFINITY;
-                    let mut b2_id = -1i32; let mut b2_lg = f32::NEG_INFINITY;
-                    let mut b3_id = -1i32; let mut b3_lg = f32::NEG_INFINITY;
-                    for r in 0..4 {
-                        let base = r * 28;
-                        for k in 0..3 {
-                            let off = base + k * 8;
-                            let tid = i32::from_le_bytes(recv112[off..off + 4].try_into().unwrap());
-                            let lg = f32::from_le_bytes(recv112[off + 4..off + 8].try_into().unwrap());
-                            if lg > b1_lg || (lg == b1_lg && tid < b1_id) {
-                                b3_id = b2_id; b3_lg = b2_lg;
-                                b2_id = b1_id; b2_lg = b1_lg;
-                                b1_id = tid;   b1_lg = lg;
-                            } else if tid != b1_id && (lg > b2_lg || (lg == b2_lg && tid < b2_id)) {
-                                b3_id = b2_id; b3_lg = b2_lg;
-                                b2_id = tid;   b2_lg = lg;
-                            } else if tid != b1_id && tid != b2_id && (lg > b3_lg || (lg == b3_lg && tid < b3_id)) {
-                                b3_id = tid;   b3_lg = lg;
-                            }
-                        }
-                    }
-                    let r0_conf = f32::from_le_bytes(recv112[24..28].try_into().unwrap()).clamp(0.0, 1.0);
-                    delta0 = b1_lg - b2_lg;
-                    cum_surv *= r0_conf;
-                    ev_toks += cum_surv;
-                    conf0 = r0_conf;
-                    top2_id0 = b2_id;
-                    top3_id0 = b3_id;
-                    delta0_3 = b1_lg - b3_lg;
-                    branch_a.push(b1_id);
-                    prev_tok = b1_id;
-                } else if want_top2 && (j == 1 || j == 2) {
-                    let (mut id1, mut lg1, mut id2, mut lg2, mut conf_p) = (0i32, 0.0f32, 0i32, f32::NEG_INFINITY, 1.0f32);
-                    let rc = unsafe {
-                        wenfeng_kernels::nr_engine_dspark_markov_step_top2_conf_sampled(
-                            self.gpu, blk as i32, j as i32, prev_tok, inv_temp, step_seed,
-                            &mut id1, &mut lg1, &mut id2, &mut lg2, &mut conf_p,
-                        )
-                    };
-                    if rc != 0 { return Err(format!("dspark_markov_top2 j={j} rc={rc}")); }
-                    let g1 = self.dspark_local_to_global(id1);
-                    let g2 = self.dspark_local_to_global(id2);
-                    send20[0..4].copy_from_slice(&g1.to_le_bytes());
-                    send20[4..8].copy_from_slice(&lg1.to_le_bytes());
-                    send20[8..12].copy_from_slice(&g2.to_le_bytes());
-                    send20[12..16].copy_from_slice(&lg2.to_le_bytes());
-                    send20[16..20].copy_from_slice(&conf_p.to_le_bytes());
-                    self.ring.allgather_bytes(&send20, &mut recv80).map_err(|e| format!("AG dspark_t2 j={j}: {e}"))?;
-                    let mut b1_id = 0i32;
-                    let mut b1_lg = f32::NEG_INFINITY;
-                    let mut b2_id = -1i32;
-                    let mut b2_lg = f32::NEG_INFINITY;
-                    for r in 0..4 {
-                        let base = r * 20;
-                        for k in 0..2 {
-                            let off = base + k * 8;
-                            let tid = i32::from_le_bytes(recv80[off..off + 4].try_into().unwrap());
-                            let lg = f32::from_le_bytes(recv80[off + 4..off + 8].try_into().unwrap());
-                            if lg > b1_lg || (lg == b1_lg && tid < b1_id) {
-                                b2_id = b1_id; b2_lg = b1_lg;
-                                b1_id = tid;   b1_lg = lg;
-                            } else if tid != b1_id && (lg > b2_lg || (lg == b2_lg && tid < b2_id)) {
-                                b2_id = tid;   b2_lg = lg;
-                            }
-                        }
-                    }
-                    let r0_conf = f32::from_le_bytes(recv80[16..20].try_into().unwrap()).clamp(0.0, 1.0);
-                    let cur_delta = b1_lg - b2_lg;
-                    let next_surv = cum_surv * r0_conf;
-                    if j == 1 {
-                        conf1 = r0_conf;
-                        top2_id1 = b2_id;
-                        delta1 = cur_delta;
-                    } else {
-                        conf2 = r0_conf;
-                        top2_id2 = b2_id;
-                        delta2 = cur_delta;
-                    }
-                    if j >= surv_min_j_c1
-                        && ((cum_surv_tau_c1 > 0.0 && next_surv < cum_surv_tau_c1) || (surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1))
-                    {
-                        break;
-                    }
-                    if ratio_gate_on && j >= 3 {
-                        let cur_m_a = 1 + branch_a.len();
-                        if (ev_toks + next_surv) / step_ms_of(cur_m_a + 1) <= ev_toks / step_ms_of(cur_m_a) {
-                            break;
-                        }
-                    }
-                    cum_surv = next_surv;
-                    ev_toks += cum_surv;
-                    branch_a.push(b1_id);
-                    prev_tok = b1_id;
-                } else {
-                    let (mut loc_id, mut loc_lg, mut conf_p) = (0i32, 0.0f32, 1.0f32);
-                    let rc = unsafe {
-                        wenfeng_kernels::nr_engine_dspark_markov_step_conf_sampled(
-                            self.gpu, blk as i32, j as i32, prev_tok, inv_temp, step_seed,
-                            &mut loc_id, &mut loc_lg, &mut conf_p,
-                        )
-                    };
-                    if rc != 0 { return Err(format!("dspark_markov_tree_a j={j} rc={rc}")); }
-                    let gid = self.dspark_local_to_global(loc_id);
-                    send12[0..4].copy_from_slice(&gid.to_le_bytes());
-                    send12[4..8].copy_from_slice(&loc_lg.to_le_bytes());
-                    send12[8..12].copy_from_slice(&conf_p.to_le_bytes());
-                    self.ring.allgather_bytes(&send12, &mut recv48).map_err(|e| format!("AG dspark_ta j={j}: {e}"))?;
-                    let mut best_id = 0i32;
-                    let mut best_lg = f32::NEG_INFINITY;
-                    for r in 0..4 {
-                        let off = r * 12;
-                        let tid = i32::from_le_bytes(recv48[off..off + 4].try_into().unwrap());
-                        let lg = f32::from_le_bytes(recv48[off + 4..off + 8].try_into().unwrap());
-                        if lg > best_lg || (lg == best_lg && tid < best_id) {
-                            best_lg = lg;
-                            best_id = tid;
-                        }
-                    }
-                    let r0_conf = f32::from_le_bytes(recv48[8..12].try_into().unwrap()).clamp(0.0, 1.0);
-                    let next_surv = cum_surv * r0_conf;
-                    if j >= surv_min_j_c1
-                        && ((cum_surv_tau_c1 > 0.0 && next_surv < cum_surv_tau_c1) || (surv_tau_c1 > 0.0 && r0_conf < surv_tau_c1))
-                    {
-                        break;
-                    }
-                    if ratio_gate_on && j >= 3 {
-                        let cur_m_a = 1 + branch_a.len();
-                        if (ev_toks + next_surv) / step_ms_of(cur_m_a + 1) <= ev_toks / step_ms_of(cur_m_a) {
-                            break;
-                        }
-                    }
-                    cum_surv = next_surv;
-                    ev_toks += cum_surv;
-                    branch_a.push(best_id);
-                    prev_tok = best_id;
-                }
-            }
-
-            if chain2_on && branch_a.len() == DSPARK_BLOCK_SIZE
-                && cum_surv >= chain2_cum_tau
-                && prev_tok != 1 && prev_tok != 2
-            {
-                let rc2 = unsafe {
-                    wenfeng_kernels::nr_engine_dspark_embed_k(
-                        self.gpu, prev_tok, anchor_pos + (DSPARK_BLOCK_SIZE as i32), DSPARK_BLOCK_SIZE as i32,
-                    )
-                };
-                if rc2 == 0 {
-                    let f2_rc = unsafe {
-                        wenfeng_kernels::nr_engine_dspark_launch_full_chain_k(
-                            self.gpu, slot, anchor_pos, DSPARK_BLOCK_SIZE as i32, DSPARK_BLOCK_SIZE as i32,
-                        )
-                    };
-                    if f2_rc == 0 {
-                        self.ring.mailbox_serve_ag4(6).map_err(|e| format!("MB dspark tree_c2: {e}"))?;
-                        let sc2 = unsafe { wenfeng_kernels::nr_engine_stream_sync(self.gpu) };
-                        if sc2 != 0 { return Err(format!("dspark_tree_c2 sync rc={sc2}")); }
-                        let mut cum_r2 = cum_surv;
-                        for j in 0..DSPARK_BLOCK_SIZE {
-                            let (mut loc_id, mut loc_lg, mut conf_p) = (0i32, 0.0f32, 1.0f32);
-                            let step_seed = if inv_temp > 0.0 {
-                                base_seed.wrapping_add(((DSPARK_BLOCK_SIZE + j) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                            } else {
-                                0u64
-                            };
-                            let rc = unsafe {
-                                wenfeng_kernels::nr_engine_dspark_markov_step_conf_sampled(
-                                    self.gpu, DSPARK_BLOCK_SIZE as i32, j as i32, prev_tok, inv_temp, step_seed,
-                                    &mut loc_id, &mut loc_lg, &mut conf_p,
-                                )
-                            };
-                            if rc != 0 { return Err(format!("dspark_markov_c2 j={j} rc={rc}")); }
-                            let gid = self.dspark_local_to_global(loc_id);
-                            send12[0..4].copy_from_slice(&gid.to_le_bytes());
-                            send12[4..8].copy_from_slice(&loc_lg.to_le_bytes());
-                            send12[8..12].copy_from_slice(&conf_p.to_le_bytes());
-                            self.ring.allgather_bytes(&send12, &mut recv48).map_err(|e| format!("AG dspark_tc2 j={j}: {e}"))?;
-                            let mut best_id = 0i32;
-                            let mut best_lg = f32::NEG_INFINITY;
-                            for r in 0..4 {
-                                let off = r * 12;
-                                let tid = i32::from_le_bytes(recv48[off..off + 4].try_into().unwrap());
-                                let lg = f32::from_le_bytes(recv48[off + 4..off + 8].try_into().unwrap());
-                                if lg > best_lg || (lg == best_lg && tid < best_id) {
-                                    best_lg = lg;
-                                    best_id = tid;
-                                }
-                            }
-                            let r0_conf = f32::from_le_bytes(recv48[8..12].try_into().unwrap()).clamp(0.0, 1.0);
-                            cum_r2 *= r0_conf;
-                            if j >= 1 && (cum_r2 < chain2_r2_cum_tau || r0_conf < 0.15) {
-                                break;
-                            }
-                            branch_a.push(best_id);
-                            prev_tok = best_id;
-                            if best_id == 1 || best_id == 2 { break; }
-                        }
-                    }
-                }
-                return Ok(TreeDraft { branch_a, ..Default::default() });
-            }
-
-            let mut branch_b = Vec::with_capacity(3);
-            let mut branch_c = Vec::with_capacity(2);
-            let mut branch_d = Vec::with_capacity(2);
-            let mut branch_e = Vec::with_capacity(2);
-            let gpu_ptr = self.gpu;
-            let my_rank = self.rank;
-            let my_hot_base = if self.dspark_hot_active { self.dspark_hot_base_local } else { 0 };
-            let run_markov_step_conf = |step_j: usize, ptok: i32, this_ring: &mut Ring4Session| -> Result<(i32, f32), String> {
-                let (mut loc_id, mut loc_lg, mut conf_p) = (0i32, 0.0f32, 1.0f32);
-                let step_seed = if inv_temp > 0.0 {
-                    base_seed.wrapping_add((step_j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                } else {
-                    0u64
-                };
-                let rc = unsafe {
-                    wenfeng_kernels::nr_engine_dspark_markov_step_conf_sampled(
-                        gpu_ptr, blk as i32, step_j as i32, ptok, inv_temp, step_seed,
-                        &mut loc_id, &mut loc_lg, &mut conf_p,
-                    )
-                };
-                if rc != 0 { return Err(format!("dspark_markov_alt j={step_j} rc={rc}")); }
-                let gid = Self::dspark_local_to_global_raw(my_rank, my_hot_base, loc_id);
-                let mut s12 = [0u8; 12];
-                let mut r48 = [0u8; 48];
-                s12[0..4].copy_from_slice(&gid.to_le_bytes());
-                s12[4..8].copy_from_slice(&loc_lg.to_le_bytes());
-                s12[8..12].copy_from_slice(&conf_p.to_le_bytes());
-                this_ring.allgather_bytes(&s12, &mut r48).map_err(|e| format!("AG dspark_alt j={step_j}: {e}"))?;
-                let mut best_id = 0i32;
-                let mut best_lg = f32::NEG_INFINITY;
-                for r in 0..4 {
-                    let off = r * 12;
-                    let tid = i32::from_le_bytes(r48[off..off + 4].try_into().unwrap());
-                    let lg = f32::from_le_bytes(r48[off + 4..off + 8].try_into().unwrap());
-                    if lg > best_lg || (lg == best_lg && tid < best_id) {
-                        best_lg = lg;
-                        best_id = tid;
-                    }
-                }
-                let r0_conf = f32::from_le_bytes(r48[8..12].try_into().unwrap()).clamp(0.0, 1.0);
-                Ok((best_id, r0_conf))
-            };
-
-            // Step-Cost Ratio-Gate for Tree Branches B, C, D, E:
-            // Admit each candidate branch node iff (ev_toks + p_node) / step_ms(cur_m + 1) > ev_toks / step_ms(cur_m)!
-            let mut cur_m = 1 + branch_a.len();
-            let admit_node = |p_node: f32, cur_m_ref: &mut usize, ev_ref: &mut f32| -> bool {
-                if *cur_m_ref >= c1_tree_max_m { return false; }
-                let pass = if ratio_gate_on {
-                    let min_floor = tree_ev_tau * 0.5;
-                    p_node >= min_floor
-                        && ((*ev_ref + p_node) / step_ms_of(*cur_m_ref + 1) > (*ev_ref) / step_ms_of(*cur_m_ref))
-                } else {
-                    p_node >= tree_ev_tau
-                };
-                if pass {
-                    *ev_ref += p_node;
-                    *cur_m_ref += 1;
-                }
-                pass
-            };
-
-            // Wave C-5: 1-Shot Batched Tree-Alt Markov (runs up to 4 independent alt-branch first-level
-            // probes [b1, c1, d1, e1] in ONE GPU kernel + ONE sync + ONE CX-7 AllGather -> 0-ULP identical!).
-            let p_b0 = (conf0 * (-delta0.max(0.0)).exp()).min(1.0 - conf0);
-            let p_c0 = conf0 * (conf1 * (-delta1.max(0.0)).exp()).min(1.0 - conf1);
-            let p_d0 = (conf0 * (-delta0_3.max(0.0)).exp()).min((1.0 - conf0 - p_b0).max(0.0));
-            let p_e0 = conf0 * conf1 * (conf2 * (-delta2.max(0.0)).exp()).min(1.0 - conf2);
-
-            let want_b0 = top2_id0 >= 0 && top2_id0 != 1 && top2_id0 != 2 && admit_node(p_b0, &mut cur_m, &mut ev_toks);
-            if want_b0 { branch_b.push(top2_id0); }
-            let want_c0 = tree_c_on && branch_a.len() >= 2 && top2_id1 >= 0 && top2_id1 != 1 && top2_id1 != 2
-                && admit_node(p_c0, &mut cur_m, &mut ev_toks);
-            if want_c0 { branch_c.push(top2_id1); }
-            let want_d0 = tree_c_on && top3_id0 >= 0 && top3_id0 != 1 && top3_id0 != 2
-                && admit_node(p_d0, &mut cur_m, &mut ev_toks);
-            if want_d0 { branch_d.push(top3_id0); }
-            let want_e0 = tree_c_on && branch_a.len() >= 3 && top2_id2 >= 0 && top2_id2 != 1 && top2_id2 != 2
-                && admit_node(p_e0, &mut cur_m, &mut ev_toks);
-            if want_e0 { branch_e.push(top2_id2); }
-
-            let probe_b1 = want_b0 && blk >= 2 && p_b0 >= (tree_ev_tau * 1.15) && cur_m < c1_tree_max_m;
-            let probe_c1 = want_c0 && blk >= 3 && p_c0 >= (tree_ev_tau * 1.15) && cur_m < c1_tree_max_m;
-            let probe_d1 = want_d0 && blk >= 2 && p_d0 >= (tree_ev_tau * 1.15) && cur_m < c1_tree_max_m;
-            let probe_e1 = want_e0 && blk >= 4 && p_e0 >= (tree_ev_tau * 1.15) && cur_m < c1_tree_max_m;
-
-            let mut q_steps = [0i32; 4];
-            let mut q_prevs = [0i32; 4];
-            let mut q_seeds = [0u64; 4];
-            let mut q_kind  = [0u8; 4]; // 1=b1, 2=c1, 3=d1, 4=e1
-            let mut q_cnt = 0usize;
-            let push_q = |kind: u8, sj: usize, ptok: i32,
-                          qs: &mut [i32; 4], qp: &mut [i32; 4], qg: &mut [u64; 4], qk: &mut [u8; 4], qc: &mut usize| {
-                let i = *qc;
-                qs[i] = sj as i32;
-                qp[i] = ptok;
-                qg[i] = if inv_temp > 0.0 {
-                    base_seed.wrapping_add((sj as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                } else {
-                    0u64
-                };
-                qk[i] = kind;
-                *qc = i + 1;
-            };
-            if probe_b1 { push_q(1, 1, top2_id0, &mut q_steps, &mut q_prevs, &mut q_seeds, &mut q_kind, &mut q_cnt); }
-            if probe_c1 { push_q(2, 2, top2_id1, &mut q_steps, &mut q_prevs, &mut q_seeds, &mut q_kind, &mut q_cnt); }
-            if probe_d1 { push_q(3, 1, top3_id0, &mut q_steps, &mut q_prevs, &mut q_seeds, &mut q_kind, &mut q_cnt); }
-            if probe_e1 { push_q(4, 3, top2_id2, &mut q_steps, &mut q_prevs, &mut q_seeds, &mut q_kind, &mut q_cnt); }
-
-            let mut b1_res: Option<(i32, f32)> = None;
-            let mut c1_res: Option<(i32, f32)> = None;
-            let mut d1_res: Option<(i32, f32)> = None;
-            let mut e1_res: Option<(i32, f32)> = None;
-            if q_cnt > 0 {
-                let mut loc_ids = [0i32; 4];
-                let mut loc_lgs = [0.0f32; 4];
-                let mut conf_ps = [1.0f32; 4];
-                let rc = unsafe {
-                    wenfeng_kernels::nr_engine_dspark_markov_treeq_conf_sampled(
-                        gpu_ptr, blk as i32, q_cnt as i32,
-                        q_steps.as_ptr(), q_prevs.as_ptr(), inv_temp, q_seeds.as_ptr(),
-                        loc_ids.as_mut_ptr(), loc_lgs.as_mut_ptr(), conf_ps.as_mut_ptr(),
-                    )
-                };
-                if rc != 0 { return Err(format!("dspark_markov_treeq rc={rc}")); }
-                let mut send_buf = [0u8; 48];
-                let mut recv_buf = [0u8; 192];
-                let sb_len = q_cnt * 12;
-                for q in 0..q_cnt {
-                    let gid = Self::dspark_local_to_global_raw(my_rank, my_hot_base, loc_ids[q]);
-                    let o = q * 12;
-                    send_buf[o..o + 4].copy_from_slice(&gid.to_le_bytes());
-                    send_buf[o + 4..o + 8].copy_from_slice(&loc_lgs[q].to_le_bytes());
-                    send_buf[o + 8..o + 12].copy_from_slice(&conf_ps[q].to_le_bytes());
-                }
-                self.ring.allgather_bytes(&send_buf[..sb_len], &mut recv_buf[..sb_len * 4])
-                    .map_err(|e| format!("AG dspark_treeq: {e}"))?;
-                for q in 0..q_cnt {
-                    let mut best_id = 0i32;
-                    let mut best_lg = f32::NEG_INFINITY;
-                    for r in 0..4 {
-                        let off = r * sb_len + q * 12;
-                        let tid = i32::from_le_bytes(recv_buf[off..off + 4].try_into().unwrap());
-                        let lg = f32::from_le_bytes(recv_buf[off + 4..off + 8].try_into().unwrap());
-                        if lg > best_lg || (lg == best_lg && tid < best_id) {
-                            best_lg = lg;
-                            best_id = tid;
-                        }
-                    }
-                    let r0_conf = f32::from_le_bytes(recv_buf[q * 12 + 8..q * 12 + 12].try_into().unwrap()).clamp(0.0, 1.0);
-                    match q_kind[q] {
-                        1 => b1_res = Some((best_id, r0_conf)),
-                        2 => c1_res = Some((best_id, r0_conf)),
-                        3 => d1_res = Some((best_id, r0_conf)),
-                        4 => e1_res = Some((best_id, r0_conf)),
-                        _ => {}
-                    }
-                }
-            }
-            if let Some((b1, c_b1)) = b1_res {
-                let p_b1 = p_b0 * c_b1;
-                if b1 != 1 && b1 != 2 && admit_node(p_b1, &mut cur_m, &mut ev_toks) {
-                    branch_b.push(b1);
-                    if blk >= 3 && p_b1 >= (tree_ev_tau * 1.15) && cur_m < c1_tree_max_m {
-                        let (b2, c_b2) = run_markov_step_conf(2, b1, &mut self.ring)?;
-                        if b2 != 1 && b2 != 2 && admit_node(p_b1 * c_b2, &mut cur_m, &mut ev_toks) {
-                            branch_b.push(b2);
-                        }
-                    }
-                }
-            }
-            if let Some((c1, c_c1)) = c1_res {
-                if c1 != 1 && c1 != 2 && admit_node(p_c0 * c_c1, &mut cur_m, &mut ev_toks) {
-                    branch_c.push(c1);
-                }
-            }
-            if let Some((d1, c_d1)) = d1_res {
-                if d1 != 1 && d1 != 2 && admit_node(p_d0 * c_d1, &mut cur_m, &mut ev_toks) {
-                    branch_d.push(d1);
-                }
-            }
-            if let Some((e1, c_e1)) = e1_res {
-                if e1 != 1 && e1 != 2 && admit_node(p_e0 * c_e1, &mut cur_m, &mut ev_toks) {
-                    branch_e.push(e1);
-                }
-            }
-            if let Some(t0) = t_dsp_beg {
-                static DSP_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let dn = DSP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if (dn & 3) == 0 {
-                    let ms_3l = t_dsp_3l_end.map(|t| t.duration_since(t0).as_secs_f64() * 1e3).unwrap_or(0.0);
-                    let ms_tot = t0.elapsed().as_secs_f64() * 1e3;
-                    eprintln!(
-                        "[DSPARK_PROF] n={} tot={:.2}ms (3L={:.2} mk={:.2}) len_a={} b={} c={} d={} e={} c0={:.2} c1={:.2} cum={:.2} d0={:.2}",
-                        dn, ms_tot, ms_3l, ms_tot - ms_3l, branch_a.len(), branch_b.len(), branch_c.len(), branch_d.len(), branch_e.len(), conf0, conf1, cum_surv, delta0
-                    );
-                }
-            }
-            Ok(TreeDraft { branch_a, branch_b, branch_c, branch_d, branch_e })
         }
     }
 
@@ -5273,9 +4373,9 @@ impl ResidentClusterEngine {
             };
             if rc != 0 { return Err(format!("spec_rollback rc={rc}")); }
             if self.dspark_enabled && n_keep > 0 {
-                let mut s_arr = [slot; 16];
-                let mut p_arr = [0i32; 16];
-                for i in 0..(verify_len as usize).min(16) {
+                let mut s_arr = [slot; 32];
+                let mut p_arr = [0i32; 32];
+                for i in 0..(verify_len as usize).min(32) {
                     s_arr[i] = slot;
                     p_arr[i] = base_pos + i as i32;
                 }
@@ -5332,13 +4432,7 @@ impl ResidentClusterEngine {
             if rc != 0 { return Err(format!("dspark_embed_multi_k rc={rc}")); }
 
             // 1-Graph Multi-Slot D-Spark (B = 2..32) + In-Graph CX-7 RDMA Mailbox AG4 + Fused W2+Shared!
-            let rcfg = rt_env();
-            let use_multi_graph = rcfg.dspark_multi_graph;
-            let mg_rc = if use_multi_graph {
-                unsafe { wenfeng_kernels::nr_engine_dspark_launch_full_multi_k(self.gpu, b as i32, blk_eff as i32) }
-            } else {
-                -99
-            };
+            let mg_rc = unsafe { wenfeng_kernels::nr_engine_dspark_launch_full_multi_k(self.gpu, b as i32, blk_eff as i32) };
             if mg_rc == 0 {
                 self.ring.mailbox_serve_ag4(6).map_err(|e| format!("MB AG4 dspark_multi B={b}: {e}"))?;
             } else {
@@ -5369,21 +4463,17 @@ impl ResidentClusterEngine {
                 if rc != 0 { return Err(format!("dspark_base_logits_multi_k rc={rc}")); }
             }
 
-            // Analytical MoE Marginal-Cost Survival Pruning (`j >= 1` floor across C=2..C=32):
-            // Cuts low-probability tail draft rows whose unique MoE expert DRAM cost exceeds expected
-            // token yield, while keeping high-confidence Code/JSON chains at full depth (0-ULP lossless!).
+            // Analytical MoE Marginal-Cost Survival Pruning across C=2..C=32:
+            // Keeps `j >= 2` floor and gentler `0.10` threshold for C=2..C=5 (avoids double-pruning C4
+            // down to K=1.4..1.9!) while cutting dead tail rows at C>=6 (0-ULP lossless!).
             let is_sampled = inv_temps.map(|its| its.iter().any(|&v| v > 0.0)).unwrap_or(false);
-            let surv_min_j: usize = if b <= 4 {
-                rcfg.surv_min_j_c2.or(rcfg.surv_min_j).unwrap_or(1)
-            } else {
-                rcfg.surv_min_j.unwrap_or(1)
-            };
+            let surv_min_j: usize = if b <= 5 { 2 } else { 1 };
             let surv_tau: f32 = if b >= 16 {
-                rcfg.surv_tau_c16.or(rcfg.surv_tau).unwrap_or(if is_sampled { 0.22 } else { 0.11 })
+                if is_sampled { 0.22 } else { 0.11 }
             } else if b >= 6 {
-                rcfg.surv_tau.unwrap_or(if is_sampled { 0.24 } else { 0.20 })
+                if is_sampled { 0.24 } else { 0.20 }
             } else {
-                rcfg.surv_tau_c2.or(rcfg.surv_tau).unwrap_or(if is_sampled { 0.24 } else { 0.22 })
+                if is_sampled { 0.16 } else { 0.10 }
             };
             let mut drafts: Vec<Vec<i32>> = vec![Vec::with_capacity(steps_eff); b];
             let mut slot_pruned = vec![false; b];
@@ -5564,9 +4654,7 @@ impl ResidentClusterEngine {
             }
             let rcfg = rt_env();
             let n_floats = m * HIDDEN_SIZE;
-            let ag4_on = rcfg.ag4_on;
-            let ag4_max_m: usize = rcfg.ag4_max_m;
-            let use_bf16 = if ag4_on && m >= 1 && m <= ag4_max_m { 2 } else { 1 };
+            let use_bf16 = if m >= 1 && m <= 512 { 2 } else { 1 };
             let rdma_ptr = self.ring.data_ptr();
             let n_eng_raw = m * ENGRAM_ROWS_PER_LAYER * 264;
             let use_rank0_worker = self.rank == 0 && self.engram_worker.is_some();
@@ -5632,7 +4720,6 @@ impl ResidentClusterEngine {
                 let gpu = self.gpu;
                 let my_rank = self.rank;
                 let pad_slot = self.pad_slot;
-                let tree_active = self.tree_active;
                 let vis_rows_ref = &vis_rows;
                 let vis_bf16_ref = &vis_bf16;
                 let mut ret_l1: Option<Vec<u8>> = None;
@@ -5658,9 +4745,6 @@ impl ResidentClusterEngine {
                             b_slots.push(s0);
                             b_base.push(p0);
                             b_cnt.push(cnt as i32);
-                            if tree_active {
-                                break;
-                            }
                             i += cnt;
                         }
                         if !b_slots.is_empty() {
@@ -5695,7 +4779,7 @@ impl ResidentClusterEngine {
                     let max_pos = positions.iter().copied().max().unwrap_or(0);
                     let is_same_slot_dec = m > 1
                         && slots.iter().all(|&s| s == slots[0])
-                        && (self.tree_active || positions.windows(2).all(|w| w[1] == w[0] + 1));
+                        && positions.windows(2).all(|w| w[1] == w[0] + 1);
                     let n_slot_grps = if is_same_slot_dec {
                         1usize
                     } else {
@@ -5714,21 +4798,23 @@ impl ResidentClusterEngine {
                     };
                     let need_idx = if max_pos >= 65_536 && m <= 128 && n_slot_grps <= 48 {
                         2i32 // 64K..1M: 48-SM Grouped Split-K Exact MXFP8 Indexer inside SEG_GRAPH
-                    } else if max_pos + 1 >= 1024 && m <= 128 && n_slot_grps <= 48 {
-                        1i32 // 1K..64K: All 8 indexer layers (L2,8,14,20,24,28,32,36)
-                    } else if max_pos + 1 >= 512 && m <= 128 && n_slot_grps <= 48 {
-                        4i32 // 512..1023: Only ratio=1 layers (L20,24,28,32,36) — L2,8,14 have c_len<=512!
+                    } else if max_pos >= 2_048 && m <= 128 && n_slot_grps <= 48 {
+                        1i32 // 2K..64K: 48-SM Grouped Radix Top-512 (L2-hot idx_k_fp8 for <=32K!)
+                    } else if max_pos + 1 >= 1024 {
+                        3i32 // 1K..2K: 29 KiB 1-kernel Fused Paged MXFP8 Top-512 (3 CTAs/SM, 0 scratch!)
                     } else if max_pos + 1 >= 512 {
-                        3i32
+                        5i32 // 512..1023: 29 KiB 1-kernel Fused Paged MXFP8 Top-512 on ratio=1 layers only (L20..L36)
                     } else {
                         0i32
                     };
-                    // Unlock FULL 1M-Context SEG_GRAPH (including GLP-only batches like DeepSeek-V4.1-Flash-uncensored!
-                    // Only PEFT LoRA adapters fall back to eager per-layer projection hooks).
+                    // Use CUDA-Graphed mailbox segments ONLY for decode & spec_verify (`spec_verify || m <= 32`)!
+                    // One-shot cold prefills (`M = 33..512`, `!spec_verify`) run the deadlock-free per-layer
+                    // fused-norm AG4 loop (no graph capture stall, no host-GPU mailbox queue deadlock!).
                     let seg_graph_on = use_bf16 == 2
                         && !self.active_batch_has_lora
                         && !self.hidden_probe_active
                         && m >= 1
+                        && (spec_verify || m <= 32)
                         && m <= 512
                         && max_pos <= 1_048_576
                         && rcfg.seg_graph;
@@ -6220,32 +5306,16 @@ impl ResidentClusterEngine {
             Some(false) => true,
             None => self.mode == PrecisionMode::Lossless,
         };
-        let w2_nb10_max_m: usize = rcfg.w2_nb10_max_m; // Keep dev_band <= 16 MiB so GB10 dynamic L2 persist accelerates ALL 4K..32K chunks!
-        let w2_f16_band = exact_f32_w2 && rcfg.w2_f16_band_on && !rcfg.w2_det_i32;
-        let w2_nb: i32 = if let Some(v) = rcfg.w2_nb_override {
-            if v == 40 || v == 20 || v == 10 || v == 5 || v == 4 { v } else { 20 }
-        } else if w2_f16_band {
-            // AM-GM Exact Global Optimum (Q=2, B=10 for M>16384): 16.0 MiB L2-hot dev_band,
-            // global-minimum 2,300 MiB/L W2 DRAM (2x exp_w2 + 10x act_fp8), and 10-band RDMA overlap!
-            let use_2half = rcfg.w2_2half_f16;
+        let w2_nb10_max_m: usize = 16384; // Keep dev_band <= 18 MiB so GB10 dynamic L2 persist accelerates ALL 4K..34K chunks!
+        let w2_f16_band = exact_f32_w2;
+        let w2_nb: i32 = if w2_f16_band {
+            // AM-GM Exact Global Optimum (Q=2, B=10 for M>16384): <=17.8 MiB L2-hot dev_band + 10-band RDMA overlap!
             if m <= 8192 {
                 5
-            } else if m <= w2_nb10_max_m || (use_2half && (m & 3) == 0) {
+            } else if m <= w2_nb10_max_m || (m & 3) == 0 {
                 10
             } else {
                 20
-            }
-        } else if exact_f32_w2 {
-            // 2-Half L2-Hot 256n W2 keeps dev_band_f32 == 16 MiB (<= 24 MiB L2) even at M=32K with w2_nb=20!
-            let use_2half = rcfg.w2_2half_f32;
-            if m <= 4096 {
-                5
-            } else if m <= 8192 {
-                10
-            } else if m <= w2_nb10_max_m || (use_2half && (m & 3) == 0) {
-                20
-            } else {
-                40
             }
         } else if m <= 4096 {
             4
@@ -7362,11 +6432,11 @@ pub fn select_ilv_plan_code(m: usize, ewma_us_per_16k_layer: u64, target_us: u64
         .saturating_mul((m as u64).max(1))
         .saturating_div(16_384)
         .max(1_000);
-    if est_layer_us.saturating_mul(10) <= target_us {
+    if est_layer_us.saturating_mul(20) <= target_us {
         0
-    } else if est_layer_us.saturating_mul(6) <= target_us {
+    } else if est_layer_us.saturating_mul(10) <= target_us {
         1
-    } else if est_layer_us.saturating_mul(4) <= target_us {
+    } else if est_layer_us.saturating_mul(6) <= target_us {
         2
     } else {
         3
@@ -7378,10 +6448,10 @@ pub fn select_ilv_plan_code(m: usize, ewma_us_per_16k_layer: u64, target_us: u64
 #[inline]
 pub fn is_adaptive_ilv_boundary(lid: usize, plan_code: u8) -> bool {
     match plan_code & 0x3 {
-        0 => matches!(lid, 9 | 19 | 29),
-        1 => matches!(lid, 5 | 11 | 17 | 23 | 29 | 35),
-        2 => matches!(lid, 4 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 36),
-        _ => matches!(lid, 3 | 6 | 9 | 12 | 16 | 19 | 22 | 25 | 28 | 31 | 34 | 37),
+        0 => lid == 19,
+        1 => matches!(lid, 9 | 19 | 29),
+        2 => matches!(lid, 5 | 11 | 17 | 23 | 29 | 35),
+        _ => matches!(lid, 4 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 36),
     }
 }
 
@@ -7637,26 +6707,26 @@ mod spec_sampling_tests {
             assert!(!is_adaptive_ilv_boundary(14, plan), "plan {plan} must never cut after L14 (Engram boundary)");
             assert!(!is_adaptive_ilv_boundary(39, plan), "plan {plan} must never cut after final layer L39");
         }
-        let target_us = 180_000u64;
-        // Fast layer latency (15ms/layer -> 10*15=150ms <= 180ms) -> plan 0 (3 cuts)
+        let target_us = 320_000u64;
+        // Fast layer latency (15ms/layer -> 20*15=300ms <= 320ms) -> plan 0 (1 cut at L19)
         assert_eq!(select_ilv_plan_code(16_384, 15_000, target_us), 0);
         let cuts_p0: Vec<usize> = (0..40).filter(|&l| is_adaptive_ilv_boundary(l, 0)).collect();
-        assert_eq!(cuts_p0, vec![9, 19, 29]);
+        assert_eq!(cuts_p0, vec![19]);
 
-        // Medium layer latency (28ms/layer -> 6*28=168ms <= 180ms) -> plan 1 (6 cuts)
+        // Medium layer latency (28ms/layer -> 10*28=280ms <= 320ms) -> plan 1 (3 cuts)
         assert_eq!(select_ilv_plan_code(16_384, 28_000, target_us), 1);
         let cuts_p1: Vec<usize> = (0..40).filter(|&l| is_adaptive_ilv_boundary(l, 1)).collect();
-        assert_eq!(cuts_p1, vec![5, 11, 17, 23, 29, 35]);
+        assert_eq!(cuts_p1, vec![9, 19, 29]);
 
-        // Heavy layer latency (40ms/layer -> 4*40=160ms <= 180ms) -> plan 2 (9 cuts, strictly skipping L13/L14)
-        assert_eq!(select_ilv_plan_code(16_384, 40_000, target_us), 2);
+        // Heavy layer latency (50ms/layer -> 6*50=300ms <= 320ms) -> plan 2 (6 cuts)
+        assert_eq!(select_ilv_plan_code(16_384, 50_000, target_us), 2);
         let cuts_p2: Vec<usize> = (0..40).filter(|&l| is_adaptive_ilv_boundary(l, 2)).collect();
-        assert_eq!(cuts_p2, vec![4, 8, 12, 16, 20, 24, 28, 32, 36]);
+        assert_eq!(cuts_p2, vec![5, 11, 17, 23, 29, 35]);
 
-        // Very heavy layer latency (60ms/layer -> 4*60=240ms > 180ms) -> plan 3 (12 cuts, strictly skipping L13/L14)
-        assert_eq!(select_ilv_plan_code(16_384, 60_000, target_us), 3);
+        // Very heavy layer latency (70ms/layer -> 6*70=420ms > 320ms) -> plan 3 (9 cuts, strictly skipping L13/L14)
+        assert_eq!(select_ilv_plan_code(16_384, 70_000, target_us), 3);
         let cuts_p3: Vec<usize> = (0..40).filter(|&l| is_adaptive_ilv_boundary(l, 3)).collect();
-        assert_eq!(cuts_p3, vec![3, 6, 9, 12, 16, 19, 22, 25, 28, 31, 34, 37]);
+        assert_eq!(cuts_p3, vec![4, 8, 12, 16, 20, 24, 28, 32, 36]);
         assert!(!cuts_p3.contains(&13) && !cuts_p3.contains(&14));
     }
 
@@ -7734,8 +6804,7 @@ mod hw4_keepalive_tests {
             CMD_OP_DSPARK_DRAFT_MULTI, CMD_OP_SPEC_COMMIT_MULTI, CMD_OP_SET_KV_RO_END,
             CMD_OP_VISION_INJECT, CMD_OP_STATE_SAVE, CMD_OP_STATE_LOAD, CMD_OP_VOCAB_MASK,
             CMD_OP_DSPARK_DRAFT_SAMPLED, CMD_OP_DSPARK_DRAFT_MULTI_SAMPLED, CMD_OP_SP4_RESUME,
-            CMD_OP_SET_TREE_META, CMD_OP_TREE_COMMIT, CMD_OP_DSPARK_DRAFT_TREE,
-            CMD_OP_DSPARK_DRAFT_TREE_SAMPLED, CMD_OP_LORA_CLEAR, CMD_OP_LORA_LOAD_TGT,
+            CMD_OP_LORA_CLEAR, CMD_OP_LORA_LOAD_TGT,
             CMD_OP_GLP_CLEAR, CMD_OP_GLP_LOAD_LAYER, CMD_OP_SET_BATCH_PLUGINS,
             CMD_OP_COPY_KV_PAGES, CMD_OP_LM_HEAD_NLL, CMD_OP_RECLAIM_MEMORY,
             CMD_OP_APPEND_PT, CMD_OP_LAST_HIDDEN_SAVE, CMD_OP_LM_HEAD_REPLAY,

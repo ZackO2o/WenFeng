@@ -586,10 +586,6 @@ impl TieredKvStore {
         t
     }
 
-    pub fn owns_key(&self, key: PrefixHash128) -> bool {
-        key.owner_rank(self.world_size) == self.rank
-    }
-
     /// Releases all L2 RAM slab buffers under urgent MemGuard pressure (retaining L3 NVMe entries),
     /// returning the number of MiB reclaimed back to the OS allocator without shrinking the page table.
     pub fn clear_l2_ram(&mut self) -> usize {

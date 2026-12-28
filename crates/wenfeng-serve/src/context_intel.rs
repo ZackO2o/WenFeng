@@ -24,7 +24,7 @@
 //!      legal/policy constraint clauses, and recency tails — recording every evicted critical
 //!      symbol into `EvictionBloom128` for `< 5 us` zero-GPU overflow verification.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::json::json_escape;
 use crate::swarm_ctrl::sha256_bytes;
@@ -239,19 +239,6 @@ impl EvictionBloom128 {
             self.saturated_fuse = true;
         }
         !existed
-    }
-
-    pub fn merge_from(&mut self, other: &Self) {
-        for i in 0..128 {
-            self.bits[i] |= other.bits[i];
-        }
-        self.evicted_symbol_count = self
-            .evicted_symbol_count
-            .saturating_add(other.evicted_symbol_count);
-        self.excess_dropped_bits += other.excess_dropped_bits;
-        if other.is_saturated() || self.fill_ratio() > self.saturation_threshold {
-            self.saturated_fuse = true;
-        }
     }
 
     pub fn evaluate(&self, query_symbols: &[String]) -> SpillEvaluation {
@@ -1603,30 +1590,6 @@ pub fn distill_context_fail_closed(
         bloom,
         spill,
     }
-}
-
-/// Fast 2-bit Radix Block Salience Classifier for `PagedKvPool` eviction weighting (`0=Noise, 1=Normal, 2=Anchor`).
-/// Strictly $O(128)$ over token IDs (zero GPU cost, zero KV math modification!).
-pub fn classify_token_block_salience(tokens: &[i32]) -> u8 {
-    if tokens.is_empty() {
-        return 1;
-    }
-    let mut counts: HashMap<i32, u16> = HashMap::with_capacity(tokens.len().min(128));
-    for &t in tokens {
-        *counts.entry(t).or_insert(0) += 1;
-    }
-    let uniq = counts.len();
-    let n = tokens.len();
-    // Sustained very high unique ratio with tiny repeats on 128-token BPE blocks indicates
-    // random hashes / base64 / lockfile noise (`uniq / n >= 0.94` and low punctuation/structural reuse).
-    if n >= 64 && uniq * 100 >= n * 95 {
-        return 0; // Noise/Low-reuse block -> evict first under MemGuard pressure
-    }
-    // Moderate structured token distribution (code/contracts with repeated identifiers & syntax) -> Anchor
-    if n >= 64 && uniq * 100 >= n * 35 && uniq * 100 <= n * 78 {
-        return 2; // High-value structured block -> protect during LFU eviction
-    }
-    1
 }
 
 #[cfg(test)]
