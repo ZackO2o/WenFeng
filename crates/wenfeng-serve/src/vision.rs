@@ -212,7 +212,31 @@ pub enum ImageSource {
 
 /// Extracts up to `max_frames` (clamped `1..=16`) evenly-sampled JPEG keyframes from a video
 /// source (`data:video/...;base64,...` or SSRF-validated `http(s)://` URL) using `ffmpeg`.
-/// Enforces a strict 32 MiB download cap and RAII temp-directory cleanup.
+/// Validates untrusted video container magic bytes against an explicit safe demuxer allowlist.
+/// Blocks HLS `.m3u8`, FFmpeg `concat`, and text playlists from triggering SSRF or local file reads.
+pub fn detect_safe_video_format(raw: &[u8]) -> Option<&'static str> {
+    if raw.len() >= 12 && &raw[4..8] == b"ftyp" {
+        return Some("mov,mp4,m4a,3gp,3g2,mj2");
+    }
+    if raw.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some("matroska,webm");
+    }
+    if raw.len() >= 12 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"AVI " {
+        return Some("avi");
+    }
+    if raw.starts_with(b"OggS") {
+        return Some("ogg");
+    }
+    if raw.starts_with(b"FLV") {
+        return Some("flv");
+    }
+    if raw.len() >= 376 && raw[0] == 0x47 && raw[188] == 0x47 {
+        return Some("mpegts");
+    }
+    None
+}
+
+/// Enforces a strict 32 MiB download cap, safe container allowlist, and RAII temp-directory cleanup.
 pub fn extract_video_keyframes(src: &ImageSource, max_frames: usize) -> Result<Vec<ImageSource>, String> {
     const MAX_VIDEO_BYTES: usize = 32 * 1024 * 1024;
     let raw = fetch_image_bytes(src)?;
@@ -225,6 +249,9 @@ pub fn extract_video_keyframes(src: &ImageSource, max_frames: usize) -> Result<V
             raw.len()
         ));
     }
+    let fmt = detect_safe_video_format(&raw).ok_or_else(|| {
+        "unsupported or unsafe video container (allowed: MP4/MOV, WebM/MKV, AVI, OGG, FLV, MPEG-TS)".to_string()
+    })?;
     let cap = max_frames.clamp(1, 16);
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -245,11 +272,18 @@ pub fn extract_video_keyframes(src: &ImageSource, max_frames: usize) -> Result<V
     std::fs::write(&in_path, &raw).map_err(|e| format!("video temp write failed: {e}"))?;
     let out_pat = tmp_dir.join("frame_%02d.jpg");
     let mut child = std::process::Command::new("ffmpeg")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .args([
             "-hide_banner",
             "-loglevel",
             "error",
             "-nostdin",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            fmt,
             "-i",
         ])
         .arg(&in_path)
@@ -1050,5 +1084,17 @@ mod tests {
         assert!(cache.get([2, 2], 10).is_none());
         assert_eq!(cache.get([1, 1], 10).as_deref(), Some(a.as_ref()));
         assert_eq!(cache.get([3, 3], 10).as_deref(), Some(c.as_ref()));
+    }
+
+    #[test]
+    fn test_video_container_magic_allowlist_blocks_playlists() {
+        // Safe binary container headers accepted
+        assert_eq!(detect_safe_video_format(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00"), Some("mov,mp4,m4a,3gp,3g2,mj2"));
+        assert_eq!(detect_safe_video_format(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42]), Some("matroska,webm"));
+        assert_eq!(detect_safe_video_format(b"RIFF\x00\x01\x00\x00AVI LIST"), Some("avi"));
+        // Playlist / concat / text SSRF payloads MUST be rejected before ffmpeg spawns
+        assert_eq!(detect_safe_video_format(b"#EXTM3U\n#EXT-X-VERSION:3\nhttp://169.254.169.254/latest\n"), None);
+        assert_eq!(detect_safe_video_format(b"ffconcat version 1.0\nfile '/etc/passwd'\n"), None);
+        assert_eq!(detect_safe_video_format(b""), None);
     }
 }

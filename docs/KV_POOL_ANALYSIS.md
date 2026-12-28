@@ -1,4 +1,4 @@
-# WenFeng v1.19.0 — 1M-Context Paged KV Pool Capacity, Safety & High-Concurrency Analysis
+# WenFeng v1.20.0 — 1M-Context Paged KV Pool Capacity, Safety & High-Concurrency Analysis
 
 This document records the exact memory architecture, anti-explosion safety guards, and high-concurrency behavior of WenFeng's self-engineered **Radix-Superblock `PagedKvPool`** on **4× NVIDIA DGX Spark (GB10)** (`512 GiB` UMA cluster).
 
@@ -27,5 +27,5 @@ This document records the exact memory architecture, anti-explosion safety guard
 
 ## 3. Tiered Storage Architecture Note (`kv_store.rs` vs `/v1/state/*`)
 
-- The live production hot path uses **L0 GPU UMA Resident `PagedKvPool` (`6.71M` tokens)** + **4-Node Parallel NVMe Snapshot API (`/v1/state/save|load|fork`, `3.39 GiB/s` aggregate, `0.081 ms` CoW fork)**.
-- `crates/wenfeng-model/src/kv_store.rs` (`TieredKvStore` L2 Slab + L3 NVMe) is retained as a tested standalone storage module for optional future automatic cold-prefix spilling; keeping it off the hot path avoids background UMA bandwidth contention on 4× GB10's `228 GB/s` bus while the `6.71M`-token pool remains abundant.
+- The live production hot path uses **L0 GPU UMA Resident `PagedKvPool` (`6.71M` tokens)** + **4-Node Parallel NVMe Snapshot API (`/v1/state/save|load|fork`, `3.39 GiB/s` aggregate, `0.081 ms` CoW fork)** + **5-State Hysteresis `PressureLevel`** (`Normal → Elevated → High → Critical → Emergency`, surfaced via `GET /health`).
+- `crates/wenfeng-model/src/kv_store.rs` (`TieredKvStore` L2 RAM Slab + L3 NVMe) is wired into the serve layer (opt-in via `WENFENG_TIERED_KV_DIR`) for cold-prefix spilling while defaulting to off on the hot path so 4× GB10's `228 GB/s` bus remains free of background UMA contention when the `6.71M`-token GPU pool is abundant.

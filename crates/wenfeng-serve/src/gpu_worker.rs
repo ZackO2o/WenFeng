@@ -1373,13 +1373,14 @@ pub(crate) fn plan_short_pack_and_starvation(
         }
     }
     // Break multi-long-prefill mutual-starvation livelock WITHOUT allowing infinite starvation (#67):
-    // 1) Hard turn-bound rescue (`srtf_wait_turns >= srtf_starve_turns`) is ALWAYS honored so long
-    //    prefills maintain strict starvation-bounded SRTF even under a continuous short-request stream.
+    // 1) Hard turn-bound rescue (`srtf_wait_turns >= srtf_starve_turns`) is ALWAYS honored for ANY
+    //    candidate (short or long) so neither a long prefill under continuous short arrivals NOR a
+    //    solo short chat behind a donor leader can ever starve indefinitely.
     // 2) Soft wall-clock rescue (`>= 1200ms` while `< srtf_starve_turns`) yields to an already-waiting
     //    short pack so 2+ huge prefills (600K+) cannot mutually livelock and delay interactive chats!
     let hard_starved_pidx = cands
         .iter()
-        .filter(|c| !is_packable_short_prefill(c, max_pack_m) && c.srtf_wait_turns >= srtf_starve_turns)
+        .filter(|c| c.srtf_wait_turns >= srtf_starve_turns)
         .max_by_key(|c| {
             (
                 c.donor_waiters > 0,
@@ -1418,7 +1419,8 @@ pub(crate) fn plan_short_pack_and_starvation(
 
 /// Selects the next single-slot prefill candidate under Priority + Starvation-Bounded SRTF with Live-Donor boost:
 /// 1) Rescued starved job first (`starved_pidx`)
-/// 2) Active live-donor leaders (`donor_waiters > 0`) ahead of non-donor long prefills
+/// 2) Short interactive prefills (`rem <= 1024`) and active live-donor leaders (`donor_waiters > 0`)
+///    ahead of non-donor long prefills (so a 600K donor never starves a solo short chat!)
 /// 3) Higher request priority (`Critical=0 < Interactive=1 < Worker=2 < Background=3`)
 /// 4) Exact Shortest-Remaining-Tokens-First (`rem`), tie-broken by arrival index `idx`.
 pub(crate) fn select_srtf_prefill_idx(
@@ -1428,7 +1430,7 @@ pub(crate) fn select_srtf_prefill_idx(
     starved_pidx.or_else(|| {
         cands
             .iter()
-            .min_by_key(|c| (c.donor_waiters == 0, c.priority, c.rem, c.idx))
+            .min_by_key(|c| (c.rem > 1024 && c.donor_waiters == 0, c.priority, c.rem, c.idx))
             .map(|c| c.idx)
     })
 }

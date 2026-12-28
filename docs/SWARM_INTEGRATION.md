@@ -1,6 +1,6 @@
 # WenFeng 蜂群（Swarm）下游集成指南
 
-> 适用引擎版本：**WenFeng v1.18.8+**（严格 `--mode lossless`，0 外部 Rust 依赖，支持 OpenAI / Anthropic / Responses 协议与原生蜂群控制面）
+> 适用引擎版本：**WenFeng v1.18.8+**（`v1.20.0` 新增三端 12–20ms 实时 SSE 进度、Unicode 中文角色、强制 `tool_choice` 隔离、租户 `kv_salt` 校验与 RAII 零泄漏扇出）
 
 WenFeng 为多 Agent 协作与蜂群编排提供了**三套渐进式接入方式**：
 
@@ -24,7 +24,8 @@ WenFeng 为多 Agent 协作与蜂群编排提供了**三套渐进式接入方式
   ```text
   /swarm --roles=security,perf,qa 检查这个 HTTP 接口的高并发边界与越权风险
   ```
-  内置角色别名：`architect`（`arch`/`planner`/`design`）、`builder`（`impl`/`code`/`dev`）、`verifier`（`review`/`audit`/`critic`）、`security`（`sec`）、`perf`（`opt`）、`qa`（`test`），也支持任意自定义角色名。
+  内置角色别名：`architect`（`arch`/`planner`/`design`）、`builder`（`impl`/`code`/`dev`）、`verifier`（`review`/`audit`/`critic`）、`security`（`sec`）、`perf`（`opt`）、`qa`（`test`），并支持 **Unicode 自定义角色名**（如 `--roles=安全,性能`）、全角空格 `\u3000`、空格分隔 `--n 4` 与别名自动去重；非法 `--n` 或空 `--roles=` 将 Fail-Closed 返回 HTTP `400`。
+- **与 `tools` / `tool_choice` 兼容**：`/swarm` 自动跳过工具 Schema 与强制 `tool_choice` 注入，避免专家或主控被工具调用模板劫持；三端（OpenAI / Anthropic / Responses）的 `usage` 均完整计入专家输出 Token。
 - **自定义并行路数（`--n=K` / `-n K`，范围 `2..=6`）**：
   ```text
   /swarm --n=4 设计一套高可用分布式限流方案

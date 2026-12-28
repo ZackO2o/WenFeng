@@ -1076,8 +1076,10 @@ pub fn parse_swarm_slash_command_strict(user_text: &str) -> Result<Option<SwarmS
     };
 
     // Parse optional leading flags before the task description.
+    let mut saw_roles_flag = false;
     loop {
         if let Some(after) = rest.strip_prefix("--roles=") {
+            saw_roles_flag = true;
             let end = after.find(char::is_whitespace).unwrap_or(after.len());
             for r in after[..end].split(',') {
                 if !r.trim().is_empty() {
@@ -1087,6 +1089,7 @@ pub fn parse_swarm_slash_command_strict(user_text: &str) -> Result<Option<SwarmS
             rest = after[end..].trim_start();
         } else if let Some(after) = rest.strip_prefix("--roles") {
             if after.chars().next().is_some_and(char::is_whitespace) {
+                saw_roles_flag = true;
                 let after_ws = after.trim_start();
                 let end = after_ws.find(char::is_whitespace).unwrap_or(after_ws.len());
                 for r in after_ws[..end].split(',') {
@@ -1132,7 +1135,10 @@ pub fn parse_swarm_slash_command_strict(user_text: &str) -> Result<Option<SwarmS
 
     let mut roles: Vec<SwarmSlashRole> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    if !requested_roles.is_empty() {
+    if saw_roles_flag {
+        if requested_roles.is_empty() {
+            return Err("invalid /swarm --roles value: expected comma-separated role names".into());
+        }
         let target_n = requested_n
             .map(|n| n.clamp(SWARM_SLASH_MIN_ROLES, SWARM_SLASH_MAX_ROLES))
             .unwrap_or(SWARM_SLASH_MAX_ROLES);
@@ -1145,6 +1151,9 @@ pub fn parse_swarm_slash_command_strict(user_text: &str) -> Result<Option<SwarmS
                     roles.push(role);
                 }
             }
+        }
+        if roles.is_empty() {
+            return Err("invalid /swarm --roles value: no valid role names found".into());
         }
         let min_needed = requested_n
             .map(|n| n.clamp(SWARM_SLASH_MIN_ROLES, SWARM_SLASH_MAX_ROLES))
@@ -1353,6 +1362,9 @@ mod tests {
         assert!(parse_swarm_slash_command_strict("/swarm --n=99 Design rate limiter").is_err());
         assert!(parse_swarm_slash_command_strict("/swarm -n 1 Tiny task").is_err());
         assert!(parse_swarm_slash_command_strict("/swarm --n=abc Bad num").is_err());
+        assert!(parse_swarm_slash_command_strict("/swarm --roles= Design API").is_err());
+        assert!(parse_swarm_slash_command_strict("/swarm --roles=,,, Design API").is_err());
+        assert!(parse_swarm_slash_command_strict("/swarm --roles=!!! Design API").is_err());
         let s4 = parse_swarm_slash_command_strict("/swarm --n 4 Space separated").unwrap().unwrap();
         assert_eq!(s4.roles.len(), 4);
         assert_eq!(s4.task, "Space separated");

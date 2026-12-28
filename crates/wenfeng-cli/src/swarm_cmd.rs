@@ -52,8 +52,11 @@ pub(crate) fn parse_swarm_cli_args(args: &[String]) -> Result<Option<SwarmCliArg
             "-n" | "--n" if i + 1 < args.len() => {
                 let k = args[i + 1]
                     .parse::<usize>()
-                    .map_err(|_| format!("invalid --n '{}'", args[i + 1]))?;
-                n = Some(k.clamp(2, 6));
+                    .map_err(|_| format!("invalid --n '{}' (expected integer in 2..=6)", args[i + 1]))?;
+                if !(2..=6).contains(&k) {
+                    return Err(format!("invalid --n '{k}' (must be between 2 and 6)"));
+                }
+                n = Some(k);
                 i += 2;
             }
             "--max-tokens" if i + 1 < args.len() => {
@@ -177,12 +180,16 @@ pub(crate) fn extract_json_str_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Decodes HTTP/1.1 chunked transfer-encoding into complete UTF-8 lines.
+/// Buffers raw bytes across chunk boundaries so multi-byte UTF-8 sequences split across chunks
+/// are never corrupted, and returns an error on premature EOF or invalid chunk framing.
 fn read_chunked_body_lines<R: BufRead, F: FnMut(&str)>(
     reader: &mut R,
     mut on_line: F,
 ) -> std::io::Result<()> {
     let mut line_buf = String::new();
-    let mut pending = String::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut saw_zero_chunk = false;
     loop {
         line_buf.clear();
         let n = reader.read_line(&mut line_buf)?;
@@ -193,26 +200,43 @@ fn read_chunked_body_lines<R: BufRead, F: FnMut(&str)>(
         if size_str.is_empty() {
             continue;
         }
-        let Ok(chunk_len) = usize::from_str_radix(size_str, 16) else {
-            break;
-        };
+        let chunk_len = usize::from_str_radix(size_str, 16).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("malformed chunk size '{size_str}'"),
+            )
+        })?;
         if chunk_len == 0 {
+            saw_zero_chunk = true;
             break;
         }
         let mut data = vec![0u8; chunk_len];
         reader.read_exact(&mut data)?;
-        // Consume trailing CRLF after chunk payload
         let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf);
-        pending.push_str(&String::from_utf8_lossy(&data));
-        while let Some(nl) = pending.find('\n') {
-            let line = pending[..nl].trim_end_matches('\r').to_string();
+        reader.read_exact(&mut crlf)?;
+        pending.extend_from_slice(&data);
+        while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+            let mut slice = &pending[..nl];
+            if slice.ends_with(b"\r") {
+                slice = &slice[..slice.len() - 1];
+            }
+            let line = String::from_utf8_lossy(slice).into_owned();
             pending.drain(..=nl);
             on_line(&line);
         }
     }
     if !pending.is_empty() {
-        on_line(pending.trim_end_matches('\r'));
+        let mut slice = pending.as_slice();
+        if slice.ends_with(b"\r") {
+            slice = &slice[..slice.len() - 1];
+        }
+        on_line(&String::from_utf8_lossy(slice));
+    }
+    if !saw_zero_chunk {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "chunked HTTP stream ended before terminating 0-size chunk",
+        ));
     }
     Ok(())
 }
@@ -243,7 +267,8 @@ pub(crate) fn cmd_swarm(args: &[String]) -> ExitCode {
     if let Some(ref roles) = parsed.roles {
         slash_prompt.push_str(" --roles=");
         slash_prompt.push_str(roles);
-    } else if let Some(k) = parsed.n {
+    }
+    if let Some(k) = parsed.n {
         slash_prompt.push_str(&format!(" --n={k}"));
     }
     slash_prompt.push(' ');
@@ -332,6 +357,7 @@ pub(crate) fn cmd_swarm(args: &[String]) -> ExitCode {
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
     let sse_error: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+    let saw_done = std::cell::Cell::new(false);
     let handle_sse_line = |line: &str| {
         if let Some(err_msg) = parse_sse_error_event(line) {
             let mut e = stderr.lock();
@@ -344,7 +370,11 @@ pub(crate) fn cmd_swarm(args: &[String]) -> ExitCode {
             return;
         };
         let d = data.trim();
-        if d.is_empty() || d == "[DONE]" {
+        if d.is_empty() {
+            return;
+        }
+        if d == "[DONE]" {
+            saw_done.set(true);
             return;
         }
         if let Some(rc) = extract_json_str_field(d, "reasoning_content") {
@@ -366,12 +396,25 @@ pub(crate) fn cmd_swarm(args: &[String]) -> ExitCode {
         }
     } else {
         let mut line = String::new();
-        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-            handle_sse_line(line.trim_end_matches(['\r', '\n']));
-            line.clear();
+        loop {
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    handle_sse_line(line.trim_end_matches(['\r', '\n']));
+                    line.clear();
+                }
+                Err(e) => {
+                    eprintln!("\n[WenFeng Swarm] stream read error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
     }
     if sse_error.borrow().is_some() {
+        return ExitCode::FAILURE;
+    }
+    if !saw_done.get() {
+        eprintln!("\n[WenFeng Swarm] stream ended unexpectedly without [DONE]");
         return ExitCode::FAILURE;
     }
     let _ = writeln!(stdout.lock());
@@ -438,5 +481,27 @@ mod tests {
             parse_sse_error_event(err_line).as_deref(),
             Some("swarm_error: Simulated swarm dispatch failure")
         );
+
+        // Out-of-range --n must fail closed (2..=6)
+        let bad_n: Vec<String> = ["swarm", "--n", "99", "task"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_swarm_cli_args(&bad_n).is_err());
+
+        // Split multibyte UTF-8 across chunked HTTP boundaries must reassemble cleanly without U+FFFD
+        let utf8_line = "data: {\"choices\":[{\"delta\":{\"content\":\"中文完美无损\"}}]}\n".as_bytes();
+        let split_at = utf8_line.iter().position(|&b| b >= 0x80).unwrap() + 1;
+        let p1 = &utf8_line[..split_at];
+        let p2 = &utf8_line[split_at..];
+        let mut wire = Vec::new();
+        wire.extend_from_slice(format!("{:x}\r\n", p1.len()).as_bytes());
+        wire.extend_from_slice(p1);
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(format!("{:x}\r\n", p2.len()).as_bytes());
+        wire.extend_from_slice(p2);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        let mut cursor = std::io::Cursor::new(wire);
+        let mut lines = Vec::new();
+        read_chunked_body_lines(&mut cursor, |l| lines.push(l.to_string())).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(extract_json_str_field(&lines[0], "content").as_deref(), Some("中文完美无损"));
     }
 }

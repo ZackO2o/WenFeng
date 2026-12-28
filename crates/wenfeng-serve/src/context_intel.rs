@@ -720,9 +720,14 @@ pub fn strip_ambient_noise(text: &str, tau_noise_bpb: f32) -> NoiseStripReport {
                     noisy_c += 1;
                 }
             }
-            // Mark line entropy-noisy only when majority of its 64B chunks are sustained noise
-            // AND line length >= 48 (protects short clean lines adjacent to noise blocks).
-            if noisy_c * 2 > (c1 - c0 + 1) && (l.end - l.start) >= 48 {
+            // Mark line entropy-noisy only when majority of its 64B chunks are sustained noise,
+            // line length >= 48 (protects short clean lines adjacent to noise blocks), AND the
+            // line is not predominantly multi-byte UTF-8 prose (e.g. diverse CJK naturally has
+            // byte-level Shannon entropy ~5.7 > 5.5 and must never be false-shed!).
+            let line_bytes = &raw[l.start..l.end];
+            let non_ascii = line_bytes.iter().filter(|&&b| b >= 0x80).count();
+            let is_multibyte_prose = non_ascii * 2 >= line_bytes.len();
+            if !is_multibyte_prose && noisy_c * 2 > (c1 - c0 + 1) && (l.end - l.start) >= 48 {
                 ent_noise = true;
             }
         }
@@ -1331,7 +1336,10 @@ pub fn distill_context_fail_closed(
     }
 
     // Reserve recency tail (`20%` of target_bytes, at least 256 B) with strict byte ceiling
-    let tail_budget = ((target_bytes / 5).max(256)).min(target_bytes / 2).max(64);
+    // bounded within `target_bytes` so tiny budgets (`< 128 B`) never exceed `target_bytes`.
+    let tail_budget = ((target_bytes / 5).max(256))
+        .min(target_bytes / 2)
+        .max(16usize.min(target_bytes));
     let mut tail_start_line = line_bounds.len();
     let mut tail_bytes = 0usize;
     let mut clipped_tail_byte_start: Option<usize> = None;
@@ -1354,7 +1362,8 @@ pub fn distill_context_fail_closed(
         tail_bytes += lsz;
         tail_start_line -= 1;
     }
-    let anchor_budget = target_bytes.saturating_sub(tail_bytes + 64);
+    let sep_reserve = 64usize.min(target_bytes / 4);
+    let anchor_budget = target_bytes.saturating_sub(tail_bytes + sep_reserve);
 
     // Normalize non-empty query symbols for active retention priority & fail-closed spill tracking (#66).
     let active_qsyms: Vec<String> = query_symbols
@@ -1426,8 +1435,9 @@ pub fn distill_context_fail_closed(
     }
 
     // Handle clipped prefix of a giant single/trailing line (`clipped_tail_byte_start`):
-    // retain compact byte windows around requested `query_symbols` when budget allows, and record
-    // any dropped requested or high-salience symbols into `bloom` so distillation stays 100% fail-closed (#66)!
+    // retain compact byte windows around requested `query_symbols` when budget allows (deduplicating
+    // overlapping windows and never silently truncating long symbols), and record any dropped
+    // requested or high-salience symbols into `bloom` so distillation stays 100% fail-closed (#66)!
     let mut clipped_retained_spans: Vec<(usize, usize)> = Vec::new();
     let mut clipped_used_bytes = 0usize;
     let mut clipped_evicted_anchors = 0usize;
@@ -1435,22 +1445,38 @@ pub fn distill_context_fail_closed(
         let line_s = line_bounds[tail_start_line].0;
         if clip_end > line_s {
             let dropped_prefix = &cleaned[line_s..clip_end];
-            let max_win = 160usize;
             for q in &active_qsyms {
                 if let Some(rel) = dropped_prefix.find(q.as_str()) {
                     let abs_pos = line_s + rel;
+                    let abs_end = abs_pos + q.len();
+                    // Skip if already completely covered by an earlier retained window.
+                    if clipped_retained_spans.iter().any(|&(s, e)| s <= abs_pos && e >= abs_end) {
+                        continue;
+                    }
+                    let max_win = 160usize.max(q.len() + 32);
                     let mut ws = abs_pos.saturating_sub(32).max(line_s);
-                    while ws < clip_end && !cleaned.is_char_boundary(ws) {
+                    while ws < abs_pos && !cleaned.is_char_boundary(ws) {
                         ws += 1;
                     }
-                    let mut we = (abs_pos + q.len() + 64).min(clip_end).min(ws + max_win);
-                    while we > ws && !cleaned.is_char_boundary(we) {
+                    let mut we = (abs_end + 64).min(clip_end).min(ws + max_win);
+                    while we > abs_end && !cleaned.is_char_boundary(we) {
                         we -= 1;
                     }
-                    let need = we.saturating_sub(ws) + 8;
-                    if we > ws && clipped_used_bytes + need <= anchor_budget {
-                        clipped_retained_spans.push((ws, we));
-                        clipped_used_bytes += need;
+                    if ws <= abs_pos && we >= abs_end && we > ws {
+                        // Charge only incremental bytes when overlapping an already-retained span.
+                        let overlap_bytes: usize = clipped_retained_spans
+                            .iter()
+                            .map(|&(s, e)| e.min(we).saturating_sub(s.max(ws)))
+                            .sum();
+                        let inc_bytes = (we - ws).saturating_sub(overlap_bytes);
+                        let need = if overlap_bytes > 0 { inc_bytes } else { inc_bytes + 8 };
+                        if clipped_used_bytes + need <= anchor_budget {
+                            clipped_retained_spans.push((ws, we));
+                            clipped_used_bytes += need;
+                        } else {
+                            clipped_evicted_anchors += 1;
+                            bloom.add_evicted_symbol(q, 64.0);
+                        }
                     } else {
                         clipped_evicted_anchors += 1;
                         bloom.add_evicted_symbol(q, 64.0);
@@ -1524,16 +1550,26 @@ pub fn distill_context_fail_closed(
         last_end = c.byte_end;
     }
     clipped_retained_spans.sort_unstable();
-    for (ws, we) in &clipped_retained_spans {
-        let bs = (*ws).max(last_end);
-        if bs >= *we {
+    let mut merged_clipped: Vec<(usize, usize)> = Vec::with_capacity(clipped_retained_spans.len());
+    for (ws, we) in clipped_retained_spans {
+        if let Some(last) = merged_clipped.last_mut() {
+            if ws <= last.1 {
+                last.1 = last.1.max(we);
+                continue;
+            }
+        }
+        merged_clipped.push((ws, we));
+    }
+    for &(ws, we) in &merged_clipped {
+        let bs = ws.max(last_end);
+        if bs >= we {
             continue;
         }
-        if !out.is_empty() {
+        if bs > last_end && !out.is_empty() {
             out.push_str("\n...\n");
         }
-        out.push_str(&cleaned[bs..*we]);
-        last_end = *we;
+        out.push_str(&cleaned[bs..we]);
+        last_end = we;
     }
     if tail_start_line < line_bounds.len() {
         if !out.is_empty() {
@@ -1549,7 +1585,7 @@ pub fn distill_context_fail_closed(
         original_bytes: orig_bytes,
         distilled_bytes: dist_len,
         noise_removed_bytes: stripped.removed_bytes,
-        retained_anchors: selected.len() + clipped_retained_spans.len(),
+        retained_anchors: selected.len() + merged_clipped.len(),
         evicted_anchors,
         tail_bytes,
         distilled_text: out,
@@ -1838,6 +1874,23 @@ def verify_access(user_role: str, score: int) -> bool:
             "evicted requested symbol in giant single-line must trigger fail-closed escalation: hit={} esc={}",
             r_tiny.spill.evicted_symbol_hit,
             r_tiny.spill.should_escalate
+        );
+
+        // 4) Diverse non-repetitive CJK giant single-line (>10KB) must NOT be false-shed by Pass 2
+        //    byte entropy gate, and must retain Chinese `query_symbols` cleanly!
+        let cjk_pool: Vec<char> = (0x4E00u32..0x6000u32).filter_map(char::from_u32).collect();
+        let mut cjk_giant = String::with_capacity(18_000);
+        for i in 0..3000 {
+            if i == 1500 {
+                cjk_giant.push_str("核心密钥=PROD_CN_8841");
+            }
+            cjk_giant.push(cjk_pool[(i * 37 + 13) % cjk_pool.len()]);
+        }
+        let r_cjk = distill_context_fail_closed(&cjk_giant, 1024, &["核心密钥".to_string()]);
+        assert_eq!(r_cjk.noise_removed_bytes, 0, "diverse CJK prose must never be false-shed by Pass 2");
+        assert!(
+            r_cjk.distilled_text.contains("核心密钥"),
+            "CJK query_symbol must be preserved in giant multibyte single-line distillation"
         );
     }
 }

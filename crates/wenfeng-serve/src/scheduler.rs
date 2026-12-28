@@ -980,6 +980,9 @@ pub struct ResidentStateRecord {
     pub label: Option<String>,
     /// Unaligned `< 128`-token suffix after the aligned Radix prefix block (`#64`), preserved on `state_id` reuse.
     pub unaligned_tail: Vec<i32>,
+    /// Tenant cache isolation salt (`PluginBinding::kv_salt`) bound at creation time so `state_id` reuse
+    /// cannot leak cross-tenant prompts or silently miss pinned KV blocks.
+    pub kv_salt: u64,
 }
 
 /// Hard cap on resident state handles, enforced on every pin-creating path.
@@ -1882,6 +1885,7 @@ impl BatchScheduler {
                 expires_at_ts: None,
                 label: None,
                 unaligned_tail: Vec::new(),
+                kv_salt: 0,
             },
         );
         Ok((id, n_toks, swa_snap_id))
@@ -2086,12 +2090,20 @@ impl BatchScheduler {
         }
     }
 
-    /// Returns `(aligned_tokens, unaligned_tail)` for an active resident state handle (`#64`).
-    pub fn get_state_tokens_with_tail(&self, state_id: &str) -> Option<(Vec<i32>, Vec<i32>)> {
+    /// Binds a tenant `kv_salt` to a resident state handle so `state_id` reuse enforces tenant isolation.
+    pub fn set_state_kv_salt(&self, state_id: &str, kv_salt: u64) {
+        let mut st = self.states.lock().unwrap();
+        if let Some(rec) = st.get_mut(state_id) {
+            rec.kv_salt = kv_salt;
+        }
+    }
+
+    /// Returns `(aligned_tokens, unaligned_tail, kv_salt)` for an active resident state handle.
+    pub fn get_state_tokens_tail_and_salt(&self, state_id: &str) -> Option<(Vec<i32>, Vec<i32>, u64)> {
         let mut st = self.states.lock().unwrap();
         self.reap_expired_states_locked(&mut st);
         st.get(state_id)
-            .map(|r| (r.tokens.clone(), r.unaligned_tail.clone()))
+            .map(|r| (r.tokens.clone(), r.unaligned_tail.clone(), r.kv_salt))
     }
 
     /// Atomically reads export page tables and acquires a physical KV pin lease for async `StateSave`.
@@ -2236,6 +2248,7 @@ impl BatchScheduler {
                 expires_at_ts: None,
                 label: None,
                 unaligned_tail: Vec::new(),
+                kv_salt: 0,
             },
         );
         Ok((id, n_toks))

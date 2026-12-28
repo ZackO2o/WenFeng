@@ -91,8 +91,9 @@ impl RequestThinkingGuard {
                         if max_tokens > 64 { lc.min(max_tokens / 3) } else { lc }
                     };
                     let cap = if effort <= 10 {
-                        // reasoning_effort="minimal": ultra-brief thinking cap
-                        96u32.min(cfg.max_thinking_tokens / 8).max(32)
+                        // reasoning_effort="minimal": ultra-brief thinking cap, monotonically <= low_cap
+                        let min_cap = 96u32.min(cfg.max_thinking_tokens / 8).max(32);
+                        if low_cap > 0 { min_cap.min(low_cap) } else { min_cap }
                     } else if effort <= 25 {
                         // reasoning_effort="low": keep rich reasoning headroom on long requests
                         low_cap
@@ -594,5 +595,18 @@ mod tests {
         assert_eq!(g_high_4k.effective_budget(), 2560, "4096 high must preserve 2560 think headroom for Collatz 996 high");
         let g_high_16k = RequestThinkingGuard::new(true, 16384, 85, None, &cfg);
         assert_eq!(g_high_16k.effective_budget(), 7680);
+
+        // Strict effort monotonicity across all max_tokens tiers (minimal <= low <= medium <= high <= max)
+        for mt in [64u32, 128, 256, 512, 2048, 4096, 8192, 16384] {
+            let b_min = RequestThinkingGuard::new(true, mt, 10, None, &cfg).effective_budget();
+            let b_low = RequestThinkingGuard::new(true, mt, 25, None, &cfg).effective_budget();
+            let b_med = RequestThinkingGuard::new(true, mt, 50, None, &cfg).effective_budget();
+            let b_hi = RequestThinkingGuard::new(true, mt, 85, None, &cfg).effective_budget();
+            let b_max = RequestThinkingGuard::new(true, mt, 100, None, &cfg).effective_budget();
+            assert!(
+                b_min <= b_low && b_low <= b_med && b_med <= b_hi && b_hi <= b_max,
+                "non-monotonic budgets at max_tokens={mt}: min={b_min} low={b_low} med={b_med} hi={b_hi} max={b_max}"
+            );
+        }
     }
 }

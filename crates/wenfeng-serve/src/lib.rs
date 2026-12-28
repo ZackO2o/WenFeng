@@ -3815,14 +3815,15 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
     let explicit_thinking = val
         .get("chat_template_kwargs")
         .and_then(|k| {
-            k.get("thinking")
-                .or_else(|| k.get("enable_thinking"))
-                .or_else(|| k.get("thinking_mode"))
+            [k.get("thinking"), k.get("enable_thinking"), k.get("thinking_mode")]
+                .into_iter()
+                .flatten()
+                .find(|v| !matches!(v, JsonVal::Null))
         })
         .and_then(|v| {
             v.as_bool().or_else(|| {
                 v.as_str().and_then(|s| match s.to_ascii_lowercase().as_str() {
-                    "thinking" | "enabled" | "on" | "true" | "1" => Some(true),
+                    "thinking" | "enabled" | "adaptive" | "on" | "true" | "1" => Some(true),
                     "none" | "disabled" | "off" | "false" | "0" => Some(false),
                     _ => None,
                 })
@@ -3833,7 +3834,7 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
                 t.as_bool().or_else(|| {
                     t.get("type")
                         .and_then(|s| s.as_str())
-                        .map(|s| s == "enabled")
+                        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "enabled" | "adaptive"))
                 })
             })
         })
@@ -3842,7 +3843,7 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
             val.get("thinking_mode").and_then(|v| {
                 v.as_bool().or_else(|| {
                     v.as_str().and_then(|s| match s.to_ascii_lowercase().as_str() {
-                        "thinking" | "enabled" | "on" | "true" | "1" => Some(true),
+                        "thinking" | "enabled" | "adaptive" | "on" | "true" | "1" => Some(true),
                         "none" | "disabled" | "off" | "false" | "0" => Some(false),
                         _ => None,
                     })
@@ -3853,8 +3854,8 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
     let thinking = resolve_thinking_flag(explicit_thinking, effort_str.as_deref(), default_thinking);
     let explicit_budget = val
         .get("max_thinking_tokens")
-        .or_else(|| val.get("thinking_budget"))
         .and_then(|v| v.as_i64())
+        .or_else(|| val.get("thinking_budget").and_then(|v| v.as_i64()))
         .or_else(|| {
             val.get("thinking")
                 .and_then(|t| t.get("budget_tokens"))
@@ -4838,6 +4839,14 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             return send_http(stream, "400 Bad Request", "application/json", &err_body);
         }
     };
+    if want_chat_logprobs && is_stream {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"error\":{\"message\":\"logprobs=true is currently supported on non-streaming /v1/chat/completions requests only; set stream=false or omit logprobs\",\"type\":\"invalid_request_error\",\"param\":\"logprobs\",\"code\":\"invalid_parameter\"}}",
+        );
+    }
     let (mut params, effort_str) = extract_sampling(&val, state, default_chat_thinking());
     params.has_tools = has_tools;
     // Parse OpenAI `response_format` (`json_object` / `json_schema` / `vision_box_2d`) and align to official `## Response Format:` section!
@@ -4894,6 +4903,14 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
     if let Some(swarm_spec) = swarm_slash_early.or_else(|| detect_swarm_slash_request(&messages)) {
+        if want_chat_logprobs {
+            return send_http(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                "{\"error\":{\"message\":\"logprobs=true is not supported on /swarm requests; omit logprobs when invoking /swarm\",\"type\":\"invalid_request_error\",\"param\":\"logprobs\",\"code\":\"invalid_parameter\"}}",
+            );
+        }
         return handle_chat_completions_swarm_slash(
             stream,
             state,
@@ -4907,6 +4924,14 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         );
     }
     let (mut prompt_ids, mut vision_images) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
+    if want_chat_logprobs && !vision_images.is_empty() {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"error\":{\"message\":\"logprobs=true is not supported on multimodal image/video inputs yet\",\"type\":\"invalid_request_error\",\"param\":\"logprobs\",\"code\":\"invalid_parameter\"}}",
+        );
+    }
     let state_toks_opt = if let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) {
         if let Some(st_toks) = state.sched.get_state_tokens(sid) {
             Some(st_toks)
@@ -6026,15 +6051,25 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 return Ok(());
             }
             let open_blk = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}";
-            let _ = write_anthropic_sse(stream, "content_block_start", open_blk);
+            if write_anthropic_sse(stream, "content_block_start", open_blk).is_err() {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
             let stream_ref = std::cell::RefCell::new(&mut *stream);
+            let swarm_io_failed = std::cell::Cell::new(false);
             let wres = match run_swarm_slash_workers(state, plugin, &messages, &swarm_spec, &params, |line| {
+                if swarm_io_failed.get() {
+                    return;
+                }
                 for slice in split_utf8_chunks(line, SSE_TOOL_ARGS_CHUNK_BYTES) {
                     let ev = format!(
                         "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{}\"}}}}",
                         json_escape(slice)
                     );
-                    let _ = write_anthropic_sse(&mut stream_ref.borrow_mut(), "content_block_delta", &ev);
+                    if write_anthropic_sse(&mut stream_ref.borrow_mut(), "content_block_delta", &ev).is_err() {
+                        swarm_io_failed.set(true);
+                        break;
+                    }
                 }
             }) {
                 Ok(r) => r,
@@ -6049,11 +6084,19 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                     return Ok(());
                 }
             };
+            if swarm_io_failed.get() || !peer_socket_alive(stream) {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
             let sig_ev = format!(
                 "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"{sig_prefix}_0\"}}}}"
             );
-            let _ = write_anthropic_sse(stream, "content_block_delta", &sig_ev);
-            let _ = write_anthropic_sse(stream, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}");
+            if write_anthropic_sse(stream, "content_block_delta", &sig_ev).is_err()
+                || write_anthropic_sse(stream, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}").is_err()
+            {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
             pre_block_idx = 1;
             swarm_worker_tokens = wres.worker_comp_tokens;
             messages = wres.synth_messages;
@@ -6354,7 +6397,11 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
             if aborted && !hit_stop && !io_failed.get() {
+                if block_open {
+                    let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
+                }
                 let _ = write_anthropic_sse(stream, "error", "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"inference aborted (KV/resource limit)\"}}");
+                let _ = finish_sse(stream);
             }
             state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             return Ok(());
@@ -6456,9 +6503,15 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             _ => "null".to_string(),
         };
         let total_out_toks = comp_toks.saturating_add(swarm_worker_tokens);
-        let delta_ev = format!(
-            "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":{stop_seq_json}}},\"usage\":{{\"output_tokens\":{total_out_toks}}}}}"
-        );
+        let delta_ev = if sse_already_started {
+            format!(
+                "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":{stop_seq_json}}},\"usage\":{{\"input_tokens\":{prompt_len},\"cache_read_input_tokens\":{cached_toks},\"output_tokens\":{total_out_toks}}}}}"
+            )
+        } else {
+            format!(
+                "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\",\"stop_sequence\":{stop_seq_json}}},\"usage\":{{\"output_tokens\":{total_out_toks}}}}}"
+            )
+        };
         if write_anthropic_sse(stream, "message_delta", &delta_ev).is_ok()
             && write_anthropic_sse(stream, "message_stop", "{\"type\":\"message_stop\"}").is_ok()
         {
@@ -6883,34 +6936,56 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     let mut swarm_worker_tokens: u32 = 0;
     let mut resp_sse_started = false;
     let mut pre_seq_no: usize = 0;
+    let mut swarm_reasoning_item_json: Option<String> = None;
     if let Some(swarm_spec) = swarm_slash_early.or_else(|| detect_swarm_slash_request(&messages)) {
         if is_stream {
-            // Issue #59: Emit HTTP SSE headers + `response.created` + live specialist progress BEFORE
-            // waiting on workers so TTFB is <10ms and downstream proxies never idle-timeout!
+            // Issue #59 + v1.20.0 strict Responses SSE lifecycle:
+            // Emit `response.created` + `output_item.added` (output_index: 0, reasoning) +
+            // `reasoning_summary_part.added` BEFORE workers run so TTFB is <25ms and `output_index`
+            // never collides with Coordinator's `message` item (which starts at `output_index: 1`).
             if start_sse(stream).is_err() {
                 state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
             resp_sse_started = true;
+            let swarm_item_id = format!("{item_id}_swarm");
             let created_ev = format!(
                 "{{\"type\":\"response.created\",\"sequence_number\":{pre_seq_no},\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"{model}\",\"output\":[]}}}}"
             );
             pre_seq_no += 1;
-            if write_anthropic_sse(stream, "response.created", &created_ev).is_err() {
+            let add_reason_ev = format!(
+                "{{\"type\":\"response.output_item.added\",\"sequence_number\":{pre_seq_no},\"output_index\":0,\"item\":{{\"id\":\"{swarm_item_id}\",\"type\":\"reasoning\",\"status\":\"in_progress\",\"summary\":[]}}}}"
+            );
+            pre_seq_no += 1;
+            let add_part_ev = format!(
+                "{{\"type\":\"response.reasoning_summary_part.added\",\"sequence_number\":{pre_seq_no},\"item_id\":\"{swarm_item_id}\",\"output_index\":0,\"summary_index\":0,\"part\":{{\"type\":\"summary_text\",\"text\":\"\"}}}}"
+            );
+            pre_seq_no += 1;
+            if write_anthropic_sse(stream, "response.created", &created_ev).is_err()
+                || write_anthropic_sse(stream, "response.output_item.added", &add_reason_ev).is_err()
+                || write_anthropic_sse(stream, "response.reasoning_summary_part.added", &add_part_ev).is_err()
+            {
                 state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
             let stream_ref = std::cell::RefCell::new(&mut *stream);
             let seq_cell = std::cell::Cell::new(pre_seq_no);
+            let swarm_io_failed = std::cell::Cell::new(false);
             let wres = match run_swarm_slash_workers(state, plugin, &messages, &swarm_spec, &params, |line| {
+                if swarm_io_failed.get() {
+                    return;
+                }
                 for slice in split_utf8_chunks(line, SSE_TOOL_ARGS_CHUNK_BYTES) {
                     let sno = seq_cell.get();
                     seq_cell.set(sno + 1);
                     let prog_ev = format!(
-                        "{{\"type\":\"response.reasoning_summary_text.delta\",\"sequence_number\":{sno},\"item_id\":\"{item_id}_swarm\",\"output_index\":0,\"summary_index\":0,\"delta\":\"{}\"}}",
+                        "{{\"type\":\"response.reasoning_summary_text.delta\",\"sequence_number\":{sno},\"item_id\":\"{swarm_item_id}\",\"output_index\":0,\"summary_index\":0,\"delta\":\"{}\"}}",
                         json_escape(slice)
                     );
-                    let _ = write_anthropic_sse(&mut stream_ref.borrow_mut(), "response.reasoning_summary_text.delta", &prog_ev);
+                    if write_anthropic_sse(&mut stream_ref.borrow_mut(), "response.reasoning_summary_text.delta", &prog_ev).is_err() {
+                        swarm_io_failed.set(true);
+                        break;
+                    }
                 }
             }) {
                 Ok(r) => r,
@@ -6927,6 +7002,34 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 }
             };
             pre_seq_no = seq_cell.get();
+            if swarm_io_failed.get() || !peer_socket_alive(stream) {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            let escaped_trace = json_escape(&wres.progress_trace);
+            let done_txt_ev = format!(
+                "{{\"type\":\"response.reasoning_summary_text.done\",\"sequence_number\":{pre_seq_no},\"item_id\":\"{swarm_item_id}\",\"output_index\":0,\"summary_index\":0,\"text\":\"{escaped_trace}\"}}"
+            );
+            pre_seq_no += 1;
+            let done_part_ev = format!(
+                "{{\"type\":\"response.reasoning_summary_part.done\",\"sequence_number\":{pre_seq_no},\"item_id\":\"{swarm_item_id}\",\"output_index\":0,\"summary_index\":0,\"part\":{{\"type\":\"summary_text\",\"text\":\"{escaped_trace}\"}}}}"
+            );
+            pre_seq_no += 1;
+            let completed_reason_item = format!(
+                "{{\"id\":\"{swarm_item_id}\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{{\"type\":\"summary_text\",\"text\":\"{escaped_trace}\"}}]}}"
+            );
+            let done_item_ev = format!(
+                "{{\"type\":\"response.output_item.done\",\"sequence_number\":{pre_seq_no},\"output_index\":0,\"item\":{completed_reason_item}}}"
+            );
+            pre_seq_no += 1;
+            if write_anthropic_sse(stream, "response.reasoning_summary_text.done", &done_txt_ev).is_err()
+                || write_anthropic_sse(stream, "response.reasoning_summary_part.done", &done_part_ev).is_err()
+                || write_anthropic_sse(stream, "response.output_item.done", &done_item_ev).is_err()
+            {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            swarm_reasoning_item_json = Some(completed_reason_item);
             swarm_worker_tokens = wres.worker_comp_tokens;
             messages = wres.synth_messages;
             params.priority = RequestPriority::Critical;
@@ -7018,7 +7121,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         let io_failed = std::cell::Cell::new(false);
         let stream_cell = std::cell::RefCell::new(stream);
         let mut msg_output_idx: Option<usize> = None;
-        let mut next_output_idx: usize = 0;
+        let mut next_output_idx: usize = if swarm_reasoning_item_json.is_some() { 1 } else { 0 };
 
         let emit_resp_calls = |s_ref: &mut TcpStream,
                                calls: Vec<ParsedToolCall>,
@@ -7292,6 +7395,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         }
         // Build `output` array in exact streamed `output_index` order!
         let mut ordered_items: Vec<(usize, String)> = Vec::new();
+        if let Some(reason_json) = swarm_reasoning_item_json {
+            ordered_items.push((0, reason_json));
+        }
         if let Some(midx) = msg_output_idx {
             ordered_items.push((
                 midx,
@@ -9146,6 +9252,31 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                 }
             }
         }
+        // Validate per-branch `suffix_messages` / `messages` are arrays of JSON objects when supplied.
+        if let Some(bmsgs_val) = bval.get("suffix_messages").or_else(|| bval.get("messages")) {
+            if !matches!(bmsgs_val, JsonVal::Null) {
+                let Some(arr) = bmsgs_val.as_arr() else {
+                    return send_fanout_error(
+                        stream,
+                        "400 Bad Request",
+                        "invalid_request_error",
+                        "branches",
+                        "invalid_parameter",
+                        &format!("branch '{}' messages/suffix_messages must be an array", bid),
+                    );
+                };
+                if arr.iter().any(|m| !matches!(m, JsonVal::Obj(_))) {
+                    return send_fanout_error(
+                        stream,
+                        "400 Bad Request",
+                        "invalid_request_error",
+                        "branches",
+                        "invalid_parameter",
+                        &format!("branch '{}' messages entries must be JSON objects", bid),
+                    );
+                }
+            }
+        }
         if let Err((param, msg)) = validate_sampling_request(bval, false) {
             let code = validation_error_code(param, msg);
             return send_fanout_error(
@@ -9208,11 +9339,33 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
         }
     };
     if req_state_id.is_none() {
-        if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
-            for m in arr {
-                let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
-                let content = extract_content_text(m.get("content"));
-                shared_messages.push(ChatMessage::text(role, content));
+        if let Some(mval) = val.get("messages") {
+            if !matches!(mval, JsonVal::Null) {
+                let Some(arr) = mval.as_arr() else {
+                    return send_fanout_error(
+                        stream,
+                        "400 Bad Request",
+                        "invalid_request_error",
+                        "messages",
+                        "invalid_parameter",
+                        "messages must be an array of message objects",
+                    );
+                };
+                for m in arr {
+                    if !matches!(m, JsonVal::Obj(_)) {
+                        return send_fanout_error(
+                            stream,
+                            "400 Bad Request",
+                            "invalid_request_error",
+                            "messages",
+                            "invalid_parameter",
+                            "every element of messages must be a JSON object",
+                        );
+                    }
+                    let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+                    let content = extract_content_text(m.get("content"));
+                    shared_messages.push(ChatMessage::text(role, content));
+                }
             }
         } else if let Some(p) = val.get("prompt").and_then(|v| v.as_str()) {
             if !p.is_empty() {
@@ -9233,11 +9386,26 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
 
     let t_total = Instant::now();
     let fanout_id = next_unique_id("fanout-wenfeng");
-    let pin_ttl_secs = val
-        .get("pin_ttl_secs")
-        .or_else(|| val.get("ttl_secs"))
-        .and_then(|v| v.as_i64())
-        .map(|v| v.clamp(1, 86_400 * 7) as u64);
+    let pin_ttl_secs = match val.get("pin_ttl_secs").or_else(|| val.get("ttl_secs")) {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Int(v)) if *v >= 1 => Some((*v).min(86_400 * 7) as u64),
+        Some(JsonVal::Num(n)) if n.is_finite() && n.fract() == 0.0 && *n >= 1.0 => {
+            Some((*n as i64).min(86_400 * 7) as u64)
+        }
+        Some(_) => {
+            return send_fanout_error(
+                stream,
+                "400 Bad Request",
+                "invalid_request_error",
+                "pin_ttl_secs",
+                "invalid_parameter",
+                "pin_ttl_secs must be a positive integer (seconds, 1..=604800)",
+            );
+        }
+    };
+    let mut top_salt_probe = PluginBinding::default();
+    apply_request_cache_salt(&val, &mut top_salt_probe);
+    let req_kv_salt = top_salt_probe.kv_salt;
     let req_label = val
         .get("label")
         .and_then(|v| v.as_str())
@@ -9275,9 +9443,9 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
     let mut shared_prefill_ms = 0.0f64;
 
     if let Some(sid) = req_state_id {
-        // Issue #64: Recover BOTH the aligned Radix tokens AND the unaligned `< 128`-token tail,
-        // and honor `pin_ttl_secs` / `label` renewal on reused `state_id`!
-        let Some((toks, tail)) = state.sched.get_state_tokens_with_tail(sid) else {
+        // Issue #64 + tenant salt isolation: recover aligned Radix tokens, unaligned `< 128`-token tail,
+        // and verify `kv_salt` matches before reusing the state or renewing TTL/label!
+        let Some((toks, tail, stored_salt)) = state.sched.get_state_tokens_tail_and_salt(sid) else {
             return send_fanout_error(
                 stream,
                 "404 Not Found",
@@ -9287,10 +9455,20 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                 &format!("unknown state_id '{sid}'"),
             );
         };
+        if stored_salt != req_kv_salt {
+            return send_fanout_error(
+                stream,
+                "403 Forbidden",
+                "invalid_request_error",
+                "cache_salt",
+                "cache_salt_mismatch",
+                "state_id belongs to a different cache_salt / tenant isolation scope",
+            );
+        }
         if pin_ttl_secs.is_some() || req_label.is_some() {
             let _ = state.sched.renew_state_pin(sid, pin_ttl_secs, req_label.clone());
         }
-        shared_tokens_count = toks.len();
+        shared_tokens_count = toks.len() + tail.len();
         shared_tail_toks = tail;
         shared_state_toks = Some(toks);
         shared_state_id = Some(sid.to_string());
@@ -9307,9 +9485,23 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
             }
         }
         shared_tokens_count = shared_ids.len();
+        if shared_ids.len() < PREFIX_BLOCK_TOKENS && pin_ttl_secs.is_some() {
+            return send_fanout_error(
+                stream,
+                "400 Bad Request",
+                "invalid_request_error",
+                "pin_ttl_secs",
+                "prefix_too_short",
+                &format!(
+                    "pin_ttl_secs requires a shared prefix of at least {} tokens (got {})",
+                    PREFIX_BLOCK_TOKENS,
+                    shared_ids.len()
+                ),
+            );
+        }
         // When shared context >= 128 tokens, prefill & pin ONCE into Radix/SWA CoW snapshot!
-        // Preserve the unaligned `< 128`-token tail (`shared_tail_toks`) both in-memory and on
-        // the pinned `ResidentStateRecord` so subsequent `state_id` reuses never lose tail tokens!
+        // Preserve the unaligned `< 128`-token tail (`shared_tail_toks`) and `kv_salt` on the
+        // pinned `ResidentStateRecord` so subsequent `state_id` reuses stay lossless and isolated!
         if shared_ids.len() >= PREFIX_BLOCK_TOKENS {
             let (mut sp, _) = extract_sampling(&val, state, false);
             sp.priority = RequestPriority::Critical;
@@ -9319,6 +9511,7 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
             match create_resident_state_from_tokens(state, shared_ids, &sp, shared_plugin) {
                 Ok((sid, n_toks, _, pms)) => {
                     temp_guard.sid = Some(sid.clone());
+                    state.sched.set_state_kv_salt(&sid, shared_plugin.kv_salt);
                     if let Some(ttl) = pin_ttl_secs {
                         let _ = state.sched.set_state_ttl_and_label(&sid, Some(ttl), req_label.clone());
                     } else {
@@ -9328,7 +9521,7 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                         shared_tail_toks = orig_shared_ids[n_toks..].to_vec();
                         let _ = state.sched.set_state_unaligned_tail(&sid, shared_tail_toks.clone());
                     }
-                    shared_tokens_count = n_toks;
+                    shared_tokens_count = orig_shared_ids.len();
                     shared_prefill_ms = pms;
                     shared_state_toks = state.sched.get_state_tokens(&sid);
                     shared_state_id = Some(sid);
