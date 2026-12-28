@@ -630,11 +630,22 @@ fn write_sse_data(stream: &mut TcpStream, payload: &str) -> std::io::Result<()> 
     write_http_chunk(stream, &frame)
 }
 
+/// Wire-silence watermark before an Issue #73 data-level SSE heartbeat may fire: an actively
+/// streaming connection (last `data:` write < 4.5s ago) never gets redundant heartbeats, so the
+/// "0 heartbeats on an active stream" semantics of Issue #73 are preserved.
+const SSE_WIRE_IDLE_THRESHOLD: Duration = Duration::from_millis(4500);
+
+/// Issue #77: cadence at which streaming loops re-evaluate the SSE data-heartbeat idle check.
+/// The check itself only emits when [`sse_wire_is_idle`] passes (>= `SSE_WIRE_IDLE_THRESHOLD` of
+/// wire silence), so checking every 500ms costs nothing on active streams while guaranteeing the
+/// first heartbeat after any silence onset lands within ~5.0s (`4.5s + 0.5s`) instead of ~9.5s.
+const SSE_KEEPALIVE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
 /// Returns `true` when no SSE frame has been written on this connection for at least `4.5s`.
 fn sse_wire_is_idle() -> bool {
     CONN_SSE_LAST_WRITE.with(|c| {
         c.borrow()
-            .map(|t| t.elapsed() >= Duration::from_millis(4500))
+            .map(|t| t.elapsed() >= SSE_WIRE_IDLE_THRESHOLD)
             .unwrap_or(true)
     })
 }
@@ -4059,6 +4070,46 @@ fn has_image_special_token(s: &str) -> bool {
     s.contains(IMG_SENTINEL)
 }
 
+/// Issue #85: Prepares multiple image sources in parallel across up to 8 scoped CPU threads
+/// (zero extra dependencies, exact original order preserved, 0-ULP bit-identical BF16 patches).
+fn prepare_images_parallel(srcs: &[ImageSource], vc: &VisionConfig) -> Result<Vec<PreparedImage>, String> {
+    if srcs.len() <= 1 {
+        let mut out = Vec::with_capacity(srcs.len());
+        for src in srcs {
+            out.push(prepare_image(src, vc)?);
+        }
+        return Ok(out);
+    }
+    let n = srcs.len();
+    let n_threads = n.min(8);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<Result<PreparedImage, String>>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..n_threads {
+            let next_ref = &next_idx;
+            let res_ref = &results;
+            s.spawn(move || loop {
+                let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let r = prepare_image(&srcs[i], vc);
+                *res_ref[i].lock().unwrap() = Some(r);
+            });
+        }
+    });
+    let mut out = Vec::with_capacity(n);
+    for slot in results {
+        match slot.into_inner().unwrap() {
+            Some(Ok(img)) => out.push(img),
+            Some(Err(e)) => return Err(e),
+            None => return Err("parallel image preprocessing missing slot".into()),
+        }
+    }
+    Ok(out)
+}
+
 fn extract_multimodal_content(
     v: Option<&JsonVal>,
     allow_vision: bool,
@@ -4077,18 +4128,17 @@ fn extract_multimodal_content(
     };
     let vc = VisionConfig::default();
     let mut out = String::new();
-    let mut images = Vec::new();
+    let mut pending_srcs: Vec<ImageSource> = Vec::new();
     for part in arr {
         if let Some(src) = extract_image_source_from_part(part) {
             if !allow_vision {
                 return Err("Image/vision inputs are not supported by this deployment (vision tensors not loaded).".into());
             }
-            let prep = prepare_image(&src, &vc)?;
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
             out.push_str(IMG_SENTINEL);
-            images.push(prep);
+            pending_srcs.push(src);
             continue;
         }
         // Native Multi-Frame Video input (`video_url` / `input_video` / `{"type":"video","frames":[...]}`):
@@ -4126,13 +4176,12 @@ fn extract_multimodal_content(
                 let vsrc = parse_image_url_str(vurl);
                 vision::extract_video_keyframes(&vsrc, max_frames)?
             };
-            for fsrc in &frame_srcs {
-                let prep = prepare_image(fsrc, &vc)?;
+            for fsrc in frame_srcs {
                 if !out.is_empty() {
                     out.push_str("\n\n");
                 }
                 out.push_str(IMG_SENTINEL);
-                images.push(prep);
+                pending_srcs.push(fsrc);
             }
             continue;
         }
@@ -4154,6 +4203,7 @@ fn extract_multimodal_content(
             out.push_str(s);
         }
     }
+    let images = prepare_images_parallel(&pending_srcs, &vc)?;
     Ok((out, images))
 }
 
@@ -4391,8 +4441,9 @@ where
                         }
                     }
                     // Periodic SSE keepalive even while tokens arrive (prevents client/proxy idle
-                    // timeouts during long buffered DSML write_file calls or `/v1/responses` `<think>`).
-                    if last_keepalive.elapsed() >= Duration::from_secs(5) {
+                    // timeouts during long buffered DSML tool calls or Responses-API buffering).
+                    // 500ms cadence: silent on active wire (<4.5s), bounds first-gap to <= ~5.0s (Issue #77).
+                    if last_keepalive.elapsed() >= SSE_KEEPALIVE_CHECK_INTERVAL {
                         last_keepalive = Instant::now();
                         if !on_idle() {
                             return (comp_toks, true);
@@ -4419,7 +4470,7 @@ where
                     if !check_alive() {
                         return (comp_toks, true);
                     }
-                    if last_keepalive.elapsed() >= Duration::from_secs(5) {
+                    if last_keepalive.elapsed() >= SSE_KEEPALIVE_CHECK_INTERVAL {
                         last_keepalive = Instant::now();
                         if !on_idle() {
                             return (comp_toks, true);
@@ -5478,7 +5529,14 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     content.as_bytes(),
                     |tid| state.tok.decode_token_bytes_slice(tid),
                 );
-                format_chat_logprobs_json(&state.tok, &gen_tokens_for_lp, lps, &aligned_idx, top_logprobs_n)
+                format_chat_logprobs_json(
+                    &state.tok,
+                    &gen_tokens_for_lp,
+                    lps,
+                    &aligned_idx,
+                    content.as_bytes(),
+                    top_logprobs_n,
+                )
             } else {
                 "null".to_string()
             }
@@ -7931,10 +7989,49 @@ fn state_pin_http_status(err: &StatePinError) -> &'static str {
     }
 }
 
-fn send_state_pin_error(stream: &mut TcpStream, err: &StatePinError) -> std::io::Result<()> {
+/// Maps `StatePinError` to `(http_status, error_type, param, code, message)` for the unified
+/// OpenAI-style structured error envelope (Issue #79).
+fn state_pin_error_envelope(err: &StatePinError) -> (&'static str, &'static str, &'static str, &'static str, String) {
     let status = state_pin_http_status(err);
-    let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err.to_string()));
-    send_http(stream, status, "application/json", &msg)
+    match err {
+        StatePinError::InvalidRequest(m) => {
+            let param = if m.contains("state_id") { "state_id" } else { "messages" };
+            (status, "invalid_request_error", param, "invalid_parameter", m.clone())
+        }
+        StatePinError::NotFound(_) => (
+            status,
+            "invalid_request_error",
+            "state_id",
+            "state_not_found",
+            err.to_string(),
+        ),
+        StatePinError::StateExceedsBudget { .. } | StatePinError::BudgetExhausted { .. } => (
+            status,
+            "server_error",
+            "state_id",
+            "state_budget_exceeded",
+            err.to_string(),
+        ),
+        StatePinError::TooManyHandles { .. } => (
+            status,
+            "server_error",
+            "state_id",
+            "state_handle_limit",
+            err.to_string(),
+        ),
+        StatePinError::KvPool(_) => (
+            status,
+            "server_error",
+            "",
+            "kv_pool_unavailable",
+            err.to_string(),
+        ),
+    }
+}
+
+fn send_state_pin_error(stream: &mut TcpStream, err: &StatePinError) -> std::io::Result<()> {
+    let (status, err_type, param, code, msg) = state_pin_error_envelope(err);
+    send_structured_error(stream, status, err_type, param, code, &msg)
 }
 
 /// `POST /v1/state/snapshot` — prefills prompt (aligned to 128-tok prefix blocks),
@@ -7942,7 +8039,14 @@ fn send_state_pin_error(stream: &mut TcpStream, err: &StatePinError) -> std::io:
 /// pins a resident `state_id`, and optionally persists immediately to 4-node parallel NVMe.
 fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(
+            stream,
+            "400 Bad Request",
+            "invalid_request_error",
+            "",
+            "invalid_json",
+            "invalid json",
+        );
     };
     let t0 = Instant::now();
     let mut messages = Vec::new();
@@ -7955,17 +8059,26 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
     } else if let Some(p) = val.get("prompt").and_then(|v| v.as_str()) {
         messages.push(ChatMessage::text("user", p));
     } else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing messages or prompt\"}");
+        return send_structured_error(
+            stream,
+            "400 Bad Request",
+            "invalid_request_error",
+            "messages",
+            "missing_parameter",
+            "missing messages or prompt",
+        );
     }
     let (params, _) = extract_sampling(&val, state, false);
     let (mut prompt_ids, _) = state.tok.apply_chat_template_multimodal(&messages, false);
     let n_blocks = prompt_ids.len() / PREFIX_BLOCK_TOKENS;
     if n_blocks == 0 {
-        return send_http(
+        return send_structured_error(
             stream,
             "400 Bad Request",
-            "application/json",
-            "{\"error\":\"state snapshot requires at least 128 prompt tokens (1 prefix block)\"}",
+            "invalid_request_error",
+            "messages",
+            "invalid_parameter",
+            "state snapshot requires at least 128 prompt tokens (1 prefix block)",
         );
     }
     let aligned_len = n_blocks * PREFIX_BLOCK_TOKENS;
@@ -7986,7 +8099,14 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
         Err(e) => return send_acquire_error_openai(stream, e),
     };
     let Some(ref gpu_tx) = state.gpu_tx else {
-        return send_http(stream, "503 Service Unavailable", "application/json", "{\"error\":\"live GPU cluster required\"}");
+        return send_structured_error(
+            stream,
+            "503 Service Unavailable",
+            "server_error",
+            "",
+            "gpu_unavailable",
+            "live GPU cluster required",
+        );
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
@@ -8009,16 +8129,25 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
         loop_guard: true,
     };
     if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
-        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
+        return send_structured_error(
+            stream,
+            "500 Internal Server Error",
+            "server_error",
+            "",
+            "gpu_channel_closed",
+            "gpu channel closed",
+        );
     }
     let prefix_hashes = match out_rx.recv_timeout(Duration::from_secs(300)) {
         Ok(GpuTokenEvent::StateReady(h)) => h,
         _ => {
-            return send_http(
+            return send_structured_error(
                 stream,
                 "500 Internal Server Error",
-                "application/json",
-                "{\"error\":\"state snapshot prefill failed\"}",
+                "server_error",
+                "",
+                "state_prefill_failed",
+                "state snapshot prefill failed",
             );
         }
     };
@@ -8044,8 +8173,14 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
                 persisted_hmac = mac_opt;
             }
             Err(e) => {
-                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-                return send_http(stream, "500 Internal Server Error", "application/json", &msg);
+                return send_structured_error(
+                    stream,
+                    "500 Internal Server Error",
+                    "server_error",
+                    "persist_name",
+                    "state_persist_failed",
+                    &e,
+                );
             }
         }
     }
@@ -8237,22 +8372,46 @@ fn handle_state_save(stream: &mut TcpStream, state: &AppState, state_id: &str, b
             send_http(stream, "200 OK", "application/json", &resp)
         }
         Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            send_http(stream, "400 Bad Request", "application/json", &msg)
+            let (status, code) = if e.contains("unknown state_id") {
+                ("404 Not Found", "state_not_found")
+            } else {
+                ("400 Bad Request", "invalid_parameter")
+            };
+            send_structured_error(stream, status, "invalid_request_error", "state_id", code, &e)
         }
     }
 }
 
 fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(
+            stream,
+            "400 Bad Request",
+            "invalid_request_error",
+            "",
+            "invalid_json",
+            "invalid json",
+        );
     };
     let Some(snap_name) = val.get("name").and_then(|v| v.as_str()) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing snapshot name\"}");
+        return send_structured_error(
+            stream,
+            "400 Bad Request",
+            "invalid_request_error",
+            "name",
+            "missing_parameter",
+            "missing snapshot name",
+        );
     };
     if let Err(e) = validate_snapshot_name(snap_name) {
-        let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-        return send_http(stream, "400 Bad Request", "application/json", &msg);
+        return send_structured_error(
+            stream,
+            "400 Bad Request",
+            "invalid_request_error",
+            "name",
+            "invalid_parameter",
+            &e,
+        );
     }
     let req_tenant = val
         .get("tenant_id")
@@ -8263,10 +8422,25 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
     let dir = format!("{}/{snap_name}", default_state_snapshot_dir());
     let tok_raw = match std::fs::read(format!("{dir}/tokens.bin")) {
         Ok(b) if !b.is_empty() && (b.len() % (PREFIX_BLOCK_TOKENS * 4) == 0) => b,
-        Ok(_) => return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid tokens.bin length\"}"),
+        Ok(_) => {
+            return send_structured_error(
+                stream,
+                "400 Bad Request",
+                "invalid_request_error",
+                "name",
+                "invalid_snapshot",
+                "invalid tokens.bin length",
+            );
+        }
         Err(e) => {
-            let msg = format!("{{\"error\":\"snapshot not found: {}\"}}", json_escape(&e.to_string()));
-            return send_http(stream, "404 Not Found", "application/json", &msg);
+            return send_structured_error(
+                stream,
+                "404 Not Found",
+                "invalid_request_error",
+                "name",
+                "snapshot_not_found",
+                &format!("snapshot not found: {e}"),
+            );
         }
     };
     // Strictly fail-closed RFC 2104 HMAC-SHA256 tenant isolation & manifest integrity check:
@@ -8274,37 +8448,45 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
     let man_str = match std::fs::read_to_string(format!("{dir}/manifest.json")) {
         Ok(s) => s,
         Err(_) => {
-            return send_http(
+            return send_structured_error(
                 stream,
                 "403 Forbidden",
-                "application/json",
-                "{\"error\":\"snapshot manifest.json missing (fail-closed integrity check)\"}",
+                "invalid_request_error",
+                "name",
+                "integrity_error",
+                "snapshot manifest.json missing (fail-closed integrity check)",
             );
         }
     };
     let Ok(man_val) = parse_json(&man_str) else {
-        return send_http(
+        return send_structured_error(
             stream,
             "403 Forbidden",
-            "application/json",
-            "{\"error\":\"snapshot manifest.json malformed (fail-closed integrity check)\"}",
+            "invalid_request_error",
+            "name",
+            "integrity_error",
+            "snapshot manifest.json malformed (fail-closed integrity check)",
         );
     };
     let actual_tok_sha = sha256_hex(&tok_raw);
     let Some(exp_tok_sha) = man_val.get("tokens_sha256").and_then(|v| v.as_str()) else {
-        return send_http(
+        return send_structured_error(
             stream,
             "403 Forbidden",
-            "application/json",
-            "{\"error\":\"snapshot manifest missing tokens_sha256\"}",
+            "invalid_request_error",
+            "name",
+            "integrity_error",
+            "snapshot manifest missing tokens_sha256",
         );
     };
     if !ct_eq_bytes(actual_tok_sha.as_bytes(), exp_tok_sha.as_bytes()) {
-        return send_http(
+        return send_structured_error(
             stream,
             "403 Forbidden",
-            "application/json",
-            "{\"error\":\"snapshot tokens_sha256 integrity mismatch\"}",
+            "invalid_request_error",
+            "name",
+            "integrity_error",
+            "snapshot tokens_sha256 integrity mismatch",
         );
     }
     let man_model = man_val
@@ -8315,19 +8497,23 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
     let req_tid_clean = req_tenant.filter(|s| !s.is_empty());
     if exp_hmac_opt.is_some() || req_tid_clean.is_some() || state_hmac_env_configured() {
         let Some(exp_hmac) = exp_hmac_opt else {
-            return send_http(
+            return send_structured_error(
                 stream,
                 "403 Forbidden",
-                "application/json",
-                "{\"error\":\"snapshot lacks tenant_hmac_sha256 (fail-closed isolation)\"}",
+                "invalid_request_error",
+                "tenant_id",
+                "tenant_isolation_error",
+                "snapshot lacks tenant_hmac_sha256 (fail-closed isolation)",
             );
         };
         let Some(tid) = req_tid_clean else {
-            return send_http(
+            return send_structured_error(
                 stream,
                 "403 Forbidden",
-                "application/json",
-                "{\"error\":\"tenant_id required for HMAC-isolated snapshot\"}",
+                "invalid_request_error",
+                "tenant_id",
+                "tenant_isolation_error",
+                "tenant_id required for HMAC-isolated snapshot",
             );
         };
         let (got_tid_sha, got_hmac) =
@@ -8338,11 +8524,13 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
             .map(|exp_tid| ct_eq_bytes(got_tid_sha.as_bytes(), exp_tid.as_bytes()))
             .unwrap_or(false);
         if !tid_ok || !ct_eq_bytes(got_hmac.as_bytes(), exp_hmac.as_bytes()) {
-            return send_http(
+            return send_structured_error(
                 stream,
                 "403 Forbidden",
-                "application/json",
-                "{\"error\":\"cross-tenant HMAC-SHA256 isolation verification failed\"}",
+                "invalid_request_error",
+                "tenant_id",
+                "tenant_isolation_error",
+                "cross-tenant HMAC-SHA256 isolation verification failed",
             );
         }
     }
@@ -8359,13 +8547,26 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
     let (pts, snap_id) = match state.sched.alloc_import_state_pages(n_blocks) {
         Ok(x) => x,
         Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            return send_http(stream, "503 Service Unavailable", "application/json", &msg);
+            return send_structured_error(
+                stream,
+                "503 Service Unavailable",
+                "server_error",
+                "",
+                "kv_pool_unavailable",
+                &e,
+            );
         }
     };
     let Some(ref gpu_tx) = state.gpu_tx else {
         state.sched.abort_import_state_pages(&pts, snap_id);
-        return send_http(stream, "503 Service Unavailable", "application/json", "{\"error\":\"live GPU cluster required\"}");
+        return send_structured_error(
+            stream,
+            "503 Service Unavailable",
+            "server_error",
+            "",
+            "gpu_unavailable",
+            "live GPU cluster required",
+        );
     };
     let (reply_tx, reply_rx) = mpsc::channel();
     if gpu_tx
@@ -8379,14 +8580,27 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
         .is_err()
     {
         state.sched.abort_import_state_pages(&pts, snap_id);
-        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
+        return send_structured_error(
+            stream,
+            "500 Internal Server Error",
+            "server_error",
+            "",
+            "gpu_channel_closed",
+            "gpu channel closed",
+        );
     }
     let total_bytes = match reply_rx.recv_timeout(Duration::from_secs(120)) {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
             state.sched.abort_import_state_pages(&pts, snap_id);
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            return send_http(stream, "500 Internal Server Error", "application/json", &msg);
+            return send_structured_error(
+                stream,
+                "500 Internal Server Error",
+                "server_error",
+                "name",
+                "state_load_failed",
+                &e,
+            );
         }
         Err(_) => {
             // Do NOT abort/free KV pages while GpuCommand::StateLoad may still be queued or running on GPU
@@ -8401,7 +8615,14 @@ fn handle_state_load(stream: &mut TcpStream, state: &AppState, body: &str) -> st
                     kv_pool_c.lock().unwrap().abort_import_pages(&pts_c, snap_id);
                 }));
             });
-            return send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"4-node state load timeout\"}");
+            return send_structured_error(
+                stream,
+                "504 Gateway Timeout",
+                "server_error",
+                "name",
+                "state_load_timeout",
+                "4-node state load timeout",
+            );
         }
     };
     let (state_id, n_toks) = match state.sched.commit_imported_state(tokens, &pts, snap_id, true) {
@@ -8458,10 +8679,24 @@ fn handle_state_saved(stream: &mut TcpStream) -> std::io::Result<()> {
 
 fn handle_state_fork(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(
+            stream,
+            "400 Bad Request",
+            "invalid_request_error",
+            "",
+            "invalid_json",
+            "invalid json",
+        );
     };
     let Some(src_id) = val.get("state_id").and_then(|v| v.as_str()) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing state_id\"}");
+        return send_structured_error(
+            stream,
+            "400 Bad Request",
+            "invalid_request_error",
+            "state_id",
+            "missing_parameter",
+            "missing state_id",
+        );
     };
     match state.sched.fork_state(src_id) {
         Ok((new_id, n_toks, fork_ms)) => {
@@ -8485,15 +8720,36 @@ fn handle_state_unload(stream: &mut TcpStream, state: &AppState, state_id_arg: O
         s.to_string()
     } else {
         let Ok(val) = parse_json(body) else {
-            return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+            return send_structured_error(
+                stream,
+                "400 Bad Request",
+                "invalid_request_error",
+                "",
+                "invalid_json",
+                "invalid json",
+            );
         };
         let Some(s) = val.get("state_id").and_then(|v| v.as_str()) else {
-            return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing state_id\"}");
+            return send_structured_error(
+                stream,
+                "400 Bad Request",
+                "invalid_request_error",
+                "state_id",
+                "missing_parameter",
+                "missing state_id",
+            );
         };
         s.to_string()
     };
     if sid.is_empty() {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"empty state_id\"}");
+        return send_structured_error(
+            stream,
+            "400 Bad Request",
+            "invalid_request_error",
+            "state_id",
+            "invalid_parameter",
+            "empty state_id",
+        );
     }
     match state.sched.unload_state(&sid) {
         Ok(n_toks) => {
@@ -8504,10 +8760,14 @@ fn handle_state_unload(stream: &mut TcpStream, state: &AppState, state_id_arg: O
             );
             send_http(stream, "200 OK", "application/json", &resp)
         }
-        Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            send_http(stream, "404 Not Found", "application/json", &msg)
-        }
+        Err(e) => send_structured_error(
+            stream,
+            "404 Not Found",
+            "invalid_request_error",
+            "state_id",
+            "state_not_found",
+            &e,
+        ),
     }
 }
 
@@ -8644,12 +8904,14 @@ fn format_chat_logprobs_json(
     gen_tokens: &[i32],
     gen_lps: &[Option<f64>],
     ans_indices: &[usize],
+    content_bytes: &[u8],
     top_logprobs_n: usize,
 ) -> String {
     format_chat_logprobs_json_with(
         gen_tokens,
         gen_lps,
         ans_indices,
+        content_bytes,
         top_logprobs_n,
         |tid| tok.decode_token_bytes_slice(tid),
     )
@@ -8700,6 +8962,8 @@ fn validate_chat_logprobs_params(val: &JsonVal) -> Result<(bool, usize), (&'stat
 /// Aligns candidate answer token indices to the final emitted `message.content` bytes (Issue #57)
 /// so matched `stop` sequence tokens (e.g. `["\n\n"]`) and stripped DSML wrappers never leak into
 /// `logprobs.content`, preserving `concat(logprobs.content[*].bytes) == message.content.as_bytes()`.
+/// Issue #74: a final token straddling the content/stop boundary (e.g. `".\n\n"` with `stop: ["\n\n"]`)
+/// is retained here and clamped to the remaining content prefix in `format_chat_logprobs_json_with`.
 fn align_logprob_indices_to_content<'a, F>(
     gen_tokens: &[i32],
     ans_indices: &[usize],
@@ -8725,7 +8989,7 @@ where
         let target_len = content_bytes.len();
         return spans
             .into_iter()
-            .filter(|&(start, end, _)| start < target_len && end <= target_len)
+            .filter(|&(start, _, _)| start < target_len)
             .map(|(_, _, idx)| idx)
             .collect();
     }
@@ -8737,11 +9001,12 @@ where
         let end_off = off + content_bytes.len();
         return spans
             .into_iter()
-            .filter(|&(start, end, _)| start >= off && end <= end_off)
+            .filter(|&(start, _, _)| start >= off && start < end_off)
             .map(|(_, _, idx)| idx)
             .collect();
     }
-    // Fallback (interior DSML scrub): greedy subsequence match strictly bounded by `content_bytes`.
+    // Fallback (interior DSML scrub): greedy subsequence match bounded by `content_bytes`,
+    // accepting a straddling final token when it starts with the remaining content prefix.
     let mut pos = 0usize;
     let mut out = Vec::with_capacity(spans.len());
     for (start, end, idx) in spans {
@@ -8749,12 +9014,16 @@ where
         if tok_b.is_empty() {
             continue;
         }
-        if pos + tok_b.len() <= content_bytes.len() && content_bytes[pos..].starts_with(tok_b) {
+        let remaining = &content_bytes[pos..];
+        if remaining.is_empty() {
+            break;
+        }
+        if remaining.starts_with(tok_b) {
             out.push(idx);
             pos += tok_b.len();
-            if pos == content_bytes.len() {
-                break;
-            }
+        } else if tok_b.starts_with(remaining) {
+            out.push(idx);
+            break;
         }
     }
     out
@@ -8764,6 +9033,7 @@ fn format_chat_logprobs_json_with<'a, F>(
     gen_tokens: &[i32],
     gen_lps: &[Option<f64>],
     ans_indices: &[usize],
+    content_bytes: &[u8],
     top_logprobs_n: usize,
     decode_bytes: F,
 ) -> String
@@ -8774,14 +9044,21 @@ where
     let mut out = String::with_capacity(ans_indices.len() * 64 + 24);
     out.push_str("{\"content\":[");
     let mut emitted = 0usize;
+    let mut consumed = 0usize;
     for &idx in ans_indices {
         let Some(&tid) = gen_tokens.get(idx) else { continue };
+        if consumed >= content_bytes.len() {
+            break;
+        }
+        let remaining = content_bytes.len() - consumed;
+        let raw_full = decode_bytes(tid);
+        let raw_b = &raw_full[..raw_full.len().min(remaining)];
         let Some(raw_lp) = gen_lps.get(idx).copied().flatten() else { continue };
         if raw_lp.is_nan() {
             continue;
         }
+        consumed += raw_b.len();
         let lp = if raw_lp.is_infinite() { -100.0 } else { raw_lp.min(0.0) };
-        let raw_b = decode_bytes(tid);
         let tok_s = json_escape(&String::from_utf8_lossy(raw_b));
         if emitted > 0 {
             out.push(',');
@@ -9019,14 +9296,30 @@ fn create_resident_state_from_tokens(
 /// `POST /v1/cache/pin` — TTL-backed named prefix pinning for dormant Swarm coordinators & skill cartridges.
 fn handle_cache_pin(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(
+            stream,
+            "400 Bad Request",
+            "invalid_request_error",
+            "",
+            "invalid_json",
+            "invalid json",
+        );
     };
-    let ttl_secs = val
-        .get("ttl_secs")
-        .or_else(|| val.get("pin_ttl_secs"))
-        .and_then(|v| v.as_i64())
-        .map(|v| v.clamp(1, 86_400 * 7) as u64)
-        .unwrap_or(1800);
+    // Issue #78: strict validation — out-of-range / non-integer TTL returns 400 invalid_parameter,
+    // never a silent clamp or fallback default.
+    let ttl_secs = match resolve_cache_pin_ttl_secs(&val) {
+        Ok(v) => v,
+        Err((param, msg)) => {
+            return send_structured_error(
+                stream,
+                "400 Bad Request",
+                "invalid_request_error",
+                &param,
+                "invalid_parameter",
+                &msg,
+            );
+        }
+    };
     let label = val
         .get("label")
         .or_else(|| val.get("name"))
@@ -9058,8 +9351,14 @@ fn handle_cache_pin(stream: &mut TcpStream, state: &AppState, body: &str) -> std
                 return send_http(stream, "200 OK", "application/json", &resp);
             }
             Err(e) => {
-                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-                return send_http(stream, "404 Not Found", "application/json", &msg);
+                return send_structured_error(
+                    stream,
+                    "404 Not Found",
+                    "invalid_request_error",
+                    "state_id",
+                    "state_not_found",
+                    &e,
+                );
             }
         }
     }
@@ -9073,11 +9372,13 @@ fn handle_cache_pin(stream: &mut TcpStream, state: &AppState, body: &str) -> std
     } else if let Some(p) = val.get("prompt").and_then(|v| v.as_str()) {
         messages.push(ChatMessage::text("user", p));
     } else {
-        return send_http(
+        return send_structured_error(
             stream,
             "400 Bad Request",
-            "application/json",
-            "{\"error\":\"provide state_id, messages, or prompt\"}",
+            "invalid_request_error",
+            "messages",
+            "missing_parameter",
+            "provide state_id, messages, or prompt",
         );
     }
     let (params, _) = extract_sampling(&val, state, false);
@@ -9121,10 +9422,24 @@ fn handle_cache_pin(stream: &mut TcpStream, state: &AppState, body: &str) -> std
 
 fn handle_cache_unpin(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(
+            stream,
+            "400 Bad Request",
+            "invalid_request_error",
+            "",
+            "invalid_json",
+            "invalid json",
+        );
     };
     let Some(sid) = val.get("state_id").and_then(|v| v.as_str()) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing state_id\"}");
+        return send_structured_error(
+            stream,
+            "400 Bad Request",
+            "invalid_request_error",
+            "state_id",
+            "missing_parameter",
+            "missing state_id",
+        );
     };
     match state.sched.unload_state(sid) {
         Ok(n_toks) => {
@@ -9139,10 +9454,14 @@ fn handle_cache_unpin(stream: &mut TcpStream, state: &AppState, body: &str) -> s
             );
             send_http(stream, "200 OK", "application/json", &resp)
         }
-        Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            send_http(stream, "404 Not Found", "application/json", &msg)
-        }
+        Err(e) => send_structured_error(
+            stream,
+            "404 Not Found",
+            "invalid_request_error",
+            "state_id",
+            "state_not_found",
+            &e,
+        ),
     }
 }
 
@@ -9214,7 +9533,47 @@ fn resolve_fanout_json_schema(
         .map(Some)
 }
 
-fn send_fanout_error(
+/// Issue #78: documented numeric bounds (`docs/SWARM_INTEGRATION.md`): pin TTL
+/// `1..=604800` seconds (7 days) and fanout wave concurrency `1..=32`.
+const PIN_TTL_MAX_SECS: u64 = 86_400 * 7;
+const DEFAULT_CACHE_PIN_TTL_SECS: u64 = 1_800;
+const FANOUT_MAX_WAVE_CONCURRENCY: u64 = 32;
+
+/// Issue #78: strict, no-silent-clamp validation for bounded positive integer parameters.
+fn parse_bounded_positive_int(
+    val: Option<&JsonVal>,
+    param: &str,
+    max: u64,
+) -> Result<Option<u64>, (String, String)> {
+    match val {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(JsonVal::Int(v)) if *v >= 1 && (*v as u64) <= max => Ok(Some(*v as u64)),
+        Some(JsonVal::Num(n))
+            if n.is_finite() && n.fract() == 0.0 && *n >= 1.0 && *n <= max as f64 =>
+        {
+            Ok(Some(*n as u64))
+        }
+        Some(_) => Err((
+            param.to_string(),
+            format!("{param} must be a positive integer in 1..={max}"),
+        )),
+    }
+}
+
+/// Issue #78: resolves `/v1/cache/pin` TTL (`ttl_secs` / `pin_ttl_secs`) strictly; missing/null keeps 1800s default.
+fn resolve_cache_pin_ttl_secs(val: &JsonVal) -> Result<u64, (String, String)> {
+    let (found, param) = if val.get("ttl_secs").is_some() {
+        (val.get("ttl_secs"), "ttl_secs")
+    } else {
+        (val.get("pin_ttl_secs"), "pin_ttl_secs")
+    };
+    Ok(parse_bounded_positive_int(found, param, PIN_TTL_MAX_SECS)?
+        .unwrap_or(DEFAULT_CACHE_PIN_TTL_SECS))
+}
+
+/// Unified OpenAI-style structured error envelope (Issues #65, #78, #79):
+/// `{"error":{"message":...,"type":...,"param":...,"code":...}}`.
+fn send_structured_error(
     stream: &mut TcpStream,
     status: &str,
     err_type: &str,
@@ -9230,6 +9589,17 @@ fn send_fanout_error(
         json_escape(code),
     );
     send_http(stream, status, "application/json", &body)
+}
+
+fn send_fanout_error(
+    stream: &mut TcpStream,
+    status: &str,
+    err_type: &str,
+    param: &str,
+    code: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    send_structured_error(stream, status, err_type, param, code, message)
 }
 
 /// `POST /v1/state/fanout` (and `/v1/swarm/fanout`) — Prefill Once, CoW Fork N, Decode Parallel!
@@ -9444,20 +9814,23 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
 
     let t_total = Instant::now();
     let fanout_id = next_unique_id("fanout-wenfeng");
-    let pin_ttl_secs = match val.get("pin_ttl_secs").or_else(|| val.get("ttl_secs")) {
-        None | Some(JsonVal::Null) => None,
-        Some(JsonVal::Int(v)) if *v >= 1 => Some((*v).min(86_400 * 7) as u64),
-        Some(JsonVal::Num(n)) if n.is_finite() && n.fract() == 0.0 && *n >= 1.0 => {
-            Some((*n as i64).min(86_400 * 7) as u64)
-        }
-        Some(_) => {
+    // Issue #78: strict TTL validation — `> 604800` is rejected with 400 invalid_parameter
+    // (preserving the exact caller key name `pin_ttl_secs` vs `ttl_secs`).
+    let (ttl_val, ttl_param) = if val.get("pin_ttl_secs").is_some() {
+        (val.get("pin_ttl_secs"), "pin_ttl_secs")
+    } else {
+        (val.get("ttl_secs"), "ttl_secs")
+    };
+    let pin_ttl_secs = match parse_bounded_positive_int(ttl_val, ttl_param, PIN_TTL_MAX_SECS) {
+        Ok(v) => v,
+        Err((param, msg)) => {
             return send_fanout_error(
                 stream,
                 "400 Bad Request",
                 "invalid_request_error",
-                "pin_ttl_secs",
+                &param,
                 "invalid_parameter",
-                "pin_ttl_secs must be a positive integer (seconds, 1..=604800)",
+                &msg,
             );
         }
     };
@@ -9468,10 +9841,24 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
         .get("label")
         .and_then(|v| v.as_str())
         .map(redact_secrets);
-    let requested_wave = val
-        .get("max_wave_concurrency")
-        .and_then(|v| v.as_i64())
-        .map(|v| v.clamp(1, 32) as usize);
+    // Issue #78: strict wave-concurrency validation — 0 / >32 / non-integer returns 400 invalid_parameter.
+    let requested_wave = match parse_bounded_positive_int(
+        val.get("max_wave_concurrency"),
+        "max_wave_concurrency",
+        FANOUT_MAX_WAVE_CONCURRENCY,
+    ) {
+        Ok(v) => v.map(|v| v as usize),
+        Err((param, msg)) => {
+            return send_fanout_error(
+                stream,
+                "400 Bad Request",
+                "invalid_request_error",
+                &param,
+                "invalid_parameter",
+                &msg,
+            );
+        }
+    };
 
     // RAII guard ensures ANY state created by this request (whether temporary or TTL-pinned!) is
     // unloaded on error/panic (PR #70 / Issue #63). It is only disarmed right before returning 200
@@ -10893,11 +11280,13 @@ fn dispatch_http_request(
                 Some(sid) if !sid.is_empty() && !sid.contains('/') => {
                     handle_state_save(write_stream, state, sid, body)
                 }
-                _ => send_http(
+                _ => send_structured_error(
                     write_stream,
                     "400 Bad Request",
-                    "application/json",
-                    "{\"error\":\"missing or invalid state_id in /v1/state/{state_id}/save\"}",
+                    "invalid_request_error",
+                    "state_id",
+                    "invalid_parameter",
+                    "missing or invalid state_id in /v1/state/{state_id}/save",
                 ),
             }
         }
@@ -11334,6 +11723,66 @@ mod tests {
             r#"{"type":"json_schema","json_schema":{"schema":{"$ref":"https://example.com/s.json"}}}"#
         ))
         .is_err());
+    }
+
+    // ---- Issues #78 & #79: strict pin TTL / wave concurrency & unified state/cache error envelope ----
+
+    #[test]
+    fn test_parse_bounded_positive_int_and_cache_pin_ttl_strict() {
+        let p = |s: &str| crate::json::parse_json(s).unwrap();
+        assert_eq!(parse_bounded_positive_int(None, "ttl_secs", PIN_TTL_MAX_SECS).unwrap(), None);
+        assert_eq!(parse_bounded_positive_int(Some(&p("null")), "pin_ttl_secs", PIN_TTL_MAX_SECS).unwrap(), None);
+        assert_eq!(parse_bounded_positive_int(Some(&p("1")), "ttl_secs", PIN_TTL_MAX_SECS).unwrap(), Some(1));
+        assert_eq!(parse_bounded_positive_int(Some(&p("604800")), "ttl_secs", PIN_TTL_MAX_SECS).unwrap(), Some(604800));
+        assert_eq!(parse_bounded_positive_int(Some(&p("600.0")), "ttl_secs", PIN_TTL_MAX_SECS).unwrap(), Some(600));
+        assert_eq!(parse_bounded_positive_int(Some(&p("32")), "max_wave_concurrency", FANOUT_MAX_WAVE_CONCURRENCY).unwrap(), Some(32));
+        for bad in ["0", "-5", "604801", "999999999999", "\"abc\"", "1.5", "true", "[]", "{}"] {
+            let v = p(bad);
+            let (param, msg) = parse_bounded_positive_int(Some(&v), "ttl_secs", PIN_TTL_MAX_SECS).unwrap_err();
+            assert_eq!(param, "ttl_secs", "{bad}");
+            assert!(msg.contains("1..=604800"), "{bad} -> {msg}");
+        }
+        for bad in ["0", "33", "-1", "32.5", "1.5"] {
+            let v = p(bad);
+            let (param, msg) = parse_bounded_positive_int(Some(&v), "max_wave_concurrency", FANOUT_MAX_WAVE_CONCURRENCY).unwrap_err();
+            assert_eq!(param, "max_wave_concurrency", "{bad}");
+            assert!(msg.contains("1..=32"), "{bad} -> {msg}");
+        }
+        assert_eq!(resolve_cache_pin_ttl_secs(&p("{}")).unwrap(), 1800);
+        assert_eq!(resolve_cache_pin_ttl_secs(&p(r#"{"ttl_secs":null}"#)).unwrap(), 1800);
+        assert_eq!(resolve_cache_pin_ttl_secs(&p(r#"{"ttl_secs":600}"#)).unwrap(), 600);
+        assert_eq!(resolve_cache_pin_ttl_secs(&p(r#"{"pin_ttl_secs":604800}"#)).unwrap(), 604800);
+        for (body, param) in [
+            (r#"{"ttl_secs":0}"#, "ttl_secs"),
+            (r#"{"ttl_secs":-5}"#, "ttl_secs"),
+            (r#"{"ttl_secs":604801}"#, "ttl_secs"),
+            (r#"{"ttl_secs":"abc"}"#, "ttl_secs"),
+            (r#"{"ttl_secs":1.5}"#, "ttl_secs"),
+            (r#"{"pin_ttl_secs":604801}"#, "pin_ttl_secs"),
+        ] {
+            let (got_param, msg) = resolve_cache_pin_ttl_secs(&p(body)).unwrap_err();
+            assert_eq!(got_param, param, "{body}");
+            assert!(msg.contains("1..=604800"), "{body} -> {msg}");
+        }
+    }
+
+    #[test]
+    fn test_issue79_state_pin_error_envelope_structured_shape() {
+        let (st1, ty1, p1, c1, m1) = state_pin_error_envelope(&StatePinError::InvalidRequest(
+            "prefix pinning requires at least 128 tokens (1 prefix block)".into(),
+        ));
+        assert_eq!((st1, ty1, p1, c1), ("400 Bad Request", "invalid_request_error", "messages", "invalid_parameter"));
+        assert_eq!(m1, "prefix pinning requires at least 128 tokens (1 prefix block)");
+
+        let (st2, ty2, p2, c2, m2) = state_pin_error_envelope(&StatePinError::NotFound("st_nope".into()));
+        assert_eq!((st2, ty2, p2, c2), ("404 Not Found", "invalid_request_error", "state_id", "state_not_found"));
+        assert!(m2.contains("st_nope"));
+
+        let (st3, ty3, p3, c3, _) = state_pin_error_envelope(&StatePinError::TooManyHandles {
+            max_handles: 64,
+            protected_states: 64,
+        });
+        assert_eq!((st3, ty3, p3, c3), ("503 Service Unavailable", "server_error", "state_id", "state_handle_limit"));
     }
 
     // ---- Responses `text.format` fail-closed matrix (issue #19) ----
@@ -12635,7 +13084,11 @@ mod tests {
                 _ => b"\"ok\"",
             }
         };
-        let s0 = format_chat_logprobs_json_with(&toks, &lps, &ans_idx, 0, decode);
+        let mut full_content = Vec::new();
+        full_content.extend_from_slice(b"ALPHA");
+        full_content.extend_from_slice("你好".as_bytes());
+        full_content.extend_from_slice(b"\"ok\"");
+        let s0 = format_chat_logprobs_json_with(&toks, &lps, &ans_idx, &full_content, 0, decode);
         let j0 = parse_json(&s0).expect("valid logprobs json (top=0)");
         let c0 = j0.get("content").and_then(|v| v.as_arr()).expect("content array");
         assert_eq!(c0.len(), 3);
@@ -12647,7 +13100,7 @@ mod tests {
         assert_eq!(c0[2].get("token").and_then(|v| v.as_str()), Some("\"ok\""));
         assert_eq!(c0[2].get("logprob").and_then(|v| v.as_f64()), Some(-100.0));
 
-        let s2 = format_chat_logprobs_json_with(&toks, &lps, &ans_idx, 2, decode);
+        let s2 = format_chat_logprobs_json_with(&toks, &lps, &ans_idx, &full_content, 2, decode);
         let j2 = parse_json(&s2).expect("valid logprobs json (top=2)");
         let c2 = j2.get("content").and_then(|v| v.as_arr()).expect("content array");
         assert_eq!(c2[0].get("top_logprobs").and_then(|v| v.as_arr()).map(|a| a.len()), Some(1));
@@ -12780,6 +13233,72 @@ mod tests {
     }
 
     #[test]
+    fn test_chat_logprobs_straddling_stop_token_keeps_content_prefix() {
+        let toks = [10, 11, 12];
+        let ans_idx = [0usize, 1, 2];
+        let decode = |tid: i32| -> &'static [u8] {
+            match tid {
+                10 => b"Hello",
+                11 => b" world",
+                _ => b".\n\n",
+            }
+        };
+        let aligned = align_logprob_indices_to_content(&toks, &ans_idx, b"Hello world.", decode);
+        assert_eq!(aligned, vec![0, 1, 2]);
+
+        let parse_content = |s: &str| {
+            let j = parse_json(s).expect("valid logprobs json");
+            let arr = j.get("content").and_then(|v| v.as_arr()).expect("content array").to_vec();
+            let mut concat = Vec::new();
+            for c in &arr {
+                for b in c.get("bytes").and_then(|v| v.as_arr()).expect("bytes array") {
+                    concat.push(b.as_i64().expect("byte int") as u8);
+                }
+            }
+            (arr, concat)
+        };
+
+        let lps = [Some(-0.05), Some(-0.10), Some(-0.20)];
+        let json = format_chat_logprobs_json_with(&toks, &lps, &aligned, b"Hello world.", 2, decode);
+        let (content, concat) = parse_content(&json);
+        assert_eq!(content.len(), 3);
+        assert_eq!(concat, b"Hello world.".to_vec());
+        assert_eq!(content[2].get("token").and_then(|v| v.as_str()), Some("."));
+        let top = content[2].get("top_logprobs").and_then(|v| v.as_arr()).expect("top_logprobs");
+        assert_eq!(top[0].get("token").and_then(|v| v.as_str()), Some("."));
+
+        let lead_toks = [20, 10, 11, 12];
+        let lead_idx = [0usize, 1, 2, 3];
+        let decode_lead = |tid: i32| -> &'static [u8] {
+            match tid {
+                20 => b"WRAP",
+                10 => b"Hello",
+                11 => b" world",
+                _ => b".\n\n",
+            }
+        };
+        let aligned_lead = align_logprob_indices_to_content(&lead_toks, &lead_idx, b"Hello world.", decode_lead);
+        assert_eq!(aligned_lead, vec![1, 2, 3]);
+        let lead_lps = [Some(-0.01), Some(-0.05), Some(-0.10), Some(-0.20)];
+        let (_, lead_concat) = parse_content(&format_chat_logprobs_json_with(&lead_toks, &lead_lps, &aligned_lead, b"Hello world.", 0, decode_lead));
+        assert_eq!(lead_concat, b"Hello world.".to_vec());
+
+        let scrub_toks = [10, 30, 11, 12];
+        let decode_scrub = |tid: i32| -> &'static [u8] {
+            match tid {
+                10 => b"Hello",
+                30 => b"JUNK",
+                11 => b" world",
+                _ => b".\n\n",
+            }
+        };
+        let aligned_scrub = align_logprob_indices_to_content(&scrub_toks, &lead_idx, b"Hello world.", decode_scrub);
+        assert_eq!(aligned_scrub, vec![0, 2, 3]);
+        let (_, scrub_concat) = parse_content(&format_chat_logprobs_json_with(&scrub_toks, &lead_lps, &aligned_scrub, b"Hello world.", 0, decode_scrub));
+        assert_eq!(scrub_concat, b"Hello world.".to_vec());
+    }
+
+    #[test]
     fn test_swarm_slash_skips_tools_prompt_and_rejects_bad_flags() {
         // Issue #58 / PR #72: `/swarm` + `tools` + forced `tool_choice` must NOT inject `## Tools`
         let req = parse_json(
@@ -12880,5 +13399,17 @@ mod tests {
         let j_resp = parse_json(&data_lines[2]["data: ".len()..]).expect("valid Responses in_progress JSON");
         assert_eq!(j_resp.get("type").and_then(|v| v.as_str()), Some("response.in_progress"));
         assert_eq!(j_resp.get("sequence_number").and_then(|v| v.as_i64()), Some(7));
+    }
+
+    #[test]
+    fn test_issue77_heartbeat_cadence_bounds_first_data_gap() {
+        assert_eq!(SSE_KEEPALIVE_CHECK_INTERVAL, Duration::from_millis(500));
+        assert_eq!(SSE_WIRE_IDLE_THRESHOLD, Duration::from_millis(4500));
+        assert!(SSE_WIRE_IDLE_THRESHOLD + SSE_KEEPALIVE_CHECK_INTERVAL <= Duration::from_millis(5_000));
+        CONN_SSE_LAST_WRITE.with(|c| {
+            let prev = c.borrow_mut().replace(Instant::now());
+            assert!(!sse_wire_is_idle(), "active stream must emit zero redundant heartbeats");
+            *c.borrow_mut() = prev;
+        });
     }
 }

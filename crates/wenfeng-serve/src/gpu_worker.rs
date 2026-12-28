@@ -2062,6 +2062,9 @@ struct ActiveJob {
     slot_id: i32,
     history: Vec<i32>,
     vision_spans: Vec<(usize, usize, Arc<Vec<u16>>)>, // (start_pos, n_tokens, shared bf16[n_tokens * 5120])
+    /// Issue #85: uncached images queued for 4-rank DP micro-batch encoding (`<= 4` images/wave)
+    /// interleaved with active text decode so multi-image bursts never stall streaming text!
+    pending_vision_images: VecDeque<(usize, PreparedImage)>,
     prefill_cursor: usize,
     prompt_len: usize,
     prefix_target: usize,
@@ -2237,6 +2240,35 @@ impl ActiveJob {
 /// Adaptive `W=128` sliding-window hot-vocab eligibility check (~40 ns in L1 cache):
 /// returns `true` iff all of the most recent `<= 128` tokens lie within `[0..hot_limit) U [128768..129280)`.
 /// Gives 2.6x faster D-Spark draft head on English/Code/JSON and instant full 129,280 vocab on CJK/rare tokens!
+/// Issue #85: Pops up to `max_wave` (`4` with 4-rank Vision DP, `1` on Rank-0-only) distinct
+/// uncached images from `pending`, satisfying any cache hits immediately into `vision_spans`
+/// and collecting within-wave duplicates (`wave_dups`) so duplicate images are never encoded twice.
+fn pop_vision_microbatch(
+    pending: &mut VecDeque<(usize, PreparedImage)>,
+    vision_spans: &mut Vec<(usize, usize, Arc<Vec<u16>>)>,
+    max_wave: usize,
+) -> (Vec<(usize, [u64; 2], PreparedImage)>, Vec<(usize, usize, [u64; 2])>) {
+    let mut wave: Vec<(usize, [u64; 2], PreparedImage)> = Vec::with_capacity(max_wave);
+    let mut wave_dups: Vec<(usize, usize, [u64; 2])> = Vec::new();
+    while wave.len() < max_wave {
+        let Some((pos, img)) = pending.pop_front() else {
+            break;
+        };
+        let n_tok = img.total_llm_tokens();
+        let hash = img.content_hash();
+        if let Some(cached) = crate::vision::vision_embed_cache_get(hash, n_tok) {
+            vision_spans.push((pos, n_tok, cached));
+            continue;
+        }
+        if wave.iter().any(|(_, h, wimg)| *h == hash && wimg.total_llm_tokens() == n_tok) {
+            wave_dups.push((pos, n_tok, hash));
+            continue;
+        }
+        wave.push((pos, hash, img));
+    }
+    (wave, wave_dups)
+}
+
 #[inline]
 fn hot_vocab_window_eligible(history: &[i32], hot_limit: i32) -> bool {
     if hot_limit <= 0 || history.is_empty() {
@@ -2574,7 +2606,13 @@ pub fn spawn_gpu_coordinator(
             // Event-driven adaptive idle-to-burst coalesce (`WENFENG_BURST_HOLD_MS`, default 3ms, 0=off):
             // Uses `rx.recv_timeout` so arriving peers wake immediately with zero fixed sleep waste,
             // coalescing C=2..C=32 bursts up to 10ms into one packed `LM_HEAD_SLOT_ENDS` batch.
-            if was_empty && burst_hold_ms > 0 && active.len() < 32 && active.iter().all(|j| j.prompt_len <= 1024) {
+            if was_empty
+                && burst_hold_ms > 0
+                && active.len() < 32
+                && active
+                    .iter()
+                    .all(|j| j.prompt_len <= 1024 && j.pending_vision_images.is_empty())
+            {
                 let burst_start = Instant::now();
                 let max_burst = Duration::from_millis(10.max(burst_hold_ms));
                 let mut first_wait = true;
@@ -2643,6 +2681,73 @@ pub fn spawn_gpu_coordinator(
             let has_ready_decode = active
                 .iter()
                 .any(|j| j.ready_to_decode && !j.cancel.load(Ordering::Acquire));
+
+            // 1.5. Issue #85: 4-Rank Distributed Vision Micro-Batching + Interleaved Text Decode!
+            // Encode at most ONE micro-batch (`<= 4` distinct uncached images in parallel across all 4
+            // DGX Sparks, or `1` image when WENFENG_VISION_DP=0) per scheduler turn. When active text
+            // streams are decoding (`has_ready_decode`), yield immediately to the decode loop after
+            // each micro-batch so ongoing text streams experience <= 1 single-image pause (~0.25-0.45s)
+            // instead of stalling for the entire multi-image batch!
+            let mut skip_prefill_this_tick = false;
+            if let Some(vidx) = active
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| !j.pending_vision_images.is_empty() && !j.cancel.load(Ordering::Acquire))
+                .min_by_key(|(_, j)| (j.priority as u8, j.t_accept))
+                .map(|(i, _)| i)
+            {
+                let max_wave = if engine.has_vision_dp() { 4 } else { 1 };
+                let (wave, wave_dups) = {
+                    let j = &mut active[vidx];
+                    pop_vision_microbatch(&mut j.pending_vision_images, &mut j.vision_spans, max_wave)
+                };
+                let mut vis_failed: Option<String> = None;
+                if !wave.is_empty() {
+                    let refs: Vec<(&[u16], usize, usize, usize)> = wave
+                        .iter()
+                        .map(|(_, _, img)| {
+                            (
+                                img.patches_bf16.as_slice(),
+                                img.n_vit_h,
+                                img.n_vit_w,
+                                img.total_llm_tokens(),
+                            )
+                        })
+                        .collect();
+                    match engine.encode_image_spans_dp_head(&refs) {
+                        Ok(encoded_list) => {
+                            let j = &mut active[vidx];
+                            for ((pos, hash, img), emb) in wave.into_iter().zip(encoded_list.into_iter()) {
+                                let n_tok = img.total_llm_tokens();
+                                let arc_emb = Arc::new(emb);
+                                crate::vision::vision_embed_cache_put(hash, n_tok, Arc::clone(&arc_emb));
+                                j.vision_spans.push((pos, n_tok, arc_emb));
+                            }
+                            for (pos, n_tok, hash) in wave_dups {
+                                if let Some(cached) = crate::vision::vision_embed_cache_get(hash, n_tok) {
+                                    j.vision_spans.push((pos, n_tok, cached));
+                                }
+                            }
+                            j.last_prefill_progress = Instant::now();
+                            if has_ready_decode {
+                                skip_prefill_this_tick = true;
+                            }
+                        }
+                        Err(e) => {
+                            vis_failed = Some(e);
+                        }
+                    }
+                }
+                if let Some(e) = vis_failed {
+                    eprintln!("[WenFeng GPU] vision DP micro-batch error slot={}: {e}", active[vidx].slot_id);
+                    let _ = active[vidx].out_tx.send(GpuTokenEvent::Error);
+                    active.remove(vidx);
+                    exit_if_fatal_cluster_err("vision_dp_encode", &e);
+                } else if active[vidx].pending_vision_images.is_empty() {
+                    // Restore exact original prompt-order across cached + DP-encoded image spans.
+                    active[vidx].vision_spans.sort_by_key(|&(pos, _, _)| pos);
+                }
+            }
 
             // In-Flight Cold-Burst Prefix Re-Attach (Pass 1: instant SWA-Snap upgrades ONLY across unparked waiting jobs!)
             let mut reattach_failed: Vec<(usize, String)> = Vec::new();
@@ -2758,36 +2863,41 @@ pub fn spawn_gpu_coordinator(
                 active.remove(idx);
             }
             // Pack concurrent short/medium prompts into ONE LM_HEAD_SLOT_ENDS forward pass (max_pack_m cached at boot).
-            let sched_cands: Vec<PrefillSchedCand> = active
-                .iter()
-                .enumerate()
-                .filter(|(_, j)| {
-                    !j.ready_to_decode
-                        && j.donor_leader_slot.is_none()
-                        && !j.cancel.load(Ordering::Acquire)
-                })
-                .map(|(idx, j)| {
-                    let waiters = active
-                        .iter()
-                        .filter(|w| w.donor_leader_slot == Some(j.slot_id))
-                        .count();
-                    PrefillSchedCand {
-                        idx,
-                        rem: j.prompt_len.saturating_sub(j.prefill_cursor),
-                        fork_snap_pos: j.fork_snap_pos,
-                        has_vision: !j.vision_spans.is_empty(),
-                        has_json_fsm: j.json_fsm.is_some(),
-                        prefill_only_state: j.prefill_only_state,
-                        needs_sys_split: j.sys_prefix_split_pos >= PREFIX_BLOCK_TOKENS
-                            && j.sys_prefix_split_pos < j.prefix_target
-                            && j.prefill_cursor < j.sys_prefix_split_pos,
-                        last_progress: j.last_prefill_progress,
-                        srtf_wait_turns: j.srtf_wait_turns,
-                        donor_waiters: waiters,
-                        priority: j.priority as u8,
-                    }
-                })
-                .collect();
+            let sched_cands: Vec<PrefillSchedCand> = if skip_prefill_this_tick {
+                Vec::new()
+            } else {
+                active
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, j)| {
+                        !j.ready_to_decode
+                            && j.donor_leader_slot.is_none()
+                            && j.pending_vision_images.is_empty()
+                            && !j.cancel.load(Ordering::Acquire)
+                    })
+                    .map(|(idx, j)| {
+                        let waiters = active
+                            .iter()
+                            .filter(|w| w.donor_leader_slot == Some(j.slot_id))
+                            .count();
+                        PrefillSchedCand {
+                            idx,
+                            rem: j.prompt_len.saturating_sub(j.prefill_cursor),
+                            fork_snap_pos: j.fork_snap_pos,
+                            has_vision: !j.vision_spans.is_empty(),
+                            has_json_fsm: j.json_fsm.is_some(),
+                            prefill_only_state: j.prefill_only_state,
+                            needs_sys_split: j.sys_prefix_split_pos >= PREFIX_BLOCK_TOKENS
+                                && j.sys_prefix_split_pos < j.prefix_target
+                                && j.prefill_cursor < j.sys_prefix_split_pos,
+                            last_progress: j.last_prefill_progress,
+                            srtf_wait_turns: j.srtf_wait_turns,
+                            donor_waiters: waiters,
+                            priority: j.priority as u8,
+                        }
+                    })
+                    .collect()
+            };
             let (packed_jobs, packed_total_m, starved_pidx) =
                 plan_short_pack_and_starvation(&sched_cands, max_pack_m, now, srtf_starve_turns);
             // Also allow packing >=2 concurrent short GPU-masked `json_schema`/`json_object` prefills
@@ -5514,7 +5624,7 @@ fn run_interleave_boundary_step(
             .filter(|(_, j)| j.slot_id != suspended_slot_id && !j.ready_to_decode
                 && !j.prefill_only_state
                 && j.donor_leader_slot.is_none()
-                && j.fork_snap_pos == 0 && j.vision_spans.is_empty()
+                && j.fork_snap_pos == 0 && j.vision_spans.is_empty() && j.pending_vision_images.is_empty()
                 && j.prompt_len.saturating_sub(j.prefill_cursor) <= cap_rem)
             .min_by_key(|(_, j)| j.prompt_len.saturating_sub(j.prefill_cursor))
             .map(|(i, _)| i)
@@ -6202,6 +6312,7 @@ fn accept_job(
     let prefix_target = (prompt_len.saturating_sub(1) / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
 
     let mut vision_spans: Vec<(usize, usize, Arc<Vec<u16>>)> = Vec::new();
+    let mut pending_vision_images: VecDeque<(usize, PreparedImage)> = VecDeque::new();
     for (start_tok_pos, img) in job.vision_images {
         let n_tok = img.total_llm_tokens();
         // Skip redundant GPU ViT encoding for historical images completely covered by [0..start_pos).
@@ -6209,20 +6320,11 @@ fn accept_job(
             continue;
         }
         let img_hash = img.content_hash();
-        let span_bf16 = if let Some(cached) = crate::vision::vision_embed_cache_get(img_hash, n_tok) {
-            cached
+        if let Some(cached) = crate::vision::vision_embed_cache_get(img_hash, n_tok) {
+            vision_spans.push((start_tok_pos, n_tok, cached));
         } else {
-            let encoded = match engine.encode_image_span_bf16(&img.patches_bf16, img.n_vit_h, img.n_vit_w, n_tok) {
-                Ok(v) => Arc::new(v),
-                Err(e) => {
-                    let _ = job.out_tx.send(GpuTokenEvent::Error);
-                    return Err(format!("vision encode failed: {e}"));
-                }
-            };
-            crate::vision::vision_embed_cache_put(img_hash, n_tok, Arc::clone(&encoded));
-            encoded
-        };
-        vision_spans.push((start_tok_pos, n_tok, span_bf16));
+            pending_vision_images.push_back((start_tok_pos, img));
+        }
     }
 
     active.push(ActiveJob {
@@ -6230,6 +6332,7 @@ fn accept_job(
         slot_id,
         history: job.prompt_ids,
         vision_spans,
+        pending_vision_images,
         prefill_cursor: start_pos,
         prompt_len,
         prefix_target,
@@ -6650,6 +6753,7 @@ mod pld_tests {
             slot_id,
             history: prompt.clone(),
             vision_spans: Vec::new(),
+            pending_vision_images: std::collections::VecDeque::new(),
             prefill_cursor: 0,
             prompt_len: prompt.len(),
             prefix_target: 256,
@@ -6877,6 +6981,7 @@ mod pld_tests {
                 slot_id,
                 history: prompt,
                 vision_spans: Vec::new(),
+                pending_vision_images: std::collections::VecDeque::new(),
                 prefill_cursor: 0,
                 prompt_len: plen,
                 prefix_target: ((plen - 1) / 128) * 128,
@@ -7307,5 +7412,62 @@ mod fatal_tests {
             }
         }
         assert!(tripped, "self-generated n-gram runaway loop must still be caught");
+    }
+
+    #[test]
+    fn test_issue85_pop_vision_microbatch_bounds_wave_dedups_and_restores_order() {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use super::pop_vision_microbatch;
+        use crate::vision::PreparedImage;
+
+        let make_img = |seed: u16| PreparedImage {
+            patches_bf16: Arc::new(vec![seed; 3 * 3 * 3 * 14 * 14]),
+            n_vit_h: 3,
+            n_vit_w: 3,
+            n_llm_h: 1,
+            n_llm_w: 1,
+        };
+        let mut pending = VecDeque::new();
+        // 6 images: pos 10 (A), pos 20 (B), pos 30 (dup A), pos 40 (C), pos 50 (D), pos 60 (E)
+        pending.push_back((10, make_img(1001)));
+        pending.push_back((20, make_img(1002)));
+        pending.push_back((30, make_img(1001)));
+        pending.push_back((40, make_img(1003)));
+        pending.push_back((50, make_img(1004)));
+        pending.push_back((60, make_img(1005)));
+
+        let mut spans = Vec::new();
+        let (wave1, dups1) = pop_vision_microbatch(&mut pending, &mut spans, 4);
+        // Wave 1 encodes 4 distinct images (A, B, C, D) in parallel, captures dup A at pos 30,
+        // and leaves E (pos 60) for wave 2 so decode can interleave after 4 images!
+        assert_eq!(wave1.len(), 4);
+        assert_eq!(dups1.len(), 1);
+        assert_eq!(dups1[0].0, 30);
+        assert_eq!(pending.len(), 1);
+
+        for (pos, hash, img) in wave1 {
+            let n_tok = img.total_llm_tokens();
+            let emb = Arc::new(vec![pos as u16; n_tok * wenfeng_model::HIDDEN_SIZE]);
+            crate::vision::vision_embed_cache_put(hash, n_tok, Arc::clone(&emb));
+            spans.push((pos, n_tok, emb));
+        }
+        for (pos, n_tok, hash) in dups1 {
+            let emb = crate::vision::vision_embed_cache_get(hash, n_tok).expect("dup must hit cache");
+            spans.push((pos, n_tok, emb));
+        }
+        let (wave2, dups2) = pop_vision_microbatch(&mut pending, &mut spans, 4);
+        assert_eq!(wave2.len(), 1);
+        assert!(dups2.is_empty());
+        assert!(pending.is_empty());
+        for (pos, hash, img) in wave2 {
+            let n_tok = img.total_llm_tokens();
+            let emb = Arc::new(vec![pos as u16; n_tok * wenfeng_model::HIDDEN_SIZE]);
+            crate::vision::vision_embed_cache_put(hash, n_tok, Arc::clone(&emb));
+            spans.push((pos, n_tok, emb));
+        }
+        spans.sort_by_key(|&(pos, _, _)| pos);
+        let positions: Vec<usize> = spans.iter().map(|&(p, _, _)| p).collect();
+        assert_eq!(positions, vec![10, 20, 30, 40, 50, 60]);
     }
 }

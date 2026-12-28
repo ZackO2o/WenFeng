@@ -1310,6 +1310,17 @@ pub fn distill_context_fail_closed(
     let cleaned = &stripped.cleaned_text;
     let mut bloom = stripped.bloom.clone();
 
+    // Issue #75: fail-closed guard for query symbols annihilated by ambient-noise stripping.
+    // Record every requested symbol that existed in original `text` but vanished from `cleaned`
+    // into `EvictionBloom128` so `evaluate()` fires `evicted_symbol_hit` / `should_escalate`
+    // even on the early-return path (absent symbols are never inserted -> zero false hits).
+    for q in query_symbols {
+        let q_sym = q.trim();
+        if !q_sym.is_empty() && text.contains(q_sym) && !cleaned.contains(q_sym) {
+            bloom.add_evicted_symbol(q_sym, 64.0);
+        }
+    }
+
     if cleaned.len() <= target_bytes || target_bytes == 0 {
         let spill = bloom.evaluate(query_symbols);
         return DistillReport {
@@ -1892,6 +1903,37 @@ def verify_access(user_role: str, score: int) -> bool:
             r_cjk.distilled_text.contains("核心密钥"),
             "CJK query_symbol must be preserved in giant multibyte single-line distillation"
         );
+    }
+
+    #[test]
+    fn test_noise_elided_query_symbol_records_eviction_bloom() {
+        let mut rng: u64 = 0x0f1e_2d3c_4b5a_6978;
+        let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut noise_block = String::with_capacity(5_000);
+        for _ in 0..5_000 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            noise_block.push(alpha[((rng >> 32) as usize) % alpha.len()] as char);
+        }
+        let mut doc = String::with_capacity(10_100);
+        doc.push_str("SECRET_KEY_20 ");
+        doc.push_str(&noise_block);
+        doc.push('\n');
+        doc.push_str(&noise_block);
+        doc.push('\n');
+
+        let rep = strip_ambient_noise(&doc, DEFAULT_NOISE_TAU_BPB);
+        assert!(rep.cleaned_text.contains("[noise-elided") && !rep.cleaned_text.contains("SECRET_KEY_20"));
+
+        let r_hit = distill_context_fail_closed(&doc, 1024, &["SECRET_KEY_20".to_string()]);
+        assert!(r_hit.distilled_text.contains("[noise-elided"));
+        assert!(r_hit.bloom.contains_symbol("SECRET_KEY_20"));
+        assert!(r_hit.spill.evicted_symbol_hit);
+        assert!(r_hit.spill.should_escalate);
+        assert_eq!(r_hit.spill.status, SpillStatus::CapacityExceeded);
+
+        let r_other = distill_context_fail_closed(&doc, 1024, &["OTHER_SYMBOL".to_string()]);
+        assert!(!r_other.spill.evicted_symbol_hit);
+        assert!(!r_other.spill.should_escalate);
     }
 }
 

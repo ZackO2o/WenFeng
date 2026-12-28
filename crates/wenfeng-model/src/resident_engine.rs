@@ -190,6 +190,8 @@ pub const CMD_OP_NOP: u32 = 32;
 pub const CMD_OP_APPEND_PT: u32 = 33;
 pub const CMD_OP_LAST_HIDDEN_SAVE: u32 = 34;
 pub const CMD_OP_LM_HEAD_REPLAY: u32 = 35;
+/// Issue #85: 4-rank data-parallel 32L BF16 ViT image encoding (`<= 4` distinct images in parallel).
+pub const CMD_OP_VISION_DP_ENCODE: u32 = 36;
 
 /// Exact 129,280-vocab FP64 NLL / Perplexity verification result (`POST /v1/nll`).
 #[derive(Debug, Clone)]
@@ -727,6 +729,7 @@ pub struct ResidentClusterEngine {
     gpu: *mut std::ffi::c_void,
     #[cfg(target_os = "linux")]
     vision_ctx: *mut std::ffi::c_void,
+    vision_dp_enabled: bool,
     pub gpu_bytes_allocated: u64,
     pub boot_sec: f64,
     dspark_enabled: bool,
@@ -1264,26 +1267,83 @@ impl ResidentClusterEngine {
                 );
             }
 
-            // Optional Native 32L BF16 Vision Engine (loaded on Rank 0 ONLY directly from HF *.safetensors -> ~926 MiB GPU, 0 B disk, 0 B on workers!)
+            // Native 32L BF16 Vision Engine (~926 MiB GPU, 0 B disk):
+            // Issue #85: With Cut 3A freeing -4.04 GiB/card across all 4 sparks, broadcast the packed
+            // vision buffer from Rank 0 to Ranks 1..3 over 200GbE RoCEv2 (~40 ms) by default
+            // (`WENFENG_VISION_DP != "0"`) so multi-image bursts encode 4 images in parallel across
+            // all 4 GB10 GPUs while yielding to active text decode between 4-image micro-batches!
             let mut vision_ctx: *mut std::ffi::c_void = ptr::null_mut();
-            if cfg.rank == 0 && std::env::var("WENFENG_VISION").as_deref() != Ok("0") && pack.is_hf_head() {
+            let mut vision_dp_enabled = false;
+            if std::env::var("WENFENG_VISION").as_deref() != Ok("0") {
+                let want_dp = std::env::var("WENFENG_VISION_DP").as_deref() != Ok("0");
                 let t_vis = Instant::now();
-                match pack.pack_vision_in_memory() {
-                    Ok(Some(vis_buf)) => {
+                let mut vis_buf: Vec<u8> = Vec::new();
+                if cfg.rank == 0 && pack.is_hf_head() {
+                    match pack.pack_vision_in_memory() {
+                        Ok(Some(b)) => vis_buf = b,
+                        Ok(None) => {}
+                        Err(e) => eprintln!("[WenFeng rank=0] WARN: direct HF vision load skipped: {e}"),
+                    }
+                }
+                if want_dp {
+                    let mut len_hdr = [0u8; 8];
+                    if cfg.rank == 0 {
+                        len_hdr.copy_from_slice(&(vis_buf.len() as u64).to_le_bytes());
+                    }
+                    ring.bcast_cmd(&mut len_hdr).map_err(|rc| format!("bcast vision len failed rc={rc}"))?;
+                    let vis_len = u64::from_le_bytes(len_hdr) as usize;
+                    if vis_len > 0 {
+                        if cfg.rank != 0 {
+                            vis_buf.resize(vis_len, 0u8);
+                        }
+                        const VIS_BCAST_CHUNK: usize = 32 * 1024 * 1024;
+                        let mut off = 0usize;
+                        while off < vis_len {
+                            let end = (off + VIS_BCAST_CHUNK).min(vis_len);
+                            ring.bcast_bytes(&mut vis_buf[off..end])
+                                .map_err(|rc| format!("bcast vision chunk off={off} failed rc={rc}"))?;
+                            off = end;
+                        }
                         vision_ctx = unsafe {
                             wenfeng_kernels::nr_vision_load_from_mem(vis_buf.as_ptr(), vis_buf.len())
                         };
-                        if !vision_ctx.is_null() {
-                            eprintln!(
-                                "[WenFeng rank=0] Loaded 32L BF16 Vision Engine directly from HF Safetensors in {:.2}s (0 B disk, 0 B on workers)",
-                                t_vis.elapsed().as_secs_f64()
-                            );
-                        } else {
-                            eprintln!("[WenFeng rank=0] WARN: nr_vision_load_from_mem failed; vision disabled");
+                        drop(vis_buf);
+                        let ok_u32: u32 = if !vision_ctx.is_null() { 1 } else { 0 };
+                        let mut recv_ok = [0u8; 16];
+                        ring.allgather_bytes(&ok_u32.to_le_bytes(), &mut recv_ok)
+                            .map_err(|rc| format!("allgather vision ok failed rc={rc}"))?;
+                        let all_ok = (0..4).all(|r| {
+                            u32::from_le_bytes(recv_ok[r * 4..r * 4 + 4].try_into().unwrap()) == 1
+                        });
+                        vision_dp_enabled = all_ok;
+                        if cfg.rank == 0 {
+                            if all_ok {
+                                eprintln!(
+                                    "[WenFeng rank=0] Loaded 4-Rank Distributed 32L BF16 Vision Engine (~926 MiB/rank, 4x DP) in {:.2}s",
+                                    t_vis.elapsed().as_secs_f64()
+                                );
+                            } else if !vision_ctx.is_null() {
+                                eprintln!(
+                                    "[WenFeng rank=0] WARN: Vision DP partial load; falling back to Rank-0-only vision in {:.2}s",
+                                    t_vis.elapsed().as_secs_f64()
+                                );
+                            } else {
+                                eprintln!("[WenFeng rank=0] WARN: nr_vision_load_from_mem failed; vision disabled");
+                            }
                         }
                     }
-                    Ok(None) => {}
-                    Err(e) => eprintln!("[WenFeng rank=0] WARN: direct HF vision load skipped: {e}"),
+                } else if cfg.rank == 0 && !vis_buf.is_empty() {
+                    vision_ctx = unsafe {
+                        wenfeng_kernels::nr_vision_load_from_mem(vis_buf.as_ptr(), vis_buf.len())
+                    };
+                    if !vision_ctx.is_null() {
+                        eprintln!(
+                            "[WenFeng rank=0] Loaded 32L BF16 Vision Engine on Rank 0 only (WENFENG_VISION_DP=0) in {:.2}s",
+                            t_vis.elapsed().as_secs_f64()
+                        );
+                    } else {
+                        eprintln!("[WenFeng rank=0] WARN: nr_vision_load_from_mem failed; vision disabled");
+                    }
                 }
             }
 
@@ -1317,6 +1377,7 @@ impl ResidentClusterEngine {
                 ring,
                 gpu,
                 vision_ctx,
+                vision_dp_enabled,
                 gpu_bytes_allocated,
                 boot_sec,
                 dspark_enabled,
@@ -1634,6 +1695,150 @@ impl ResidentClusterEngine {
         {
             false
         }
+    }
+
+    pub fn has_vision_dp(&self) -> bool {
+        self.vision_dp_enabled && self.has_vision()
+    }
+
+    /// Issue #85: Encodes up to 4 distinct images in parallel across all 4 DGX Sparks (1 image/rank)
+    /// and returns their BF16 embedding spans in exact original order (`0-ULP bit-identical` to
+    /// Rank-0-only encoding). Automatically runs locally on Rank 0 with zero RDMA when `imgs.len() <= 1`
+    /// or `WENFENG_VISION_DP=0`.
+    pub fn encode_image_spans_dp_head(
+        &mut self,
+        imgs: &[(&[u16], usize, usize, usize)],
+    ) -> Result<Vec<Vec<u16>>, String> {
+        if imgs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if imgs.len() == 1 || !self.has_vision_dp() {
+            let mut out = Vec::with_capacity(imgs.len());
+            for &(patches, nh, nw, ntok) in imgs {
+                out.push(self.encode_image_span_bf16(patches, nh, nw, ntok)?);
+            }
+            return Ok(out);
+        }
+        if imgs.len() > 4 {
+            return Err(format!("encode_image_spans_dp_head expects <= 4 images, got {}", imgs.len()));
+        }
+        let n_imgs = imgs.len();
+        let mut max_in_u16 = 0usize;
+        let mut max_out_u16 = 0usize;
+        let mut meta = [0u8; 48];
+        for (r, &(patches, nh, nw, ntok)) in imgs.iter().enumerate() {
+            let expected_patches = nh * nw * 3 * 14 * 14;
+            if patches.len() != expected_patches {
+                return Err(format!(
+                    "vision DP patch mismatch img[{r}]: got {} expected {}",
+                    patches.len(),
+                    expected_patches
+                ));
+            }
+            max_in_u16 = max_in_u16.max(patches.len());
+            max_out_u16 = max_out_u16.max(ntok * HIDDEN_SIZE);
+            meta[r * 12..r * 12 + 4].copy_from_slice(&(nh as u32).to_le_bytes());
+            meta[r * 12 + 4..r * 12 + 8].copy_from_slice(&(nw as u32).to_le_bytes());
+            meta[r * 12 + 8..r * 12 + 12].copy_from_slice(&(ntok as u32).to_le_bytes());
+        }
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_VISION_DP_ENCODE.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(n_imgs as u32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&(max_in_u16 as u32).to_le_bytes());
+        hdr[12..16].copy_from_slice(&(max_out_u16 as u32).to_le_bytes());
+        self.ring
+            .bcast_cmd(&mut hdr)
+            .map_err(|e| format!("bcast_cmd VISION_DP_ENCODE hdr rc={e}"))?;
+        self.ring
+            .bcast_cmd(&mut meta)
+            .map_err(|e| format!("bcast_cmd VISION_DP_ENCODE meta rc={e}"))?;
+
+        // Scatter input patches (each rank receives ONLY its own image; chunked <= 16 MiB/rank).
+        let in_stride_bytes = ((max_in_u16 * 2) + 255) & !255;
+        let mut my_in_bytes = vec![0u8; in_stride_bytes];
+        const DP_CHUNK: usize = 16 * 1024 * 1024;
+        let mut off = 0usize;
+        while off < in_stride_bytes {
+            let chunk = (in_stride_bytes - off).min(DP_CHUNK);
+            let mut send_4x = vec![0u8; chunk * 4];
+            for (r, &(patches, _, _, _)) in imgs.iter().enumerate() {
+                let p_bytes_len = patches.len() * 2;
+                if off < p_bytes_len {
+                    let copy_n = (p_bytes_len - off).min(chunk);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (patches.as_ptr() as *const u8).add(off),
+                            send_4x.as_mut_ptr().add(r * chunk),
+                            copy_n,
+                        );
+                    }
+                }
+            }
+            self.ring
+                .scatter_bytes(Some(&send_4x), &mut my_in_bytes[off..off + chunk])
+                .map_err(|e| format!("scatter VISION_DP_ENCODE off={off} rc={e}"))?;
+            off += chunk;
+        }
+
+        // Rank 0 encodes image 0 concurrently while Ranks 1..n_imgs-1 encode images 1..n_imgs-1!
+        let (nh0, nw0, ntok0) = (imgs[0].1, imgs[0].2, imgs[0].3);
+        let out_stride_bytes = ((max_out_u16 * 2) + 255) & !255;
+        let mut my_out_bytes = vec![0u8; out_stride_bytes];
+        let mut my_rc: i32 = 0;
+        let my_in_u16_len = nh0 * nw0 * 3 * 14 * 14;
+        let mut my_in_u16 = vec![0u16; my_in_u16_len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(my_in_bytes.as_ptr(), my_in_u16.as_mut_ptr() as *mut u8, my_in_u16_len * 2);
+        }
+        match self.encode_image_span_bf16(&my_in_u16, nh0, nw0, ntok0) {
+            Ok(v) => unsafe {
+                std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, my_out_bytes.as_mut_ptr(), v.len() * 2);
+            },
+            Err(e) => {
+                eprintln!("[WenFeng rank=0] VISION_DP_ENCODE img[0] failed: {e}");
+                my_rc = -1;
+            }
+        }
+
+        let mut rc_4x = [0u8; 16];
+        self.ring
+            .allgather_bytes(&my_rc.to_le_bytes(), &mut rc_4x)
+            .map_err(|e| format!("allgather VISION_DP_ENCODE rc status failed: {e}"))?;
+        for r in 0..4 {
+            let rrc = i32::from_le_bytes(rc_4x[r * 4..r * 4 + 4].try_into().unwrap());
+            if rrc != 0 {
+                return Err(format!("VISION_DP_ENCODE failed on rank={r} rc={rrc}"));
+            }
+        }
+
+        // Gather encoded BF16 embedding spans back to Rank 0 in exact original order (chunked <= 16 MiB/rank).
+        let mut results: Vec<Vec<u16>> = imgs
+            .iter()
+            .map(|&(_, _, _, ntok)| vec![0u16; ntok * HIDDEN_SIZE])
+            .collect();
+        let mut ooff = 0usize;
+        while ooff < out_stride_bytes {
+            let chunk = (out_stride_bytes - ooff).min(DP_CHUNK);
+            let mut recv_4x = vec![0u8; chunk * 4];
+            self.ring
+                .allgather_bytes(&my_out_bytes[ooff..ooff + chunk], &mut recv_4x)
+                .map_err(|e| format!("allgather VISION_DP_ENCODE out off={ooff} rc={e}"))?;
+            for r in 0..n_imgs {
+                let dst_bytes_len = results[r].len() * 2;
+                if ooff < dst_bytes_len {
+                    let copy_n = (dst_bytes_len - ooff).min(chunk);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            recv_4x.as_ptr().add(r * chunk),
+                            (results[r].as_mut_ptr() as *mut u8).add(ooff),
+                            copy_n,
+                        );
+                    }
+                }
+            }
+            ooff += chunk;
+        }
+        Ok(results)
     }
 
     /// Runs the 32L BF16 ViT + 3x3 Aligner + span assembly on Rank 0 GPU.
@@ -3956,6 +4161,78 @@ impl ResidentClusterEngine {
                                 self.pending_vis_bf16.as_mut_ptr().add(old_emb_len) as *mut u8,
                                 emb_bytes,
                             );
+                        }
+                    }
+                }
+                CMD_OP_VISION_DP_ENCODE => {
+                    let n_imgs = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                    let max_in_u16 = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+                    let max_out_u16 = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                    let mut meta = [0u8; 48];
+                    self.ring
+                        .bcast_cmd(&mut meta)
+                        .map_err(|e| format!("worker recv VISION_DP_ENCODE meta rc={e}"))?;
+                    let r = self.rank as usize;
+                    let nh = u32::from_le_bytes(meta[r * 12..r * 12 + 4].try_into().unwrap()) as usize;
+                    let nw = u32::from_le_bytes(meta[r * 12 + 4..r * 12 + 8].try_into().unwrap()) as usize;
+                    let ntok = u32::from_le_bytes(meta[r * 12 + 8..r * 12 + 12].try_into().unwrap()) as usize;
+
+                    let in_stride_bytes = ((max_in_u16 * 2) + 255) & !255;
+                    let mut my_in_bytes = vec![0u8; in_stride_bytes];
+                    const DP_CHUNK: usize = 16 * 1024 * 1024;
+                    let mut off = 0usize;
+                    while off < in_stride_bytes {
+                        let chunk = (in_stride_bytes - off).min(DP_CHUNK);
+                        self.ring
+                            .scatter_bytes(None, &mut my_in_bytes[off..off + chunk])
+                            .map_err(|e| format!("worker scatter VISION_DP_ENCODE off={off} rc={e}"))?;
+                        off += chunk;
+                    }
+
+                    let out_stride_bytes = ((max_out_u16 * 2) + 255) & !255;
+                    let mut my_out_bytes = vec![0u8; out_stride_bytes];
+                    let mut my_rc: i32 = 0;
+                    if r < n_imgs && nh > 0 && nw > 0 && ntok > 0 {
+                        let my_in_u16_len = nh * nw * 3 * 14 * 14;
+                        let mut my_in_u16 = vec![0u16; my_in_u16_len];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                my_in_bytes.as_ptr(),
+                                my_in_u16.as_mut_ptr() as *mut u8,
+                                my_in_u16_len * 2,
+                            );
+                        }
+                        match self.encode_image_span_bf16(&my_in_u16, nh, nw, ntok) {
+                            Ok(v) => unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    v.as_ptr() as *const u8,
+                                    my_out_bytes.as_mut_ptr(),
+                                    v.len() * 2,
+                                );
+                            },
+                            Err(e) => {
+                                eprintln!("[WenFeng rank={r}] VISION_DP_ENCODE failed: {e}");
+                                my_rc = -1;
+                            }
+                        }
+                    }
+
+                    let mut rc_4x = [0u8; 16];
+                    self.ring
+                        .allgather_bytes(&my_rc.to_le_bytes(), &mut rc_4x)
+                        .map_err(|e| format!("worker allgather VISION_DP_ENCODE rc status failed: {e}"))?;
+                    let any_err = (0..4).any(|rr| {
+                        i32::from_le_bytes(rc_4x[rr * 4..rr * 4 + 4].try_into().unwrap()) != 0
+                    });
+                    if !any_err {
+                        let mut ooff = 0usize;
+                        while ooff < out_stride_bytes {
+                            let chunk = (out_stride_bytes - ooff).min(DP_CHUNK);
+                            let mut recv_4x = vec![0u8; chunk * 4];
+                            self.ring
+                                .allgather_bytes(&my_out_bytes[ooff..ooff + chunk], &mut recv_4x)
+                                .map_err(|e| format!("worker allgather VISION_DP_ENCODE out off={ooff} rc={e}"))?;
+                            ooff += chunk;
                         }
                     }
                 }
@@ -7462,6 +7739,7 @@ mod hw4_keepalive_tests {
             CMD_OP_GLP_CLEAR, CMD_OP_GLP_LOAD_LAYER, CMD_OP_SET_BATCH_PLUGINS,
             CMD_OP_COPY_KV_PAGES, CMD_OP_LM_HEAD_NLL, CMD_OP_RECLAIM_MEMORY,
             CMD_OP_APPEND_PT, CMD_OP_LAST_HIDDEN_SAVE, CMD_OP_LM_HEAD_REPLAY,
+            CMD_OP_VISION_DP_ENCODE,
         ];
         assert!(all_ops.iter().all(|&op| op != CMD_OP_NOP));
         // Keepalive cadence (15 s idle wake) must stay strictly below the bounded
