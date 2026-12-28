@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
+  <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
 <h1 align="center">WenFeng v1.23.0</h1>
@@ -12,47 +12,49 @@
 </p>
 
 <p align="center">
-  <strong>의존성 제로 순수 Rust + Blackwell <code>sm_121a</code> Hugging Face Safetensors 직접 추론 엔진 (4&times; NVIDIA DGX Spark / GB10 전용)</strong><br/>
-  <em>100% 네이티브 무손실 <code>--mode lossless</code> &middot; <code>&le; 2,200 MHz</code> ClockGuard &middot; <strong>공식 SparkModelBench Protocol v5: 종합 <code>88.9</code> (2200MHz 무손실 #1) &middot; Quality <code>25.0/25.0</code> &middot; Fidelity <code>20.0/20.0</code> &middot; Concurrency <code>8.0/8.0</code> (<code>C8 = 447.5 tok/s</code>) &middot; Structured <code>309.4</code> / Code <code>107.8</code> / Prose <code>71.1 tok/s</code> &middot; 131K 콜드 프리필 <code>16,935 tok/s</code></strong> &middot; <code>-3,713</code> LOC 감축 &middot; <code>271/271</code> 0-Spill &middot; <code>270/270</code> 테스트</em>
+  <strong>4&times; NVIDIA DGX Spark (GB10) 에서 원본 552B <code>DeepSeek-V4.1-Flash-1214</code> 를 직접 실행하는 제로 의존성 Rust + CUDA 추론 엔진</strong><br/>
+  <em>100% 네이티브 무손실 &middot; 안전한 <code>&le; 2,200 MHz</code> 클럭 제한 &middot; Hugging Face 가중치 직접 로드 &middot; Worker 디스크 0 GiB</em>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/release-v1.23.0-10b981?style=flat-square" alt="Release v1.23.0" />
-  <img src="https://img.shields.io/badge/SparkModelBench_v5-88.9_%C2%B7_%231_2200MHz_Lossless-059669?style=flat-square" alt="SparkModelBench v5 88.9" />
-  <img src="https://img.shields.io/badge/Quality_%26_Fidelity-25.0%2F25_%C2%B7_20.0%2F20_%C2%B7_24%2F24_Needles-14b8a6?style=flat-square" alt="Quality 25/25 Fidelity 20/20" />
-  <img src="https://img.shields.io/badge/Concurrency-8.0%2F8_%231_%C2%B7_C8_447.5_tok%2Fs-f59e0b?style=flat-square" alt="Concurrency 8.0/8" />
-  <img src="https://img.shields.io/badge/Lossless_Decode-Struct_309.4_%C2%B7_Code_107.8_%C2%B7_Prose_71.1-eab308?style=flat-square" alt="Lossless Decode" />
-  <img src="https://img.shields.io/badge/SASS_Dual_Gate-271%2F271_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="271/271 0-Spill" />
-  <img src="https://img.shields.io/badge/Tests-270%2F270_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="270/270 PASS" />
-  <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
+  <img src="https://img.shields.io/badge/SparkModelBench_v5-87.8_%C2%B7_%231_2200MHz_Lossless-059669?style=flat-square" alt="SparkModelBench v5 87.8" />
+  <img src="https://img.shields.io/badge/Accuracy_%26_Long--Context-20%2F20_%C2%B7_24%2F24_Needles-14b8a6?style=flat-square" alt="Accuracy 20/20" />
+  <img src="https://img.shields.io/badge/8--User_Throughput-462.1_tok%2Fs_(%231)-f59e0b?style=flat-square" alt="8-User 462.1 tok/s" />
+  <img src="https://img.shields.io/badge/Tests-270%2F270_PASS-3b82f6?style=flat-square" alt="270/270 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.23.0 공식 SparkModelBench Protocol v5 벤치마크](assets/wenfeng_benchmarks.png)
-
 ---
 
-## 한눈에 보기
+## 한눈에 보는 실측 성능 (외부 트래픽 완전 차단 · 로컬 격리 측정)
 
-**WenFeng** 은 무개조·무양자화 **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (189 GiB Engram + 32층 BF16 Vision 포함)를 Hugging Face `*.safetensors` 에서 **4대의 NVIDIA DGX Spark (GB10)** 로 직접 추론합니다 (**외부 Rust crate 0 · 코어 Python 0 · 오프라인 변환 없음 · Worker 디스크 `0 GiB`**).
+**4&times; NVIDIA DGX Spark (GB10)** · **`<= 2,200 MHz` 고정** · 모든 외부 API 채널을 차단한 격리 환경(`127.0.0.1:8199`)에서 공식 [Enntity/sparkmodelbench](https://github.com/Enntity/sparkmodelbench) Protocol v5 7개 전체 레인을 실측한 결과입니다 (`VALIDATION_ERRORS: []`).
 
-| 공식 SparkModelBench Protocol v5 (`4× GB10` · `<= 2,200 MHz` 무손실) | 실측치 (`--mode lossless`) | 검증 요약 |
+| 핵심 체감 지표 | 실측 결과 (`--mode lossless`) | 쉬운 설명 |
 |---|---:|---|
-| **🏆 공식 종합 점수 (TP4 · `2,200 MHz` 락)** | **`88.9` (`88.93`)** | **2,200 MHz 무손실 엔진 #1** (`VALIDATION_ERRORS: []`) · **Quality `25.0/25.0`** (`12/12` 태스크 · `15/15` 게이트) · **Fidelity `20.0/20.0`** (`24/24` 니들 · `32K NLL 0.5547`). |
-| **📖 콜드 프리필 (`8K / 32K / 65K / 131K / 262K`)** | **`12.2K / 16.4K / 16.9K / 16.9K / 16.6K tok/s`** | `cold_cache_verified: true` (`2,190–2,197 MHz`) · 웜 리플레이 **`6.0/6.0`** (262K `14.77M tok/s`, `82.55 GiB/카드`, `74.3 s` 부팅). |
-| **✍️ 공식 무손실 디코드 (`Structured / Code / Prose`)** | **`309.4 / 107.8 / 71.1 tok/s`** | `15/15` 게이트 통과 · `geomean = 133.3 tok/s` · **Structured `309.4 tok/s` 전체 리더보드 #1** (100% 타깃 검증 무손실). |
-| **🚀 다중 동시성 (`C1 / C2 / C4 / C8`)** | **`107.1 / 188.1 / 270.6 / 447.5 tok/s`** | **Concurrency `8.0 / 8.0` 만점 (전체 리더보드 #1)**, `C8` 최대 `473.8 tok/s`, 중단 0 · Xid 0. |
-| **⚡ 스태거드 `C4` (`4× 16K` 동시 프리필 + 디코드)** | **`15.83 s` · 최대 정지 `0.57 s`** | `100%` 완료 (`3.0/3.0`) · `max_gap 0.57 s` (`3.0/3.0` 만점). |
-| **🧹 `v1.23.0` 경량화 리팩토링 &amp; 무결점 검증** | **`-3,713` LOC · `271/271` 0-Spill** | 죽은 CUDA 커널 16개 · 불필요 환경변수 70+ 제거, P0 D-Spark FFN 폴백 수정, `270/270` 단위 · `16/16` 프로덕션 E2E 전항 통과, 경고 0. |
+| **공식 종합 점수 (SparkModelBench v5)** | **`87.8 / 100`** | **`2,200 MHz` 네이티브 무손실 엔진 #1** (공식 검증 오류 0). |
+| **정확도 &amp; 긴 문맥 기억력** | **`20.0 / 20.0`** (`24/24` 니들 통과) | `16K–131K` 장문 검색 `100%` 통과, 정확도 손실 없음 (`short 1.2957` / `32K 0.5546`). |
+| **코딩 &amp; 에이전트 품질** | **`12/12` 검증 통과** (`23.9 / 25.0`) | 12개 태스크 · 15개 게이트 검증 통과 (탐색형 PDF 1건만 검증 통과 후 304.1초로 300초 제한 초과). |
+| **긴 코드/문서 읽기 (콜드 입력)** | **`32K` `2.0초` · `131K` `7.7초` · `262K` `15.8초`** | `12.2K` (8K) / `16.4K` (32K) / `16.9K` (65K) / `17.0K` (131K) / `16.6K tok/s` (262K). 캐시 재사용 **`6–21 ms`**. |
+| **단일 사용자 출력 속도 (무손실)** | **JSON `316.2` · Code `100.4` · Prose `71.3 tok/s`** | **구조화 JSON/표 출력 전체 리더보드 #1** (`316.2 tok/s`). |
+| **팀 동시 접속 속도 (코드 생성)** | **`1명 152` · `2명 221` · `4명 292` · `8명 462.1 tok/s`** | **다중 동시성 전체 리더보드 #1 (`8.0/8.0`)** — 2위 대비 `+143 tok/s` 우세. |
+| **4명 × 16K 혼합 부하 (`C4`)** | **총 `15.52초` · 최대 멈춤 `0.57초`** | `100%` 완료 · 매끄러운 스트리밍 (`max_gap 0.57 s`). |
+| **안정성 &amp; 하드웨어 보호** | **Xid `0` · 크래시 `0` · Swap `0 MiB`** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% 동일 재현, `270/270` 단위 · `16/16` 라이브 E2E 통과. |
 
 ---
 
-## 4대 핵심 아키텍처
+## 공식 리더보드 투명 비교 (`TP4 · DeepSeek-V4.1-Flash`)
 
-1. **100% 무손실 Blackwell `sm_121a` 코어**: 네이티브 `MXFP8 × MXFP4` 384 전문가 MoE (2-CTA/SM `128×64` W1W3 · Rank-0 제로카피 2-Hop Engram Scatter `4×` 절감 · 512B 병합 `.sys` W2 리듀서 `27×` · 192-CTA 상주 Engram 언팩 `283×` · 융합 `QKVNorm+RoPE`), 2-Barrier 200GbE RoCEv2 Ring4 (`ro_mr=1` · `slab=posix` · `TINY_BASE=2048` · `idx_kslab=131072`), 8-Way S3-FIFO `io_uring` Engram, 탄력 CUDA VMM 1M KV 풀, `271/271` 0-Spill &amp; 0-Odd-UR `LDGSTS` SASS 듀얼 게이트 (전체 `wf_*` 포함).
-2. **프로덕션 프로토콜 &amp; 정보이론 컨텍스트 가드**: OpenAI / Anthropic / `/v1/responses` / `/v1/nll` / `/v1/probe/hidden`, 멀티이미지 `<= 4,096`행 청크 RDMA, `#/$defs` JSON Schema FSM, 3-Regime 노이즈 게이트 (`-99.0%`), `128 B` `EvictionBloom`, RFC 2104 `HMAC-SHA256` 테넌트 격리.
-3. **제로카피 핫플러그 &amp; 제로 역전파 베이커**: 최대 7개 PEFT LoRA + 7개 GLP v1–v4 무중단 로드, Gram-Trace 신뢰영역 감사, 활성 요청 `409 Conflict` 안전 언로드 보호, 세대 격리 `spec_alias_salt`, [bake_orth_lora.py](tools/wenfeng-lora-trainer/bake_orth_lora.py) 내장.
-4. **GB10 하드웨어 자가치유**: `ClockGuard <= 2,200 MHz` + `<= 900 MHz` 자동 재잠금, `>= 85°C` 감시, cgroup v2 `MemGuard`, RAII Graph 캡처 보호, `catch_unwind` 경계 (신규 Xid `0` · Swap 증가 `0 B`).
+| 엔진 (`4× DGX Spark`) | 클럭 | 정밀도 | 종합 | 8명 동시 | JSON / Code / Prose (`tok/s`) | 131K 콜드 | 4×16K 혼합 |
+|---|---|---|---:|---:|---:|---:|---:|
+| **WenFeng v1.23.0** *(본 저장소)* | **`2,200 MHz`** | **네이티브 무손실** | **`87.8`** | **`462.1`** 🏆 | **`316.2`** 🏆 / `100.4` / `71.3` | `16,956` | `15.52 s` |
+| `knapcio/ds41-fast v0.20.0` | `2,200 MHz` | 네이티브 무손실 | `86.5` | `312.4` | `187.9` / `136.5` / `92.4` | `18,040` | `13.42 s` |
+| `Bonelli Pico W6 Native` | 무제한 | 네이티브 무손실 | `85.1` | `280.9` | `163.6` / `132.0` / `86.8` | `14,236` | `14.32 s` |
+| `SparkSeek v0.7.0` | 무제한 | 네이티브 무손실 | `84.1` | `255.7` | `162.6` / `122.8` / `79.3` | `16,294` | `15.81 s` |
+| `NaiZi v1.2.0` | `2,200 MHz` | 네이티브 무손실 | `83.4` | `307.1` | `133.1` / `102.2` / `72.8` | `17,512` | `14.98 s` |
+| `Cohorra ds41-fast v1.0.0` | `2,520 MHz` *(OC)* | 네이티브 무손실 | `89.1` | `316.2` | `202.2` / `151.6` / `97.7` | `17,292` | `13.15 s` |
+| `artik777 Wave 40 ST3` | `2,200 MHz` | 축소 정밀도 *(MXFP4 활성)* | `96.2` | `318.5` | `266.5` / `163.1` / `124.1` | `22,803` | `9.39 s` |
 
 ---
 
@@ -62,18 +64,18 @@
 # 1. 공식 가중치를 Rank 0 에만 다운로드 (Worker 는 0 GiB)
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 경고 제로 빌드 · 270/270 단위 테스트 · 271/271 SASS 감사
+# 2. 빌드 · 단위 테스트 (270/270) · SASS 감사 (271/271)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
 
-# 3. 4노드 클러스터 기동 & 내장 벤치마크
+# 3. 4노드 클러스터 실행 & 내장 벤치마크
 export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100.13
 ./scripts/launch_cluster.sh check-fw && ./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite all
 ```
 
-상세 문서: [README.md](README.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md) · [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) · [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md) · [CONTRIBUTORS.md](CONTRIBUTORS.md)
+상세 문서: [README.md](README.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md) · [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) · [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md) · [docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md) · [CONTRIBUTORS.md](CONTRIBUTORS.md)
 
 ---
 
