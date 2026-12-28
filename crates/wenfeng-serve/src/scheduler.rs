@@ -2062,16 +2062,35 @@ impl BatchScheduler {
         let t0 = Instant::now();
         let mut st = self.states.lock().unwrap();
         self.reap_expired_states_locked(&mut st);
-        let (prefix_hashes, tokens) = match st.get(src_state_id) {
-            Some(rec) => (rec.prefix_hashes.clone(), rec.tokens.clone()),
-            None => return Err(StatePinError::NotFound(src_state_id.to_string())),
-        };
+        let (prefix_hashes, tokens, unaligned_tail, kv_salt, expires_at_ts, label) =
+            match st.get(src_state_id) {
+                Some(rec) => (
+                    rec.prefix_hashes.clone(),
+                    rec.tokens.clone(),
+                    rec.unaligned_tail.clone(),
+                    rec.kv_salt,
+                    rec.expires_at_ts,
+                    rec.label.clone(),
+                ),
+                None => return Err(StatePinError::NotFound(src_state_id.to_string())),
+            };
         let (new_id, n_toks, _) = self.register_state_chain_locked(
             &mut st,
             prefix_hashes,
             tokens,
             Some(src_state_id),
         )?;
+        // A fork is a new handle over the same resident context, so it must inherit every piece of
+        // metadata that drives context reuse and pin lifecycle, not just the aligned prefix chain:
+        // - `unaligned_tail`: the `< 128`-token suffix that `state_id` reuse appends (`#64`);
+        // - `kv_salt`: the tenant isolation salt checked before any reuse (`cache_salt_mismatch`);
+        // - `expires_at_ts` / `label`: the pin TTL and human label surfaced by `/v1/cache/pins`.
+        if let Some(rec) = st.get_mut(&new_id) {
+            rec.unaligned_tail = unaligned_tail;
+            rec.kv_salt = kv_salt;
+            rec.expires_at_ts = expires_at_ts;
+            rec.label = label;
+        }
         Ok((new_id, n_toks, t0.elapsed().as_secs_f64() * 1e3))
     }
 
@@ -3100,6 +3119,79 @@ mod tests {
         assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), 10);
         drop(lease_a2);
         drop(lease_c);
+    }
+
+    #[test]
+    fn test_fork_preserves_unaligned_tail_kv_salt_ttl_and_label() {
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 4096;
+        let sched = BatchScheduler::new_with_state_pin_budget(cfg, 8 * PREFIX_BLOCK_TOKENS);
+        // 640 aligned tokens + a 22-token unaligned tail = the 662-token shared context from the
+        // live fork repro; the aligned prefix stays block-granular while the tail rides in metadata.
+        let (src_id, src_toks) = import_state(&sched, 1_000, 5).unwrap();
+        assert_eq!(src_toks, 5 * PREFIX_BLOCK_TOKENS);
+
+        let tail: Vec<i32> = (9_000..9_022).collect();
+        let kv_salt = 0x7465_6e61_6e74_2d61u64; // synthetic tenant salt ("tenant-a")
+        sched.set_state_unaligned_tail(&src_id, tail.clone());
+        sched.set_state_kv_salt(&src_id, kv_salt);
+        sched
+            .set_state_ttl_and_label(&src_id, Some(120), Some("tenant-a-session".into()))
+            .unwrap();
+
+        let src = sched
+            .states
+            .lock()
+            .unwrap()
+            .get(&src_id)
+            .cloned()
+            .expect("source state must be present");
+        assert_eq!(src.unaligned_tail, tail);
+        assert_eq!(src.kv_salt, kv_salt);
+        assert!(src.expires_at_ts.is_some(), "source TTL must be armed");
+        assert_eq!(src.label.as_deref(), Some("tenant-a-session"));
+
+        let (fork_id, n_toks, _) = sched.fork_state(&src_id).unwrap();
+        assert_ne!(fork_id, src_id);
+        // `n_toks` remains the aligned token count; the unaligned suffix is not folded into it.
+        assert_eq!(n_toks, src_toks);
+        assert_eq!(n_toks, src.tokens.len());
+
+        let fork = sched
+            .states
+            .lock()
+            .unwrap()
+            .get(&fork_id)
+            .cloned()
+            .expect("forked state must be present");
+        assert_eq!(fork.tokens, src.tokens, "fork must share the aligned prefix tokens");
+        assert_eq!(fork.prefix_hashes, src.prefix_hashes, "fork must share the prefix chain");
+        assert_eq!(fork.unaligned_tail, src.unaligned_tail, "unaligned tail must survive fork");
+        assert_eq!(fork.unaligned_tail, tail);
+        assert_eq!(fork.kv_salt, src.kv_salt, "tenant kv_salt must survive fork");
+        assert_eq!(fork.kv_salt, kv_salt);
+        assert_eq!(fork.expires_at_ts, src.expires_at_ts, "TTL expiry must survive fork");
+        assert_eq!(fork.label, src.label, "pin label must survive fork");
+        assert_eq!(fork.label.as_deref(), Some("tenant-a-session"));
+
+        // Reuse path sees the exact 662-token shared context and the same tenant salt on the fork.
+        let (fork_toks, fork_tail, fork_salt) =
+            sched.get_state_tokens_tail_and_salt(&fork_id).expect("fork must be reusable");
+        assert_eq!(fork_toks, src.tokens);
+        assert_eq!(fork_tail, tail);
+        assert_eq!(fork_salt, kv_salt);
+        assert_eq!(fork_toks.len() + fork_tail.len(), 662);
+
+        // `/v1/cache/pins` surfaces the inherited label and absolute expiry, not empty/`null`.
+        let pins = sched.list_pinned_states();
+        let (_, lbl, toks, _, exp) = pins
+            .iter()
+            .find(|(sid, ..)| sid == &fork_id)
+            .expect("fork must be listed as a pinned state");
+        assert_eq!(lbl.as_deref(), Some("tenant-a-session"));
+        assert_eq!(*toks, n_toks);
+        assert_eq!(*exp, src.expires_at_ts);
     }
 
     #[test]
