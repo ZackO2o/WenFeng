@@ -1356,6 +1356,21 @@ pub fn distill_context_fail_closed(
     }
     let anchor_budget = target_bytes.saturating_sub(tail_bytes + 64);
 
+    // Normalize non-empty query symbols for active retention priority & fail-closed spill tracking (#66).
+    let active_qsyms: Vec<String> = query_symbols
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 2)
+        .collect();
+    let line_matching_qsym = |line_text: &str| -> Option<String> {
+        for q in &active_qsyms {
+            if line_text.contains(q.as_str()) {
+                return Some(q.clone());
+            }
+        }
+        None
+    };
+
     // Extract candidate anchors before tail (tracking fenced code blocks so `# ` comments
     // inside ``` / ~~~ code fences are never misclassified as Markdown headings).
     let mut cands: Vec<AnchorCandidate> = Vec::new();
@@ -1375,7 +1390,17 @@ pub fn distill_context_fail_closed(
             }
             continue;
         }
-        if let Some((prio, exc, sym, is_crit)) = classify_anchor_line(trimmed, li, in_code_fence) {
+        let q_hit = line_matching_qsym(trimmed);
+        let classified = classify_anchor_line(trimmed, li, in_code_fence);
+        if let Some((mut prio, mut exc, mut sym, mut is_crit)) = classified.or_else(|| {
+            q_hit.as_ref().map(|q| (1000.0f32, 64.0f32, q.clone(), true))
+        }) {
+            if let Some(q) = q_hit {
+                prio += 1000.0;
+                exc = exc.max(64.0);
+                sym = q;
+                is_crit = true;
+            }
             // Include 1 line of surrounding context when small
             let ctx_lo = li.saturating_sub(1);
             let ctx_hi = (li + 2).min(tail_start_line);
@@ -1400,6 +1425,56 @@ pub fn distill_context_fail_closed(
         }
     }
 
+    // Handle clipped prefix of a giant single/trailing line (`clipped_tail_byte_start`):
+    // retain compact byte windows around requested `query_symbols` when budget allows, and record
+    // any dropped requested or high-salience symbols into `bloom` so distillation stays 100% fail-closed (#66)!
+    let mut clipped_retained_spans: Vec<(usize, usize)> = Vec::new();
+    let mut clipped_used_bytes = 0usize;
+    let mut clipped_evicted_anchors = 0usize;
+    if let Some(clip_end) = clipped_tail_byte_start {
+        let line_s = line_bounds[tail_start_line].0;
+        if clip_end > line_s {
+            let dropped_prefix = &cleaned[line_s..clip_end];
+            let max_win = 160usize;
+            for q in &active_qsyms {
+                if let Some(rel) = dropped_prefix.find(q.as_str()) {
+                    let abs_pos = line_s + rel;
+                    let mut ws = abs_pos.saturating_sub(32).max(line_s);
+                    while ws < clip_end && !cleaned.is_char_boundary(ws) {
+                        ws += 1;
+                    }
+                    let mut we = (abs_pos + q.len() + 64).min(clip_end).min(ws + max_win);
+                    while we > ws && !cleaned.is_char_boundary(we) {
+                        we -= 1;
+                    }
+                    let need = we.saturating_sub(ws) + 8;
+                    if we > ws && clipped_used_bytes + need <= anchor_budget {
+                        clipped_retained_spans.push((ws, we));
+                        clipped_used_bytes += need;
+                    } else {
+                        clipped_evicted_anchors += 1;
+                        bloom.add_evicted_symbol(q, 64.0);
+                    }
+                }
+            }
+            // Also scan dropped prefix for salient identifier symbols (bounded <= 64) not covered by retained spans
+            let mut scanned = 0usize;
+            for tok in dropped_prefix.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+                if scanned >= 64 {
+                    break;
+                }
+                if tok.len() >= 8 && (tok.contains('_') || tok.contains('-')) && tok.bytes().any(|b| b.is_ascii_digit()) {
+                    let covered = clipped_retained_spans.iter().any(|&(s, e)| cleaned[s..e].contains(tok));
+                    if !covered {
+                        clipped_evicted_anchors += 1;
+                        bloom.add_evicted_symbol(tok, 48.0);
+                        scanned += 1;
+                    }
+                }
+            }
+        }
+    }
+
     // Sort descending by (priority, excess_bits)
     cands.sort_by(|a, b| {
         b.priority
@@ -1410,8 +1485,8 @@ pub fn distill_context_fail_closed(
 
     let mut used_lines = vec![false; tail_start_line];
     let mut selected: Vec<AnchorCandidate> = Vec::new();
-    let mut used_bytes = 0usize;
-    let mut evicted_anchors = 0usize;
+    let mut used_bytes = clipped_used_bytes;
+    let mut evicted_anchors = clipped_evicted_anchors;
 
     for c in cands {
         // Check overlap with already selected lines
@@ -1448,6 +1523,18 @@ pub fn distill_context_fail_closed(
         out.push_str(&cleaned[bs..c.byte_end]);
         last_end = c.byte_end;
     }
+    clipped_retained_spans.sort_unstable();
+    for (ws, we) in &clipped_retained_spans {
+        let bs = (*ws).max(last_end);
+        if bs >= *we {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("\n...\n");
+        }
+        out.push_str(&cleaned[bs..*we]);
+        last_end = *we;
+    }
     if tail_start_line < line_bounds.len() {
         if !out.is_empty() {
             out.push_str("\n--- [RECENT TAIL] ---\n");
@@ -1462,7 +1549,7 @@ pub fn distill_context_fail_closed(
         original_bytes: orig_bytes,
         distilled_bytes: dist_len,
         noise_removed_bytes: stripped.removed_bytes,
-        retained_anchors: selected.len(),
+        retained_anchors: selected.len() + clipped_retained_spans.len(),
         evicted_anchors,
         tail_bytes,
         distilled_text: out,
@@ -1605,12 +1692,21 @@ def verify_access(user_role: str, score: int) -> bool:
             ));
         }
         doc.push_str("Clause 99: Access shall not be granted when score < 80.\n");
+        // 1. Single requested query symbol fits in budget -> actively retained (Issue #66),
+        //    while unrequested evicted middle secrets are still tracked in the 128B EvictionBloom!
         let rep = distill_context_fail_closed(&doc, 600, &["SECRET_KEY_20".to_string()]);
         assert!(rep.distilled_bytes <= 750);
         assert!(rep.evicted_anchors > 0);
         assert!(rep.distilled_text.contains("SECRET_KEY_39"), "recent tail secret must be retained");
-        assert!(rep.spill.evicted_symbol_hit, "evicted middle secret must hit 128B EvictionBloom");
-        assert!(rep.spill.should_escalate, "evicted overload must fail closed");
+        assert!(rep.distilled_text.contains("SECRET_KEY_20"), "requested query symbol must be actively retained");
+        assert!(rep.bloom.contains_symbol("SECRET_KEY_10"), "evicted unrequested secret must hit 128B EvictionBloom");
+
+        // 2. When requested query symbols exceed capacity, evicted symbols MUST trigger fail-closed escalation!
+        let many_q: Vec<String> = (0..25).map(|i| format!("SECRET_KEY_{i:02}")).collect();
+        let rep_ov = distill_context_fail_closed(&doc, 600, &many_q);
+        assert!(rep_ov.evicted_anchors > 0);
+        assert!(rep_ov.spill.evicted_symbol_hit, "evicted requested secret must hit 128B EvictionBloom");
+        assert!(rep_ov.spill.should_escalate, "evicted overload must fail closed");
     }
 
     #[test]
@@ -1691,6 +1787,58 @@ def verify_access(user_role: str, score: int) -> bool:
         assert_eq!(dir_a, dir_b, "canonical sorted <tools> directory must be order-invariant for 100% Swarm KV sharing");
         assert!(dir_a.starts_with("<tools>\n"));
         assert!(dir_a.ends_with("</tools>\n"));
+    }
+
+    #[test]
+    fn test_giant_single_line_spill_and_query_symbols_retention() {
+        // Issue #66:
+        // 1) Multi-line document where a target query symbol sits in the low-scoring middle:
+        //    distiller must actively boost and retain the requested symbol line.
+        let mut lines = Vec::new();
+        for i in 0..80 {
+            if i == 40 {
+                lines.push("plain note about UNIQUE_SENTINEL_99 in middle section".to_string());
+            } else {
+                lines.push(format!("filler prose paragraph number {i} without special identifiers or symbols"));
+            }
+        }
+        let multi = lines.join("\n");
+        let r_multi = distill_context_fail_closed(&multi, 1024, &["UNIQUE_SENTINEL_99".to_string()]);
+        assert!(
+            r_multi.distilled_text.contains("UNIQUE_SENTINEL_99"),
+            "query_symbols must boost and retain matching lines in multi-line distillation"
+        );
+
+        // 2) Issue #66 Repro A & B: giant single-line payload (`SECRET_KEY_20` + 20K filler + tail)
+        //    must retain `SECRET_KEY_20` when requested, and differ from requesting `OTHER_SYMBOL`.
+        let giant = format!("SECRET_KEY_20 {} tail_marker", "A".repeat(20_000));
+        let r_hit = distill_context_fail_closed(&giant, 1024, &["SECRET_KEY_20".to_string()]);
+        let r_other = distill_context_fail_closed(&giant, 1024, &["OTHER_SYMBOL".to_string()]);
+        assert!(
+            r_hit.distilled_text.contains("SECRET_KEY_20"),
+            "giant single-line must actively retain requested query_symbol window: text={}",
+            r_hit.distilled_text
+        );
+        assert_ne!(
+            r_hit.distilled_text, r_other.distilled_text,
+            "query_symbols must meaningfully influence distilled output"
+        );
+        assert!(
+            r_other.bloom.contains_symbol("SECRET_KEY_20"),
+            "dropped salient identifier in giant single-line prefix must be recorded in EvictionBloom"
+        );
+
+        // 3) Giant single-line payload with a tiny budget where the requested prefix symbol cannot fit:
+        //    Bloom filter MUST record dropped prefix symbol so `evicted_symbol_hit` + `should_escalate` fire!
+        let prefix_giant = format!("DROPPED_ANCHOR_77 {} tail_end", "B".repeat(8000));
+        let r_tiny = distill_context_fail_closed(&prefix_giant, 128, &["DROPPED_ANCHOR_77".to_string()]);
+        assert!(
+            r_tiny.distilled_text.contains("DROPPED_ANCHOR_77")
+                || (r_tiny.spill.evicted_symbol_hit && r_tiny.spill.should_escalate),
+            "evicted requested symbol in giant single-line must trigger fail-closed escalation: hit={} esc={}",
+            r_tiny.spill.evicted_symbol_hit,
+            r_tiny.spill.should_escalate
+        );
     }
 }
 

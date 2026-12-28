@@ -331,7 +331,15 @@ pub(crate) fn cmd_swarm(args: &[String]) -> ExitCode {
 
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
+    let sse_error: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
     let handle_sse_line = |line: &str| {
+        if let Some(err_msg) = parse_sse_error_event(line) {
+            let mut e = stderr.lock();
+            let _ = writeln!(e, "[WenFeng Swarm] server error: {err_msg}");
+            let _ = e.flush();
+            *sse_error.borrow_mut() = Some(err_msg);
+            return;
+        }
         let Some(data) = line.strip_prefix("data:") else {
             return;
         };
@@ -363,8 +371,29 @@ pub(crate) fn cmd_swarm(args: &[String]) -> ExitCode {
             line.clear();
         }
     }
+    if sse_error.borrow().is_some() {
+        return ExitCode::FAILURE;
+    }
     let _ = writeln!(stdout.lock());
     ExitCode::SUCCESS
+}
+
+/// Detects a top-level `"error"` object in an SSE `data:` line and returns a readable message (`#68`).
+fn parse_sse_error_event(line: &str) -> Option<String> {
+    let data = line.strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" || !data.contains("\"error\"") {
+        return None;
+    }
+    if let Some(msg) = extract_json_str_field(data, "message") {
+        if let Some(code) = extract_json_str_field(data, "code") {
+            return Some(format!("{code}: {msg}"));
+        }
+        return Some(msg);
+    }
+    if let Some(flat) = extract_json_str_field(data, "error") {
+        return Some(flat);
+    }
+    Some(data.to_string())
 }
 
 #[cfg(test)]
@@ -400,5 +429,14 @@ mod tests {
         let delta = r#"{"choices":[{"delta":{"reasoning_content":"[Swarm] ok\n","content":"Hello \"world\""}}]}"#;
         assert_eq!(extract_json_str_field(delta, "reasoning_content").as_deref(), Some("[Swarm] ok\n"));
         assert_eq!(extract_json_str_field(delta, "content").as_deref(), Some("Hello \"world\""));
+
+        // #68: SSE error events must be detected and formatted cleanly for non-zero CLI exit
+        assert!(parse_sse_error_event("data: [DONE]").is_none());
+        assert!(parse_sse_error_event(&format!("data: {delta}")).is_none());
+        let err_line = r#"data: {"error":{"message":"Simulated swarm dispatch failure","type":"server_error","code":"swarm_error"}}"#;
+        assert_eq!(
+            parse_sse_error_event(err_line).as_deref(),
+            Some("swarm_error: Simulated swarm dispatch failure")
+        );
     }
 }

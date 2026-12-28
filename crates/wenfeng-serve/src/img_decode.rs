@@ -632,6 +632,8 @@ fn png_extract_pixel_rgb(
     color_type: u8,
     palette: &[[u8; 3]],
     palette_alpha: &[u8],
+    trns_gray: Option<u16>,
+    trns_rgb: Option<[u16; 3]>,
 ) -> [u8; 3] {
     let get_sample = |idx: usize| -> u8 {
         match bit_depth {
@@ -655,12 +657,47 @@ fn png_extract_pixel_rgb(
             _ => 0,
         }
     };
+    // Raw (unscaled) sample at the original bit depth, used for exact `tRNS`
+    // colour-key comparison (PNG stores tRNS entries at the image's bit depth
+    // even though the chunk itself is 16-bit big-endian).
+    let get_raw = |idx: usize| -> u16 {
+        match bit_depth {
+            16 => u16::from_be_bytes([row[idx * 2], row[idx * 2 + 1]]),
+            8 => row[idx] as u16,
+            4 => {
+                let b = row[idx >> 1];
+                if (idx & 1) == 0 { (b >> 4) as u16 } else { (b & 0x0F) as u16 }
+            }
+            2 => {
+                let b = row[idx >> 2];
+                ((b >> (6 - 2 * (idx & 3))) & 0x03) as u16
+            }
+            1 => {
+                let b = row[idx >> 3];
+                ((b >> (7 - (idx & 7))) & 0x01) as u16
+            }
+            _ => 0,
+        }
+    };
     match color_type {
         0 => {
+            if trns_gray == Some(get_raw(x)) {
+                return [255, 255, 255];
+            }
             let g = get_sample(x);
             [g, g, g]
         }
-        2 => [get_sample(x * 3), get_sample(x * 3 + 1), get_sample(x * 3 + 2)],
+        2 => {
+            if let Some(key) = trns_rgb {
+                if get_raw(x * 3) == key[0]
+                    && get_raw(x * 3 + 1) == key[1]
+                    && get_raw(x * 3 + 2) == key[2]
+                {
+                    return [255, 255, 255];
+                }
+            }
+            [get_sample(x * 3), get_sample(x * 3 + 1), get_sample(x * 3 + 2)]
+        }
         3 => {
             let idx = get_sample(x) as usize;
             let [r, g, b] = palette.get(idx).copied().unwrap_or([0, 0, 0]);
@@ -701,6 +738,8 @@ fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     let mut interlace = 0u8;
     let mut palette: Vec<[u8; 3]> = Vec::new();
     let mut palette_alpha: Vec<u8> = Vec::new();
+    let mut trns_gray: Option<u16> = None;
+    let mut trns_rgb: Option<[u16; 3]> = None;
     let mut idat = Vec::new();
     let mut got_ihdr = false;
 
@@ -747,6 +786,14 @@ fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                 if color_type == 3 {
                     palette_alpha.clear();
                     palette_alpha.extend_from_slice(cdata);
+                } else if color_type == 0 && cdata.len() == 2 {
+                    trns_gray = Some(u16::from_be_bytes([cdata[0], cdata[1]]));
+                } else if color_type == 2 && cdata.len() == 6 {
+                    trns_rgb = Some([
+                        u16::from_be_bytes([cdata[0], cdata[1]]),
+                        u16::from_be_bytes([cdata[2], cdata[3]]),
+                        u16::from_be_bytes([cdata[4], cdata[5]]),
+                    ]);
                 }
             }
             b"IDAT" => idat.extend_from_slice(cdata),
@@ -780,7 +827,16 @@ fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
         for y in 0..h {
             let row = &recon[y * row_bytes..(y + 1) * row_bytes];
             for x in 0..w {
-                let px = png_extract_pixel_rgb(row, x, bit_depth, color_type, &palette, &palette_alpha);
+                let px = png_extract_pixel_rgb(
+                    row,
+                    x,
+                    bit_depth,
+                    color_type,
+                    &palette,
+                    &palette_alpha,
+                    trns_gray,
+                    trns_rgb,
+                );
                 let d = (y * w + x) * 3;
                 rgb[d..d + 3].copy_from_slice(&px);
             }
@@ -804,7 +860,16 @@ fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                 let dy = Y0[p] + py * YS[p];
                 for px_i in 0..pw {
                     let dx = X0[p] + px_i * XS[p];
-                    let px = png_extract_pixel_rgb(row, px_i, bit_depth, color_type, &palette, &palette_alpha);
+                    let px = png_extract_pixel_rgb(
+                        row,
+                        px_i,
+                        bit_depth,
+                        color_type,
+                        &palette,
+                        &palette_alpha,
+                        trns_gray,
+                        trns_rgb,
+                    );
                     let d = (dy * w + dx) * 3;
                     rgb[d..d + 3].copy_from_slice(&px);
                 }
@@ -2221,5 +2286,21 @@ mod tests {
         let (w, h, rgb) = decode_image_rgb8(&png_idx).expect("indexed+tRNS png");
         assert_eq!((w, h), (2, 1));
         assert_eq!(rgb, vec![255, 255, 255, 10, 20, 30]);
+
+        // 4. Truecolor RGB (color_type=2) + tRNS colour-key transparency (#55 / PR #69).
+        let trns_rgb_key = [0u8, 255, 0, 0, 0, 0];
+        let rgb_trns_row = [0u8, 255, 0, 0, 0, 128, 0, 1, 2, 3];
+        let png_rgb_trns = make_uncompressed_png(3, 1, 2, &[(b"tRNS", &trns_rgb_key)], &rgb_trns_row);
+        let (w, h, rgb) = decode_image_rgb8(&png_rgb_trns).expect("rgb+tRNS png");
+        assert_eq!((w, h), (3, 1));
+        assert_eq!(rgb, vec![255, 255, 255, 0, 128, 0, 1, 2, 3]);
+
+        // 5. Grayscale (color_type=0) + tRNS colour-key transparency (#55 / PR #69).
+        let trns_gray_key = [0u8, 0];
+        let gray_trns_row = [0u8, 0, 40, 255];
+        let png_gray_trns = make_uncompressed_png(3, 1, 0, &[(b"tRNS", &trns_gray_key)], &gray_trns_row);
+        let (w, h, rgb) = decode_image_rgb8(&png_gray_trns).expect("gray+tRNS png");
+        assert_eq!((w, h), (3, 1));
+        assert_eq!(rgb, vec![255, 255, 255, 40, 40, 40, 255, 255, 255]);
     }
 }

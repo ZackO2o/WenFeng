@@ -978,6 +978,8 @@ pub struct ResidentStateRecord {
     pub expires_at_ts: Option<u64>,
     /// Optional human-readable pin label (e.g. `"swarm-coordinator"`, `"repo-contract"`).
     pub label: Option<String>,
+    /// Unaligned `< 128`-token suffix after the aligned Radix prefix block (`#64`), preserved on `state_id` reuse.
+    pub unaligned_tail: Vec<i32>,
 }
 
 /// Hard cap on resident state handles, enforced on every pin-creating path.
@@ -1879,6 +1881,7 @@ impl BatchScheduler {
                 created_ts,
                 expires_at_ts: None,
                 label: None,
+                unaligned_tail: Vec::new(),
             },
         );
         Ok((id, n_toks, swa_snap_id))
@@ -1935,6 +1938,30 @@ impl BatchScheduler {
             }
         }
         Ok(exp)
+    }
+
+    /// Renews TTL and/or updates the human label on an existing pinned state without clearing
+    /// an existing TTL when only `label` is supplied (Issue #64).
+    pub fn renew_state_pin(
+        &self,
+        state_id: &str,
+        ttl_secs: Option<u64>,
+        label: Option<String>,
+    ) -> Result<Option<u64>, String> {
+        let mut st = self.states.lock().unwrap();
+        self.reap_expired_states_locked(&mut st);
+        let rec = st
+            .get_mut(state_id)
+            .ok_or_else(|| format!("unknown state_id '{state_id}'"))?;
+        if let Some(s) = ttl_secs {
+            rec.expires_at_ts = Some(unix_secs().saturating_add(s.max(1)));
+        }
+        if let Some(lbl) = label {
+            if !lbl.trim().is_empty() {
+                rec.label = Some(lbl.trim().chars().take(96).collect());
+            }
+        }
+        Ok(rec.expires_at_ts)
     }
 
     /// Lists all active pinned states after reaping expired TTL entries.
@@ -2048,6 +2075,23 @@ impl BatchScheduler {
         let mut st = self.states.lock().unwrap();
         self.reap_expired_states_locked(&mut st);
         st.get(state_id).map(|r| r.tokens.clone())
+    }
+
+    /// Stores the `< 128`-token unaligned tail alongside a resident state handle so `state_id` reuse
+    /// preserves the exact original shared context without dropping trailing tokens (`#64`).
+    pub fn set_state_unaligned_tail(&self, state_id: &str, tail: Vec<i32>) {
+        let mut st = self.states.lock().unwrap();
+        if let Some(rec) = st.get_mut(state_id) {
+            rec.unaligned_tail = tail;
+        }
+    }
+
+    /// Returns `(aligned_tokens, unaligned_tail)` for an active resident state handle (`#64`).
+    pub fn get_state_tokens_with_tail(&self, state_id: &str) -> Option<(Vec<i32>, Vec<i32>)> {
+        let mut st = self.states.lock().unwrap();
+        self.reap_expired_states_locked(&mut st);
+        st.get(state_id)
+            .map(|r| (r.tokens.clone(), r.unaligned_tail.clone()))
     }
 
     /// Atomically reads export page tables and acquires a physical KV pin lease for async `StateSave`.
@@ -2191,6 +2235,7 @@ impl BatchScheduler {
                 created_ts,
                 expires_at_ts: None,
                 label: None,
+                unaligned_tail: Vec::new(),
             },
         );
         Ok((id, n_toks))

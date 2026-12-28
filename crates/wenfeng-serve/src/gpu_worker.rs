@@ -1372,34 +1372,47 @@ pub(crate) fn plan_short_pack_and_starvation(
             packed_total_m += rem;
         }
     }
-    // Break multi-long-prefill mutual-starvation livelock: when 2+ huge prefills (e.g. 600K+)
-    // each take >1.2s per chunk, they continually mark each other >=1.2s starved and would lock
-    // out a 24-token interactive chat for 30+ seconds. Once any packable short prefill has
-    // already yielded >=1 turn (or waited >=1.2s), let the short pack drain first (<30ms)!
+    // Break multi-long-prefill mutual-starvation livelock WITHOUT allowing infinite starvation (#67):
+    // 1) Hard turn-bound rescue (`srtf_wait_turns >= srtf_starve_turns`) is ALWAYS honored so long
+    //    prefills maintain strict starvation-bounded SRTF even under a continuous short-request stream.
+    // 2) Soft wall-clock rescue (`>= 1200ms` while `< srtf_starve_turns`) yields to an already-waiting
+    //    short pack so 2+ huge prefills (600K+) cannot mutually livelock and delay interactive chats!
+    let hard_starved_pidx = cands
+        .iter()
+        .filter(|c| !is_packable_short_prefill(c, max_pack_m) && c.srtf_wait_turns >= srtf_starve_turns)
+        .max_by_key(|c| {
+            (
+                c.donor_waiters > 0,
+                c.srtf_wait_turns,
+                now.saturating_duration_since(c.last_progress),
+            )
+        })
+        .map(|c| c.idx);
     let short_already_yielded = cands.iter().any(|c| {
         is_packable_short_prefill(c, max_pack_m)
             && (c.srtf_wait_turns >= 1
                 || now.saturating_duration_since(c.last_progress) >= Duration::from_millis(1200))
     });
-    let starved_pidx = if short_already_yielded {
-        None
-    } else {
-        cands
-            .iter()
-            .filter(|c| {
-                !is_packable_short_prefill(c, max_pack_m)
-                    && (now.saturating_duration_since(c.last_progress) >= Duration::from_millis(1200)
-                        || c.srtf_wait_turns >= srtf_starve_turns)
-            })
-            .max_by_key(|c| {
-                (
-                    c.donor_waiters > 0,
-                    c.srtf_wait_turns,
-                    now.saturating_duration_since(c.last_progress),
-                )
-            })
-            .map(|c| c.idx)
-    };
+    let starved_pidx = hard_starved_pidx.or_else(|| {
+        if short_already_yielded {
+            None
+        } else {
+            cands
+                .iter()
+                .filter(|c| {
+                    !is_packable_short_prefill(c, max_pack_m)
+                        && now.saturating_duration_since(c.last_progress) >= Duration::from_millis(1200)
+                })
+                .max_by_key(|c| {
+                    (
+                        c.donor_waiters > 0,
+                        c.srtf_wait_turns,
+                        now.saturating_duration_since(c.last_progress),
+                    )
+                })
+                .map(|c| c.idx)
+        }
+    });
     (packed_jobs, packed_total_m, starved_pidx)
 }
 
@@ -6185,6 +6198,13 @@ mod pld_tests {
         assert_eq!(packed_ll, vec![2]);
         assert_eq!(starved_ll, None, "yielded 24-token short chat must break 600K mutual-starvation livelock");
         assert_eq!(select_srtf_prefill_idx(&cands_livelock, starved_ll), Some(2));
+
+        // 2c. Bounded starvation guarantee (#67): once a long prefill reaches `srtf_starve_turns` (24),
+        //     it MUST be rescued even when a waiting short prefill has `srtf_wait_turns >= 1`!
+        let mut cands_turn_bound = cands_livelock.clone();
+        cands_turn_bound[0].srtf_wait_turns = 24;
+        let (_, _, starved_tb) = plan_short_pack_and_starvation(&cands_turn_bound, 4096, now, 24);
+        assert_eq!(starved_tb, Some(0), "hard turn-bound (>=24) must rescue long prefill even under continuous short arrivals");
 
         // 3. Active live-donor leader (with parked followers) preempts non-donor shorter long prefill
         let cands_donor = vec![
