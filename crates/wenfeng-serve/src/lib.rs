@@ -9021,12 +9021,21 @@ fn handle_cache_pin(stream: &mut TcpStream, state: &AppState, body: &str) -> std
     let Ok(val) = parse_json(body) else {
         return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
     };
-    let ttl_secs = val
-        .get("ttl_secs")
-        .or_else(|| val.get("pin_ttl_secs"))
-        .and_then(|v| v.as_i64())
-        .map(|v| v.clamp(1, 86_400 * 7) as u64)
-        .unwrap_or(1800);
+    // Issue #78: strict validation — out-of-range / non-integer TTL is a 400
+    // structured-envelope error, never a silent clamp or default.
+    let ttl_secs = match resolve_cache_pin_ttl_secs(&val) {
+        Ok(v) => v,
+        Err((param, msg)) => {
+            return send_structured_error(
+                stream,
+                "400 Bad Request",
+                "invalid_request_error",
+                &param,
+                "invalid_parameter",
+                &msg,
+            );
+        }
+    };
     let label = val
         .get("label")
         .or_else(|| val.get("name"))
@@ -9214,7 +9223,60 @@ fn resolve_fanout_json_schema(
         .map(Some)
 }
 
-fn send_fanout_error(
+/// Issue #78: documented numeric bounds (docs/SWARM_INTEGRATION.md): pin TTL
+/// `1..=604800` seconds (7 days) and fanout wave concurrency `1..=32`.
+const PIN_TTL_MAX_SECS: u64 = 86_400 * 7;
+const DEFAULT_CACHE_PIN_TTL_SECS: u64 = 1_800;
+const FANOUT_MAX_WAVE_CONCURRENCY: u64 = 32;
+
+/// Issue #78: strict, no-silent-clamp validation for bounded positive integer
+/// request parameters (`ttl_secs` / `pin_ttl_secs` / `max_wave_concurrency`).
+/// Pure and unit-testable, so the accept/reject matrix lives outside the
+/// `TcpStream`/`AppState` handlers.
+///
+/// - `None` / `JsonVal::Null` → `Ok(None)` (caller applies its own default:
+///   `/v1/cache/pin` keeps 1800 s, fanout keeps "no TTL").
+/// - `Int`, or integer-valued finite `Num`, within `1..=max` → `Ok(Some(v))`.
+/// - Everything else (`0`, negatives, `> max`, non-integers like `1.5`,
+///   strings, bools, arrays, objects) → `Err((param, message))` so callers can
+///   emit a structured `invalid_parameter` 400 instead of silently clamping
+///   or defaulting.
+fn parse_bounded_positive_int(
+    val: Option<&JsonVal>,
+    param: &str,
+    max: u64,
+) -> Result<Option<u64>, (String, String)> {
+    match val {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(JsonVal::Int(v)) if *v >= 1 && (*v as u64) <= max => Ok(Some(*v as u64)),
+        Some(JsonVal::Num(n))
+            if n.is_finite() && n.fract() == 0.0 && *n >= 1.0 && *n <= max as f64 =>
+        {
+            Ok(Some(*n as u64))
+        }
+        Some(_) => Err((
+            param.to_string(),
+            format!("{param} must be a positive integer in 1..={max}"),
+        )),
+    }
+}
+
+/// Issue #78: resolve the `/v1/cache/pin` TTL from `ttl_secs` (alias
+/// `pin_ttl_secs`) under the strict rule; missing/null keeps the documented
+/// 1800 s default. `Err((param, message))` on any invalid value.
+fn resolve_cache_pin_ttl_secs(val: &JsonVal) -> Result<u64, (String, String)> {
+    let (found, param) = if val.get("ttl_secs").is_some() {
+        (val.get("ttl_secs"), "ttl_secs")
+    } else {
+        (val.get("pin_ttl_secs"), "pin_ttl_secs")
+    };
+    Ok(parse_bounded_positive_int(found, param, PIN_TTL_MAX_SECS)?
+        .unwrap_or(DEFAULT_CACHE_PIN_TTL_SECS))
+}
+
+/// Structured OpenAI-style error envelope shared by validation paths
+/// (issue #78): `{"error":{"message":...,"type":...,"param":...,"code":...}}`.
+fn send_structured_error(
     stream: &mut TcpStream,
     status: &str,
     err_type: &str,
@@ -9230,6 +9292,17 @@ fn send_fanout_error(
         json_escape(code),
     );
     send_http(stream, status, "application/json", &body)
+}
+
+fn send_fanout_error(
+    stream: &mut TcpStream,
+    status: &str,
+    err_type: &str,
+    param: &str,
+    code: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    send_structured_error(stream, status, err_type, param, code, message)
 }
 
 /// `POST /v1/state/fanout` (and `/v1/swarm/fanout`) — Prefill Once, CoW Fork N, Decode Parallel!
@@ -9444,20 +9517,22 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
 
     let t_total = Instant::now();
     let fanout_id = next_unique_id("fanout-wenfeng");
-    let pin_ttl_secs = match val.get("pin_ttl_secs").or_else(|| val.get("ttl_secs")) {
-        None | Some(JsonVal::Null) => None,
-        Some(JsonVal::Int(v)) if *v >= 1 => Some((*v).min(86_400 * 7) as u64),
-        Some(JsonVal::Num(n)) if n.is_finite() && n.fract() == 0.0 && *n >= 1.0 => {
-            Some((*n as i64).min(86_400 * 7) as u64)
-        }
-        Some(_) => {
+    // Issue #78: strict TTL validation — `> 604800` is now a 400 invalid_parameter
+    // instead of being silently clamped to 604800.
+    let pin_ttl_secs = match parse_bounded_positive_int(
+        val.get("pin_ttl_secs").or_else(|| val.get("ttl_secs")),
+        "pin_ttl_secs",
+        PIN_TTL_MAX_SECS,
+    ) {
+        Ok(v) => v,
+        Err((param, msg)) => {
             return send_fanout_error(
                 stream,
                 "400 Bad Request",
                 "invalid_request_error",
-                "pin_ttl_secs",
+                &param,
                 "invalid_parameter",
-                "pin_ttl_secs must be a positive integer (seconds, 1..=604800)",
+                &msg,
             );
         }
     };
@@ -9468,10 +9543,27 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
         .get("label")
         .and_then(|v| v.as_str())
         .map(redact_secrets);
-    let requested_wave = val
-        .get("max_wave_concurrency")
-        .and_then(|v| v.as_i64())
-        .map(|v| v.clamp(1, 32) as usize);
+    // Issue #78: strict wave-concurrency validation — out-of-range (0, >32) and
+    // non-integer values are now 400 invalid_parameter instead of being silently
+    // clamped into 1..=32. The waterline-recommended smaller wave size still
+    // applies afterwards (unchanged).
+    let requested_wave = match parse_bounded_positive_int(
+        val.get("max_wave_concurrency"),
+        "max_wave_concurrency",
+        FANOUT_MAX_WAVE_CONCURRENCY,
+    ) {
+        Ok(v) => v.map(|v| v as usize),
+        Err((param, msg)) => {
+            return send_fanout_error(
+                stream,
+                "400 Bad Request",
+                "invalid_request_error",
+                &param,
+                "invalid_parameter",
+                &msg,
+            );
+        }
+    };
 
     // RAII guard ensures ANY state created by this request (whether temporary or TTL-pinned!) is
     // unloaded on error/panic (PR #70 / Issue #63). It is only disarmed right before returning 200
@@ -11334,6 +11426,100 @@ mod tests {
             r#"{"type":"json_schema","json_schema":{"schema":{"$ref":"https://example.com/s.json"}}}"#
         ))
         .is_err());
+    }
+
+    // ---- Issue #78: strict pin TTL / wave concurrency validation (reject, never silent clamp) ----
+
+    #[test]
+    fn test_parse_bounded_positive_int_strict() {
+        let p = |s: &str| crate::json::parse_json(s).unwrap();
+        // Missing / null → None: callers keep their own defaults (pin=1800, fanout=no TTL).
+        assert_eq!(
+            parse_bounded_positive_int(None, "ttl_secs", PIN_TTL_MAX_SECS).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_bounded_positive_int(Some(&p("null")), "pin_ttl_secs", PIN_TTL_MAX_SECS)
+                .unwrap(),
+            None
+        );
+        // Valid: integers and integer-valued floats within 1..=max.
+        assert_eq!(
+            parse_bounded_positive_int(Some(&p("1")), "ttl_secs", PIN_TTL_MAX_SECS).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            parse_bounded_positive_int(Some(&p("604800")), "ttl_secs", PIN_TTL_MAX_SECS).unwrap(),
+            Some(604800)
+        );
+        assert_eq!(
+            parse_bounded_positive_int(Some(&p("600.0")), "ttl_secs", PIN_TTL_MAX_SECS).unwrap(),
+            Some(600)
+        );
+        assert_eq!(
+            parse_bounded_positive_int(Some(&p("32")), "max_wave_concurrency", FANOUT_MAX_WAVE_CONCURRENCY)
+                .unwrap(),
+            Some(32)
+        );
+        // Rejected carrying (param, message): 0 / negative / above max / string /
+        // non-integer / wrong JSON types.
+        for bad in ["0", "-5", "604801", "999999999999", "\"abc\"", "1.5", "true", "[]", "{}"] {
+            let v = p(bad);
+            let (param, msg) =
+                parse_bounded_positive_int(Some(&v), "ttl_secs", PIN_TTL_MAX_SECS).unwrap_err();
+            assert_eq!(param, "ttl_secs", "{bad}");
+            assert!(msg.contains("1..=604800"), "{bad} → {msg}");
+        }
+        // Wave bounds: 0 / 33 / non-integer rejected; 1 accepted.
+        for bad in ["0", "33", "-1", "32.5", "1.5"] {
+            let v = p(bad);
+            let (param, msg) = parse_bounded_positive_int(
+                Some(&v),
+                "max_wave_concurrency",
+                FANOUT_MAX_WAVE_CONCURRENCY,
+            )
+            .unwrap_err();
+            assert_eq!(param, "max_wave_concurrency", "{bad}");
+            assert!(msg.contains("1..=32"), "{bad} → {msg}");
+        }
+        assert_eq!(
+            parse_bounded_positive_int(Some(&p("1")), "max_wave_concurrency", FANOUT_MAX_WAVE_CONCURRENCY)
+                .unwrap(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn test_resolve_cache_pin_ttl_secs_strict() {
+        let p = |s: &str| crate::json::parse_json(s).unwrap();
+        // Missing / null keeps the documented 1800 s default (unchanged behaviour).
+        assert_eq!(resolve_cache_pin_ttl_secs(&p("{}")).unwrap(), 1800);
+        assert_eq!(
+            resolve_cache_pin_ttl_secs(&p(r#"{"ttl_secs":null}"#)).unwrap(),
+            1800
+        );
+        // Explicit valid values honoured, alias key included.
+        assert_eq!(
+            resolve_cache_pin_ttl_secs(&p(r#"{"ttl_secs":600}"#)).unwrap(),
+            600
+        );
+        assert_eq!(
+            resolve_cache_pin_ttl_secs(&p(r#"{"pin_ttl_secs":604800}"#)).unwrap(),
+            604800
+        );
+        // Out-of-range / non-integer rejected with the param name actually used.
+        for (body, param) in [
+            (r#"{"ttl_secs":0}"#, "ttl_secs"),
+            (r#"{"ttl_secs":-5}"#, "ttl_secs"),
+            (r#"{"ttl_secs":604801}"#, "ttl_secs"),
+            (r#"{"ttl_secs":"abc"}"#, "ttl_secs"),
+            (r#"{"ttl_secs":1.5}"#, "ttl_secs"),
+            (r#"{"pin_ttl_secs":604801}"#, "pin_ttl_secs"),
+        ] {
+            let (got_param, msg) = resolve_cache_pin_ttl_secs(&p(body)).unwrap_err();
+            assert_eq!(got_param, param, "{body}");
+            assert!(msg.contains("1..=604800"), "{body} → {msg}");
+        }
     }
 
     // ---- Responses `text.format` fail-closed matrix (issue #19) ----
