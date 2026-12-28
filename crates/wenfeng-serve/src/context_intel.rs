@@ -1310,6 +1310,21 @@ pub fn distill_context_fail_closed(
     let cleaned = &stripped.cleaned_text;
     let mut bloom = stripped.bloom.clone();
 
+    // Fail-closed guard for query symbols annihilated by the noise-shed stage: when
+    // `strip_ambient_noise` swallows sustained noise into `[noise-elided: NB]` markers,
+    // requested symbols embedded inside the shed spans vanish before anchor packing can
+    // ever see them (and the cleaned text may already fit `target_bytes`, short-circuiting
+    // into the early return below). Record every such symbol — present in the original
+    // text but absent from the cleaned text — into the eviction bloom so `evaluate()`
+    // still reports `evicted_symbol_hit` / `should_escalate` instead of silently answering
+    // NOISE_SHED. Symbols absent from the original text are never recorded (no false hits).
+    for q in query_symbols {
+        let q_sym = q.trim();
+        if !q_sym.is_empty() && text.contains(q_sym) && !cleaned.contains(q_sym) {
+            bloom.add_evicted_symbol(q_sym, 64.0);
+        }
+    }
+
     if cleaned.len() <= target_bytes || target_bytes == 0 {
         let spill = bloom.evaluate(query_symbols);
         return DistillReport {
@@ -1892,6 +1907,60 @@ def verify_access(user_role: str, score: int) -> bool:
             r_cjk.distilled_text.contains("核心密钥"),
             "CJK query_symbol must be preserved in giant multibyte single-line distillation"
         );
+    }
+
+    #[test]
+    fn test_noise_elided_query_symbol_records_eviction_bloom() {
+        // Audit-residual regression: two ~5KB sustained-noise lines where the FIRST line
+        // carries the requested query symbol. `strip_ambient_noise` sheds both lines into a
+        // single `[noise-elided: NB]` marker, so the query symbol disappears BEFORE anchor
+        // packing runs, and the cleaned text already fits the budget (early return). The
+        // fail-closed distiller must still record the lost symbol in the 128B EvictionBloom
+        // so `evaluate()` reports evicted_symbol_hit + should_escalate (CAPACITY_EXCEEDED)
+        // instead of silently answering NOISE_SHED with evicted_symbol_hit=false.
+        let mut rng: u64 = 0x0f1e_2d3c_4b5a_6978;
+        let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut noise_block = String::with_capacity(5_000);
+        for _ in 0..5_000 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            noise_block.push(alpha[((rng >> 32) as usize) % alpha.len()] as char);
+        }
+        let mut doc = String::with_capacity(10_100);
+        doc.push_str("SECRET_KEY_20 ");
+        doc.push_str(&noise_block);
+        doc.push('\n');
+        doc.push_str(&noise_block);
+        doc.push('\n');
+        assert!(doc.len() > 10_000);
+
+        // Precondition: the noise gate sheds BOTH lines into one elision marker, so the
+        // query symbol is truly gone before any anchor-packing logic can see it.
+        let rep = strip_ambient_noise(&doc, DEFAULT_NOISE_TAU_BPB);
+        assert!(
+            rep.cleaned_text.contains("[noise-elided") && !rep.cleaned_text.contains("SECRET_KEY_20"),
+            "test precondition: both noise lines must be shed, cleaned={:?}",
+            rep.cleaned_text
+        );
+
+        // Requested symbol lost to noise shedding -> fail-closed bloom MUST record it.
+        let r_hit = distill_context_fail_closed(&doc, 1024, &["SECRET_KEY_20".to_string()]);
+        assert!(r_hit.distilled_text.contains("[noise-elided"));
+        assert!(r_hit.bloom.contains_symbol("SECRET_KEY_20"));
+        assert!(
+            r_hit.spill.evicted_symbol_hit,
+            "noise-elided query symbol must hit 128B EvictionBloom"
+        );
+        assert!(
+            r_hit.spill.should_escalate,
+            "noise-elided query symbol must fail closed"
+        );
+        assert_eq!(r_hit.spill.status, SpillStatus::CapacityExceeded);
+
+        // Counter-example: a query symbol absent from the original text must NOT be
+        // falsely reported as evicted (no escalation).
+        let r_other = distill_context_fail_closed(&doc, 1024, &["OTHER_SYMBOL".to_string()]);
+        assert!(!r_other.spill.evicted_symbol_hit);
+        assert!(!r_other.spill.should_escalate);
     }
 }
 
