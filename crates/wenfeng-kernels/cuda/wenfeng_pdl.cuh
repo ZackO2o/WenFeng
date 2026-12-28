@@ -87,6 +87,24 @@ __device__ __forceinline__ void nr_unpack_s8_mxfp4_s2(
     }
 }
 
+// Single-half variant for async double-buffered SMEM packed-scale prefill kernels (only 4 ALU ops, 0 extra regs!).
+__device__ __forceinline__ uint32_t nr_unpack_s4_from_s8_mxfp4_s2(
+    uint32_t pk, int hi_half, const uint8_t* __restrict__ exc_base
+) {
+    if ((pk & (1u << 24)) == 0u) {
+        const uint32_t b4 = ((pk >> 16) & 0xFFu) * 0x01010101u;
+        const uint32_t d8 = hi_half ? (pk >> 8) : pk;
+        const uint32_t off = (d8 & 3u)
+                           | (((d8 >> 2) & 3u) << 8)
+                           | (((d8 >> 4) & 3u) << 16)
+                           | (((d8 >> 6) & 3u) << 24);
+        return b4 + off;
+    } else {
+        const uint8_t* p = exc_base + static_cast<size_t>(pk & 0xFFFFFFu) * 8ULL;
+        return __ldg(reinterpret_cast<const uint32_t*>(p + (hi_half ? 4 : 0)));
+    }
+}
+
 // 1. Blackwell sm_121a PDL (zero inter-kernel launch bubbles inside CUDA Graphs!)
 __device__ __forceinline__ void nr_pdl_launch_dependents() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900

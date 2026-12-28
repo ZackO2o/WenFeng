@@ -4748,8 +4748,8 @@ extern "C" int nr_engine_launch_segment_ag4(
                     NL.turbo_fp4 ? nullptr : c->d_x_sc,
                     c->d_row_glp_id, c->d_row_glp_alpha, c->d_pos, glp_ptrs,
                     M, tap_ptr, m_off, n_tap, tap_slot);
-            } else {
-                nr_mhc_post4way_pre_rmsnorm_quant_kernel<<<M, 640, 0, c->stream>>>(
+            } else if (tap_next) {
+                nr_mhc_post4way_pre_rmsnorm_quant_kernel<4, true><<<M, 640, 0, c->stream>>>(
                     c->d_h4,
                     nr_ag4_slot(c->d_rdma_mapped, 1, 0, M), nr_ag4_slot(c->d_rdma_mapped, 1, 1, M),
                     nr_ag4_slot(c->d_rdma_mapped, 1, 2, M), nr_ag4_slot(c->d_rdma_mapped, 1, 3, M),
@@ -4759,6 +4759,16 @@ extern "C" int nr_engine_launch_segment_ag4(
                     NL.turbo_fp4 ? nullptr : c->d_x_fp8,
                     NL.turbo_fp4 ? nullptr : c->d_x_sc, M, 0,
                     tap_ptr, m_off, n_tap, tap_slot);
+            } else {
+                nr_mhc_post4way_pre_rmsnorm_quant_kernel<4, false><<<M, 640, 0, c->stream>>>(
+                    c->d_h4,
+                    nr_ag4_slot(c->d_rdma_mapped, 1, 0, M), nr_ag4_slot(c->d_rdma_mapped, 1, 1, M),
+                    nr_ag4_slot(c->d_rdma_mapped, 1, 2, M), nr_ag4_slot(c->d_rdma_mapped, 1, 3, M),
+                    c->d_hc_post, c->d_hc_comb,
+                    c->d_pre_mix, NL.attn_norm, c->d_x_bf16,
+                    NL.turbo_fp4 ? c->d_x_f16 : nullptr,
+                    NL.turbo_fp4 ? nullptr : c->d_x_fp8,
+                    NL.turbo_fp4 ? nullptr : c->d_x_sc, M, 0);
             }
         } else {
             nr_mhc_post_update_bf16_4way_batch_kernel<<<dim3(((kNH >> 3) + 255) / 256, M), 256, 0, c->stream>>>(

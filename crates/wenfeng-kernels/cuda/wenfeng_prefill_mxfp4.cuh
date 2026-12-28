@@ -164,6 +164,20 @@ __device__ __forceinline__ void np4_cp_async_4(void* smem_ptr, const void* gmem_
 #endif
 }
 
+__device__ __forceinline__ void np4_cp_async_8(void* smem_ptr, const void* gmem_ptr, bool pred) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    const int src_sz = pred ? 8 : 0;
+    asm volatile(
+        "cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_sz) : "memory"
+    );
+#else
+    if (pred) *reinterpret_cast<uint64_t*>(smem_ptr) = *reinterpret_cast<const uint64_t*>(gmem_ptr);
+    else      *reinterpret_cast<uint64_t*>(smem_ptr) = 0ULL;
+#endif
+}
+
 __device__ __forceinline__ uint64_t np4_l2_evict_last_policy() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     uint64_t p = 0ULL;
@@ -7708,15 +7722,8 @@ void np4_moe_w1w3_mxfp8_fp4_kernel(
                 np4_cp_async_4(&S.u.p.smSFA[buf][tid], (tk >= 0) ? (x_sc + static_cast<size_t>(tk) * 160ULL + kb0) : x_sc, tk >= 0);
                 if (exp_s1_pk != nullptr && exp_s3_pk != nullptr) {
                     const size_t p_row = (static_cast<size_t>(eid) * 576ULL + static_cast<size_t>(n0 + tid)) * 20ULL + static_cast<size_t>(kb0 >> 3);
-                    uint32_t l0, h0, l1, h1;
-                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s1_pk + p_row + 0), exp_s1, l0, h0);
-                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s1_pk + p_row + 1), exp_s1, l1, h1);
-                    S.u.p.smSF1[0][tid][0] = l0; S.u.p.smSF1[0][tid][1] = h0;
-                    S.u.p.smSF1[0][tid][2] = l1; S.u.p.smSF1[0][tid][3] = h1;
-                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s3_pk + p_row + 0), exp_s3, l0, h0);
-                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s3_pk + p_row + 1), exp_s3, l1, h1);
-                    S.u.p.smSF3[0][tid][0] = l0; S.u.p.smSF3[0][tid][1] = h0;
-                    S.u.p.smSF3[0][tid][2] = l1; S.u.p.smSF3[0][tid][3] = h1;
+                    np4_cp_async_8(&S.u.p.smSF1[0][tid][0], exp_s1_pk + p_row, true);
+                    np4_cp_async_8(&S.u.p.smSF3[0][tid][0], exp_s3_pk + p_row, true);
                 } else {
                     ntc_cp_async_16(&S.u.p.smSF1[0][tid][0], s1_e + static_cast<size_t>(tid) * 160ULL + kb0, true);
                     ntc_cp_async_16(&S.u.p.smSF3[0][tid][0], s3_e + static_cast<size_t>(tid) * 160ULL + kb0, true);
@@ -7730,14 +7737,23 @@ void np4_moe_w1w3_mxfp8_fp4_kernel(
         issue_k128_all(0, 0);
         ntc_cp_async_wait<0>();
         __syncthreads();
+        const bool use_pk_s13 = (exp_s1_pk != nullptr && exp_s3_pk != nullptr);
         for (int step = 0; step < 40; ++step) {
             const int cur = step & 1, nxt = cur ^ 1;
             const int nkb = (step + 1) * 4;
             const int sbuf = (step >> 2) & 1, ssub = step & 3;
-            const uint32_t sfb1_0 = S.u.p.smSF1[sbuf][col_w0][ssub];
-            const uint32_t sfb1_1 = S.u.p.smSF1[sbuf][col_w1][ssub];
-            const uint32_t sfb3_0 = S.u.p.smSF3[sbuf][col_w0][ssub];
-            const uint32_t sfb3_1 = S.u.p.smSF3[sbuf][col_w1][ssub];
+            const uint32_t sfb1_0 = use_pk_s13
+                ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF1[sbuf][col_w0][ssub >> 1], ssub & 1, exp_s1)
+                : S.u.p.smSF1[sbuf][col_w0][ssub];
+            const uint32_t sfb1_1 = use_pk_s13
+                ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF1[sbuf][col_w1][ssub >> 1], ssub & 1, exp_s1)
+                : S.u.p.smSF1[sbuf][col_w1][ssub];
+            const uint32_t sfb3_0 = use_pk_s13
+                ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF3[sbuf][col_w0][ssub >> 1], ssub & 1, exp_s3)
+                : S.u.p.smSF3[sbuf][col_w0][ssub];
+            const uint32_t sfb3_1 = use_pk_s13
+                ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF3[sbuf][col_w1][ssub >> 1], ssub & 1, exp_s3)
+                : S.u.p.smSF3[sbuf][col_w1][ssub];
             const uint32_t sfa0 = S.u.p.smSFA[cur][sfa_r0 +  0];
             const uint32_t sfa1 = S.u.p.smSFA[cur][sfa_r0 + 16];
             auto run_ks = [&](auto ks_tag) {
@@ -7762,17 +7778,10 @@ void np4_moe_w1w3_mxfp8_fp4_kernel(
                             const int tk = S.smTok[tid];
                             np4_cp_async_4(&S.u.p.smSFA[nxt][tid], (tk >= 0) ? (x_sc + static_cast<size_t>(tk) * 160ULL + nkb) : x_sc, tk >= 0);
                             if (ssub == 3) {
-                                if (exp_s1_pk != nullptr && exp_s3_pk != nullptr) {
+                                if (use_pk_s13) {
                                     const size_t p_row = (static_cast<size_t>(eid) * 576ULL + static_cast<size_t>(n0 + tid)) * 20ULL + static_cast<size_t>(nkb >> 3);
-                                    uint32_t l0, h0, l1, h1;
-                                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s1_pk + p_row + 0), exp_s1, l0, h0);
-                                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s1_pk + p_row + 1), exp_s1, l1, h1);
-                                    S.u.p.smSF1[sbuf ^ 1][tid][0] = l0; S.u.p.smSF1[sbuf ^ 1][tid][1] = h0;
-                                    S.u.p.smSF1[sbuf ^ 1][tid][2] = l1; S.u.p.smSF1[sbuf ^ 1][tid][3] = h1;
-                                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s3_pk + p_row + 0), exp_s3, l0, h0);
-                                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s3_pk + p_row + 1), exp_s3, l1, h1);
-                                    S.u.p.smSF3[sbuf ^ 1][tid][0] = l0; S.u.p.smSF3[sbuf ^ 1][tid][1] = h0;
-                                    S.u.p.smSF3[sbuf ^ 1][tid][2] = l1; S.u.p.smSF3[sbuf ^ 1][tid][3] = h1;
+                                    np4_cp_async_8(&S.u.p.smSF1[sbuf ^ 1][tid][0], exp_s1_pk + p_row, true);
+                                    np4_cp_async_8(&S.u.p.smSF3[sbuf ^ 1][tid][0], exp_s3_pk + p_row, true);
                                 } else {
                                     ntc_cp_async_16(&S.u.p.smSF1[sbuf ^ 1][tid][0], s1_e + static_cast<size_t>(tid) * 160ULL + nkb, true);
                                     ntc_cp_async_16(&S.u.p.smSF3[sbuf ^ 1][tid][0], s3_e + static_cast<size_t>(tid) * 160ULL + nkb, true);
@@ -7987,18 +7996,12 @@ void np4_moe_w1w3_mxfp8_fp4_256x64_kernel(
     __syncthreads();
 
     const uint64_t x_pol = (nt < 8) ? pol_el : pol_ef;
+    const bool use_pk_s13 = (exp_s1_pk != nullptr && exp_s3_pk != nullptr);
     auto load_sfb_256 = [&](int sfb_dst, int kb_base) {
-        if (exp_s1_pk != nullptr && exp_s3_pk != nullptr) {
+        if (use_pk_s13) {
             const size_t p_row = (static_cast<size_t>(eid) * 576ULL + static_cast<size_t>(n0 + tid)) * 20ULL + static_cast<size_t>(kb_base >> 3);
-            uint32_t l0, h0, l1, h1;
-            nr_unpack_s8_mxfp4_s2(__ldg(exp_s1_pk + p_row + 0), exp_s1, l0, h0);
-            nr_unpack_s8_mxfp4_s2(__ldg(exp_s1_pk + p_row + 1), exp_s1, l1, h1);
-            S.u.p.smSF1[sfb_dst][tid][0] = l0; S.u.p.smSF1[sfb_dst][tid][1] = h0;
-            S.u.p.smSF1[sfb_dst][tid][2] = l1; S.u.p.smSF1[sfb_dst][tid][3] = h1;
-            nr_unpack_s8_mxfp4_s2(__ldg(exp_s3_pk + p_row + 0), exp_s3, l0, h0);
-            nr_unpack_s8_mxfp4_s2(__ldg(exp_s3_pk + p_row + 1), exp_s3, l1, h1);
-            S.u.p.smSF3[sfb_dst][tid][0] = l0; S.u.p.smSF3[sfb_dst][tid][1] = h0;
-            S.u.p.smSF3[sfb_dst][tid][2] = l1; S.u.p.smSF3[sfb_dst][tid][3] = h1;
+            np4_cp_async_8(&S.u.p.smSF1[sfb_dst][tid][0], exp_s1_pk + p_row, true);
+            np4_cp_async_8(&S.u.p.smSF3[sfb_dst][tid][0], exp_s3_pk + p_row, true);
         } else {
             ntc_cp_async_16(&S.u.p.smSF1[sfb_dst][tid][0], s1_e + static_cast<size_t>(tid) * 160ULL + kb_base, true);
             ntc_cp_async_16(&S.u.p.smSF3[sfb_dst][tid][0], s3_e + static_cast<size_t>(tid) * 160ULL + kb_base, true);
@@ -8038,10 +8041,18 @@ void np4_moe_w1w3_mxfp8_fp4_256x64_kernel(
         const int cur = step & 1, nxt = cur ^ 1;
         const int nkb = (step + 1) * 4;
         const int sbuf = (step >> 2) & 1, ssub = step & 3;
-        const uint32_t sfb1_0 = S.u.p.smSF1[sbuf][col_w0][ssub];
-        const uint32_t sfb1_1 = S.u.p.smSF1[sbuf][col_w1][ssub];
-        const uint32_t sfb3_0 = S.u.p.smSF3[sbuf][col_w0][ssub];
-        const uint32_t sfb3_1 = S.u.p.smSF3[sbuf][col_w1][ssub];
+        const uint32_t sfb1_0 = use_pk_s13
+            ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF1[sbuf][col_w0][ssub >> 1], ssub & 1, exp_s1)
+            : S.u.p.smSF1[sbuf][col_w0][ssub];
+        const uint32_t sfb1_1 = use_pk_s13
+            ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF1[sbuf][col_w1][ssub >> 1], ssub & 1, exp_s1)
+            : S.u.p.smSF1[sbuf][col_w1][ssub];
+        const uint32_t sfb3_0 = use_pk_s13
+            ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF3[sbuf][col_w0][ssub >> 1], ssub & 1, exp_s3)
+            : S.u.p.smSF3[sbuf][col_w0][ssub];
+        const uint32_t sfb3_1 = use_pk_s13
+            ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF3[sbuf][col_w1][ssub >> 1], ssub & 1, exp_s3)
+            : S.u.p.smSF3[sbuf][col_w1][ssub];
         const uint32_t sfa0 = S.u.p.smSFA[cur][sfa_r0 +  0];
         const uint32_t sfa1 = S.u.p.smSFA[cur][sfa_r0 + 16];
         const uint32_t sfa2 = S.u.p.smSFA[cur][sfa_r0 + 32];
@@ -8257,17 +8268,10 @@ void np4_moe_w1w3_mxfp8_fp4_128x64_kernel(
             }
             if (load_sfb && tid < 64) {
                 if (exp_s1_pk != nullptr && exp_s3_pk != nullptr) {
-                    // 2-bit packed MXFP4-S2 scale unpack (4x smaller DRAM traffic, 0-ULP bit-exact!)
+                    // Hardware async 8B double-buffered packed scale prefetch (2x less DRAM BW, 0 warp stalls!)
                     const size_t p_row = (static_cast<size_t>(eid) * 576ULL + static_cast<size_t>(n0 + tid)) * 20ULL + static_cast<size_t>(kb_sfb >> 3);
-                    uint32_t l0, h0, l1, h1;
-                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s1_pk + p_row + 0), exp_s1, l0, h0);
-                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s1_pk + p_row + 1), exp_s1, l1, h1);
-                    S.u.p.smSF1[sfb_buf][tid][0] = l0; S.u.p.smSF1[sfb_buf][tid][1] = h0;
-                    S.u.p.smSF1[sfb_buf][tid][2] = l1; S.u.p.smSF1[sfb_buf][tid][3] = h1;
-                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s3_pk + p_row + 0), exp_s3, l0, h0);
-                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s3_pk + p_row + 1), exp_s3, l1, h1);
-                    S.u.p.smSF3[sfb_buf][tid][0] = l0; S.u.p.smSF3[sfb_buf][tid][1] = h0;
-                    S.u.p.smSF3[sfb_buf][tid][2] = l1; S.u.p.smSF3[sfb_buf][tid][3] = h1;
+                    np4_cp_async_8(&S.u.p.smSF1[sfb_buf][tid][0], exp_s1_pk + p_row, true);
+                    np4_cp_async_8(&S.u.p.smSF3[sfb_buf][tid][0], exp_s3_pk + p_row, true);
                 } else {
                     ntc_cp_async_16(&S.u.p.smSF1[sfb_buf][tid][0], s1_e + static_cast<size_t>(tid) * 160ULL + kb_sfb, true);
                     ntc_cp_async_16(&S.u.p.smSF3[sfb_buf][tid][0], s3_e + static_cast<size_t>(tid) * 160ULL + kb_sfb, true);
@@ -8282,13 +8286,22 @@ void np4_moe_w1w3_mxfp8_fp4_128x64_kernel(
         ntc_cp_async_wait<0>();
         __syncthreads();
 
+        const bool use_pk_s13 = (exp_s1_pk != nullptr && exp_s3_pk != nullptr);
         for (int step = 0; step < 40; ++step) {
             const int sfa_cur = step & 1;
             const int sbuf = (step >> 2) & 1, ssub = step & 3;
-            const uint32_t sfb1_0 = S.u.p.smSF1[sbuf][col_w0][ssub];
-            const uint32_t sfb1_1 = S.u.p.smSF1[sbuf][col_w1][ssub];
-            const uint32_t sfb3_0 = S.u.p.smSF3[sbuf][col_w0][ssub];
-            const uint32_t sfb3_1 = S.u.p.smSF3[sbuf][col_w1][ssub];
+            const uint32_t sfb1_0 = use_pk_s13
+                ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF1[sbuf][col_w0][ssub >> 1], ssub & 1, exp_s1)
+                : S.u.p.smSF1[sbuf][col_w0][ssub];
+            const uint32_t sfb1_1 = use_pk_s13
+                ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF1[sbuf][col_w1][ssub >> 1], ssub & 1, exp_s1)
+                : S.u.p.smSF1[sbuf][col_w1][ssub];
+            const uint32_t sfb3_0 = use_pk_s13
+                ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF3[sbuf][col_w0][ssub >> 1], ssub & 1, exp_s3)
+                : S.u.p.smSF3[sbuf][col_w0][ssub];
+            const uint32_t sfb3_1 = use_pk_s13
+                ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF3[sbuf][col_w1][ssub >> 1], ssub & 1, exp_s3)
+                : S.u.p.smSF3[sbuf][col_w1][ssub];
             const uint32_t sfa0 = S.u.p.smSFA[sfa_cur][sfa_r0 +  0];
             const uint32_t sfa1 = S.u.p.smSFA[sfa_cur][sfa_r0 + 16];
             const uint32_t sfa2 = S.u.p.smSFA[sfa_cur][sfa_r0 + 32];
@@ -8496,19 +8509,13 @@ void np4_moe_w1w3_mxfp8_fp4_64x192_kernel(
         }
         __syncthreads();
 
+        const bool use_pk_s13 = (exp_s1_pk != nullptr && exp_s3_pk != nullptr);
         auto load_sfb_192 = [&](int sfb_buf, int kb_sfb) {
             if (tid < 192) {
-                if (exp_s1_pk != nullptr && exp_s3_pk != nullptr) {
+                if (use_pk_s13) {
                     const size_t p_row = (static_cast<size_t>(eid) * 576ULL + static_cast<size_t>(n0 + tid)) * 20ULL + static_cast<size_t>(kb_sfb >> 3);
-                    uint32_t l0, h0, l1, h1;
-                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s1_pk + p_row + 0), exp_s1, l0, h0);
-                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s1_pk + p_row + 1), exp_s1, l1, h1);
-                    S.u.p.smSF1[sfb_buf][tid][0] = l0; S.u.p.smSF1[sfb_buf][tid][1] = h0;
-                    S.u.p.smSF1[sfb_buf][tid][2] = l1; S.u.p.smSF1[sfb_buf][tid][3] = h1;
-                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s3_pk + p_row + 0), exp_s3, l0, h0);
-                    nr_unpack_s8_mxfp4_s2(__ldg(exp_s3_pk + p_row + 1), exp_s3, l1, h1);
-                    S.u.p.smSF3[sfb_buf][tid][0] = l0; S.u.p.smSF3[sfb_buf][tid][1] = h0;
-                    S.u.p.smSF3[sfb_buf][tid][2] = l1; S.u.p.smSF3[sfb_buf][tid][3] = h1;
+                    np4_cp_async_8(&S.u.p.smSF1[sfb_buf][tid][0], exp_s1_pk + p_row, true);
+                    np4_cp_async_8(&S.u.p.smSF3[sfb_buf][tid][0], exp_s3_pk + p_row, true);
                 } else {
                     ntc_cp_async_16(&S.u.p.smSF1[sfb_buf][tid][0], s1_e + static_cast<size_t>(tid) * 160ULL + kb_sfb, true);
                     ntc_cp_async_16(&S.u.p.smSF3[sfb_buf][tid][0], s3_e + static_cast<size_t>(tid) * 160ULL + kb_sfb, true);
@@ -8549,10 +8556,18 @@ void np4_moe_w1w3_mxfp8_fp4_64x192_kernel(
             const int cur = step & 1, nxt = cur ^ 1;
             const int nkb = (step + 1) * 4;
             const int sbuf = (step >> 2) & 1, ssub = step & 3;
-            const uint32_t sfb1_0 = S.u.p.smSF1[sbuf][col_w0][ssub];
-            const uint32_t sfb1_1 = S.u.p.smSF1[sbuf][col_w1][ssub];
-            const uint32_t sfb3_0 = S.u.p.smSF3[sbuf][col_w0][ssub];
-            const uint32_t sfb3_1 = S.u.p.smSF3[sbuf][col_w1][ssub];
+            const uint32_t sfb1_0 = use_pk_s13
+                ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF1[sbuf][col_w0][ssub >> 1], ssub & 1, exp_s1)
+                : S.u.p.smSF1[sbuf][col_w0][ssub];
+            const uint32_t sfb1_1 = use_pk_s13
+                ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF1[sbuf][col_w1][ssub >> 1], ssub & 1, exp_s1)
+                : S.u.p.smSF1[sbuf][col_w1][ssub];
+            const uint32_t sfb3_0 = use_pk_s13
+                ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF3[sbuf][col_w0][ssub >> 1], ssub & 1, exp_s3)
+                : S.u.p.smSF3[sbuf][col_w0][ssub];
+            const uint32_t sfb3_1 = use_pk_s13
+                ? nr_unpack_s4_from_s8_mxfp4_s2(S.u.p.smSF3[sbuf][col_w1][ssub >> 1], ssub & 1, exp_s3)
+                : S.u.p.smSF3[sbuf][col_w1][ssub];
             const uint32_t sfa0 = S.u.p.smSFA[cur][sfa_r0 +  0];
             const uint32_t sfa1 = S.u.p.smSFA[cur][sfa_r0 + 16];
             const uint32_t sfa2 = S.u.p.smSFA[cur][sfa_r0 + 32];

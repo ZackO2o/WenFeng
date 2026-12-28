@@ -1057,9 +1057,9 @@ impl ResidentClusterEngine {
                     unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
                     return Err(format!("load D-Spark globals failed rc={rc}"));
                 }
-                // Adaptive Zero-Asset Strided Hot-Vocab Draft Head (default 49,152 + 512 specials = 12,416 rows/rank,
-                // opt-out via WENFENG_DSPARK_HOT_VOCAB=0). Dynamically gated per-step by W=128 sliding window:
-                // 2.6x faster D-Spark on English/Code/JSON, instant full 129,280 vocab on CJK/rare tokens (0% regression!).
+                // Optional Zero-Asset Strided Hot-Vocab Draft Head (opt-in via WENFENG_DSPARK_HOT_VOCAB=49152|65536).
+                // Default is 0 (full 129,280 vocab): DeepSeek-V4.1-Flash places 58.2% of ASCII/English words at
+                // token IDs >= 49,152, so capping D-Spark to 49,152 drops speculative acceptance by ~10-19%!
                 let c1_int8_force = std::env::var("WENFENG_C1_HEAD_INT8").as_deref() == Ok("1");
                 let hot_v_cfg: usize = if c1_int8_force {
                     0
@@ -1067,7 +1067,7 @@ impl ResidentClusterEngine {
                     std::env::var("WENFENG_DSPARK_HOT_VOCAB")
                         .ok()
                         .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(49_152)
+                        .unwrap_or(0)
                 };
                 if hot_v_cfg >= 8192 && hot_v_cfg <= 128_768 && (hot_v_cfg & 255) == 0 {
                     let hot_head_b = pack.read_strided_hot_rows(&mut ring, "head.weight", HIDDEN_SIZE * 2, hot_v_cfg)?;

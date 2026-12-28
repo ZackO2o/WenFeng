@@ -499,7 +499,7 @@ __global__ void nr_mhc_post_update_bf16_4way_batch_kernel(
 // Breakthrough: Fused 4-Way (AG4) or 1-Way (RS+AG AllReduce) RDMA Post-Update + Next Pre-Mix + RMSNorm + MXFP8 Quant!
 // Strictly 0-ULP bit-identical to post_update + pre_rmsnorm_quant, eliminates 74 launches &
 // 74 full 40 KiB/tok d_h4 DRAM read passes per step!
-template <int WAYS = 4>
+template <int WAYS = 4, bool DO_TAP = false>
 __global__ __launch_bounds__(640, 1)
 void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
     __nv_bfloat16* __restrict__ h4,            // [M, 4, 5120]
@@ -571,14 +571,15 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
         const __nv_bfloat162* a1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
         const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&v2);
         const __nv_bfloat162* a3 = reinterpret_cast<const __nv_bfloat162*>(&v3);
-        uint4 o0, o1, o2, o3, out_u, tap_u;
+        uint4 o0, o1, o2, o3, out_u;
         __nv_bfloat162* q0 = reinterpret_cast<__nv_bfloat162*>(&o0);
         __nv_bfloat162* q1 = reinterpret_cast<__nv_bfloat162*>(&o1);
         __nv_bfloat162* q2 = reinterpret_cast<__nv_bfloat162*>(&o2);
         __nv_bfloat162* q3 = reinterpret_cast<__nv_bfloat162*>(&o3);
         __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&out_u);
+        uint4 tap_u;
         __nv_bfloat162* pt = reinterpret_cast<__nv_bfloat162*>(&tap_u);
-        const bool do_tap = (tap_out != nullptr) && (m >= tap_m_off) && (m < tap_m_off + tap_n);
+        const bool do_tap = DO_TAP && (tap_out != nullptr) && (m >= tap_m_off) && (m < tap_m_off + tap_n);
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             float2 s0 = __bfloat1622float2(p0[k]), s1 = __bfloat1622float2(p1[k]);
@@ -607,11 +608,13 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
             q0[k] = b0; q1[k] = b1; q2[k] = b2; q3[k] = b3;
             float2 n0 = __bfloat1622float2(b0), n1 = __bfloat1622float2(b1);
             float2 n2 = __bfloat1622float2(b2), n3 = __bfloat1622float2(b3);
-            if (do_tap) {
-                // Exact left-to-right 0-ULP parity with ndsp_capture_mhc_mean_tap_kernel!
-                pt[k] = __float22bfloat162_rn(make_float2(
-                    0.25f * (((n0.x + n1.x) + n2.x) + n3.x),
-                    0.25f * (((n0.y + n1.y) + n2.y) + n3.y)));
+            if constexpr (DO_TAP) {
+                if (do_tap) {
+                    // Exact left-to-right 0-ULP parity with ndsp_capture_mhc_mean_tap_kernel!
+                    pt[k] = __float22bfloat162_rn(make_float2(
+                        0.25f * (((n0.x + n1.x) + n2.x) + n3.x),
+                        0.25f * (((n0.y + n1.y) + n2.y) + n3.y)));
+                }
             }
             float rx = fmaf(w0, n0.x, fmaf(w1, n1.x, fmaf(w2, n2.x, w3 * n3.x)));
             float ry = fmaf(w0, n0.y, fmaf(w1, n1.y, fmaf(w2, n2.y, w3 * n3.y)));
@@ -621,10 +624,12 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
             sq = fmaf(rf.x, rf.x, fmaf(rf.y, rf.y, sq));
         }
         h0[d8] = o0; h1[d8] = o1; h2[d8] = o2; h3[d8] = o3;
-        if (do_tap) {
-            uint4* td8 = reinterpret_cast<uint4*>(
-                tap_out + (static_cast<size_t>(m - tap_m_off) * 3ULL + static_cast<size_t>(tap_slot)) * kNH);
-            td8[d8] = tap_u;
+        if constexpr (DO_TAP) {
+            if (do_tap) {
+                uint4* td8 = reinterpret_cast<uint4*>(
+                    tap_out + (static_cast<size_t>(m - tap_m_off) * 3ULL + static_cast<size_t>(tap_slot)) * kNH);
+                td8[d8] = tap_u;
+            }
         }
         reinterpret_cast<uint4*>(sm_x)[d8] = out_u;
     }
