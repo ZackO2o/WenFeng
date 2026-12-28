@@ -8774,6 +8774,11 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
     let mut shared_state_id: Option<String> = None;
     let mut shared_tail_toks: Vec<i32> = Vec::new();
     let mut temp_state_created = false;
+    // True whenever this request created the shared snapshot, whether temporary
+    // (auto-released via RAII) or TTL-pinned. Every early error path after the
+    // prefill must release it, including a TTL-pinned one that the caller never
+    // receives a `shared_state_id` for.
+    let mut shared_state_created = false;
     let mut shared_tokens_count = 0usize;
     let mut shared_prefill_ms = 0.0f64;
 
@@ -8827,6 +8832,7 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                         } else {
                             temp_state_created = true;
                         }
+                        shared_state_created = true;
                         if n_toks < orig_shared_ids.len() {
                             shared_tail_toks = orig_shared_ids[n_toks..].to_vec();
                         }
@@ -8869,7 +8875,7 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
             .unwrap_or("worker")
             .to_string();
         if let Err((param, msg)) = validate_sampling_request(bval, false) {
-            if temp_state_created {
+            if shared_state_created {
                 if let Some(ref sid) = shared_state_id {
                     let _ = state.sched.unload_state(sid);
                 }
@@ -8935,7 +8941,7 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                             Err(reason) => {
                                 // Release the temporary pinned shared snapshot like
                                 // every other early-return path in this loop.
-                                if temp_state_created {
+                                if shared_state_created {
                                     if let Some(ref sid) = shared_state_id {
                                         let _ = state.sched.unload_state(sid);
                                     }
@@ -8991,7 +8997,7 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                 Some(pair) => pair,
                 None => {
                     drop(reg);
-                    if temp_state_created {
+                    if shared_state_created {
                         if let Some(ref sid) = shared_state_id {
                             let _ = state.sched.unload_state(sid);
                         }
