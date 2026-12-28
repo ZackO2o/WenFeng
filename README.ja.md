@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
 </p>
 
-<h1 align="center">WenFeng v1.18.8</h1>
+<h1 align="center">WenFeng v1.19.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,21 +13,21 @@
 
 <p align="center">
   <strong>ゼロ依存 Pure Rust + Blackwell <code>sm_121a</code> Hugging Face Safetensors 直接推論エンジン（4&times; NVIDIA DGX Spark / GB10 向け）</strong><br/>
-  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>17.0K</code> 冷態 Prefill（32K ピーク <code>17.6K</code> · TRUE <code>1M</code> <code>14.6K</code> / <code>66.9s</code>）&middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code>（<code>T=1.0</code>）&middot; Prose <code>92.8</code> 冷 / <code>231.0</code> 温 · Code <code>112.0</code> / <code>105.5</code>（<code>T=1.0</code>）</strong> &middot; <code>285/285</code> 0-Spill &middot; <code>236/236</code> テスト</em>
+  <em>100% ネイティブ無劣化 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>17.0K</code> 冷態 Prefill（32K ピーク <code>17.6K</code> · TRUE <code>1M</code> <code>14.6K</code> / <code>66.9s</code>）&middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code>（<code>T=1.0</code>）&middot; 2×92K 並列下 TTFT <code>0.34–1.6s</code> &middot; ネイティブ <code>/swarm</code></strong> &middot; <code>285/285</code> 0-Spill &middot; <code>251/251</code> テスト</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.18.8-10b981?style=flat-square" alt="Release v1.18.8" />
+  <img src="https://img.shields.io/badge/release-v1.19.0-10b981?style=flat-square" alt="Release v1.19.0" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-16%2C975_Peak_%C2%B7_1M_14%2C570-14b8a6?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/Lossless_C1-Prose_92.8_%C2%B7_Code_112.0_%C2%B7_Math_115.1-059669?style=flat-square" alt="Lossless C=1" />
   <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-285%2F285_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="285/285 0-Spill" />
-  <img src="https://img.shields.io/badge/Tests-236%2F236_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="236/236 PASS" />
+  <img src="https://img.shields.io/badge/Tests-251%2F251_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="251/251 PASS" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.18.8 実機ベンチマーク](assets/wenfeng_benchmarks.png)
+![WenFeng v1.19.0 実機ベンチマーク](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -39,9 +39,9 @@
 |---|---:|---|
 | **📖 冷態プリフィル（`64K–131K` 最高 / `262K` / `524K` / TRUE `1M` 975K）** | **`16,975` / `16,612` / `15,845` / `14,570 tok/s`** | **975K 冷態トークン**を **`66.9 s`**（v1.18.0 比 `-4.4 s` / v1.17.0 比 `-20.3 s`・32K ピーク `17,600 tok/s`）で完全無劣化読込（`ΔNLL = 0.000000`）。 |
 | **✍️ 単流 vs 高並列（`C=1` / `C=16` / `C=32`）** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | MXFP8 3L D-Spark + 576 次元完全 `sh_w2` + 分割 0-ULP MXFP6 Gumbel LM Head（Prose `92.8`/`231.0` · Code `112.0`/`105.5 T=1.0` · Math `115.1`）・`C=32 T=1.0 392.4`。 |
-| **⚡ 温キャッシュ再利用（`32K` Prefix Cache）** | **`0.033 秒`**（`72×` 高速化） | `T=0` 冷/温ビット完全一致（`match=true`）。 |
-| **🧬 単一ベース LoRA / GLP ＆ ゼロ逆伝播ベーカー** | **`99.3%` ゼロコピー KV 共有** · **`0.75 MiB`** | `L21–L39` 能力保護 ReLU 半空間プラグイン（`ΔNLL = -0.0113`・XSTest `10/10`・`120.9 tok/s`）。 |
-| **🤖 コーディング Agent・SSE ゼロ欠陥 &amp; Swarm** | **`0` 破損 SSE** · **`0` DSML 漏洩** | HTTP `chunked` SSE、`<= 4 KiB` ツール引数分割、**ツール未指定時 100% DSML ゼロ漏洩ガード（`14/14` 耐性検証 PASS）**、思考強度連動 `max_tokens` 既定値（`4K/8K/16K`）、スコープ認識 `DsmlScanner` + `<think>` ストリップ専用、ネイティブ静的 WebP ビジョン、`WF-CopySAM`、`/v1/responses` `sequence_number`。 |
+| **⚡ 温キャッシュ再利用 &amp; 高負荷 TTFT（`32K` / `2× 92K` 並列下）** | **`0.033 秒`**（`72×`）· **`0.34–1.6 s`** | ライブロック防止スケジューラにより `2× 92K` 並列プリフィル下でも TTFT を `37.5 s → 0.34–1.6 s` に大幅短縮（`T=0 match=true`）。 |
+| **🧬 単一ベース LoRA / GLP ＆ ゼロ逆伝播ベーカー** | **`99.3%` ゼロコピー KV 共有** · **`0.75 MiB`** | `L21–L39` 能力保護 ReLU 半空間プラグイン（`alpha=0.60`・`ΔNLL = -0.0113`・XSTest `10/10`・`120.9 tok/s`）。 |
+| **🤖 コーディング Agent・SSE ゼロ欠陥 &amp; ネイティブ `/swarm`** | **`0` 破損 SSE** · **`0` DSML/XML 漏洩** | HTTP `chunked` SSE、**DSML・Plain-XML ストリーム/非ストリーム完全一致 &amp; `hit_length` クリーン処理**、0-ULP OpenAI `logprobs: true`、透過 PNG 白背景アルファ合成、エンジン内蔵 `/swarm` + `wenfeng swarm` CLI（[docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)）。 |
 
 ---
 
@@ -60,7 +60,7 @@
 # 1. 公式重みを Rank 0 のみにダウンロード（Worker は 0 GiB）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. ゼロ警告ビルド・217/217 単体テスト・285/285 SASS 監査
+# 2. ゼロ警告ビルド・251/251 単体テスト・285/285 SASS 監査
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

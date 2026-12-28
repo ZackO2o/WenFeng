@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
 </p>
 
-<h1 align="center">WenFeng v1.18.8</h1>
+<h1 align="center">WenFeng v1.19.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -13,21 +13,21 @@
 
 <p align="center">
   <strong>零依赖纯 Rust + Blackwell <code>sm_121a</code> 原生直读 Hugging Face Safetensors 推理引擎 · 专为 4&times; NVIDIA DGX Spark (GB10) 打造</strong><br/>
-  <em>100% 真原生无损 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>17.0K</code> 冷态 Prefill（32K 块峰值 <code>17.6K</code> · 真百万 <code>975K</code> <code>14.6K</code> / <code>66.9s</code>）&middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code>（<code>T=1.0</code>）&middot; 单流散文 <code>92.8</code> 冷 / <code>231.0</code> 热 · 代码 <code>112.0</code> / <code>105.5</code>（<code>T=1.0</code>）</strong> &middot; <code>285/285</code> 零溢出 &middot; <code>236/236</code> 单测</em>
+  <em>100% 真原生无损 <code>--mode lossless</code>（<code>&Delta;NLL = 0.000000</code>）&middot; <strong><code>17.0K</code> 冷态 Prefill（32K 块峰值 <code>17.6K</code> · 真百万 <code>975K</code> <code>14.6K</code> / <code>66.9s</code>）&middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code>（<code>T=1.0</code>）&middot; 双 <code>92K</code> 并发重压下 TTFT <code>0.34–1.6s</code> &middot; 引擎原生 <code>/swarm</code></strong> &middot; <code>285/285</code> 零溢出 &middot; <code>251/251</code> 单测</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.18.8-10b981?style=flat-square" alt="Release v1.18.8" />
+  <img src="https://img.shields.io/badge/release-v1.19.0-10b981?style=flat-square" alt="Release v1.19.0" />
   <img src="https://img.shields.io/badge/无损Prefill-16%2C975峰值_%C2%B7_1M_14%2C570-14b8a6?style=flat-square" alt="无损 Prefill" />
   <img src="https://img.shields.io/badge/无损单流-散文92.8_%C2%B7_代码112.0_%C2%B7_数学115.1-059669?style=flat-square" alt="无损单流" />
   <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
   <img src="https://img.shields.io/badge/SASS双门控-285%2F285零溢出_%C2%B7_0奇号UR-0ea5e9?style=flat-square" alt="285/285 零溢出" />
-  <img src="https://img.shields.io/badge/单测-236%2F236_PASS_%C2%B7_0告警-3b82f6?style=flat-square" alt="236/236 PASS" />
+  <img src="https://img.shields.io/badge/单测-251%2F251_PASS_%C2%B7_0告警-3b82f6?style=flat-square" alt="251/251 PASS" />
   <img src="https://img.shields.io/badge/零依赖-0_Crates_%C2%B7_内核无Python-6366f1?style=flat-square" alt="零依赖" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.18.8 实机基准数据](assets/wenfeng_benchmarks.png)
+![WenFeng v1.19.0 实机基准数据](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -39,10 +39,10 @@
 |---|---:|---|
 | **📖 超长代码库冷读（`64K–131K` 峰值 / `262K` / 真 `1M` 975K）** | **`16,975` / `16,612` / `14,570 tok/s`** | **`66.9 s`** 冷读 `975K` 满百万上下文（较 v1.18.0 快 `4.4 s` / 较 v1.17.0 快 **`20.3 s`**，32K 块峰值 **`17,600 tok/s`**，`ΔNLL = 0.000000`，`0` 新 Xid）。 |
 | **✍️ 单人写作 vs 32 人异构并发（`C=1` / `C=16` / `C=32`）** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | 全精度 MXFP8 3L D-Spark + 576 维完整 `sh_w2` + 分块 0-ULP 认证 MXFP6 Gumbel LM Head（散文冷 `92.8`/热 `231.0` · 代码 `112.0`/`105.5 T=1.0` · 数学 `115.1`），`C=32 T=1.0 392.4 tok/s`。 |
-| **⚡ 缓存命中多轮追问（`32K` 前缀缓存）** | **`0.033 秒`**（`72×` 加速） | 33 毫秒瞬时出字，`T=0` 冷热输出逐比特一致（`match=true`）。 |
-| **🧬 一基座热插拔 &amp; 零反向传播原创烘焙** | **`99.3%` 零拷贝 KV 共享** · **`1.2–3.4 ms` 加载** | 原版基座 + 无审查（`L21–L39`）插件共存共享同一个 1M KV 池。 |
-| **🤖 AI 编程 Agent 与零缺陷 SSE 协议栈** | **`0` 畸形 SSE** · **`0` DSML 泄漏** | HTTP `chunked` 原子帧、`<= 4 KiB` 工具参数切片、**无 `tools` 100% DSML 零泄漏护栏（`14/14` 对抗压测全过，覆盖裸 `｜DSML｜` 与截断尾缀）**、省略 `max_tokens` 按思考档位自适应上限（`4K/8K/16K` 零截断）、作用域感知 O(N) `DsmlScanner` + `<think>` 仅剥离护栏、原生静态 WebP 视觉、`WF-CopySAM`、`/v1/responses` `sequence_number`。 |
-| **🐝 本地多智能体蜂群（`POST /v1/state/fanout`）** | **`100%` CoW KV 命中** · 0-ULP 置信度审计 | 共享上下文只冷读 1 次，`<0.1 ms` 分叉最多 32 路并发工蜂且零重复 KV。 |
+| **⚡ 交互首字 TTFT &amp; 缓存追问（`32K` 前缀 / 双 `92K` 冷读并发）** | **`0.033 秒`**（`72×`）· 重压 **`0.34–1.6 s`** | 防活锁短包插队与 SP4 交错调度将并发重压 TTFT 从 `37.5 s` 压降至 **`0.34–1.6 s`**（空载 `60–132 ms`，`T=0` 逐比特一致）。 |
+| **🧬 一基座热插拔 &amp; 零反向传播原创烘焙** | **`99.3%` 零拷贝 KV 共享** · **`1.2–3.4 ms` 加载** | 原版基座 + 无审查（`L21–L39`, `alpha=0.60`）插件共存共享同一个 1M KV 池。 |
+| **🤖 AI 编程 Agent、视觉与零缺陷 SSE 协议栈** | **`0` 畸形 SSE** · **`0` DSML/XML 泄漏** | HTTP `chunked` 原子帧、`<= 4 KiB` 工具参数切片、**DSML &amp; 普通 XML 流式/非流式逐字节零泄漏对齐 + `hit_length` 残渣清零**、0-ULP OpenAI `logprobs: true`、透明 PNG 白底 Alpha 合成、原生静态 WebP、`WF-CopySAM`、`/v1/responses` `sequence_number`。 |
+| **🐝 引擎原生 `/swarm` 指令与蜂群（`POST /v1/state/fanout`）** | **`2.5 ms` SSE** · **`100%` CoW KV 命中** | 任意 OpenAI/Anthropic/Responses 客户端直接输入 `/swarm [--n=3]` 或执行 `wenfeng swarm`（详见 [docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)）；`<0.1 ms` 分叉最多 32 路工蜂并附带 0-ULP 置信度审计。 |
 
 ---
 
@@ -79,7 +79,7 @@
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 零告警编译 + 236/236 全工作区单测 + 285/285 双门控 SASS 审计
+# 2. 零告警编译 + 251/251 全工作区单测 + 285/285 双门控 SASS 审计
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
@@ -104,6 +104,7 @@ export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.
 - 百万上下文 KV 池容量与防爆分析：[docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md)
 - 精确 FP64 NLL 审计溯源：[docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md)
 - 采样边界、热卸载安全与网络鉴权规范：[docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md)
+- 引擎原生 `/swarm` 指令与蜂群接入指南：[docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)
 - 独立蜂群侧车与实时可视化大屏：[tools/wenfeng-swarm/](tools/wenfeng-swarm/)
 - 零反向传播烘焙器与深层 LoRA 训练套件：[tools/wenfeng-lora-trainer/](tools/wenfeng-lora-trainer/)
 - 全部 31 位贡献者名录：[CONTRIBUTORS.md](CONTRIBUTORS.md) · 完整发版记录：[GitHub Releases](https://github.com/ZackO2o/WenFeng/releases)

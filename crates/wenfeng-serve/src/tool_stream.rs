@@ -40,6 +40,12 @@ const TRIGGERS_BASE: &[&str] = &[
     "<｜tool▁sep｜>",
     "<|tool_calls_end|>",
     "<|tool_call_end|>",
+    "<function_calls>",
+    "<function_calls ",
+    "</function_calls>",
+    "<invoke ",
+    "<invoke>",
+    "</invoke>",
 ];
 
 const TRIGGERS_WITH_JSON: &[&str] = &[
@@ -68,6 +74,12 @@ const TRIGGERS_WITH_JSON: &[&str] = &[
     "<｜tool▁sep｜>",
     "<|tool_calls_end|>",
     "<|tool_call_end|>",
+    "<function_calls>",
+    "<function_calls ",
+    "</function_calls>",
+    "<invoke ",
+    "<invoke>",
+    "</invoke>",
     "```json",
     "{\"tool_calls\"",
     "{ \"tool_calls\"",
@@ -474,6 +486,7 @@ pub struct StreamToolParser {
     emitted_visible_content: bool,
     emitted_after_last_strip: bool,
     leading_ws_buf: String,
+    last_prose_byte: Option<u8>,
     pub next_call_idx: usize,
 }
 
@@ -501,6 +514,7 @@ impl StreamToolParser {
             emitted_visible_content: false,
             emitted_after_last_strip: false,
             leading_ws_buf: String::new(),
+            last_prose_byte: None,
             next_call_idx: 0,
         }
     }
@@ -531,6 +545,7 @@ impl StreamToolParser {
             emitted_visible_content: false,
             emitted_after_last_strip: false,
             leading_ws_buf: String::new(),
+            last_prose_byte: None,
             next_call_idx: 0,
         }
     }
@@ -542,15 +557,17 @@ impl StreamToolParser {
         watch_json: bool,
     ) {
         loop {
-            // Bare DeepSeek token 128825 (`｜DSML｜` without leading `<`) or stray `<｜tool▁sep｜>` /
-            // `<｜tool▁output[s]▁end｜>` at buffer start: strip immediately in BOTH suppress & tool modes
-            // (note `<｜DSML｜` always triggers 1 byte earlier so real DSML tags are untouched!).
+            // Bare DeepSeek token 128825 (`｜DSML｜` without leading `<`), stray `<｜tool▁sep｜>` /
+            // `<｜tool▁output[s]▁end｜>`, or plain-XML `<function_calls>` / `<invoke>` blocks & mentions:
+            // unified across BOTH suppress mode AND tools mode so inline plain-XML never leaks (Issue #52).
             if self.dsml_scan.is_none() {
                 if let Some(&btag) = [
                     "｜DSML｜",
                     "<｜tool▁sep｜>",
                     "<｜tool▁outputs▁end｜>",
                     "<｜tool▁output▁end｜>",
+                    "</function_calls>",
+                    "</invoke>",
                 ]
                 .iter()
                 .find(|&&p| self.tool_buf.starts_with(p))
@@ -566,6 +583,69 @@ impl StreamToolParser {
                     self.buffering_tools = false;
                     self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
                     return;
+                }
+                if let Some((_open_t, close_t)) = [
+                    ("<function_calls>", "</function_calls>"),
+                    ("<function_calls ", "</function_calls>"),
+                    ("<invoke ", "</invoke>"),
+                    ("<invoke>", "</invoke>"),
+                ]
+                .iter()
+                .copied()
+                .find(|&(o, _)| self.tool_buf.starts_with(o))
+                {
+                    let Some(gt) = self.tool_buf.find('>') else {
+                        self.scan_pos = self.tool_buf.len();
+                        break;
+                    };
+                    let after = &self.tool_buf[gt + 1..];
+                    if after.is_empty() {
+                        // Wait for at least 1 trailing byte to distinguish backtick-quoted or prose
+                        // mentions from a real `<parameter>` / `<invoke>` / `{` XML body.
+                        self.scan_pos = self.tool_buf.len();
+                        break;
+                    }
+                    // Inline Markdown backtick-quoted mention (e.g. `` `<invoke name="bash">` ``):
+                    // strip ONLY the open tag so prose up to a later `` `</invoke>` `` is never swallowed.
+                    if after.starts_with('`') {
+                        self.tool_buf.drain(..=gt);
+                        self.scan_pos = 0;
+                        self.dsml_gate = 0;
+                        let rest = std::mem::take(&mut self.tool_buf);
+                        self.buffering_tools = false;
+                        self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                        return;
+                    }
+                    let tr = after.trim_start();
+                    if tr.is_empty() {
+                        self.scan_pos = self.tool_buf.len();
+                        break;
+                    }
+                    if !tr.starts_with('<') && !tr.starts_with('{') {
+                        // Unclosed inline mention followed by plain prose: strip tag-only and resume.
+                        self.tool_buf.drain(..=gt);
+                        self.scan_pos = 0;
+                        self.dsml_gate = 0;
+                        let rest = std::mem::take(&mut self.tool_buf);
+                        self.buffering_tools = false;
+                        self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                        return;
+                    }
+                    if let Some(rel) = after.find(close_t) {
+                        self.tool_buf.drain(..gt + 1 + rel + close_t.len());
+                        self.scan_pos = 0;
+                        self.dsml_gate = 0;
+                        if self.tool_buf.is_empty() {
+                            self.buffering_tools = false;
+                            break;
+                        }
+                        let rest = std::mem::take(&mut self.tool_buf);
+                        self.buffering_tools = false;
+                        self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
+                        return;
+                    }
+                    self.scan_pos = self.tool_buf.len();
+                    break;
                 }
             }
             // 0. Suppress-mode 0-leak + 0-prose-swallow guards:
@@ -641,8 +721,6 @@ impl StreamToolParser {
                     "<｜tool▁sep｜>",
                     "<|tool_calls_end|>",
                     "<|tool_call_end|>",
-                    "</function_calls>",
-                    "</invoke>",
                 ]
                 .iter()
                 .find(|&&p| self.tool_buf.starts_with(p))
@@ -658,54 +736,6 @@ impl StreamToolParser {
                     self.buffering_tools = false;
                     self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
                     return;
-                } else if let Some((_open_t, close_t)) = [
-                    ("<function_calls>", "</function_calls>"),
-                    ("<function_calls ", "</function_calls>"),
-                    ("<invoke ", "</invoke>"),
-                    ("<invoke>", "</invoke>"),
-                ]
-                .iter()
-                .copied()
-                .find(|&(o, _)| self.tool_buf.starts_with(o))
-                {
-                    if let Some(rel) = self.tool_buf.find(close_t) {
-                        self.tool_buf.drain(..rel + close_t.len());
-                        self.scan_pos = 0;
-                        self.dsml_gate = 0;
-                        if self.tool_buf.is_empty() {
-                            self.buffering_tools = false;
-                            self.eat_one_leading_nl = true;
-                            break;
-                        }
-                        let mut rest = std::mem::take(&mut self.tool_buf);
-                        if let Some(r) = rest.strip_prefix("\r\n") {
-                            rest = r.to_string();
-                        } else if let Some(r) = rest.strip_prefix('\n') {
-                            rest = r.to_string();
-                        }
-                        self.buffering_tools = false;
-                        self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
-                        return;
-                    }
-                    // Bare `<invoke>` or `<function_calls>` without attributes followed by plain prose:
-                    // strip only the single tag itself so trailing prose is never swallowed!
-                    if let Some(gt) = self.tool_buf.find('>') {
-                        let hdr = &self.tool_buf[..=gt];
-                        if !hdr.contains('=') {
-                            let tr = self.tool_buf[gt + 1..].trim_start();
-                            if tr.len() >= 12 && !tr.starts_with('<') && !tr.starts_with('{') {
-                                self.tool_buf.drain(..=gt);
-                                self.scan_pos = 0;
-                                self.dsml_gate = 0;
-                                let rest = std::mem::take(&mut self.tool_buf);
-                                self.buffering_tools = false;
-                                self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
-                                return;
-                            }
-                        }
-                    }
-                    self.scan_pos = self.tool_buf.len();
-                    break;
                 } else if let Some((_open_t, close_t)) = [
                     ("<｜tool▁outputs▁begin｜>", "<｜tool▁outputs▁end｜>"),
                     ("<｜tool▁output▁begin｜>", "<｜tool▁output▁end｜>"),
@@ -1178,10 +1208,10 @@ impl StreamToolParser {
             if self.suppress_mode {
                 self.suppress_stripped_any = true;
                 self.emitted_after_last_strip = false;
-                if !self.emitted_visible_content && emit_text.trim().is_empty() {
-                    emit_text.clear();
-                    self.leading_ws_buf.clear();
-                }
+            }
+            if !self.emitted_visible_content && emit_text.trim().is_empty() {
+                emit_text.clear();
+                self.leading_ws_buf.clear();
             }
             self.drain_complete_xml_calls(emit_text, emit_calls, watch_json);
         } else {
@@ -1193,6 +1223,9 @@ impl StreamToolParser {
                     self.emitted_after_last_strip = true;
                 }
                 emit_text.push_str(slice);
+                if let Some(&b) = slice.as_bytes().last() {
+                    self.last_prose_byte = Some(b);
+                }
                 self.pending.drain(..flush_len);
             }
         }
@@ -1220,7 +1253,7 @@ impl StreamToolParser {
             self.tool_buf.push_str(delta);
             self.drain_complete_xml_calls(&mut emit_text, &mut emit_calls, self.watch_json);
         }
-        if self.suppress_mode && !self.emitted_visible_content && !emit_text.is_empty() {
+        if !self.emitted_visible_content && !emit_text.is_empty() {
             if emit_text.trim().is_empty() && self.leading_ws_buf.len() + emit_text.len() <= 32 {
                 self.leading_ws_buf.push_str(&emit_text);
                 emit_text.clear();
@@ -1426,7 +1459,8 @@ impl StreamToolParser {
                 }
             } else if self.suppress_mode || hit_length || p.contains("DSML") || p.contains("<dsml:") {
                 let cleaned = crate::strip_dsml_tool_blocks_preserve_ws(&p);
-                // Also scrub any trailing partial DSML/tool trigger prefix (e.g. `<｜DS` or `<|tool_`)
+                // Also scrub any trailing partial DSML/tool trigger prefix (e.g. `<｜DS`, `<|tool_`,
+                // or under `hit_length` a lone `<` at start-of-string / right after `\n`/`\r`)
                 // while preserving legitimate single-char endings like lone Chinese `｜` (3 bytes).
                 let keep = longest_trigger_suffix_in(&cleaned, triggers_for(false, self.suppress_mode));
                 let tail_start = cleaned.len().saturating_sub(keep);
@@ -1435,7 +1469,15 @@ impl StreamToolParser {
                 } else {
                     ""
                 };
-                let scrub = keep >= 2 && tail != "｜";
+                let prev_b = if tail_start > 0 {
+                    Some(cleaned.as_bytes()[tail_start - 1])
+                } else {
+                    self.last_prose_byte
+                };
+                let lone_line_start_lt = hit_length
+                    && tail == "<"
+                    && matches!(prev_b, None | Some(b'\n' | b'\r'));
+                let scrub = (keep >= 2 && tail != "｜") || lone_line_start_lt;
                 let end = if scrub { tail_start } else { cleaned.len() };
                 if end > 0 && cleaned.is_char_boundary(end) {
                     emit_text.push_str(&cleaned[..end]);
@@ -1463,6 +1505,10 @@ impl StreamToolParser {
                                 }
                             }
                             emit_calls.extend(parsed.calls);
+                            if !self.emitted_visible_content && emit_text.trim().is_empty() {
+                                emit_text.clear();
+                                self.leading_ws_buf.clear();
+                            }
                             self.dsml_scan = None;
                             self.dsml_gate = 0;
                             self.scan_pos = 0;
@@ -1473,7 +1519,11 @@ impl StreamToolParser {
                 if self.suppress_mode || hit_length {
                     // Truncation / suppress: strip silently. `hit_length` must NOT
                     // set a parse error (standard length/max_tokens semantics).
-                    let cleaned = crate::strip_dsml_tool_blocks_preserve_ws(&rem);
+                    let cleaned = if hit_length {
+                        crate::strip_dsml_tool_blocks_for_hit_length(&rem)
+                    } else {
+                        crate::strip_dsml_tool_blocks_preserve_ws(&rem)
+                    };
                     if !cleaned.is_empty() {
                         emit_text.push_str(&cleaned);
                     }
@@ -1493,10 +1543,15 @@ impl StreamToolParser {
                             self.set_parse_error(failure);
                         }
                         ToolParseOutcome::None => {
-                            // Not a complete valid tool call (incomplete/rejected DSML tail
-                            // at EOS, or normal ```json fence). Never leak incomplete/rejected
-                            // DSML markup into streamed content while keeping normal prose.
-                            let cleaned = if rem.contains("DSML") || rem.contains("<dsml:") || rem.contains("<tool_call") {
+                            // Not a complete valid tool call (incomplete/rejected DSML or plain-XML
+                            // tail at EOS, or normal ```json fence). Never leak incomplete/rejected
+                            // tool markup into streamed content while keeping normal prose.
+                            let cleaned = if rem.contains("DSML")
+                                || rem.contains("<dsml:")
+                                || rem.contains("<tool_call")
+                                || rem.contains("<invoke")
+                                || rem.contains("<function_calls")
+                            {
                                 crate::strip_dsml_tool_blocks_preserve_ws(&rem)
                             } else {
                                 strip_leading_dsml_closing_wrappers(&rem).to_string()
@@ -1537,6 +1592,16 @@ impl StreamToolParser {
                     emit_text.push_str("\n\n");
                 }
                 emit_text.push_str(crate::NO_TOOLS_SUPPRESS_FALLBACK);
+            }
+        }
+        if !self.suppress_mode && !reasoning && !self.emitted_visible_content {
+            if (hit_length || !emit_calls.is_empty()) && emit_text.trim().is_empty() {
+                emit_text.clear();
+                self.leading_ws_buf.clear();
+            } else if !self.leading_ws_buf.is_empty() {
+                let mut pref = std::mem::take(&mut self.leading_ws_buf);
+                pref.push_str(&emit_text);
+                emit_text = pref;
             }
         }
         self.dsml_scan = None;
@@ -2522,5 +2587,103 @@ mod tests {
         let ns_out = crate::strip_dsml_no_tools_content(p_sample);
         assert_eq!(s_out, "The opening tag `` means X. Follow.");
         assert_eq!(ns_out, s_out, "Issue #50 stream/non-stream parity failed");
+    }
+
+    #[test]
+    fn test_issue_52_plain_xml_tools_and_no_tools_stream_nonstream_parity() {
+        let cases = [
+            "LINE1: markers like <invoke name=\"bash\"><parameter name=\"command\">echo hi</parameter></invoke> in the stream.\nLINE2: trailing prose.\nThen DONE_X.",
+            "LINE1: markers like <function_calls><invoke name=\"bash\"><parameter name=\"command\">echo hi</parameter></invoke></function_calls> in the stream.\nLINE2: trailing prose.\nThen DONE_X.",
+            "LINE1: markers like <invoke name=\"bash\"> in the stream.\nLINE2: trailing prose.\nThen DONE_X.",
+            "The opening tag `<invoke name=\"bash\">` introduces a tool call, and it is usually followed by parameter tags and closed with `</invoke>` tag.",
+            "The opening tag `<function_calls>` wraps invocations and closes with `</function_calls>` tag.",
+        ];
+        for sample in cases {
+            // 1. Tools-enabled streaming vs non-streaming (0 plain-XML leak, 0 truncation, exact parity).
+            let ns_tools = crate::strip_dsml_tool_blocks(sample);
+            assert!(!ns_tools.contains("<invoke") && !ns_tools.contains("</invoke>"));
+            assert!(!ns_tools.contains("<function_calls") && !ns_tools.contains("</function_calls>"));
+            for chunk_sz in [1usize, 3, 7, sample.len()] {
+                let mut p = StreamToolParser::new(true, vec!["bash".into()]);
+                let mut out = String::new();
+                let mut calls = Vec::new();
+                let mut i = 0;
+                while i < sample.len() {
+                    let mut end = (i + chunk_sz).min(sample.len());
+                    while end < sample.len() && !sample.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    let (t, c) = p.push_content(&sample[i..end]);
+                    out.push_str(&t);
+                    calls.extend(c);
+                    i = end;
+                }
+                let (tf, cf) = p.finish();
+                out.push_str(&tf);
+                calls.extend(cf);
+                assert!(calls.is_empty(), "inline plain-XML must emit 0 calls for {sample:?}");
+                assert!(p.take_parse_error().is_none(), "inline plain-XML must not raise parse error");
+                assert_eq!(out, ns_tools, "Issue #52 tools parity failed (chunk={chunk_sz}) for {sample:?}");
+            }
+
+            // 2. No-tools streaming suppress vs non-streaming (exact parity, 0 truncation).
+            let ns_notools = crate::strip_dsml_no_tools_content(sample);
+            let mut sp = StreamToolParser::new_suppress();
+            let mut s_out = String::new();
+            for ch in sample.chars() {
+                let (t, c) = sp.push_content(&ch.to_string());
+                assert!(c.is_empty());
+                s_out.push_str(&t);
+            }
+            let (tf, cf) = sp.finish();
+            assert!(cf.is_empty());
+            s_out.push_str(&tf);
+            assert_eq!(s_out, ns_notools, "Issue #52 no-tools parity failed for {sample:?}");
+            assert!(!s_out.contains("<invoke") && !s_out.contains("<function_calls"));
+        }
+    }
+
+    #[test]
+    fn test_issue_53_hit_length_mid_tool_block_parity_and_no_trailing_lt() {
+        let trunc_samples = [
+            "\n\n",
+            "\n\n\n",
+            "\n\n\n<",
+            "\n\n<｜DS",
+            "<｜DSML｜ function_calls>\n<",
+            "\n\n<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"command\" string=\"true\">echo",
+        ];
+        for sample in trunc_samples {
+            let ns = crate::strip_dsml_tool_blocks_for_hit_length(sample);
+            assert_eq!(ns, "", "non-stream hit_length must be empty for {sample:?}");
+            for chunk_sz in [1usize, 2, sample.len()] {
+                let mut p = StreamToolParser::new(true, vec!["bash".into()]);
+                let mut out = String::new();
+                let mut calls = Vec::new();
+                let mut i = 0;
+                while i < sample.len() {
+                    let mut end = (i + chunk_sz).min(sample.len());
+                    while end < sample.len() && !sample.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    let (t, c) = p.push_content(&sample[i..end]);
+                    out.push_str(&t);
+                    calls.extend(c);
+                    i = end;
+                }
+                let (tf, cf) = p.finish_with_length(true);
+                out.push_str(&tf);
+                calls.extend(cf);
+                assert!(calls.is_empty());
+                assert!(p.take_parse_error().is_none(), "hit_length must never set parse_error");
+                assert_eq!(out, ns, "Issue #53 stream/non-stream mismatch (chunk={chunk_sz}) for {sample:?}");
+            }
+        }
+        // Legitimate inline math `<` (not line-initial) must NOT be scrubbed!
+        assert_eq!(crate::strip_dsml_tool_blocks_for_hit_length("a <"), "a <");
+        let mut p_math = StreamToolParser::new(true, vec!["bash".into()]);
+        let (t1, _) = p_math.push_content("a <");
+        let (t2, _) = p_math.finish_with_length(true);
+        assert_eq!(format!("{t1}{t2}"), "a <");
     }
 }

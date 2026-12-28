@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="168" />
 </p>
 
-<h1 align="center">WenFeng v1.18.8</h1>
+<h1 align="center">WenFeng v1.19.0</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -13,21 +13,21 @@
 
 <p align="center">
   <strong>Zero-Dependency Pure Rust + Blackwell <code>sm_121a</code> Direct Hugging Face Safetensors Engine for 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% Native Lossless <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>17.0K</code> Cold Prefill (<code>17.6K</code> 32K Chunk Peak · TRUE <code>1M</code> <code>14.6K</code> / <code>66.9s</code>) &middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code> (<code>T=1.0</code>) &middot; <code>C=1</code> Prose <code>92.8</code> cold / <code>231.0</code> warm &middot; Code <code>112.0</code> / <code>105.5</code> (<code>T=1.0</code>)</strong> &middot; <code>285/285</code> 0-Spill &middot; <code>236/236</code> Tests</em>
+  <em>100% Native Lossless <code>--mode lossless</code> (<code>&Delta;NLL = 0.000000</code>) &middot; <strong><code>17.0K</code> Cold Prefill (<code>17.6K</code> 32K Chunk Peak · TRUE <code>1M</code> <code>14.6K</code> / <code>66.9s</code>) &middot; <code>C=32</code> <code>396.3</code> / <code>392.4</code> (<code>T=1.0</code>) &middot; <code>0.34–1.6s</code> TTFT Under <code>2× 92K</code> Cold Prefills &middot; Native <code>/swarm</code></strong> &middot; <code>285/285</code> 0-Spill &middot; <code>251/251</code> Tests</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.18.8-10b981?style=flat-square" alt="Release v1.18.8" />
+  <img src="https://img.shields.io/badge/release-v1.19.0-10b981?style=flat-square" alt="Release v1.19.0" />
   <img src="https://img.shields.io/badge/Lossless_Prefill-16%2C975_Peak_%C2%B7_1M_14%2C570_tok%2Fs-14b8a6?style=flat-square" alt="Lossless Prefill" />
   <img src="https://img.shields.io/badge/Lossless_C1-Prose_92.8_%C2%B7_Code_112.0_%C2%B7_Math_115.1-059669?style=flat-square" alt="Lossless C=1" />
   <img src="https://img.shields.io/badge/C%3D32-396.3_T0_%C2%B7_392.4_T1.0_%C2%B7_0_Xids-f59e0b?style=flat-square" alt="C=32" />
   <img src="https://img.shields.io/badge/SASS_Dual_Gate-285%2F285_0--Spill_%C2%B7_0_Odd--UR-0ea5e9?style=flat-square" alt="285/285 0-Spill" />
-  <img src="https://img.shields.io/badge/Tests-236%2F236_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="236/236 Tests" />
+  <img src="https://img.shields.io/badge/Tests-251%2F251_PASS_%C2%B7_0_Warn-3b82f6?style=flat-square" alt="251/251 Tests" />
   <img src="https://img.shields.io/badge/Zero_Deps-0_Crates_%C2%B7_0_Python_Core-6366f1?style=flat-square" alt="Zero Deps" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
-![WenFeng v1.18.8 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
+![WenFeng v1.19.0 Real-Silicon Benchmarks](assets/wenfeng_benchmarks.png)
 
 ---
 
@@ -39,10 +39,10 @@
 |---|---:|---|
 | **📖 Cold Long-Context Reading (`64K–131K` Peak / `262K` / TRUE `1M` 975K)** | **`16,975` / `16,612` / `14,570 tok/s`** | Reads **975K–1M cold tokens** in **`66.9 s`** (`-4.4 s` vs v1.18.0, `-20.3 s` vs v1.17.0; `17,600 tok/s` 32K chunk peak) with `ΔNLL = 0.000000`, `0` Xids, and exact 0-ULP CED. |
 | **✍️ Solo vs. 32 Concurrent Diverse Users (`C=1` / `C=16` / `C=32`)** | **`92.8–231.0` / `290.7` / `396.3 tok/s`** | Full MXFP8 3L D-Spark + 576-dim exact `sh_w2` + Tiled Certified MXFP6 Gumbel LM Head (`Prose 92.8 cold / 231.0 warm`, `Code 112.0 / 105.5 T=1.0`, `Math 115.1`) &amp; `C=32 T=1.0 392.4 tok/s`. |
-| **⚡ Warm Context Follow-Up (`32K` Prefix Cache)** | **`0.033 s`** (`72×` speedup) | Instant multi-turn resume with bit-identical `T=0` determinism (`match=true`). |
-| **🧬 Single-Base Hot-Plug LoRA &amp; Zero-Backprop Baked Adapters** | **`99.3%` zero-copy KV hit** · **`1.2–3.4 ms` load** | Serve Stock + Uncensored (`L21–L39`) adapters side-by-side sharing one 1M KV pool. |
-| **🤖 Autonomous Coding Agents &amp; Zero-Defect SSE** | **`0` malformed SSE** · **`0` DSML leak** | RFC 8259 chunked SSE (`<= 4 KiB` tool args), **100% Zero-DSML-Leak no-tools guard (`14/14` torture PASS, bare `｜DSML｜` &amp; EOS partial scrub)**, effort-scaled omitted `max_tokens` (`4K/8K/16K`), scope-aware O(N) `DsmlScanner` + strip-only `<think>`, native static WebP vision, `WF-CopySAM`, `/v1/responses` `sequence_number`. |
-| **🐝 Local Multi-Agent Swarms (`POST /v1/state/fanout`)** | **`100%` CoW KV hit** · `0-ULP` confidence audit | Prefill shared repo once, fork up to 32 parallel workers in `<0.1 ms` with zero extra KV. |
+| **⚡ Interactive TTFT &amp; Warm Follow-Up (`32K` Prefix / Under `2× 92K` Prefills)** | **`0.033 s`** (`72×`) · **`0.34–1.6 s`** under load | Anti-livelock short-pack &amp; SP4 interleaving cuts loaded TTFT from `37.5 s` to `0.34–1.6 s` (`60–132 ms` idle, `T=0 match=true`). |
+| **🧬 Single-Base Hot-Plug LoRA &amp; Zero-Backprop Baked Adapters** | **`99.3%` zero-copy KV hit** · **`1.2–3.4 ms` load** | Serve Stock + Uncensored (`L21–L39`, `alpha=0.60`) adapters side-by-side sharing one 1M KV pool. |
+| **🤖 Autonomous Coding Agents, Vision &amp; Zero-Defect SSE** | **`0` malformed SSE** · **`0` DSML/XML leak** | RFC 8259 chunked SSE (`<= 4 KiB` tool args), **100% stream/non-stream DSML &amp; plain-XML parity + `hit_length` clean scrub**, 0-ULP OpenAI `logprobs: true`, transparent PNG white-canvas alpha compositing, native static WebP, `WF-CopySAM`, `/v1/responses` `sequence_number`. |
+| **🐝 Engine-Native `/swarm` &amp; Multi-Agent Fanout (`POST /v1/state/fanout`)** | **`2.5 ms` SSE** · **`100%` CoW KV hit** | Type `/swarm [--n=3]` in any OpenAI/Anthropic/Responses client or run `wenfeng swarm` ([docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)); fork up to 32 parallel workers in `<0.1 ms` with 0-ULP confidence audit. |
 
 ---
 
@@ -81,7 +81,7 @@ Requires **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibver
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. Zero-warning release build, 236/236 unit tests & 285/285 dual SASS gate
+# 2. Zero-warning release build, 251/251 unit tests & 285/285 dual SASS gate
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
@@ -98,7 +98,7 @@ export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.
 
 ### CLI Subcommands & Runtime Toggles
 
-The unified `wenfeng` binary ships `serve`, `worker`, `inspect`, `plan-memory`, `probe`, `bench`, `audit-sass`, `bench-ring4`, and `bench-engram`. `wenfeng inspect <hf-dir>` prints the on-disk safetensors inventory (per-dtype tensor counts and GiB), and `wenfeng plan-memory <hf-dir>` estimates the per-node resident vs. KV budget for both `--mode` paths before you launch. Two runtime toggles default to `1` (set `0` to disable): `WENFENG_SEG_GRAPH=1` keeps the multi-layer in-graph RDMA mailbox CUDA Graphs warm across `C=1..32`, while `WENFENG_SPEC_MEM=1` enables zero-overhead lossless per-alias `SpecMem` speculation state (in-memory per process; opt-in cross-restart persistence via `WENFENG_SPEC_MEM_PERSIST=1`). The default paged KV pool is `131,072` pages per rank (**`3.36M` tokens**); `WENFENG_KV_PAGES=262144` (or `--kv-pages 262144`) raises it to the **`6.71M`** hot-token pool — full ledger in [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md).
+The unified `wenfeng` binary ships `serve`, `worker`, `swarm`, `inspect`, `plan-memory`, `probe`, `bench`, `audit-sass`, `bench-ring4`, and `bench-engram`. `wenfeng inspect <hf-dir>` prints the on-disk safetensors inventory (per-dtype tensor counts and GiB), and `wenfeng plan-memory <hf-dir>` estimates the per-node resident vs. KV budget for both `--mode` paths before you launch. Two runtime toggles default to `1` (set `0` to disable): `WENFENG_SEG_GRAPH=1` keeps the multi-layer in-graph RDMA mailbox CUDA Graphs warm across `C=1..32`, while `WENFENG_SPEC_MEM=1` enables zero-overhead lossless per-alias `SpecMem` speculation state (in-memory per process; opt-in cross-restart persistence via `WENFENG_SPEC_MEM_PERSIST=1`). The default paged KV pool is `131,072` pages per rank (**`3.36M` tokens**); `WENFENG_KV_PAGES=262144` (or `--kv-pages 262144`) raises it to the **`6.71M`** hot-token pool — full ledger in [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md).
 
 ### Hot-Plug LoRA / GLP &amp; Zero-Backprop Baking
 
@@ -126,6 +126,7 @@ python3 tools/wenfeng-lora-trainer/bake_orth_lora.py \
 | [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md) | 1M-context paged KV capacity ledger, VMM reclamation &amp; anti-OOM guarantees |
 | [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) | Exact 129,280-vocab FP64 LogSumExp NLL provenance &amp; reproduction commands |
 | [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md) | Cert-INT8 LM Head boundaries, `T=0`/`T>0` sampling contract, `409` unload guard &amp; security posture |
+| [docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md) | Engine-native `/swarm` slash command, `wenfeng swarm` CLI &amp; downstream client integration guide |
 | [tools/wenfeng-swarm/](tools/wenfeng-swarm/) | Zero-dependency multi-agent Swarm orchestrator (`wenfeng_swarm.py`) &amp; live 4-panel SSE dashboard |
 | [tools/wenfeng-lora-trainer/](tools/wenfeng-lora-trainer/) | Zero-backprop analytical baker (`bake_orth_lora.py`) &amp; decoupled late-layer trainer (`train_late_lora.py`) |
 

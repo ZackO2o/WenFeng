@@ -1212,17 +1212,29 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
                 pos = idx + "｜DSML｜".len();
             }
             6 => {
-                // Plain XML `<function_calls>...</function_calls>` block: strip complete block,
-                // or strip only the tag when unclosed and followed by plain prose.
+                // Plain XML `<function_calls>...</function_calls>` block: backtick-quoted
+                // inline mentions strip tag-only; real XML/JSON blocks strip through the close
+                // tag, while unclosed prose mentions never swallow trailing text.
                 let open_end = s[idx..].find('>').map(|r| idx + r + 1);
-                if let Some(rel_end) = s[idx..].find("</function_calls>") {
-                    pos = idx + rel_end + "</function_calls>".len();
+                let backtick_quoted = open_end.map_or(false, |oe| {
+                    idx > 0 && s.as_bytes()[idx - 1] == b'`' && s.as_bytes().get(oe) == Some(&b'`')
+                });
+                if backtick_quoted {
+                    pos = open_end.unwrap();
                 } else if let Some(oe) = open_end {
                     let after = s[oe..].trim_start();
-                    if swallow_unclosed && (after.starts_with("<invoke") || after.starts_with('{')) {
-                        break;
+                    let body_is_xml_or_json = after.is_empty() || after.starts_with('<') || after.starts_with('{');
+                    if body_is_xml_or_json {
+                        if let Some(rel_end) = s[oe..].find("</function_calls>") {
+                            pos = oe + rel_end + "</function_calls>".len();
+                        } else if swallow_unclosed && (after.starts_with("<invoke") || after.starts_with('{')) {
+                            break;
+                        } else {
+                            pos = oe;
+                        }
+                    } else {
+                        pos = oe;
                     }
-                    pos = oe;
                 } else if swallow_unclosed {
                     break;
                 } else {
@@ -1233,20 +1245,29 @@ fn strip_dsml_markup(s: &str, swallow_unclosed: bool) -> String {
                 pos = idx + "</function_calls>".len();
             }
             8 => {
-                // Plain XML `<invoke name="...">...</invoke>` tool call: strip complete block,
-                // or strip to EOS only when `swallow_unclosed` and real tool attrs/body follow.
+                // Plain XML `<invoke name="...">...</invoke>` tool call: backtick-quoted inline
+                // mentions strip tag-only; real `<parameter>`/`{` blocks strip through `</invoke>`,
+                // while unclosed inline prose mentions strip tag-only without truncating the answer.
                 let open_end = s[idx..].find('>').map(|r| idx + r + 1);
-                if let Some(rel_end) = s[idx..].find("</invoke>") {
-                    pos = idx + rel_end + "</invoke>".len();
+                let backtick_quoted = open_end.map_or(false, |oe| {
+                    idx > 0 && s.as_bytes()[idx - 1] == b'`' && s.as_bytes().get(oe) == Some(&b'`')
+                });
+                if backtick_quoted {
+                    pos = open_end.unwrap();
                 } else if let Some(oe) = open_end {
-                    let hdr = &s[idx..oe];
                     let after = s[oe..].trim_start();
-                    if swallow_unclosed
-                        && (hdr.contains('=') || after.starts_with("<parameter") || after.starts_with('{'))
-                    {
-                        break;
+                    let body_is_xml_or_json = after.is_empty() || after.starts_with('<') || after.starts_with('{');
+                    if body_is_xml_or_json {
+                        if let Some(rel_end) = s[oe..].find("</invoke>") {
+                            pos = oe + rel_end + "</invoke>".len();
+                        } else if swallow_unclosed && (after.starts_with("<parameter") || after.starts_with('{')) {
+                            break;
+                        } else {
+                            pos = oe;
+                        }
+                    } else {
+                        pos = oe;
                     }
-                    pos = oe;
                 } else if swallow_unclosed {
                     break;
                 } else {
@@ -1392,6 +1413,29 @@ pub(crate) fn strip_dsml_tool_blocks(s: &str) -> String {
         out
     } else {
         out.trim().to_string()
+    }
+}
+
+/// Non-streaming `hit_length` sanitizer (Issue #53): strips partial tool blocks AND scrubs a
+/// trailing lone `<` at start-of-string or right after `\n`/`\r` (truncated first byte of a
+/// `<｜DSML｜` / `<tool_call>` open tag at small `max_tokens`), collapsing whitespace-only residue
+/// to `""` to match `StreamToolParser::finish_with_length(true)` byte-for-byte.
+pub(crate) fn strip_dsml_tool_blocks_for_hit_length(s: &str) -> String {
+    let mut out = strip_dsml_tool_blocks_preserve_ws(s);
+    let mut scrubbed = out.len() != s.len();
+    if out.ends_with('<') {
+        let lt_pos = out.len() - 1;
+        if lt_pos == 0 || matches!(out.as_bytes()[lt_pos - 1], b'\n' | b'\r') {
+            out.truncate(lt_pos);
+            scrubbed = true;
+        }
+    }
+    if out.trim().is_empty() {
+        String::new()
+    } else if scrubbed {
+        out.trim().to_string()
+    } else {
+        out
     }
 }
 
@@ -3570,6 +3614,22 @@ fn resolve_format_directive(val: &JsonVal, responses_endpoint: bool) -> FormatDi
     }
 }
 
+/// Error `param` for json_schema validation failures on `/v1/responses`: point at `text.format`
+/// when that native field supplied the directive, otherwise `response_format` (legacy fallback).
+fn responses_json_schema_error_param(val: &JsonVal) -> &'static str {
+    let from_text_format = val
+        .get("text")
+        .and_then(|t| t.get("format"))
+        .and_then(|f| f.get("type"))
+        .and_then(|t| t.as_str())
+        == Some("json_schema");
+    if from_text_format {
+        "text.format"
+    } else {
+        "response_format"
+    }
+}
+
 fn validate_sampling_request_ex(
     val: &JsonVal,
     require_max_tokens: bool,
@@ -5179,7 +5239,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                 ToolParseOutcome::Failed { failure } => {
                     if hit_length {
                         // max_tokens truncation exemption: strip truncated tail and return standard `length`.
-                        final_content = Some(strip_dsml_tool_blocks(&content));
+                        final_content = Some(strip_dsml_tool_blocks_for_hit_length(&content));
                     } else {
                         state.sched.metrics.tool_parse_errors.fetch_add(1, Ordering::Relaxed);
                         eprintln!("[WenFeng] req={req_id} tool-parse failure: {}", tool_parse_error_message(&failure));
@@ -5212,7 +5272,11 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                 return send_http(stream, "200 OK", "application/json", &resp);
             }
             // No complete valid tool calls (e.g., truncated or rejected DSML): scrub raw DSML tags!
-            content = strip_dsml_tool_blocks(&content);
+            content = if hit_length {
+                strip_dsml_tool_blocks_for_hit_length(&content)
+            } else {
+                strip_dsml_tool_blocks(&content)
+            };
             reasoning = strip_reasoning_tool_blocks(&reasoning);
         } else {
             // Suppress-mode zero-leak guard: strip any hallucinated DSML/<tool_call>/<invoke> blocks
@@ -6311,7 +6375,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 ToolParseOutcome::Parsed { output } => Some(output),
                 ToolParseOutcome::Failed { failure } => {
                     if hit_length {
-                        out_text = strip_dsml_tool_blocks(&out_text);
+                        out_text = strip_dsml_tool_blocks_for_hit_length(&out_text);
                     } else {
                         tool_parse_failure = Some(failure);
                     }
@@ -6343,7 +6407,11 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             all_calls.extend(parsed.calls.clone());
         } else {
             if has_tools {
-                out_text = strip_dsml_tool_blocks(&out_text);
+                out_text = if hit_length {
+                    strip_dsml_tool_blocks_for_hit_length(&out_text)
+                } else {
+                    strip_dsml_tool_blocks(&out_text)
+                };
             }
             if !out_text.is_empty() || all_calls.is_empty() {
                 blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(&out_text)));
@@ -6579,23 +6647,25 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     match crate::grammar::JsonSchemaSpec::validate_strict(sv) {
                         Ok(compiled) => params.json_schema = Some(Arc::new(compiled)),
                         Err(reason) => {
+                            let param = responses_json_schema_error_param(&val);
                             let err_body = format!(
-                                "{{\"error\":{{\"message\":\"Unsupported json_schema: {}. The strict constraint engine supports flat object schemas with 1-64 properties, per-property type and all-string enum; nested constraints, $ref and non-string enums are rejected rather than silently ignored.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"invalid_json_schema\"}}}}",
-                                json_escape(&reason)
+                                "{{\"error\":{{\"message\":\"Unsupported json_schema: {}. The strict constraint engine supports flat object schemas with 1-64 properties, per-property type and all-string enum; nested constraints, $ref and non-string enums are rejected rather than silently ignored.\",\"type\":\"invalid_request_error\",\"param\":\"{}\",\"code\":\"invalid_json_schema\"}}}}",
+                                json_escape(&reason),
+                                param
                             );
                             return send_http(stream, "400 Bad Request", "application/json", &err_body);
                         }
                     }
                 }
                 None => {
-                    // Fail-closed (issue #19) on the responses
-                    // endpoint — `json_schema` without any schema object used to skip
-                    // validation and silently serve the generic JSON grammar with 200.
-                    // Rejected before streaming starts, so even stream=true gets a JSON
-                    // 400 instead of an SSE stream. `schema:null`/scalar keep their
-                    // existing 400 via the non-object check in validate_strict above.
-                    let err_body = "{\"error\":{\"message\":\"Missing json_schema: format type 'json_schema' requires a schema object; rejecting rather than silently degrading to the generic JSON grammar.\",\"type\":\"invalid_request_error\",\"param\":\"text.format\",\"code\":\"invalid_json_schema\"}}";
-                    return send_http(stream, "400 Bad Request", "application/json", err_body);
+                    // Fail-closed (issue #19 / PR #54): `json_schema` without any schema object
+                    // cannot enforce any schema; align `error.param` with the caller's field.
+                    let param = responses_json_schema_error_param(&val);
+                    let err_body = format!(
+                        "{{\"error\":{{\"message\":\"Missing json_schema: format type 'json_schema' requires a schema object; rejecting rather than silently degrading to the generic JSON grammar.\",\"type\":\"invalid_request_error\",\"param\":\"{}\",\"code\":\"invalid_json_schema\"}}}}",
+                        param
+                    );
+                    return send_http(stream, "400 Bad Request", "application/json", &err_body);
                 }
             }
             let note = format!(
@@ -7100,14 +7170,18 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             }
             ToolParseOutcome::Failed { failure } => {
                 if hit_length {
-                    final_txt = strip_dsml_tool_blocks(&out_text);
+                    final_txt = strip_dsml_tool_blocks_for_hit_length(&out_text);
                 } else {
                     tool_parse_failure = Some(failure);
                     final_txt = String::new();
                 }
             }
             ToolParseOutcome::None => {
-                final_txt = strip_dsml_tool_blocks(&out_text);
+                final_txt = if hit_length {
+                    strip_dsml_tool_blocks_for_hit_length(&out_text)
+                } else {
+                    strip_dsml_tool_blocks(&out_text)
+                };
             }
         }
         if let Some(f) = tool_parse_failure {
@@ -11858,5 +11932,37 @@ mod tests {
             c2[0].get("top_logprobs").and_then(|v| v.as_arr()).and_then(|a| a[0].get("token")).and_then(|v| v.as_str()),
             Some("ALPHA")
         );
+    }
+
+    #[test]
+    fn test_responses_json_schema_error_param_matches_directive_source() {
+        let p = |s: &str| crate::json::parse_json(s).unwrap();
+        assert_eq!(
+            responses_json_schema_error_param(&p(r#"{"text":{"format":{"type":"json_schema"}}}"#)),
+            "text.format"
+        );
+        assert_eq!(
+            responses_json_schema_error_param(&p(
+                r#"{"text":{"format":{"type":"json_schema","schema":"nope"}}}"#
+            )),
+            "text.format"
+        );
+        assert_eq!(
+            responses_json_schema_error_param(&p(
+                r#"{"response_format":{"type":"json_schema","schema":"nope"}}"#
+            )),
+            "response_format"
+        );
+        assert_eq!(
+            responses_json_schema_error_param(&p(
+                r#"{"response_format":{"type":"json_schema"}}"#
+            )),
+            "response_format"
+        );
+        assert_eq!(
+            responses_json_schema_error_param(&p(r#"{"text":{"format":{"type":"json_object"}}}"#)),
+            "response_format"
+        );
+        assert_eq!(responses_json_schema_error_param(&p("{}")), "response_format");
     }
 }
