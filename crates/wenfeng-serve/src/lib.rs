@@ -5478,7 +5478,14 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     content.as_bytes(),
                     |tid| state.tok.decode_token_bytes_slice(tid),
                 );
-                format_chat_logprobs_json(&state.tok, &gen_tokens_for_lp, lps, &aligned_idx, top_logprobs_n)
+                format_chat_logprobs_json(
+                    &state.tok,
+                    &gen_tokens_for_lp,
+                    lps,
+                    &aligned_idx,
+                    content.as_bytes(),
+                    top_logprobs_n,
+                )
             } else {
                 "null".to_string()
             }
@@ -8644,12 +8651,14 @@ fn format_chat_logprobs_json(
     gen_tokens: &[i32],
     gen_lps: &[Option<f64>],
     ans_indices: &[usize],
+    content_bytes: &[u8],
     top_logprobs_n: usize,
 ) -> String {
     format_chat_logprobs_json_with(
         gen_tokens,
         gen_lps,
         ans_indices,
+        content_bytes,
         top_logprobs_n,
         |tid| tok.decode_token_bytes_slice(tid),
     )
@@ -8700,6 +8709,8 @@ fn validate_chat_logprobs_params(val: &JsonVal) -> Result<(bool, usize), (&'stat
 /// Aligns candidate answer token indices to the final emitted `message.content` bytes (Issue #57)
 /// so matched `stop` sequence tokens (e.g. `["\n\n"]`) and stripped DSML wrappers never leak into
 /// `logprobs.content`, preserving `concat(logprobs.content[*].bytes) == message.content.as_bytes()`.
+/// A final token that starts inside `content_bytes` but extends into the matched `stop` sequence is
+/// retained here; `format_chat_logprobs_json_with` clamps its emitted bytes to the content remainder.
 fn align_logprob_indices_to_content<'a, F>(
     gen_tokens: &[i32],
     ans_indices: &[usize],
@@ -8721,11 +8732,13 @@ where
         spans.push((start, full_bytes.len(), idx));
     }
     // Fast path 1: `content_bytes` is an exact prefix of decoded answer tokens (normal + `stop` + trailing strip).
+    // A token may straddle the content/stop boundary (e.g. `".\n\n"` with stop `"\n\n"`): include it
+    // whenever it starts inside the content (the formatter clamps its bytes to the content remainder).
     if full_bytes.starts_with(content_bytes) {
         let target_len = content_bytes.len();
         return spans
             .into_iter()
-            .filter(|&(start, end, _)| start < target_len && end <= target_len)
+            .filter(|&(start, _, _)| start < target_len)
             .map(|(_, _, idx)| idx)
             .collect();
     }
@@ -8737,11 +8750,13 @@ where
         let end_off = off + content_bytes.len();
         return spans
             .into_iter()
-            .filter(|&(start, end, _)| start >= off && end <= end_off)
+            .filter(|&(start, _, _)| start >= off && start < end_off)
             .map(|(_, _, idx)| idx)
             .collect();
     }
-    // Fallback (interior DSML scrub): greedy subsequence match strictly bounded by `content_bytes`.
+    // Fallback (interior DSML scrub): greedy subsequence match bounded by `content_bytes`.
+    // The final token may straddle the content end; accept it when its bytes start with the
+    // remaining content, and let the formatter truncate it to the remaining content bytes.
     let mut pos = 0usize;
     let mut out = Vec::with_capacity(spans.len());
     for (start, end, idx) in spans {
@@ -8749,12 +8764,17 @@ where
         if tok_b.is_empty() {
             continue;
         }
-        if pos + tok_b.len() <= content_bytes.len() && content_bytes[pos..].starts_with(tok_b) {
+        let remaining = &content_bytes[pos..];
+        if remaining.is_empty() {
+            break;
+        }
+        if remaining.starts_with(tok_b) {
             out.push(idx);
             pos += tok_b.len();
-            if pos == content_bytes.len() {
-                break;
-            }
+        } else if tok_b.starts_with(remaining) {
+            // Straddling final token: starts inside content, extends past the content end.
+            out.push(idx);
+            break;
         }
     }
     out
@@ -8764,6 +8784,7 @@ fn format_chat_logprobs_json_with<'a, F>(
     gen_tokens: &[i32],
     gen_lps: &[Option<f64>],
     ans_indices: &[usize],
+    content_bytes: &[u8],
     top_logprobs_n: usize,
     decode_bytes: F,
 ) -> String
@@ -8774,14 +8795,23 @@ where
     let mut out = String::with_capacity(ans_indices.len() * 64 + 24);
     out.push_str("{\"content\":[");
     let mut emitted = 0usize;
+    let mut consumed = 0usize;
     for &idx in ans_indices {
         let Some(&tid) = gen_tokens.get(idx) else { continue };
+        if consumed >= content_bytes.len() {
+            break;
+        }
+        // Clamp the token to the content bytes that remain: a token may straddle the
+        // content/stop boundary, and only its content prefix may appear in `message.content`.
+        let remaining = content_bytes.len() - consumed;
+        let raw_full = decode_bytes(tid);
+        let raw_b = &raw_full[..raw_full.len().min(remaining)];
         let Some(raw_lp) = gen_lps.get(idx).copied().flatten() else { continue };
         if raw_lp.is_nan() {
             continue;
         }
+        consumed += raw_b.len();
         let lp = if raw_lp.is_infinite() { -100.0 } else { raw_lp.min(0.0) };
-        let raw_b = decode_bytes(tid);
         let tok_s = json_escape(&String::from_utf8_lossy(raw_b));
         if emitted > 0 {
             out.push(',');
@@ -12635,7 +12665,11 @@ mod tests {
                 _ => b"\"ok\"",
             }
         };
-        let s0 = format_chat_logprobs_json_with(&toks, &lps, &ans_idx, 0, decode);
+        let mut full_content = Vec::new();
+        full_content.extend_from_slice(b"ALPHA");
+        full_content.extend_from_slice("你好".as_bytes());
+        full_content.extend_from_slice(b"\"ok\"");
+        let s0 = format_chat_logprobs_json_with(&toks, &lps, &ans_idx, &full_content, 0, decode);
         let j0 = parse_json(&s0).expect("valid logprobs json (top=0)");
         let c0 = j0.get("content").and_then(|v| v.as_arr()).expect("content array");
         assert_eq!(c0.len(), 3);
@@ -12647,7 +12681,7 @@ mod tests {
         assert_eq!(c0[2].get("token").and_then(|v| v.as_str()), Some("\"ok\""));
         assert_eq!(c0[2].get("logprob").and_then(|v| v.as_f64()), Some(-100.0));
 
-        let s2 = format_chat_logprobs_json_with(&toks, &lps, &ans_idx, 2, decode);
+        let s2 = format_chat_logprobs_json_with(&toks, &lps, &ans_idx, &full_content, 2, decode);
         let j2 = parse_json(&s2).expect("valid logprobs json (top=2)");
         let c2 = j2.get("content").and_then(|v| v.as_arr()).expect("content array");
         assert_eq!(c2[0].get("top_logprobs").and_then(|v| v.as_arr()).map(|a| a.len()), Some(1));
@@ -12777,6 +12811,119 @@ mod tests {
         };
         let aligned_lead = align_logprob_indices_to_content(&lead_toks, &ans_idx, b"Hello world", decode_lead);
         assert_eq!(aligned_lead, vec![1, 2]);
+    }
+
+    #[test]
+    fn test_chat_logprobs_straddling_stop_token_keeps_content_prefix() {
+        // Live bug: stop=["\n\n"], final token ".\n\n" straddles the content/stop boundary.
+        // tokens = ["Hello", " world", ".\n\n"], content = "Hello world." (stop stripped).
+        let toks = [10, 11, 12];
+        let ans_idx = [0usize, 1, 2];
+        let decode = |tid: i32| -> &'static [u8] {
+            match tid {
+                10 => b"Hello",
+                11 => b" world",
+                _ => b".\n\n",
+            }
+        };
+        // 1. The straddling token starts inside content, so alignment must include all 3 tokens.
+        let aligned = align_logprob_indices_to_content(&toks, &ans_idx, b"Hello world.", decode);
+        assert_eq!(aligned, vec![0, 1, 2]);
+
+        // Helper: parse `logprobs` JSON and return (content entries, concatenated bytes).
+        let parse_content = |s: &str| {
+            let j = parse_json(s).expect("valid logprobs json");
+            let arr = j
+                .get("content")
+                .and_then(|v| v.as_arr())
+                .expect("content array")
+                .to_vec();
+            let mut concat = Vec::new();
+            for c in &arr {
+                for b in c.get("bytes").and_then(|v| v.as_arr()).expect("bytes array") {
+                    concat.push(b.as_i64().expect("byte int") as u8);
+                }
+            }
+            (arr, concat)
+        };
+
+        // 2. Formatting clamps the final token to the remaining content bytes (`"."`, 1 byte),
+        // so concat(logprobs.content[*].bytes) == message.content bytes.
+        let lps = [Some(-0.05), Some(-0.10), Some(-0.20)];
+        let json = format_chat_logprobs_json_with(&toks, &lps, &aligned, b"Hello world.", 2, decode);
+        let (content, concat) = parse_content(&json);
+        assert_eq!(content.len(), 3);
+        assert_eq!(concat, b"Hello world.".to_vec());
+        assert_eq!(content[2].get("token").and_then(|v| v.as_str()), Some("."));
+        assert_eq!(
+            content[2].get("bytes").and_then(|v| v.as_arr()).map(|a| a.len()),
+            Some(1)
+        );
+        // top_logprobs must use the clamped content prefix too, never the stop suffix.
+        let top = content[2]
+            .get("top_logprobs")
+            .and_then(|v| v.as_arr())
+            .expect("top_logprobs array");
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].get("token").and_then(|v| v.as_str()), Some("."));
+        assert_eq!(
+            top[0].get("bytes").and_then(|v| v.as_arr()).and_then(|a| a[0].as_i64()),
+            Some(46)
+        );
+
+        // 3. Independent stop token (not straddling) still aligns to the 2 content tokens only.
+        let stop_toks = [10, 11, 13, 14];
+        let stop_idx = [0usize, 1, 2, 3];
+        let decode_stop = |tid: i32| -> &'static [u8] {
+            match tid {
+                10 => b"Hello",
+                11 => b" world",
+                13 => b"\n",
+                _ => b"\n",
+            }
+        };
+        let aligned_stop = align_logprob_indices_to_content(&stop_toks, &stop_idx, b"Hello world", decode_stop);
+        assert_eq!(aligned_stop, vec![0, 1]);
+
+        // 4. Leading stripped wrapper + straddling final token (fast path 2).
+        let lead_toks = [20, 10, 11, 12];
+        let lead_idx = [0usize, 1, 2, 3];
+        let decode_lead = |tid: i32| -> &'static [u8] {
+            match tid {
+                20 => b"WRAP",
+                10 => b"Hello",
+                11 => b" world",
+                _ => b".\n\n",
+            }
+        };
+        let aligned_lead = align_logprob_indices_to_content(&lead_toks, &lead_idx, b"Hello world.", decode_lead);
+        assert_eq!(aligned_lead, vec![1, 2, 3]);
+        let lead_lps = [Some(-0.01), Some(-0.05), Some(-0.10), Some(-0.20)];
+        let lead_json =
+            format_chat_logprobs_json_with(&lead_toks, &lead_lps, &aligned_lead, b"Hello world.", 0, decode_lead);
+        let (lead_content, lead_concat) = parse_content(&lead_json);
+        assert_eq!(lead_content.len(), 3);
+        assert_eq!(lead_concat, b"Hello world.".to_vec());
+
+        // 5. Fallback (interior scrub) accepts a prefixed final token after skipping a non-content token.
+        let scrub_toks = [10, 30, 11, 12];
+        let scrub_idx = [0usize, 1, 2, 3];
+        let decode_scrub = |tid: i32| -> &'static [u8] {
+            match tid {
+                10 => b"Hello",
+                30 => b"JUNK",
+                11 => b" world",
+                _ => b".\n\n",
+            }
+        };
+        let aligned_scrub = align_logprob_indices_to_content(&scrub_toks, &scrub_idx, b"Hello world.", decode_scrub);
+        assert_eq!(aligned_scrub, vec![0, 2, 3]);
+        let scrub_lps = [Some(-0.01), Some(-0.02), Some(-0.03), Some(-0.04)];
+        let scrub_json =
+            format_chat_logprobs_json_with(&scrub_toks, &scrub_lps, &aligned_scrub, b"Hello world.", 0, decode_scrub);
+        let (scrub_content, scrub_concat) = parse_content(&scrub_json);
+        assert_eq!(scrub_content.len(), 3);
+        assert_eq!(scrub_concat, b"Hello world.".to_vec());
     }
 
     #[test]
