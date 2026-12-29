@@ -155,6 +155,7 @@ thread_local! {
     static CONN_SSE_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CONN_SSE_LAST_WRITE: std::cell::RefCell<Option<Instant>> = const { std::cell::RefCell::new(None) };
     static LAST_GEN_LOOP_DETECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_GEN_GPU_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn next_unique_id(prefix: &str) -> String {
@@ -3735,14 +3736,41 @@ fn validate_sampling_request_ex(
             }
         }
     }
-    for (pk, def_v) in [("presence_penalty", 0.0f64), ("frequency_penalty", 0.0f64), ("repetition_penalty", 1.0f64)] {
+    for (pk, def_v) in [
+        ("presence_penalty", 0.0f64),
+        ("frequency_penalty", 0.0f64),
+        ("repetition_penalty", 1.0f64),
+        ("min_p", 0.0f64),
+    ] {
         if let Some(pv) = val.get(pk) {
             if !matches!(pv, JsonVal::Null) {
                 let Some(v) = pv.as_f64() else {
-                    return Err((pk, "penalty parameter must be a finite number"));
+                    return Err((pk, "sampling parameter must be a finite number"));
                 };
                 if !v.is_finite() || (v - def_v).abs() > 1e-6 {
-                    return Err((pk, "non-default logit penalties are unsupported in lossless mode (pass default 0.0 / 1.0 or omit)"));
+                    return Err((pk, "non-default penalties/min_p are unsupported in lossless mode (pass default 0.0 / 1.0 or omit)"));
+                }
+            }
+        }
+    }
+    if let Some(nv) = val.get("n").filter(|v| !matches!(v, JsonVal::Null)) {
+        if !nv.as_f64().is_some_and(|n| n.is_finite() && n.fract() == 0.0 && n == 1.0) {
+            return Err(("n", "n must be the integer 1 (multi-choice n>1 is not supported)"));
+        }
+    }
+    if let Some(bv) = val.get("logit_bias").filter(|v| !matches!(v, JsonVal::Null)) {
+        if !bv.as_obj().is_some_and(|o| o.is_empty()) {
+            return Err(("logit_bias", "non-empty logit_bias is unsupported in lossless mode (pass {} or omit)"));
+        }
+    }
+    for sk in ["stop", "stop_sequences"] {
+        if let Some(sv) = val.get(sk).filter(|v| !matches!(v, JsonVal::Null)) {
+            if sv.as_str().is_none() {
+                let Some(arr) = sv.as_arr() else {
+                    return Err((sk, "stop must be a string or an array of up to 8 strings"));
+                };
+                if arr.len() > 8 || arr.iter().any(|x| x.as_str().is_none()) {
+                    return Err((sk, "stop array must contain at most 8 string entries"));
                 }
             }
         }
@@ -4028,39 +4056,56 @@ fn parse_image_url_str(url: &str) -> ImageSource {
     }
 }
 
-fn extract_image_source_from_part(part: &JsonVal) -> Option<ImageSource> {
+fn max_images_per_request() -> usize {
+    std::env::var("WENFENG_MAX_IMAGES_PER_REQUEST")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(64)
+}
+
+/// Single source of truth for parsing OpenAI / Responses / Anthropic image content blocks.
+/// Returns `Ok(None)` for non-image blocks, `Ok(Some(src))` for valid image blocks, and
+/// `Err(...)` fail-closed when an image-typed block has a missing or non-string source (#88).
+fn extract_image_source_from_part(part: &JsonVal) -> Result<Option<ImageSource>, String> {
     let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if ptype == "image_url" || ptype == "input_image" || part.get("image_url").is_some() {
+    let is_openai_img = ptype == "image_url" || ptype == "input_image" || part.get("image_url").is_some();
+    if is_openai_img {
         if let Some(iu) = part.get("image_url") {
             if let Some(u) = iu.as_str() {
-                return Some(parse_image_url_str(u));
+                return Ok(Some(parse_image_url_str(u)));
             }
             if let Some(u) = iu.get("url").and_then(|v| v.as_str()) {
-                return Some(parse_image_url_str(u));
+                return Ok(Some(parse_image_url_str(u)));
             }
         }
         if let Some(u) = part.get("url").and_then(|v| v.as_str()) {
-            return Some(parse_image_url_str(u));
+            return Ok(Some(parse_image_url_str(u)));
         }
+        return Err(format!(
+            "{} content block is missing a valid image source (expected image_url.url or data URI)",
+            if ptype.is_empty() { "image_url" } else { ptype }
+        ));
     }
     if ptype == "image" {
         if let Some(src) = part.get("source") {
             let stype = src.get("type").and_then(|v| v.as_str()).unwrap_or("");
             if stype == "base64" {
                 if let Some(data) = src.get("data").and_then(|v| v.as_str()) {
-                    return Some(ImageSource::Base64(data.to_string()));
+                    return Ok(Some(ImageSource::Base64(data.to_string())));
                 }
             } else if stype == "url" {
                 if let Some(u) = src.get("url").and_then(|v| v.as_str()) {
-                    return Some(parse_image_url_str(u));
+                    return Ok(Some(parse_image_url_str(u)));
                 }
             }
         }
         if let Some(u) = part.get("url").and_then(|v| v.as_str()) {
-            return Some(parse_image_url_str(u));
+            return Ok(Some(parse_image_url_str(u)));
         }
+        return Err("image content block is missing a valid image source (expected 'source' base64/url or url)".into());
     }
-    None
+    Ok(None)
 }
 
 /// Rejects only spoofed internal `IMG_SENTINEL` markers; ordinary user text containing literal
@@ -4126,13 +4171,17 @@ fn extract_multimodal_content(
     let Some(arr) = val.as_arr() else {
         return Ok((String::new(), Vec::new()));
     };
+    let max_imgs = max_images_per_request();
     let vc = VisionConfig::default();
     let mut out = String::new();
     let mut pending_srcs: Vec<ImageSource> = Vec::new();
     for part in arr {
-        if let Some(src) = extract_image_source_from_part(part) {
+        if let Some(src) = extract_image_source_from_part(part)? {
             if !allow_vision {
                 return Err("Image/vision inputs are not supported by this deployment (vision tensors not loaded).".into());
+            }
+            if pending_srcs.len() >= max_imgs {
+                return Err(format!("too many images in one request (max {max_imgs}; set WENFENG_MAX_IMAGES_PER_REQUEST to raise)"));
             }
             if !out.is_empty() {
                 out.push_str("\n\n");
@@ -4159,7 +4208,7 @@ fn extract_multimodal_content(
                 for f in frames_arr.iter().take(max_frames) {
                     if let Some(u) = f.as_str() {
                         srcs.push(parse_image_url_str(u));
-                    } else if let Some(s) = extract_image_source_from_part(f) {
+                    } else if let Some(s) = extract_image_source_from_part(f)? {
                         srcs.push(s);
                     }
                 }
@@ -4176,6 +4225,9 @@ fn extract_multimodal_content(
                 let vsrc = parse_image_url_str(vurl);
                 vision::extract_video_keyframes(&vsrc, max_frames)?
             };
+            if pending_srcs.len() + frame_srcs.len() > max_imgs {
+                return Err(format!("too many images/frames in one request (max {max_imgs})"));
+            }
             for fsrc in frame_srcs {
                 if !out.is_empty() {
                     out.push_str("\n\n");
@@ -4335,6 +4387,7 @@ where
 {
     let mut comp_toks = 0u32;
     LAST_GEN_LOOP_DETECTED.with(|c| c.set(false));
+    LAST_GEN_GPU_ERROR.with(|c| c.set(false));
     let slot_id_ev = lease.slot_id;
     let prompt_len_ev = prompt_ids.len();
     let cached_ev = lease.prefix_match.matched_tokens;
@@ -4464,7 +4517,10 @@ where
                     break;
                 }
                 Ok(GpuTokenEvent::Done) | Ok(GpuTokenEvent::StateReady(_)) => break,
-                Ok(GpuTokenEvent::Error) => return (comp_toks, true),
+                Ok(GpuTokenEvent::Error) => {
+                    LAST_GEN_GPU_ERROR.with(|c| c.set(true));
+                    return (comp_toks, true);
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     last_alive_chk = Instant::now();
                     if !check_alive() {
@@ -4477,7 +4533,10 @@ where
                         }
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return (comp_toks, true),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    LAST_GEN_GPU_ERROR.with(|c| c.set(true));
+                    return (comp_toks, true);
+                }
             }
         }
         state.events.publish(
@@ -5247,9 +5306,15 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         );
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
-            // Do NOT send chunked `0\r\n\r\n` on mid-stream abort so clients/proxies detect
-            // an incomplete HTTP body cleanly instead of parsing a broken chunk!
-            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            if aborted && !hit_stop && !io_failed.get() && LAST_GEN_GPU_ERROR.with(|c| c.get()) {
+                let _ = write_sse_data(
+                    stream,
+                    "{\"error\":{\"message\":\"inference aborted due to GPU/vision engine error\",\"type\":\"server_error\",\"param\":null,\"code\":\"engine_error\"}}",
+                );
+                let _ = finish_sse(stream);
+            } else {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(());
         }
         let mut wire_ok = true;
@@ -5426,8 +5491,18 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             },
         );
         if aborted && !hit_stop {
-            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
-            return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"inference aborted\"}");
+            let gpu_err = LAST_GEN_GPU_ERROR.with(|c| c.get());
+            if !gpu_err {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            }
+            return send_structured_error(
+                stream,
+                "500 Internal Server Error",
+                "server_error",
+                "",
+                if gpu_err { "engine_error" } else { "inference_aborted" },
+                if gpu_err { "inference failed due to GPU/vision engine error" } else { "inference aborted" },
+            );
         }
         reasoning.push_str(&think_dec.finish());
         let rem_ans = ans_dec.finish();
@@ -5570,7 +5645,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
 
 fn handle_tokenize(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let add_special = val
         .get("add_special_tokens")
@@ -5599,7 +5674,7 @@ fn handle_tokenize(stream: &mut TcpStream, state: &AppState, body: &str) -> std:
 
 fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let (resolved_model, plugin) = match resolve_model_openai(stream, state, &val) {
         Ok(x) => x,
@@ -5668,11 +5743,11 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
     };
     let prompt_len = prompt_ids.len();
     if prompt_len == 0 {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"empty prompt\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "prompt", "invalid_parameter", "empty prompt");
     }
     let vocab_limit = state.tok.vocab_size() as i32;
     if prompt_ids.iter().any(|&id| id < 0 || id >= vocab_limit) {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"prompt contains out-of-range token id\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "prompt", "invalid_parameter", "prompt contains out-of-range token id");
     }
     let req_id = next_unique_id("cmpl-wenfeng");
     let model = json_escape(&resolved_model);
@@ -5680,7 +5755,7 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
     // OpenAI exact prompt-logprob evaluation (`echo: true, logprobs: 1` or `prompt_logprobs`, including `max_tokens: 0`)
     if !is_stream && ((want_echo && want_logprobs) || want_prompt_lp) {
         let Some(ref gpu_tx) = state.gpu_tx else {
-            return send_http(stream, "503 Service Unavailable", "application/json", "{\"error\":\"live GPU cluster required\"}");
+            return send_structured_error(stream, "503 Service Unavailable", "server_error", "", "service_unavailable", "live GPU cluster required");
         };
         let mut lp_params = params.clone();
         lp_params.max_tokens = if explicit_zero_mt { 1 } else { params.max_tokens.min(16) };
@@ -5702,7 +5777,7 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
             })
             .is_err()
         {
-            return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
+            return send_structured_error(stream, "500 Internal Server Error", "server_error", "", "engine_error", "gpu channel closed");
         }
         return match reply_rx.recv_timeout(Duration::from_secs(900)) {
             Ok(Ok((lps, next_tok, next_tok_lp))) => {
@@ -5780,11 +5855,8 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
                 );
                 send_http(stream, "200 OK", "application/json", &resp)
             }
-            Ok(Err(e)) => {
-                let resp = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-                send_http(stream, "500 Internal Server Error", "application/json", &resp)
-            }
-            Err(_) => send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"prompt logprobs timeout\"}"),
+            Ok(Err(e)) => send_structured_error(stream, "500 Internal Server Error", "server_error", "", "engine_error", &e),
+            Err(_) => send_structured_error(stream, "504 Gateway Timeout", "server_error", "", "timeout", "prompt logprobs timeout"),
         };
     }
 
@@ -5848,7 +5920,15 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
         );
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
-            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            if aborted && !hit_stop && !io_failed.get() && LAST_GEN_GPU_ERROR.with(|c| c.get()) {
+                let _ = write_sse_data(
+                    stream,
+                    "{\"error\":{\"message\":\"inference aborted due to GPU/vision engine error\",\"type\":\"server_error\",\"param\":null,\"code\":\"engine_error\"}}",
+                );
+                let _ = finish_sse(stream);
+            } else {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(());
         }
         let mut wire_ok = true;
@@ -5911,8 +5991,18 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
             true
         });
         if aborted && !hit_stop {
-            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
-            return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"inference aborted\"}");
+            let gpu_err = LAST_GEN_GPU_ERROR.with(|c| c.get());
+            if !gpu_err {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            }
+            return send_structured_error(
+                stream,
+                "500 Internal Server Error",
+                "server_error",
+                "",
+                if gpu_err { "engine_error" } else { "inference_aborted" },
+                if gpu_err { "inference failed due to GPU/vision engine error" } else { "inference aborted" },
+            );
         }
         let rem = dec.finish();
         if !rem.is_empty() && !hit_stop {
@@ -5949,6 +6039,8 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
             messages.push(ChatMessage::text("system", stxt));
         }
     }
+    let max_imgs = max_images_per_request();
+    let mut total_imgs = 0usize;
     let vc = VisionConfig::default();
     if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
         for m in arr {
@@ -5962,10 +6054,14 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
             if let Some(carr) = m.get("content").and_then(|v| v.as_arr()) {
                 for blk in carr {
                     let btype = blk.get("type").and_then(|v| v.as_str()).unwrap_or("text");
-                    if let Some(src) = extract_image_source_from_part(blk) {
+                    if let Some(src) = extract_image_source_from_part(blk)? {
                         if !has_vision {
                             return Err("Image/vision inputs are not supported by this deployment (vision tensors not loaded; modalities: [\"text\"]).".into());
                         }
+                        if total_imgs >= max_imgs {
+                            return Err(format!("too many images in one request (max {max_imgs}; set WENFENG_MAX_IMAGES_PER_REQUEST to raise)"));
+                        }
+                        total_imgs += 1;
                         let prep = prepare_image(&src, &vc)?;
                         if !content.is_empty() {
                             content.push_str("\n\n");
@@ -6509,7 +6605,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 let _ = write_anthropic_sse(stream, "error", "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"inference aborted (KV/resource limit)\"}}");
                 let _ = finish_sse(stream);
             }
-            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            if !LAST_GEN_GPU_ERROR.with(|c| c.get()) {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(());
         }
         let mut wire_ok = true;
@@ -7418,7 +7516,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 let _ = write_anthropic_sse(stream, "error", "{\"type\":\"error\",\"message\":\"inference aborted (KV/resource limit)\"}");
                 let _ = finish_sse(stream);
             }
-            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            if !LAST_GEN_GPU_ERROR.with(|c| c.get()) {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(());
         }
         let mut wire_ok = true;
@@ -7811,33 +7911,33 @@ fn handle_anthropic_count_tokens(stream: &mut TcpStream, state: &AppState, body:
 /// `decode_ref: false` (production chunked SP=4/TP=4 prefill) so precision deltas (`ΔNLL`) are 100% auditable!
 fn handle_nll(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let prompt_ids: Vec<i32> = if let Some(arr) = val.get("prompt_ids").and_then(|v| v.as_arr()) {
         arr.iter().filter_map(|x| x.as_i64().map(|n| n as i32)).collect()
     } else if let Some(p) = val.get("prompt").and_then(|v| v.as_str()) {
         state.tok.encode(p, true)
     } else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing prompt or prompt_ids\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "prompt", "missing_parameter", "missing prompt or prompt_ids");
     };
     let cont_ids: Vec<i32> = if let Some(arr) = val.get("continuation_ids").and_then(|v| v.as_arr()) {
         arr.iter().filter_map(|x| x.as_i64().map(|n| n as i32)).collect()
     } else if let Some(c) = val.get("continuation").and_then(|v| v.as_str()) {
         state.tok.encode(c, false)
     } else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing continuation or continuation_ids\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "continuation", "missing_parameter", "missing continuation or continuation_ids");
     };
     if prompt_ids.is_empty() || cont_ids.is_empty() {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"prompt and continuation must be non-empty\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "prompt", "invalid_parameter", "prompt and continuation must be non-empty");
     }
     let vocab_limit = state.tok.vocab_size() as i32;
     if prompt_ids.iter().chain(cont_ids.iter()).any(|&id| id < 0 || id >= vocab_limit) {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"prompt_ids or continuation_ids contain out-of-range token id\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "prompt_ids", "invalid_parameter", "prompt_ids or continuation_ids contain out-of-range token id");
     }
     let decode_ref = val.get("decode_ref").and_then(|v| v.as_bool()).unwrap_or(false);
     let use_ced = val.get("ced").and_then(|v| v.as_bool()).unwrap_or(true);
     let Some(ref gpu_tx) = state.gpu_tx else {
-        return send_http(stream, "503 Service Unavailable", "application/json", "{\"error\":\"live GPU cluster required\"}");
+        return send_structured_error(stream, "503 Service Unavailable", "server_error", "", "service_unavailable", "live GPU cluster required");
     };
     let (mut params, _) = extract_sampling(&val, state, false);
     params.max_tokens = (cont_ids.len() + 16) as u32;
@@ -7881,11 +7981,8 @@ fn handle_nll(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::
             );
             send_http(stream, "200 OK", "application/json", &resp)
         }
-        Ok(Err(e)) => {
-            let resp = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            send_http(stream, "500 Internal Server Error", "application/json", &resp)
-        }
-        Err(_) => send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"nll eval timeout\"}"),
+        Ok(Err(e)) => send_structured_error(stream, "500 Internal Server Error", "server_error", "", "engine_error", &e),
+        Err(_) => send_structured_error(stream, "504 Gateway Timeout", "server_error", "", "timeout", "nll eval timeout"),
     }
 }
 
@@ -7925,7 +8022,7 @@ fn encode_base64_std(data: &[u8]) -> String {
 /// activations on the unmodified base model for analytical LoRA/GLP subspace baking.
 fn handle_probe_hidden(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let (mut params, effort_str) = extract_sampling(&val, state, default_chat_thinking());
     let prompt_ids: Vec<i32> = if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
@@ -7936,7 +8033,7 @@ fn handle_probe_hidden(stream: &mut TcpStream, state: &AppState, body: &str) -> 
             messages.push(ChatMessage::text(&role, &content));
         }
         if messages.is_empty() {
-            return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"messages must be non-empty\"}");
+            return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "messages", "invalid_parameter", "messages must be non-empty");
         }
         apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
         let (ids, _) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
@@ -7944,18 +8041,13 @@ fn handle_probe_hidden(stream: &mut TcpStream, state: &AppState, body: &str) -> 
     } else if let Some(p) = val.get("prompt").and_then(|v| v.as_str()) {
         state.tok.encode(p, true)
     } else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing messages or prompt\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "messages", "missing_parameter", "missing messages or prompt");
     };
     if prompt_ids.is_empty() || prompt_ids.len() > 512 {
-        return send_http(
-            stream,
-            "400 Bad Request",
-            "application/json",
-            "{\"error\":\"probe prompt length must be in 1..=512 tokens\"}",
-        );
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "prompt", "invalid_parameter", "probe prompt length must be in 1..=512 tokens");
     }
     let Some(ref gpu_tx) = state.gpu_tx else {
-        return send_http(stream, "503 Service Unavailable", "application/json", "{\"error\":\"live GPU cluster required\"}");
+        return send_structured_error(stream, "503 Service Unavailable", "server_error", "", "service_unavailable", "live GPU cluster required");
     };
     params.max_tokens = 1;
     let mut cold_alloc = vec![-1i32; prompt_ids.len()];
@@ -7988,11 +8080,8 @@ fn handle_probe_hidden(stream: &mut TcpStream, state: &AppState, body: &str) -> 
             );
             send_http(stream, "200 OK", "application/json", &resp)
         }
-        Ok(Err(e)) => {
-            let resp = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            send_http(stream, "500 Internal Server Error", "application/json", &resp)
-        }
-        Err(_) => send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"probe_hidden timeout\"}"),
+        Ok(Err(e)) => send_structured_error(stream, "500 Internal Server Error", "server_error", "", "engine_error", &e),
+        Err(_) => send_structured_error(stream, "504 Gateway Timeout", "server_error", "", "timeout", "probe_hidden timeout"),
     }
 }
 
@@ -10860,10 +10949,10 @@ fn handle_chat_completions_swarm_slash(
 
 fn handle_context_analyze(stream: &mut TcpStream, _state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let Some(text) = val.get("text").and_then(|v| v.as_str()) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing 'text'\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "text", "missing_parameter", "missing 'text'");
     };
     let tau = val
         .get("tau_noise_bpb")
@@ -10896,10 +10985,10 @@ fn handle_context_analyze(stream: &mut TcpStream, _state: &AppState, body: &str)
 
 fn handle_context_distill(stream: &mut TcpStream, _state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let Some(text) = val.get("text").and_then(|v| v.as_str()) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing 'text'\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "text", "missing_parameter", "missing 'text'");
     };
     let target_bytes = val
         .get("target_bytes")
@@ -10924,7 +11013,7 @@ fn handle_context_distill(stream: &mut TcpStream, _state: &AppState, body: &str)
 
 fn handle_plugins_route(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let query = val
         .get("query")
@@ -11032,10 +11121,10 @@ fn handle_plugins_list(stream: &mut TcpStream, state: &AppState) -> std::io::Res
 
 fn handle_plugin_lora_load(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let Some(path) = val.get("path").and_then(|v| v.as_str()) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing 'path'\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "path", "missing_parameter", "missing 'path'");
     };
     let name = val
         .get("name")
@@ -11046,18 +11135,14 @@ fn handle_plugin_lora_load(stream: &mut TcpStream, state: &AppState, body: &str)
         None | Some(JsonVal::Null) => None,
         Some(v) => match v.as_f64() {
             Some(x) if x.is_finite() && (x as f32).is_finite() => Some(x as f32),
-            _ => {
-                return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"scale must be a finite number\"}");
-            }
+            _ => return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "scale", "invalid_parameter", "scale must be a finite number"),
         },
     };
     let max_fro_norm = match val.get("max_fro_norm") {
         None | Some(JsonVal::Null) => None,
         Some(v) => match v.as_f64() {
             Some(x) if x.is_finite() && x > 0.0 && (x as f32).is_finite() && (x as f32) > 0.0 => Some(x as f32),
-            _ => {
-                return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"max_fro_norm must be a finite number > 0\"}");
-            }
+            _ => return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "max_fro_norm", "invalid_parameter", "max_fro_norm must be a finite number > 0"),
         },
     };
     match load_lora_into_state_with_clamp(state, name, path, scale, max_fro_norm) {
@@ -11075,16 +11160,13 @@ fn handle_plugin_lora_load(stream: &mut TcpStream, state: &AppState, body: &str)
             );
             send_http(stream, "200 OK", "application/json", &resp)
         }
-        Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            send_http(stream, "400 Bad Request", "application/json", &msg)
-        }
+        Err(e) => send_structured_error(stream, "400 Bad Request", "invalid_request_error", "path", "plugin_load_error", &e),
     }
 }
 
 fn handle_plugin_lora_unload(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let key = val
         .get("name")
@@ -11094,7 +11176,7 @@ fn handle_plugin_lora_unload(stream: &mut TcpStream, state: &AppState, body: &st
         .unwrap_or_default();
     let _op_guard = state.plugin_op_lock.lock().unwrap();
     let Some(target) = state.plugins.lock().unwrap().lookup_lora(&key) else {
-        return send_http(stream, "404 Not Found", "application/json", "{\"error\":\"lora adapter not found\"}");
+        return send_structured_error(stream, "404 Not Found", "invalid_request_error", "name", "plugin_not_found", "lora adapter not found");
     };
     // #24: Gracefully wait up to 2s for active requests holding this LoRA to finish; reject with
     // 409 Conflict if still in-flight so no running request ever silently falls back mid-generation.
@@ -11104,27 +11186,18 @@ fn handle_plugin_lora_unload(stream: &mut TcpStream, state: &AppState, body: &st
     }
     let active = state.sched.inflight_lora_count(target.id);
     if active > 0 {
-        let msg = format!(
-            "{{\"error\":\"lora '{}' has {} active in-flight request(s); retry unload once drained\"}}",
-            json_escape(&target.name),
-            active
-        );
-        return send_http(stream, "409 Conflict", "application/json", &msg);
+        let msg = format!("lora '{}' has {} active in-flight request(s); retry unload once drained", target.name, active);
+        return send_structured_error(stream, "409 Conflict", "invalid_request_error", "name", "plugin_in_use", &msg);
     }
     if let Some(ref gpu_tx) = state.gpu_tx {
         let (reply_tx, reply_rx) = mpsc::channel();
         if gpu_tx.send(GpuCommand::UnloadLora { adapter_id: target.id, reply_tx }).is_err() {
-            return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu coordinator channel closed\"}");
+            return send_structured_error(stream, "500 Internal Server Error", "server_error", "", "engine_error", "gpu coordinator channel closed");
         }
         match reply_rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-                return send_http(stream, "500 Internal Server Error", "application/json", &msg);
-            }
-            Err(_) => {
-                return send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"4-node LoRA unload timeout\"}");
-            }
+            Ok(Err(e)) => return send_structured_error(stream, "500 Internal Server Error", "server_error", "", "engine_error", &e),
+            Err(_) => return send_structured_error(stream, "504 Gateway Timeout", "server_error", "", "timeout", "4-node LoRA unload timeout"),
         }
     }
     let removed = state.plugins.lock().unwrap().remove_lora(&target.id.to_string()).unwrap_or(target);
@@ -11137,10 +11210,10 @@ fn handle_plugin_lora_unload(stream: &mut TcpStream, state: &AppState, body: &st
 
 fn handle_plugin_glp_load(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let Some(path) = val.get("path").and_then(|v| v.as_str()) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing 'path'\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "path", "missing_parameter", "missing 'path'");
     };
     let name = val
         .get("name")
@@ -11149,7 +11222,7 @@ fn handle_plugin_glp_load(stream: &mut TcpStream, state: &AppState, body: &str) 
         .unwrap_or("uncensored");
     let alpha = match val.get("alpha").and_then(|v| v.as_f64()) {
         Some(x) if !x.is_finite() => {
-            return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"alpha must be finite\"}");
+            return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "alpha", "invalid_parameter", "alpha must be finite");
         }
         Some(x) => Some(x as f32),
         None => None,
@@ -11166,16 +11239,13 @@ fn handle_plugin_glp_load(stream: &mut TcpStream, state: &AppState, body: &str) 
             );
             send_http(stream, "200 OK", "application/json", &resp)
         }
-        Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-            send_http(stream, "400 Bad Request", "application/json", &msg)
-        }
+        Err(e) => send_structured_error(stream, "400 Bad Request", "invalid_request_error", "path", "plugin_load_error", &e),
     }
 }
 
 fn handle_plugin_glp_unload(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let key = val
         .get("name")
@@ -11185,7 +11255,7 @@ fn handle_plugin_glp_unload(stream: &mut TcpStream, state: &AppState, body: &str
         .unwrap_or_default();
     let _op_guard = state.plugin_op_lock.lock().unwrap();
     let Some(target) = state.plugins.lock().unwrap().lookup_glp(&key) else {
-        return send_http(stream, "404 Not Found", "application/json", "{\"error\":\"glp profile not found\"}");
+        return send_structured_error(stream, "404 Not Found", "invalid_request_error", "name", "plugin_not_found", "glp profile not found");
     };
     // #24: Gracefully wait up to 2s for active requests holding this GLP profile to finish; reject
     // with 409 Conflict if still in-flight so no running request silently falls back mid-generation.
@@ -11195,27 +11265,18 @@ fn handle_plugin_glp_unload(stream: &mut TcpStream, state: &AppState, body: &str
     }
     let active = state.sched.inflight_glp_count(target.id);
     if active > 0 {
-        let msg = format!(
-            "{{\"error\":\"glp '{}' has {} active in-flight request(s); retry unload once drained\"}}",
-            json_escape(&target.name),
-            active
-        );
-        return send_http(stream, "409 Conflict", "application/json", &msg);
+        let msg = format!("glp '{}' has {} active in-flight request(s); retry unload once drained", target.name, active);
+        return send_structured_error(stream, "409 Conflict", "invalid_request_error", "name", "plugin_in_use", &msg);
     }
     if let Some(ref gpu_tx) = state.gpu_tx {
         let (reply_tx, reply_rx) = mpsc::channel();
         if gpu_tx.send(GpuCommand::UnloadGlp { profile_id: target.id, reply_tx }).is_err() {
-            return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu coordinator channel closed\"}");
+            return send_structured_error(stream, "500 Internal Server Error", "server_error", "", "engine_error", "gpu coordinator channel closed");
         }
         match reply_rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-                return send_http(stream, "500 Internal Server Error", "application/json", &msg);
-            }
-            Err(_) => {
-                return send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"4-node GLP unload timeout\"}");
-            }
+            Ok(Err(e)) => return send_structured_error(stream, "500 Internal Server Error", "server_error", "", "engine_error", &e),
+            Err(_) => return send_structured_error(stream, "504 Gateway Timeout", "server_error", "", "timeout", "4-node GLP unload timeout"),
         }
     }
     let removed = state.plugins.lock().unwrap().remove_glp(&target.id.to_string()).unwrap_or(target);
@@ -11275,7 +11336,7 @@ fn dispatch_http_request(
         ("GET", p) if p.starts_with("/v1/responses/") => {
             let rid = &p["/v1/responses/".len()..];
             if rid.is_empty() || rid.contains('/') {
-                send_http(write_stream, "400 Bad Request", "application/json", "{\"error\":\"invalid response id\"}")
+                send_structured_error(write_stream, "400 Bad Request", "invalid_request_error", "response_id", "invalid_parameter", "invalid response id")
             } else {
                 handle_responses_get(write_stream, state, rid)
             }
@@ -11283,7 +11344,7 @@ fn dispatch_http_request(
         ("DELETE", p) if p.starts_with("/v1/responses/") => {
             let rid = &p["/v1/responses/".len()..];
             if rid.is_empty() || rid.contains('/') {
-                send_http(write_stream, "400 Bad Request", "application/json", "{\"error\":\"invalid response id\"}")
+                send_structured_error(write_stream, "400 Bad Request", "invalid_request_error", "response_id", "invalid_parameter", "invalid response id")
             } else {
                 handle_responses_delete(write_stream, state, rid)
             }
@@ -13196,6 +13257,36 @@ mod tests {
         assert_eq!(txt.matches(IMG_SENTINEL).count(), 2);
         // When vision is disabled, video blocks fail closed with a clear error
         assert!(extract_multimodal_content(Some(&msg), false).is_err());
+
+        // Issue #88: malformed image content blocks fail closed across Chat, Responses & Anthropic
+        for bad in [
+            r#"{"type":"image_url","image_url":{}}"#,
+            r#"{"type":"image_url"}"#,
+            r#"{"type":"image_url","image_url":{"url":null}}"#,
+            r#"{"type":"image_url","image_url":{"url":123}}"#,
+            r#"{"type":"input_image"}"#,
+            r#"{"type":"image","source":{}}"#,
+            r#"{"type":"image"}"#,
+        ] {
+            let arr = parse_json(&format!("[{bad}]")).unwrap();
+            assert!(extract_multimodal_content(Some(&arr), true).is_err(), "must reject {bad}");
+        }
+        let anth = parse_json(r#"{"messages":[{"role":"user","content":[{"type":"image"}]}]}"#).unwrap();
+        assert!(parse_anthropic_messages(&anth, true).is_err());
+
+        // Issue #92: per-request image cap triggers before decoding
+        let too_many = format!("[{}]", vec![format!(r#"{{"type":"image_url","image_url":{{"url":"{PNG_1X1}"}}}}"#); 65].join(","));
+        let err = extract_multimodal_content(Some(&parse_json(&too_many).unwrap()), true).unwrap_err();
+        assert!(err.contains("too many images"), "unexpected err: {err}");
+
+        // Issue #90 & #97: fail closed on n>1, non-empty logit_bias, non-zero min_p, invalid/overlong stop
+        let v = |s: &str| parse_json(s).unwrap();
+        assert!(validate_sampling_request(&v(r#"{"n":1,"logit_bias":{},"min_p":0,"stop":["a","b"]}"#), false).is_ok());
+        assert_eq!(validate_sampling_request(&v(r#"{"n":2}"#), false).unwrap_err().0, "n");
+        assert_eq!(validate_sampling_request(&v(r#"{"logit_bias":{"1":5}}"#), false).unwrap_err().0, "logit_bias");
+        assert_eq!(validate_sampling_request(&v(r#"{"min_p":0.1}"#), false).unwrap_err().0, "min_p");
+        assert_eq!(validate_sampling_request(&v(r#"{"stop":[123]}"#), false).unwrap_err().0, "stop");
+        assert_eq!(validate_sampling_request(&v(r#"{"stop":["1","2","3","4","5","6","7","8","9"]}"#), false).unwrap_err().0, "stop");
     }
 
     #[test]

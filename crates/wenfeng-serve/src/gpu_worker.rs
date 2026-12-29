@@ -2467,6 +2467,27 @@ fn pop_vision_microbatch(
     (wave, wave_dups)
 }
 
+/// Resolves within-wave duplicate image spans directly from the embeddings just pushed for this wave
+/// (so `WENFENG_VISION_LRU_MB=0` never silently drops duplicates), falling back to the LRU only for
+/// cross-request reuse and returning `Err` instead of silently dropping on miss.
+fn append_wave_dup_spans(
+    spans: &mut Vec<(usize, usize, Arc<Vec<u16>>)>,
+    wave_start: usize,
+    wave_keys: &[([u64; 2], usize)],
+    dups: &[(usize, usize, [u64; 2])],
+) -> Result<(), String> {
+    for &(pos, n_tok, hash) in dups {
+        let emb = wave_keys
+            .iter()
+            .position(|&(h, n)| h == hash && n == n_tok)
+            .map(|i| Arc::clone(&spans[wave_start + i].2))
+            .or_else(|| crate::vision::vision_embed_cache_get(hash, n_tok))
+            .ok_or_else(|| format!("vision duplicate span pos={pos} n_tok={n_tok} missing from wave and LRU"))?;
+        spans.push((pos, n_tok, emb));
+    }
+    Ok(())
+}
+
 pub fn spawn_gpu_coordinator(
     mut engine: ResidentClusterEngine,
     kv_pool: Arc<Mutex<PagedKvPool>>,
@@ -2748,7 +2769,7 @@ pub fn spawn_gpu_coordinator(
             }
             // Event-driven adaptive idle-to-burst coalesce (`WENFENG_BURST_HOLD_MS`, default 3ms, 0=off):
             // Uses `rx.recv_timeout` so arriving peers wake immediately with zero fixed sleep waste,
-            // coalescing C=2..C=32 bursts up to 10ms into one packed `LM_HEAD_SLOT_ENDS` batch.
+            // coalescing C=2..C=32 bursts within `WENFENG_BURST_HOLD_MS` into one `LM_HEAD_SLOT_ENDS` batch.
             if was_empty
                 && burst_hold_ms > 0
                 && active.len() < 32
@@ -2860,20 +2881,22 @@ pub fn spawn_gpu_coordinator(
                     match engine.encode_image_spans_dp_head(&refs) {
                         Ok(encoded_list) => {
                             let j = &mut active[vidx];
+                            let wave_start = j.vision_spans.len();
+                            let mut wave_keys: Vec<([u64; 2], usize)> = Vec::with_capacity(wave.len());
                             for ((pos, hash, img), emb) in wave.into_iter().zip(encoded_list.into_iter()) {
                                 let n_tok = img.total_llm_tokens();
                                 let arc_emb = Arc::new(emb);
                                 crate::vision::vision_embed_cache_put(hash, n_tok, Arc::clone(&arc_emb));
+                                wave_keys.push((hash, n_tok));
                                 j.vision_spans.push((pos, n_tok, arc_emb));
                             }
-                            for (pos, n_tok, hash) in wave_dups {
-                                if let Some(cached) = crate::vision::vision_embed_cache_get(hash, n_tok) {
-                                    j.vision_spans.push((pos, n_tok, cached));
+                            if let Err(e) = append_wave_dup_spans(&mut j.vision_spans, wave_start, &wave_keys, &wave_dups) {
+                                vis_failed = Some(e);
+                            } else {
+                                j.last_prefill_progress = Instant::now();
+                                if has_ready_decode {
+                                    skip_prefill_this_tick = true;
                                 }
-                            }
-                            j.last_prefill_progress = Instant::now();
-                            if has_ready_decode {
-                                skip_prefill_this_tick = true;
                             }
                         }
                         Err(e) => {
@@ -7118,6 +7141,13 @@ mod fatal_tests {
         spans.sort_by_key(|&(pos, _, _)| pos);
         let positions: Vec<usize> = spans.iter().map(|&(p, _, _)| p).collect();
         assert_eq!(positions, vec![10, 20, 30, 40, 50, 60]);
+
+        // Issue #86: duplicate spans must resolve from just-encoded wave without touching LRU cache.
+        let mut s2 = vec![(10usize, 4usize, Arc::new(vec![7u16; 4]))];
+        super::append_wave_dup_spans(&mut s2, 0, &[([11, 22], 4)], &[(30, 4, [11, 22]), (40, 4, [11, 22])]).unwrap();
+        assert_eq!(s2.len(), 3);
+        assert!(Arc::ptr_eq(&s2[0].2, &s2[1].2) && Arc::ptr_eq(&s2[0].2, &s2[2].2));
+        assert!(super::append_wave_dup_spans(&mut s2, 0, &[([11, 22], 4)], &[(50, 4, [99, 88])]).is_err());
     }
 
     #[test]

@@ -161,6 +161,37 @@ impl Default for SlotSampleCfg {
     }
 }
 
+/// Shared predicate for full-vocab GPU Gumbel-Max sampling (used by both cold prefill and exact replay).
+#[inline]
+fn is_gpu_gumbel_cfg(c: &SlotSampleCfg) -> bool {
+    c.temperature > 0.0 && c.top_k <= 0 && (!c.top_p.is_finite() || c.top_p >= 0.9999)
+}
+
+#[inline]
+fn replay_sample_mode(c: &SlotSampleCfg) -> i32 {
+    if c.temperature <= 0.0 || c.top_k == 1 {
+        0
+    } else if is_gpu_gumbel_cfg(c) {
+        2
+    } else {
+        1
+    }
+}
+
+fn check_vision_config_agreement(peers: &[u8; 8]) -> Result<(), String> {
+    let base = (peers[0], peers[1]);
+    for r in 1..4 {
+        let cur = (peers[r * 2], peers[r * 2 + 1]);
+        if cur != base {
+            return Err(format!(
+                "WENFENG_VISION/WENFENG_VISION_DP mismatch: rank0=(vision={}, dp={}), rank{r}=(vision={}, dp={}); set identical values on all 4 nodes",
+                base.0, base.1, cur.0, cur.1
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 fn splitmix64_f32_u24(mut x: u64) -> f32 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -287,6 +318,8 @@ fn collect_local_agree_fingerprint(cfg: &ClusterNodeConfig) -> ClusterAgreeFinge
         || (mode_turbo && std::env::var("WENFENG_PREFILL_QUEST").as_deref() != Ok("0"));
     let idx_2lvl = std::env::var("WENFENG_IDX_2LVL").as_deref() == Ok("1");
     let vmm_kv = std::env::var("WENFENG_VMM_KV").as_deref() != Ok("0");
+    let vision_on = std::env::var("WENFENG_VISION").as_deref() != Ok("0");
+    let vision_dp = vision_on && std::env::var("WENFENG_VISION_DP").as_deref() != Ok("0");
     let mut flags = 0u64;
     for (bit, on) in [
         (0u32, mode_turbo),
@@ -294,10 +327,12 @@ fn collect_local_agree_fingerprint(cfg: &ClusterNodeConfig) -> ClusterAgreeFinge
         (2, prefill_quest),
         (3, idx_2lvl),
         (4, env.seg_graph),
-        (5, true),  // ag4_on
+        (5, true), // ag4_on
+        (6, vision_on),
         (7, true),  // w2_f16_band_on
         (8, false), // w2_det_i32
         (9, env.chain2_on),
+        (10, vision_dp),
         (12, true), // smallm_tc
         (13, true), // async_mhc
         (14, vmm_kv),
@@ -1103,8 +1138,15 @@ impl ResidentClusterEngine {
             // all 4 GB10 GPUs while yielding to active text decode between 4-image micro-batches!
             let mut vision_ctx: *mut std::ffi::c_void = ptr::null_mut();
             let mut vision_dp_enabled = false;
-            if std::env::var("WENFENG_VISION").as_deref() != Ok("0") {
-                let want_dp = std::env::var("WENFENG_VISION_DP").as_deref() != Ok("0");
+            let vision_enabled = std::env::var("WENFENG_VISION").as_deref() != Ok("0");
+            let want_dp = vision_enabled && std::env::var("WENFENG_VISION_DP").as_deref() != Ok("0");
+            {
+                let mut peers = [0u8; 8];
+                ring.allgather_bytes(&[vision_enabled as u8, want_dp as u8], &mut peers)
+                    .map_err(|rc| format!("vision config agreement allgather failed rc={rc}"))?;
+                check_vision_config_agreement(&peers)?;
+            }
+            if vision_enabled {
                 let t_vis = Instant::now();
                 let mut vis_buf: Vec<u8> = Vec::new();
                 if cfg.rank == 0 && pack.is_hf_head() {
@@ -1365,19 +1407,36 @@ impl ResidentClusterEngine {
 
     /// 0-Layer `< 1.5 ms` Exact-Hit TTFT Replay: runs ONLY the TP4 LM head on `d_last_hidden_snap[snap_id]`!
     pub fn replay_lm_head_snap_head(&mut self, snap_id: i32, sample_cfg: SlotSampleCfg) -> Result<i32, String> {
-        let mode: i32 = if sample_cfg.temperature <= 0.0 || sample_cfg.top_k == 1 { 0 } else { 1 };
+        let mode = replay_sample_mode(&sample_cfg);
+        let inv_temp = if mode == 2 && sample_cfg.temperature.is_finite() {
+            1.0f32 / sample_cfg.temperature.clamp(1e-4, 4.0)
+        } else {
+            0.0f32
+        };
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&CMD_OP_LM_HEAD_REPLAY.to_le_bytes());
         hdr[4..8].copy_from_slice(&snap_id.to_le_bytes());
         hdr[8..12].copy_from_slice(&mode.to_le_bytes());
+        hdr[12..16].copy_from_slice(&inv_temp.to_le_bytes());
         self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd LM_HEAD_REPLAY rc={e}"))?;
-        self.execute_lm_head_replay_local(snap_id, mode, sample_cfg)
+        if mode == 2 {
+            let mut seed_b = sample_cfg.seed.to_le_bytes();
+            self.ring.bcast_cmd(&mut seed_b).map_err(|e| format!("bcast_cmd LM_HEAD_REPLAY seed rc={e}"))?;
+        }
+        self.execute_lm_head_replay_local(snap_id, mode, sample_cfg, inv_temp, sample_cfg.seed)
     }
 
-    fn execute_lm_head_replay_local(&mut self, snap_id: i32, mode: i32, sample_cfg: SlotSampleCfg) -> Result<i32, String> {
+    fn execute_lm_head_replay_local(
+        &mut self,
+        snap_id: i32,
+        mode: i32,
+        sample_cfg: SlotSampleCfg,
+        replay_inv_temp: f32,
+        replay_seed: u64,
+    ) -> Result<i32, String> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (snap_id, mode, sample_cfg);
+            let _ = (snap_id, mode, sample_cfg, replay_inv_temp, replay_seed);
             return Err("replay_lm_head_snap requires Linux CUDA build".to_string());
         }
         #[cfg(target_os = "linux")]
@@ -1411,20 +1470,21 @@ impl ResidentClusterEngine {
                 }
                 return Ok(sample_top256_exact(&mut cands, sample_cfg));
             }
+            // Unified 1-score AllGather path for both mode=0 (greedy argmax) and mode=2 (full-vocab GPU Gumbel).
             let mut loc_id = 0i32;
             let mut loc_lg = 0.0f32;
             let rc = unsafe {
                 wenfeng_kernels::nr_engine_lm_head_replay_snap(
-                    self.gpu, snap_id, 0, 0.0, 0, &mut loc_id, &mut loc_lg,
+                    self.gpu, snap_id, mode, replay_inv_temp, replay_seed, &mut loc_id, &mut loc_lg,
                 )
             };
-            if rc != 0 { return Err(format!("lm_head_replay argmax rc={rc}")); }
+            if rc != 0 { return Err(format!("lm_head_replay mode={mode} rc={rc}")); }
             let mut send_b = [0u8; 8];
             let global_id = if loc_id >= 0 { self.rank * (VOCAB_LOCAL as i32) + loc_id } else { -1 };
             send_b[0..4].copy_from_slice(&global_id.to_le_bytes());
             send_b[4..8].copy_from_slice(&loc_lg.to_le_bytes());
             let mut recv_4x = [0u8; 32];
-            self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG replay argmax rc={e}"))?;
+            self.ring.allgather_bytes(&send_b, &mut recv_4x).map_err(|e| format!("AG replay mode={mode} rc={e}"))?;
             let mut best_id = -1i32;
             let mut best_lg = f32::NEG_INFINITY;
             let mut any_bad = false;
@@ -2520,7 +2580,6 @@ impl ResidentClusterEngine {
     }
 
     /// Runs 3-layer D-Spark + Markov Head drafting (`blk` = 5 or 7 tokens) with optional Coupled Gumbel-Max (`KL=0`).
-    /// Returns the global hot-vocab token ID boundary (e.g. `49152`), or `0` if hot-vocab is disabled.
     pub fn dspark_draft_head_k_sampled(
         &mut self,
         slot: i32,
@@ -3678,7 +3737,14 @@ impl ResidentClusterEngine {
                 CMD_OP_LM_HEAD_REPLAY => {
                     let snap_id = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
                     let mode = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
-                    let _ = self.execute_lm_head_replay_local(snap_id, mode, SlotSampleCfg::default())?;
+                    let inv_temp = f32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                    let mut seed = 0u64;
+                    if mode == 2 {
+                        let mut seed_b = [0u8; 8];
+                        self.ring.bcast_cmd(&mut seed_b).map_err(|e| format!("worker recv LM_HEAD_REPLAY seed rc={e}"))?;
+                        seed = u64::from_le_bytes(seed_b);
+                    }
+                    let _ = self.execute_lm_head_replay_local(snap_id, mode, SlotSampleCfg::default(), inv_temp, seed)?;
                 }
                 CMD_OP_COPY_KV_PAGES => {
                     let n = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
@@ -5012,7 +5078,7 @@ impl ResidentClusterEngine {
                 // P0-5 Fix: est_out_m >= 1 activates 0-ULP Certified MXFP6/MXFP4 Gumbel-Max (out_m <= 16 -> -0.80 ms/step)!
                 let can_gpu_gumbel = est_out_m >= 1
                     && cfgs.len() >= est_out_m
-                    && cfgs[..est_out_m].iter().all(|c| c.temperature > 0.0 && c.top_k <= 0 && (!c.top_p.is_finite() || c.top_p >= 0.9999));
+                    && cfgs[..est_out_m].iter().all(is_gpu_gumbel_cfg);
                 if can_gpu_gumbel {
                     let mut inv_temps = Vec::with_capacity(est_out_m);
                     let mut seeds = Vec::with_capacity(est_out_m);
@@ -6776,6 +6842,24 @@ mod spec_sampling_tests {
         let model_drift = ClusterAgreeFingerprint { model_index_hash: 0x1234_5678_9abc_def1, ..base };
         let err = verify_wfc2_frame(2, &frame, &model_drift).unwrap_err();
         assert!(err.contains("model.safetensors.index.json mismatch"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn test_replay_sample_mode_and_vision_agreement() {
+        let c = |t: f32, p: f32, k: i32| SlotSampleCfg { temperature: t, top_p: p, top_k: k, seed: 7 };
+        assert_eq!(replay_sample_mode(&c(0.0, 1.0, 0)), 0);
+        assert_eq!(replay_sample_mode(&c(2.0, 1.0, 1)), 0);
+        assert_eq!(replay_sample_mode(&c(2.0, 1.0, 0)), 2);
+        assert_eq!(replay_sample_mode(&c(0.7, 0.9999, 0)), 2);
+        assert_eq!(replay_sample_mode(&c(2.0, 0.95, 0)), 1);
+        assert_eq!(replay_sample_mode(&c(2.0, 1.0, 40)), 1);
+
+        assert!(check_vision_config_agreement(&[1, 1, 1, 1, 1, 1, 1, 1]).is_ok());
+        assert!(check_vision_config_agreement(&[0, 0, 0, 0, 0, 0, 0, 0]).is_ok());
+        let e1 = check_vision_config_agreement(&[1, 1, 1, 1, 0, 0, 1, 1]).unwrap_err();
+        assert!(e1.contains("WENFENG_VISION") && e1.contains("rank2"));
+        let e2 = check_vision_config_agreement(&[1, 1, 1, 1, 1, 1, 1, 0]).unwrap_err();
+        assert!(e2.contains("WENFENG_VISION_DP") && e2.contains("rank3"));
     }
 }
 

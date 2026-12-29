@@ -1,8 +1,9 @@
 # NLL / ΔNLL / Spread & Adapter-KL Provenance (Audit Item 35)
 
 Base: WenFeng v1.9.2 `158dd5f` (2026-12-25), carried forward unchanged through v1.10.0; the audit
-was originally written against v1.8.0 `1ca8c09`, and the §0 NLL section is unchanged through
-v1.9.0–v1.10.0. Scope: README §0 `POST /v1/nll` precision table, the `spread=0.00000000` /
+was originally written against v1.8.0 `1ca8c09` (note: historical README `§0`/`§2A` tables referenced
+below were streamlined in the v1.23.0 README rewrite, while the `/v1/nll` endpoint and this provenance
+ledger remain unchanged). Scope: historical README §0 `POST /v1/nll` precision table, the `spread=0.00000000` /
 determinism statements, and the adapter-card `KL` figures. This note adds provenance only; it
 does not change behavior or any measured number.
 
