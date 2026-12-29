@@ -875,21 +875,37 @@ fn qualified_tool_name(name: &str, ns_val: Option<&JsonVal>) -> String {
     }
 }
 
+/// Returns true when a `tools` element is a built-in/server tool descriptor (e.g. OpenAI
+/// Responses `{"type":"web_search"}` / `{"type":"computer_use_preview"}` / `{"type":"code_interpreter"}`
+/// / `{"type":"file_search"}` / `{"type":"local_shell"}` / `{"type":"apply_patch"}` / `{"type":"mcp", ...}`)
+/// that legitimately identifies itself via non-empty `"type"` (other than `"function"`/`"custom"`)
+/// rather than a callable function `"name"`.
+#[inline]
+fn is_builtin_typed_tool(item: &JsonVal) -> bool {
+    matches!(
+        item.get("type").and_then(|v| v.as_str()),
+        Some(t) if !t.is_empty() && !matches!(t, "function" | "custom")
+    ) && item.get("function").is_none()
+}
+
+#[inline]
+fn tool_raw_name(item: &JsonVal) -> Option<&str> {
+    item.get("function")
+        .unwrap_or(item)
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|n| !n.is_empty())
+}
+
 fn extract_tool_names(tools_arr: &[JsonVal]) -> Vec<String> {
     let mut names = Vec::new();
     for item in tools_arr {
         let fn_obj = item.get("function").unwrap_or(item);
         let ns_val = item.get("namespace").or_else(|| fn_obj.get("namespace"));
-        if let Some(raw_n) = fn_obj
-            .get("name")
-            .and_then(|v| v.as_str())
-            .or_else(|| item.get("name").and_then(|v| v.as_str()))
-        {
-            if !raw_n.is_empty() {
-                let qn = qualified_tool_name(raw_n, ns_val);
-                if !names.contains(&qn) {
-                    names.push(qn);
-                }
+        if let Some(raw_n) = tool_raw_name(item) {
+            let qn = qualified_tool_name(raw_n, ns_val);
+            if !names.contains(&qn) {
+                names.push(qn);
             }
         }
     }
@@ -3365,6 +3381,11 @@ fn configure_tools_for_request(
     // and Python `json.dumps` formatting:
     let mut flat_schemas = Vec::with_capacity(arr.len());
     for item in arr {
+        let Some(raw_name) = tool_raw_name(item) else {
+            // Skip nameless hosted/built-in tool descriptors (e.g. `{"type":"web_search"}`)
+            // so they are never interpolated as broken nameless schemas into `## Tools`.
+            continue;
+        };
         let fn_val = item.get("function").unwrap_or(item);
         let ns_val = item.get("namespace").or_else(|| fn_val.get("namespace"));
         if let Some(fn_obj) = fn_val.as_obj() {
@@ -3380,9 +3401,7 @@ fn configure_tools_for_request(
                     schema.insert(k.clone(), v.clone());
                 }
             }
-            if let Some(raw_name) = fn_obj.get("name").and_then(|v| v.as_str()) {
-                schema.insert("name".into(), JsonVal::Str(qualified_tool_name(raw_name, ns_val)));
-            }
+            schema.insert("name".into(), JsonVal::Str(qualified_tool_name(raw_name, ns_val)));
             if let Some(ns_desc) = ns_val
                 .and_then(|n| n.get("description"))
                 .and_then(|d| d.as_str())
@@ -3395,6 +3414,18 @@ fn configure_tools_for_request(
         } else {
             flat_schemas.push(fn_val.to_python_json_string());
         }
+    }
+    if flat_schemas.is_empty() {
+        let had_prior_tools = messages
+            .iter()
+            .any(|m| m.role == "tool" || m.dsml_calls.is_some() || !m.tool_call_ids.is_empty());
+        if tc_mode == ToolChoiceMode::None || had_prior_tools {
+            inject_system_note(
+                messages,
+                "Tool calling is disabled for this turn (tool_choice=\"none\", no tools available). Do NOT call or simulate any tools and do NOT output tool_calls JSON, XML <invoke>, or DSML tags; directly explain in plain text if a requested action requires unavailable tools.",
+            );
+        }
+        return (false, Vec::new());
     }
     let directive = match &tc_mode {
         ToolChoiceMode::Required => {
@@ -4057,12 +4088,7 @@ fn validate_sampling_request_ex(
                         "each tools element must be a JSON object",
                     ));
                 }
-                let fn_val = item.get("function").unwrap_or(item);
-                let has_name = fn_val
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|n| !n.is_empty());
-                if !has_name {
+                if tool_raw_name(item).is_none() && !is_builtin_typed_tool(item) {
                     return Err((
                         "tools",
                         "each tools element requires a non-empty string 'name' (inside 'function' or at top level)",
@@ -14618,5 +14644,32 @@ mod tests {
         assert_eq!(crate::scheduler::effective_max_context_tokens_from(Some("100")), 4_096);
         assert_eq!(crate::scheduler::effective_max_context_tokens_from(Some("99999999")), 1_048_576);
         assert_eq!(crate::scheduler::effective_max_context_tokens_from(Some("abc")), 1_048_576);
+    }
+
+    #[test]
+    fn test_tools_validation_accepts_builtin_typed_and_flat_responses_tools() {
+        let v = |s: &str| parse_json(s).unwrap();
+        // Built-in typed server/Responses tools without `name` are accepted and skipped in local ## Tools.
+        let req_builtin = v(r#"{"tools":[{"type":"web_search"},{"type":"web_search_preview"},{"type":"local_shell"},{"type":"function","name":"run_cmd","parameters":{"type":"object"}}]}"#);
+        assert!(validate_sampling_request(&req_builtin, false).is_ok());
+        let mut msgs = vec![ChatMessage::text("user", "check status")];
+        let (has_t, names) = configure_tools_for_request(&req_builtin, &mut msgs);
+        assert!(has_t);
+        assert_eq!(names, vec!["run_cmd".to_string()]);
+        assert!(msgs[0].content.contains("run_cmd") && !msgs[0].content.contains("web_search"));
+
+        // Built-in-only tools array stays valid (no 400) and cleanly disables local tool calling.
+        let req_only_bi = v(r#"{"tools":[{"type":"web_search"}]}"#);
+        assert!(validate_sampling_request(&req_only_bi, false).is_ok());
+        let mut msgs2 = vec![ChatMessage::text("user", "hi")];
+        let (has_t2, names2) = configure_tools_for_request(&req_only_bi, &mut msgs2);
+        assert!(!has_t2 && names2.is_empty());
+
+        // Malformed tools (including explicit function:null) still fail closed with 400.
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[123]}"#), false).unwrap_err().0, "tools");
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{}]}"#), false).unwrap_err().0, "tools");
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{}}]}"#), false).unwrap_err().0, "tools");
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":null,"name":"x"}]}"#), false).unwrap_err().0, "tools");
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"custom"}]}"#), false).unwrap_err().0, "tools");
     }
 }

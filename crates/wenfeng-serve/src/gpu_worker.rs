@@ -3990,7 +3990,7 @@ pub fn spawn_gpu_coordinator(
                 let has_ultra_normal = normal_dec.iter().any(|&i| active[i].history.len() > crate::scheduler::ULTRA_LONG_CTX_TOKENS);
                 let dec_indices = if has_short_normal && has_ultra_normal {
                     ultra_long_dec_tick = ultra_long_dec_tick.wrapping_add(1);
-                    if ultra_long_dec_tick % 3 == 0 {
+                    if ultra_long_dec_tick % 2 == 0 {
                         normal_dec.into_iter().filter(|&i| active[i].history.len() > crate::scheduler::ULTRA_LONG_CTX_TOKENS).collect()
                     } else {
                         normal_dec.into_iter().filter(|&i| active[i].history.len() <= crate::scheduler::ULTRA_LONG_CTX_TOKENS).collect()

@@ -2497,7 +2497,7 @@ impl ResidentClusterEngine {
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok())
                     .map(|ms| ms.clamp(80, 1000).saturating_mul(1000))
-                    .unwrap_or(620_000)
+                    .unwrap_or(300_000)
             });
             let max_pos_sp = positions.iter().copied().max().unwrap_or(0) as usize;
             let eff_target_us = if max_pos_sp > 262_144 { target_us.min(220_000) } else { target_us };
