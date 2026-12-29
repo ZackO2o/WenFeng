@@ -5643,19 +5643,43 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     }
 }
 
+/// Parses `/v1/tokenize` input fail-closed: accepts `prompt`, `content` or `text` (string or
+/// content-block array via `extract_content_text`) and rejects missing/empty prompts or a
+/// non-boolean `add_special_tokens` instead of silently tokenizing an empty string.
+fn parse_tokenize_input(
+    val: &JsonVal,
+) -> Result<(String, bool), (&'static str, &'static str, &'static str)> {
+    let add_special = match val.get("add_special_tokens") {
+        None | Some(JsonVal::Null) => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => return Err(("add_special_tokens", "invalid_parameter", "add_special_tokens must be a boolean")),
+        },
+    };
+    let raw = val
+        .get("prompt")
+        .or_else(|| val.get("content"))
+        .or_else(|| val.get("text"));
+    let Some(raw) = raw else {
+        return Err(("prompt", "missing_parameter", "missing prompt, content or text"));
+    };
+    let prompt = extract_content_text(Some(raw));
+    if prompt.is_empty() {
+        return Err(("prompt", "invalid_parameter", "prompt must be non-empty"));
+    }
+    Ok((prompt, add_special))
+}
+
 fn handle_tokenize(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
         return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
-    let add_special = val
-        .get("add_special_tokens")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let prompt = val
-        .get("prompt")
-        .or_else(|| val.get("content"))
-        .map(|v| extract_content_text(Some(v)))
-        .unwrap_or_default();
+    let (prompt, add_special) = match parse_tokenize_input(&val) {
+        Ok(x) => x,
+        Err((param, code, msg)) => {
+            return send_structured_error(stream, "400 Bad Request", "invalid_request_error", param, code, msg);
+        }
+    };
     let ids = state.tok.encode(&prompt, add_special);
     let mut arr = String::with_capacity(ids.len() * 7 + 2);
     arr.push('[');
@@ -13529,5 +13553,26 @@ mod tests {
             assert!(!sse_wire_is_idle(), "active stream must emit zero redundant heartbeats");
             *c.borrow_mut() = prev;
         });
+    }
+
+    #[test]
+    fn test_tokenize_input_fails_closed_and_accepts_aliases() {
+        let v = |s: &str| parse_json(s).unwrap();
+        assert_eq!(parse_tokenize_input(&v(r#"{}"#)).unwrap_err().0, "prompt");
+        assert_eq!(parse_tokenize_input(&v(r#"{"prompt":null}"#)).unwrap_err().0, "prompt");
+        assert_eq!(parse_tokenize_input(&v(r#"{"prompt":123}"#)).unwrap_err().0, "prompt");
+        assert_eq!(parse_tokenize_input(&v(r#"{"prompt":""}"#)).unwrap_err().1, "invalid_parameter");
+        assert_eq!(parse_tokenize_input(&v(r#"{"text":"hello"}"#)).unwrap().0, "hello");
+        assert_eq!(parse_tokenize_input(&v(r#"{"prompt":"hello"}"#)).unwrap().0, "hello");
+        assert_eq!(parse_tokenize_input(&v(r#"{"content":"hello"}"#)).unwrap().0, "hello");
+        assert_eq!(
+            parse_tokenize_input(&v(r#"{"content":[{"type":"text","text":"hello"}]}"#)).unwrap().0,
+            "hello"
+        );
+        assert_eq!(
+            parse_tokenize_input(&v(r#"{"prompt":"hi","add_special_tokens":"yes"}"#)).unwrap_err().0,
+            "add_special_tokens"
+        );
+        assert_eq!(parse_tokenize_input(&v(r#"{"prompt":"hi","add_special_tokens":true}"#)).unwrap().1, true);
     }
 }
