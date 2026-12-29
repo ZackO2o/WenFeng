@@ -278,6 +278,28 @@ fn fnv1a_file_or_zero(path: &str) -> u64 {
     }
 }
 
+/// Validates that all four ranks agree on vision configuration before any vision collective.
+///
+/// `peers` is the 4×2-byte allgather result: `[vision_enabled, vision_dp]` per rank.
+/// `bcast_cmd` never times out when idle, so a rank mismatch (`WENFENG_VISION` or
+/// `WENFENG_VISION_DP` set on only some nodes) would otherwise leave the cluster hanging
+/// silently in boot: rank 0 and workers enter different `bcast_cmd` sequences. The WFC2
+/// startup agreement frame has no vision bits, so this dedicated allgather makes every rank
+/// fail fast with one clear message instead.
+fn check_vision_config_agreement(peers: &[u8; 8]) -> Result<(), String> {
+    let base = (peers[0], peers[1]);
+    for r in 1..4 {
+        let cur = (peers[r * 2], peers[r * 2 + 1]);
+        if cur != base {
+            return Err(format!(
+                "WENFENG_VISION/WENFENG_VISION_DP mismatch across ranks: rank0=(vision={}, dp={}), rank{r}=(vision={}, dp={}); set identical values on all 4 nodes",
+                base.0, base.1, cur.0, cur.1
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn collect_local_agree_fingerprint(cfg: &ClusterNodeConfig) -> ClusterAgreeFingerprint {
     let env = rt_env();
@@ -1103,8 +1125,21 @@ impl ResidentClusterEngine {
             // all 4 GB10 GPUs while yielding to active text decode between 4-image micro-batches!
             let mut vision_ctx: *mut std::ffi::c_void = ptr::null_mut();
             let mut vision_dp_enabled = false;
-            if std::env::var("WENFENG_VISION").as_deref() != Ok("0") {
-                let want_dp = std::env::var("WENFENG_VISION_DP").as_deref() != Ok("0");
+            let vision_enabled = std::env::var("WENFENG_VISION").as_deref() != Ok("0");
+            let want_dp = vision_enabled && std::env::var("WENFENG_VISION_DP").as_deref() != Ok("0");
+            {
+                // Fail fast if the four ranks disagree on WENFENG_VISION / WENFENG_VISION_DP.
+                // Without this check, rank 0 and the workers enter different bcast_cmd sequences
+                // (bcast_cmd never times out when idle) and the cluster hangs silently in boot;
+                // the WFC2 agreement frame has no vision bits. allgather_bytes lets every rank
+                // detect the mismatch and exit with a single clear error.
+                let local = [vision_enabled as u8, want_dp as u8];
+                let mut peers = [0u8; 8];
+                ring.allgather_bytes(&local, &mut peers)
+                    .map_err(|rc| format!("vision config agreement allgather failed rc={rc}"))?;
+                check_vision_config_agreement(&peers)?;
+            }
+            if vision_enabled {
                 let t_vis = Instant::now();
                 let mut vis_buf: Vec<u8> = Vec::new();
                 if cfg.rank == 0 && pack.is_hf_head() {
@@ -6776,6 +6811,21 @@ mod spec_sampling_tests {
         let model_drift = ClusterAgreeFingerprint { model_index_hash: 0x1234_5678_9abc_def1, ..base };
         let err = verify_wfc2_frame(2, &frame, &model_drift).unwrap_err();
         assert!(err.contains("model.safetensors.index.json mismatch"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn test_vision_config_startup_agreement_rejects_env_mismatch() {
+        // All ranks enabled + DP on; all ranks disabled — both agree.
+        assert!(check_vision_config_agreement(&[1, 1, 1, 1, 1, 1, 1, 1]).is_ok());
+        assert!(check_vision_config_agreement(&[0, 0, 0, 0, 0, 0, 0, 0]).is_ok());
+        // A worker with WENFENG_VISION=0 (or vision disabled on rank 0) must fail fast.
+        let err = check_vision_config_agreement(&[1, 1, 1, 1, 0, 0, 1, 1]).unwrap_err();
+        assert!(err.contains("WENFENG_VISION"), "unexpected err: {err}");
+        assert!(err.contains("rank2"), "unexpected err: {err}");
+        // A worker with WENFENG_VISION_DP=0 while rank 0 has DP on must fail fast.
+        let err = check_vision_config_agreement(&[1, 1, 1, 1, 1, 1, 1, 0]).unwrap_err();
+        assert!(err.contains("WENFENG_VISION_DP"), "unexpected err: {err}");
+        assert!(err.contains("rank3"), "unexpected err: {err}");
     }
 }
 
