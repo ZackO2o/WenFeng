@@ -973,12 +973,14 @@ impl Drop for SlotLease {
 pub const MAX_MODEL_CONTEXT: usize = 1_048_576;
 pub const ULTRA_LONG_CTX_TOKENS: usize = 262_144;
 
-pub fn effective_max_context_tokens() -> usize {
-    std::env::var("WENFENG_MAX_CONTEXT_TOKENS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
+fn effective_max_context_tokens_from(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.parse::<usize>().ok())
         .map(|v| v.clamp(4096, MAX_MODEL_CONTEXT))
         .unwrap_or(MAX_MODEL_CONTEXT)
+}
+
+pub fn effective_max_context_tokens() -> usize {
+    effective_max_context_tokens_from(std::env::var("WENFENG_MAX_CONTEXT_TOKENS").ok().as_deref())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3667,5 +3669,14 @@ mod tests {
         drop(short_lease);
         drop(lease);
         assert_eq!(sched.ultra_long_inflight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_effective_max_context_tokens_parsing() {
+        assert_eq!(effective_max_context_tokens_from(None), MAX_MODEL_CONTEXT);
+        assert_eq!(effective_max_context_tokens_from(Some("65536")), 65_536);
+        assert_eq!(effective_max_context_tokens_from(Some("1")), 4096);
+        assert_eq!(effective_max_context_tokens_from(Some("99999999")), MAX_MODEL_CONTEXT);
+        assert_eq!(effective_max_context_tokens_from(Some("not-a-number")), MAX_MODEL_CONTEXT);
     }
 }

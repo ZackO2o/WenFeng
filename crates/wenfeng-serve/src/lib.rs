@@ -33,8 +33,9 @@ use gpu_worker::{spawn_gpu_coordinator, GlpShieldVocab, GpuCommand, GpuJob, GpuT
 use grammar::{JsonGrammarFsm, JsonVocabTable};
 use json::{json_escape, parse_json, JsonObj, JsonVal};
 use scheduler::{
-    probe_gpu_telemetry_once, AcquireError, BatchScheduler, GpuTelemetry, PluginBinding, PluginRegistry,
-    SamplingParams, ServerConfig, SlotLease, StatePinError, MAX_MODEL_CONTEXT,
+    effective_max_context_tokens, probe_gpu_telemetry_once, AcquireError, BatchScheduler, GpuTelemetry,
+    PluginBinding, PluginRegistry, SamplingParams, ServerConfig, SlotLease, StatePinError,
+    MAX_MODEL_CONTEXT,
 };
 use context_intel::{distill_context_fail_closed, strip_ambient_noise, DEFAULT_NOISE_TAU_BPB};
 use swarm_ctrl::{
@@ -3617,11 +3618,13 @@ const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 200_000;
 fn max_output_tokens_limit() -> u32 {
     static LIM: OnceLock<u32> = OnceLock::new();
     *LIM.get_or_init(|| {
-        std::env::var("WENFENG_MAX_OUTPUT_TOKENS")
+        let lim = std::env::var("WENFENG_MAX_OUTPUT_TOKENS")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|&v| v >= 1 && v <= MAX_MODEL_CONTEXT as u32)
-            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+        // An operator-lowered context cap must also bound output tokens and metadata.
+        lim.min(effective_max_context_tokens() as u32)
     })
 }
 
@@ -4764,12 +4767,13 @@ fn handle_models(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
     let max_out = max_output_tokens_limit();
     let kv_pages_total = state.sched.cfg.max_kv_pages;
     let kv_capacity_tokens = (kv_pages_total / 5) * 128;
-    let eff_ctx = MAX_MODEL_CONTEXT.min(kv_capacity_tokens);
+    let max_ctx = effective_max_context_tokens();
+    let eff_ctx = max_ctx.min(kv_capacity_tokens);
     let items: Vec<String> = ids
         .iter()
         .map(|id| {
             format!(
-                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"effective_context_tokens\":{eff_ctx},\"kv_pages_total\":{kv_pages_total},\"kv_capacity_tokens\":{kv_capacity_tokens},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"max_thinking_tokens\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"vision_box_2d\":true,\"lora\":true,\"lora_trust_audit\":true,\"glp\":true,\"swarm_fanout\":true,\"swarm_slash\":true,\"priority_queue\":true,\"prefix_pin_ttl\":true,\"confidence_audit\":true,\"context_intel\":true,\"state_hmac_isolation\":true,\"events_sse\":true}}}}",
+                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{max_ctx},\"context_length\":{max_ctx},\"context_window\":{max_ctx},\"max_input_tokens\":{max_ctx},\"effective_context_tokens\":{eff_ctx},\"kv_pages_total\":{kv_pages_total},\"kv_capacity_tokens\":{kv_capacity_tokens},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"max_thinking_tokens\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"vision_box_2d\":true,\"lora\":true,\"lora_trust_audit\":true,\"glp\":true,\"swarm_fanout\":true,\"swarm_slash\":true,\"priority_queue\":true,\"prefix_pin_ttl\":true,\"confidence_audit\":true,\"context_intel\":true,\"state_hmac_isolation\":true,\"events_sse\":true}}}}",
                 json_escape(id)
             )
         })
@@ -4818,7 +4822,7 @@ fn apply_opt_in_context_overflow(
     {
         return;
     }
-    let max_body_tokens = MAX_MODEL_CONTEXT.saturating_sub(reserved_prefix_tokens);
+    let max_body_tokens = effective_max_context_tokens().saturating_sub(reserved_prefix_tokens);
     let mut bytes_per_tok_est = 3.0f64;
     for _round in 0..3 {
         if prompt_ids.len() <= max_body_tokens {
@@ -5665,8 +5669,9 @@ fn handle_tokenize(stream: &mut TcpStream, state: &AppState, body: &str) -> std:
         let _ = write!(arr, "{id}");
     }
     arr.push(']');
+    let max_ctx = effective_max_context_tokens();
     let resp = format!(
-        "{{\"count\":{},\"max_model_len\":1048576,\"tokens\":{arr}}}",
+        "{{\"count\":{},\"max_model_len\":{max_ctx},\"tokens\":{arr}}}",
         ids.len()
     );
     send_http(stream, "200 OK", "application/json", &resp)
