@@ -14,7 +14,8 @@ ExecStopPost=/usr/local/bin/wenfeng-cluster-stop.sh
 Restart=on-failure
 RestartSec=10
 TimeoutStartSec=180
-TimeoutStopSec=75
+# Must exceed max WENFENG_SHUTDOWN_DRAIN_SECS (300s) + 10s GPU worker GracefulShutdown ACK margin (#146)
+TimeoutStopSec=330
 KillMode=process
 StandardOutput=journal
 StandardError=journal

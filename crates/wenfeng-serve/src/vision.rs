@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub const MAX_IMAGE_RAW_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_VIDEO_RAW_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct VisionConfig {
@@ -236,18 +237,18 @@ pub fn detect_safe_video_format(raw: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Enforces a strict 32 MiB download cap, safe container allowlist, and RAII temp-directory cleanup.
-pub fn extract_video_keyframes(src: &ImageSource, max_frames: usize) -> Result<Vec<ImageSource>, String> {
-    const MAX_VIDEO_BYTES: usize = 32 * 1024 * 1024;
-    let raw = fetch_image_bytes(src)?;
+/// Enforces a strict `min(max_raw_bytes, 32 MiB)` download cap, safe container allowlist,
+/// and RAII temp-directory cleanup, returning `(extracted_frames, raw_video_bytes)` so
+/// request-level budgets (`WENFENG_MAX_IMAGE_RAW_MB`) charge the video payload before `ffmpeg` (#144).
+pub fn extract_video_keyframes_bounded(
+    src: &ImageSource,
+    max_frames: usize,
+    max_raw_bytes: usize,
+) -> Result<(Vec<ImageSource>, usize), String> {
+    let raw = fetch_media_bytes_bounded(src, max_raw_bytes, MAX_VIDEO_RAW_BYTES)?;
+    let raw_len = raw.len();
     if raw.is_empty() {
         return Err("video payload is empty".into());
-    }
-    if raw.len() > MAX_VIDEO_BYTES {
-        return Err(format!(
-            "video payload exceeds 32 MiB safety cap ({} bytes)",
-            raw.len()
-        ));
     }
     let fmt = detect_safe_video_format(&raw).ok_or_else(|| {
         "unsupported or unsafe video container (allowed: MP4/MOV, WebM/MKV, AVI, OGG, FLV, MPEG-TS)".to_string()
@@ -332,7 +333,11 @@ pub fn extract_video_keyframes(src: &ImageSource, max_frames: usize) -> Result<V
     if frames.is_empty() {
         return Err("ffmpeg extracted 0 video frames".into());
     }
-    Ok(frames)
+    Ok((frames, raw_len))
+}
+
+pub fn extract_video_keyframes(src: &ImageSource, max_frames: usize) -> Result<Vec<ImageSource>, String> {
+    extract_video_keyframes_bounded(src, max_frames, MAX_VIDEO_RAW_BYTES).map(|(f, _)| f)
 }
 
 #[inline]
@@ -666,7 +671,15 @@ pub fn fetch_image_bytes(src: &ImageSource) -> Result<Vec<u8>, String> {
 }
 
 pub fn fetch_image_bytes_bounded(src: &ImageSource, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let cap = max_bytes.min(MAX_IMAGE_RAW_BYTES);
+    fetch_media_bytes_bounded(src, max_bytes, MAX_IMAGE_RAW_BYTES)
+}
+
+fn fetch_media_bytes_bounded(
+    src: &ImageSource,
+    max_bytes: usize,
+    hard_cap: usize,
+) -> Result<Vec<u8>, String> {
+    let cap = max_bytes.min(hard_cap);
     match src {
         ImageSource::RawBytes(b) => {
             if b.len() > cap {
@@ -1159,5 +1172,54 @@ mod tests {
         assert_eq!(detect_safe_video_format(b"#EXTM3U\n#EXT-X-VERSION:3\nhttp://169.254.169.254/latest\n"), None);
         assert_eq!(detect_safe_video_format(b"ffconcat version 1.0\nfile '/etc/passwd'\n"), None);
         assert_eq!(detect_safe_video_format(b""), None);
+
+        // #144: video fetch enforces min(request_budget, 32 MiB) instead of the 25 MiB image cap.
+        let over_img_under_vid = vec![0u8; MAX_IMAGE_RAW_BYTES + 1024];
+        assert!(fetch_image_bytes_bounded(&ImageSource::RawBytes(over_img_under_vid.clone()), MAX_VIDEO_RAW_BYTES).is_err());
+        assert_eq!(
+            fetch_media_bytes_bounded(&ImageSource::RawBytes(over_img_under_vid), MAX_VIDEO_RAW_BYTES, MAX_VIDEO_RAW_BYTES)
+                .unwrap()
+                .len(),
+            MAX_IMAGE_RAW_BYTES + 1024
+        );
+        let over_vid = vec![0u8; MAX_VIDEO_RAW_BYTES + 1];
+        assert!(
+            extract_video_keyframes(&ImageSource::RawBytes(over_vid), 4)
+                .unwrap_err()
+                .contains("raw image bytes")
+        );
+        assert!(
+            extract_video_keyframes_bounded(&ImageSource::RawBytes(vec![0u8; 2048]), 4, 1024)
+                .unwrap_err()
+                .contains("raw image bytes")
+        );
+
+        // #145: direct HTTP fetch returns exact payload bytes within cap and fails closed above cap.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = vec![0xABu8; 1024];
+        let server_payload = payload.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 512];
+                    let _ = conn.read(&mut req_buf);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_payload.len()
+                    );
+                    let _ = conn.write_all(hdr.as_bytes());
+                    let _ = conn.write_all(&server_payload);
+                }
+            }
+        });
+        let fetched = fetch_http_direct_pinned(addr, "127.0.0.1", "/ok.bin", 1024).unwrap();
+        assert_eq!(fetched.len(), 1024);
+        assert!(
+            fetch_http_direct_pinned(addr, "127.0.0.1", "/too_big.bin", 512)
+                .unwrap_err()
+                .contains("raw image bytes")
+        );
+        let _ = srv.join();
     }
 }

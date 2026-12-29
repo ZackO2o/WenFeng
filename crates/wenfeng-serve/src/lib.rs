@@ -929,6 +929,7 @@ fn is_builtin_typed_tool(item: &JsonVal) -> bool {
             "web_search"
                 | "web_search_preview"
                 | "web_search_preview_2025_03_11"
+                | "web_search_20250305"
                 | "web_search_2025_08_26"
                 | "file_search"
                 | "computer_use_preview"
@@ -942,8 +943,15 @@ fn is_builtin_typed_tool(item: &JsonVal) -> bool {
     ) && item.get("function").is_none()
 }
 
+/// Returns the non-empty function name of a locally callable tool descriptor.
+/// Hosted/built-in typed descriptors (e.g. `{"type":"web_search","name":"web_search"}` or
+/// Anthropic `{"type":"web_search_20250305","name":"web_search"}`) always return `None` so they
+/// are never rendered into `## Tools` or counted as locally callable (#142).
 #[inline]
 fn tool_raw_name(item: &JsonVal) -> Option<&str> {
+    if is_builtin_typed_tool(item) {
+        return None;
+    }
     item.get("function")
         .unwrap_or(item)
         .get("name")
@@ -4158,23 +4166,44 @@ fn validate_sampling_request_ex(
             }
         }
     }
-    // #136: Fail closed with 400 when `tool_choice` forces a tool call (`required`/`any`/named)
-    // but no locally callable tools exist (`tools` absent, empty, or built-in-only).
+    // #136/#141/#142: Fail closed with 400 when `tool_choice` forces a tool call (`required`/`any`/named)
+    // but no matching locally callable tool exists (hosted/built-in tools are never locally callable).
     // `tool_choice: "auto"` / `"none"` with hosted built-in tools stays accepted (200 OK).
-    if matches!(
-        parse_tool_choice(val),
-        ToolChoiceMode::Required | ToolChoiceMode::Function(_)
-    ) {
-        let has_callable = val
-            .get("tools")
-            .and_then(|v| v.as_arr())
-            .is_some_and(|arr| arr.iter().any(|it| tool_raw_name(it).is_some()));
-        if !has_callable {
-            return Err((
-                "tool_choice",
-                "tool_choice 'required' or a named function requires at least one locally callable tool in 'tools' (hosted/built-in tools are not executed by this server)",
-            ));
+    match parse_tool_choice(val) {
+        ToolChoiceMode::Required => {
+            let has_callable = val
+                .get("tools")
+                .and_then(|v| v.as_arr())
+                .is_some_and(|arr| arr.iter().any(|it| tool_raw_name(it).is_some()));
+            if !has_callable {
+                return Err((
+                    "tool_choice",
+                    "tool_choice 'required' or a named function requires at least one locally callable tool in 'tools' (hosted/built-in tools are not executed by this server)",
+                ));
+            }
         }
+        ToolChoiceMode::Function(name) => {
+            let matches_tool = val
+                .get("tools")
+                .and_then(|v| v.as_arr())
+                .is_some_and(|arr| {
+                    arr.iter().any(|it| {
+                        let Some(raw_name) = tool_raw_name(it) else {
+                            return false;
+                        };
+                        let fn_val = it.get("function").unwrap_or(it);
+                        let ns_val = it.get("namespace").or_else(|| fn_val.get("namespace"));
+                        name == raw_name || name == qualified_tool_name(raw_name, ns_val)
+                    })
+                });
+            if !matches_tool {
+                return Err((
+                    "tool_choice",
+                    "named tool_choice must match a locally callable tool in 'tools'",
+                ));
+            }
+        }
+        ToolChoiceMode::Auto | ToolChoiceMode::None => {}
     }
     Ok(())
 }
@@ -4424,32 +4453,51 @@ fn has_image_special_token(s: &str) -> bool {
     s.contains(IMG_SENTINEL)
 }
 
-/// Issue #85 & #137: Prepares multiple image sources in parallel across up to 8 scoped CPU threads
-/// while enforcing the shared request-level raw byte budget (`WENFENG_MAX_IMAGE_RAW_MB`) across
-/// remote `http(s)://` downloads as well as inline data URLs.
+/// Issue #85, #137 & #145: Prepares multiple image sources while strictly enforcing the shared
+/// request-level raw byte budget (`WENFENG_MAX_IMAGE_RAW_MB`). Any remote `http(s)://` sources
+/// are fetched sequentially against `budget.remaining_raw_bytes()` first so concurrent fetches
+/// can never transiently overshoot the budget; CPU decode/resize/BF16-packing still runs in
+/// parallel across up to 8 scoped threads.
 fn prepare_images_parallel_budget(
     srcs: &[ImageSource],
     vc: &VisionConfig,
     budget: &mut ImageBudget,
 ) -> Result<Vec<PreparedImage>, String> {
+    prepare_images_parallel_budget_with(srcs, vc, budget, vision::fetch_image_bytes_bounded)
+}
+
+fn prepare_images_parallel_budget_with<F>(
+    srcs: &[ImageSource],
+    vc: &VisionConfig,
+    budget: &mut ImageBudget,
+    mut fetch_remote: F,
+) -> Result<Vec<PreparedImage>, String>
+where
+    F: FnMut(&ImageSource, usize) -> Result<Vec<u8>, String>,
+{
+    let mut fetched_remote: Vec<Option<ImageSource>> = Vec::new();
+    if srcs.iter().any(|s| matches!(s, ImageSource::HttpUrl(_))) {
+        fetched_remote.resize_with(srcs.len(), || None);
+        for (i, src) in srcs.iter().enumerate() {
+            if matches!(src, ImageSource::HttpUrl(_)) {
+                let raw = fetch_remote(src, budget.remaining_raw_bytes())?;
+                budget.reserve_raw_bytes(raw.len())?;
+                fetched_remote[i] = Some(ImageSource::RawBytes(raw));
+            }
+        }
+    }
+    let resolved = |i: usize| -> &ImageSource {
+        fetched_remote.get(i).and_then(|o| o.as_ref()).unwrap_or(&srcs[i])
+    };
     if srcs.len() <= 1 {
         let mut out = Vec::with_capacity(srcs.len());
-        for src in srcs {
-            if matches!(src, ImageSource::HttpUrl(_)) {
-                let (img, raw_len) = prepare_image_bounded(src, vc, budget.remaining_raw_bytes())?;
-                budget.reserve_raw_bytes(raw_len)?;
-                out.push(img);
-            } else {
-                out.push(prepare_image(src, vc)?);
-            }
+        for i in 0..srcs.len() {
+            out.push(prepare_image(resolved(i), vc)?);
         }
         return Ok(out);
     }
     let n = srcs.len();
     let n_threads = n.min(8);
-    let base_used = budget.used_raw_bytes;
-    let max_raw = budget.max_raw_bytes;
-    let remote_used = std::sync::atomic::AtomicUsize::new(0);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<std::sync::Mutex<Option<Result<PreparedImage, String>>>> =
         (0..n).map(|_| std::sync::Mutex::new(None)).collect();
@@ -4457,30 +4505,13 @@ fn prepare_images_parallel_budget(
         for _ in 0..n_threads {
             let next_ref = &next_idx;
             let res_ref = &results;
-            let remote_ref = &remote_used;
+            let resolved_ref = &resolved;
             s.spawn(move || loop {
                 let i = next_ref.fetch_add(1, Ordering::Relaxed);
                 if i >= n {
                     break;
                 }
-                let r = if matches!(srcs[i], ImageSource::HttpUrl(_)) {
-                    let already = base_used.saturating_add(remote_ref.load(Ordering::Acquire));
-                    let cap = max_raw.saturating_sub(already);
-                    prepare_image_bounded(&srcs[i], vc, cap).and_then(|(img, raw_len)| {
-                        let prev = remote_ref.fetch_add(raw_len, Ordering::AcqRel);
-                        let total = base_used.saturating_add(prev).saturating_add(raw_len);
-                        if total > max_raw {
-                            Err(format!(
-                                "total raw image bytes ({total}) exceed request limit ({max_raw}; set WENFENG_MAX_IMAGE_RAW_MB to raise)"
-                            ))
-                        } else {
-                            Ok(img)
-                        }
-                    })
-                } else {
-                    prepare_image(&srcs[i], vc)
-                };
-                *res_ref[i].lock().unwrap() = Some(r);
+                *res_ref[i].lock().unwrap() = Some(prepare_image(resolved_ref(i), vc));
             });
         }
     });
@@ -4491,10 +4522,6 @@ fn prepare_images_parallel_budget(
             Some(Err(e)) => return Err(e),
             None => return Err("parallel image preprocessing missing slot".into()),
         }
-    }
-    let total_remote = remote_used.into_inner();
-    if total_remote > 0 {
-        budget.reserve_raw_bytes(total_remote)?;
     }
     Ok(out)
 }
@@ -4690,7 +4717,24 @@ fn extract_multimodal_content_budget(
                     .or_else(|| part.get("url").and_then(|x| x.as_str()))
                     .ok_or_else(|| "video content block missing 'video_url.url' or 'frames'".to_string())?;
                 let vsrc = parse_image_url_str(vurl);
-                vision::extract_video_keyframes(&vsrc, max_frames)?
+                // #144: Enforce request raw-byte budget & 32 MiB video cap BEFORE decoding/ffmpeg.
+                if !matches!(vsrc, ImageSource::HttpUrl(_)) {
+                    let est = estimate_image_source_raw_bytes(&vsrc).saturating_sub(2);
+                    let cap = budget.remaining_raw_bytes().min(vision::MAX_VIDEO_RAW_BYTES);
+                    if est > cap {
+                        return Err(format!(
+                            "total raw image bytes ({}) exceed request limit ({cap}; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
+                            budget.used_raw_bytes.saturating_add(est)
+                        ));
+                    }
+                }
+                let (frames, video_raw_len) = vision::extract_video_keyframes_bounded(
+                    &vsrc,
+                    max_frames,
+                    budget.remaining_raw_bytes(),
+                )?;
+                budget.reserve_raw_bytes(video_raw_len)?;
+                frames
             };
             budget.reserve_images(frame_srcs.len())?;
             for fsrc in frame_srcs {
@@ -5276,8 +5320,9 @@ enum CrossTurnLoopAction {
 }
 
 /// Returns true when `text` contains a concrete date/time payload (`2026-12-29`,
-/// `2026-12-29T20:40:00Z`, `20:40:00`, ...). Distinguishes harness-injected time context
-/// (`time-context: 2026-12-29 20:40:00`) from genuine user turns starting with those words (#138).
+/// `2026-12-29T20:40:00Z`, `20:40:00`, `2026年12月29日`, `20时40分`, ...). Distinguishes
+/// harness-injected time context (`time-context: 2026-12-29 20:40:00`) from genuine user
+/// turns starting with those words (#138/#143).
 fn has_time_payload(text: &str) -> bool {
     let b = text.as_bytes();
     let digit = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
@@ -5307,6 +5352,27 @@ fn has_time_payload(text: &str) -> bool {
             && b[i + 2] == b':'
             && digit(i + 3)
             && digit(i + 4)
+        {
+            return true;
+        }
+    }
+    // #143: Tight zero-allocation CJK date (`M月D日`/`号`, covering `YYYY年M月D日`) & clock (`H时M分`/`H点M分`).
+    // Keeps partial phrases (`3月发布`, `20时开会`) and durations (`等 2 分钟`) genuine.
+    for (idx, ch) in text.char_indices() {
+        let is_date = ch == '月';
+        let is_clock = ch == '时' || ch == '点';
+        if !is_date && !is_clock {
+            continue;
+        }
+        let before = b[..idx].iter().rev().take_while(|c| c.is_ascii_digit()).count();
+        let after_start = idx + ch.len_utf8();
+        let after = b[after_start..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if !(1..=2).contains(&before) || !(1..=2).contains(&after) {
+            continue;
+        }
+        let tail = &text[after_start + after..];
+        if (is_date && (tail.starts_with('日') || tail.starts_with('号')))
+            || (is_clock && tail.starts_with('分'))
         {
             return true;
         }
@@ -5487,7 +5553,7 @@ fn summarize_dsml_tool_names(dsml_slices: &[&str]) -> String {
 
 /// Recognizes synthetic `role: "user"` image follow-ups injected right after a `role: "tool"`
 /// response (the standard OpenAI Chat Completions workaround for `read_image`/screenshot tools)
-/// without misclassifying genuine human image uploads after an `assistant` reply.
+/// without misclassifying genuine human image uploads or short human image captions (#147).
 fn is_tool_image_followup(messages: &[ChatMessage], idx: usize) -> bool {
     let m = &messages[idx];
     if m.role != "user" || m.images.is_empty() {
@@ -5506,21 +5572,34 @@ fn is_tool_image_followup(messages: &[ChatMessage], idx: usize) -> bool {
     }
     let clean = m.content.replace(IMG_SENTINEL, "");
     let tr = clean.trim();
-    tr.is_empty()
+    if tr.is_empty()
         || tr.starts_with("<tool_result")
         || tr.starts_with("<tool_response")
-        || tr.starts_with("[image")
-        || tr.starts_with("Image")
-        || tr.starts_with("Attached image")
-        || tr.starts_with("Here is the image")
-        || tr.starts_with("Screenshot")
         || tr.starts_with("读取图片")
-        || (tr.len() <= 256 && !tr.contains('?') && !tr.contains('？'))
+        || tr.starts_with("图片:")
+        || tr.starts_with("图片：")
+    {
+        return true;
+    }
+    let low = tr.to_ascii_lowercase();
+    low.starts_with("[image")
+        || low.starts_with("[screenshot")
+        || low.starts_with("[tool")
+        || matches!(low.as_str(), "image" | "screenshot")
+        || low.starts_with("image:")
+        || low.starts_with("image loaded")
+        || low.starts_with("image from")
+        || low.starts_with("attached image")
+        || low.starts_with("here is the image")
+        || low.starts_with("screenshot:")
+        || low.starts_with("tool image")
 }
 
-/// Recognizes pure continuation / post-restart recovery nudges (e.g. `"继续"`, `"continue"`,
-/// harness interrupt notices) that carry no new task instructions, so resuming an interrupted
-/// session preserves prior loop detection instead of resetting the cycle counter to zero.
+/// Intentional loop-guard contract (#147): recognizes pure zero-instruction continuation /
+/// post-restart recovery nudges (`"继续"`, `"Please continue."`, harness interrupt notices) so
+/// resuming an interrupted/auto-continued loop does not silently burn another 5+ identical cycles.
+/// After a substantive plain-text assistant turn (e.g. a Break explanation), `"继续"` still grants
+/// a fresh turn and only pivots if the model relapses; any message carrying new instructions resets.
 fn is_resume_or_interrupt_nudge(m: &ChatMessage) -> bool {
     if m.role != "user" || !m.images.is_empty() {
         return false;
@@ -15358,6 +15437,28 @@ mod tests {
         assert_eq!(validate_sampling_request(&req_bi_req, false).unwrap_err().0, "tool_choice");
         assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search"}],"tool_choice":"auto"}"#), false).is_ok());
 
+        // #141 & #142: named tool_choice must match a locally callable tool (raw or namespace::name),
+        // and named hosted/built-in descriptors (incl. Anthropic web_search_20250305) are never local.
+        assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{"name":"get_weather"}}],"tool_choice":{"type":"function","function":{"name":"get_weather"}}}"#), false).is_ok());
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{"name":"get_weather"}}],"tool_choice":{"type":"function","function":{"name":"delete_file"}}}"#), false).unwrap_err().0, "tool_choice");
+        assert!(validate_sampling_request(&v(r#"{"tools":[{"name":"get_weather"}],"tool_choice":{"type":"tool","name":"get_weather"}}"#), false).is_ok());
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"name":"get_weather"}],"tool_choice":{"type":"tool","name":"delete_file"}}"#), false).unwrap_err().0, "tool_choice");
+        assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","namespace":{"name":"inventory"},"function":{"name":"lookup"}}],"tool_choice":{"type":"function","function":{"name":"inventory::lookup"}}}"#), false).is_ok());
+        assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","namespace":{"name":"inventory"},"function":{"name":"lookup"}}],"tool_choice":{"type":"function","function":{"name":"lookup"}}}"#), false).is_ok());
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","namespace":{"name":"inventory"},"function":{"name":"lookup"}}],"tool_choice":{"type":"function","function":{"name":"missing"}}}"#), false).unwrap_err().0, "tool_choice");
+        assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}],"tool_choice":{"type":"function","name":"get_weather"}}"#), false).is_ok());
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}],"tool_choice":{"type":"function","name":"delete_file"}}"#), false).unwrap_err().0, "tool_choice");
+        let req_named_bi = v(r#"{"tools":[{"type":"web_search","name":"web_search"}]}"#);
+        let mut msgs_nbi = vec![ChatMessage::text("user", "search")];
+        let (has_t_nbi, names_nbi) = configure_tools_for_request(&req_named_bi, &mut msgs_nbi);
+        assert!(!has_t_nbi && names_nbi.is_empty() && !msgs_nbi[0].content.contains("web_search"));
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search","name":"web_search"}],"tool_choice":"required"}"#), false).unwrap_err().0, "tool_choice");
+        assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search","name":"web_search"}],"tool_choice":"auto"}"#), false).is_ok());
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"local_shell","name":"local_shell"}],"tool_choice":"required"}"#), false).unwrap_err().0, "tool_choice");
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}],"tool_choice":{"type":"any"}}"#), false).unwrap_err().0, "tool_choice");
+        assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}],"tool_choice":"auto"}"#), false).is_ok());
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{"name":"get_weather"}},{"type":"web_search","name":"web_search"}],"tool_choice":{"type":"function","function":{"name":"web_search"}}}"#), false).unwrap_err().0, "tool_choice");
+
         // Malformed & unknown typed tools fail closed with 400 (#118).
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[123]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{}]}"#), false).unwrap_err().0, "tools");
@@ -15404,6 +15505,9 @@ mod tests {
             "当前时间: 为什么这个请求会报错？",
             "当前时间：解释一下这个项目",
             "当前时间: 等 2 分钟",
+            "当前时间: 3月发布",
+            "当前时间：20时开会",
+            "当前时间：12345月29日",
             "time-context: please explain this project.",
             "time_context: please explain this project.",
             "Time context: please explain this project.",
@@ -15427,6 +15531,13 @@ mod tests {
             "Current time 2026-12-29T20:40:00Z",
             "当前时间: 2026-12-29 20:40:00",
             "当前时间：2026-12-29 20:40:00",
+            "当前时间：2026年12月29日",
+            "当前时间: 2026年12月29日",
+            "time-context: 2026年12月29日",
+            "当前时间：12月29日",
+            "当前时间：20时40分",
+            "当前时间：20点40分",
+            "time-context: 2026年12月29日 20时40分",
             "上下文注入 · time-context 2026-12-29 20:40:00",
             "[time-context] 2026-12-29 20:10:00",
             "<time-context>2026-12-29 20:10:00</time-context>",
@@ -15580,8 +15691,20 @@ mod tests {
         // Genuine human image question after assistant still resets!
         let mut human_img = rdp_msgs.clone();
         human_img.push(ChatMessage::text("assistant", "I am stuck on the RDP screen."));
-        human_img.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} What error is shown here?"), sample_imgs));
+        human_img.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} What error is shown here?"), sample_imgs.clone()));
         assert_eq!(detect_cross_turn_tool_loop(&human_img), CrossTurnLoopAction::None);
+        // #147: genuine short human image replies right after a tool turn (even without `?`) reset,
+        // and `"继续"` right after a substantive plain-text Break explanation grants a fresh turn.
+        for short_caption in ["看看这个", "see attached screenshot", "Image looks blurry"] {
+            let mut m_img = loop_msgs.clone();
+            m_img.push(ChatMessage::text("tool", "ok"));
+            m_img.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} {short_caption}"), sample_imgs.clone()));
+            assert_eq!(detect_cross_turn_tool_loop(&m_img), CrossTurnLoopAction::None, "human image reply must reset: {short_caption}");
+        }
+        let mut after_break_txt = rdp_msgs.clone();
+        after_break_txt.push(ChatMessage::text("assistant", "I am stuck on the RDP screen after 4 identical attempts; please verify credentials."));
+        after_break_txt.push(ChatMessage::text("user", "继续"));
+        assert_eq!(detect_cross_turn_tool_loop(&after_break_txt), CrossTurnLoopAction::None);
 
         // #120 & #126: pre-decode raw byte budget rejects oversized payload on BOTH chat and Anthropic image paths.
         let big_b64 = "A".repeat(4000); // ~3000 estimated raw bytes
@@ -15620,6 +15743,61 @@ mod tests {
                 .unwrap_err()
                 .contains("raw image bytes")
         );
+        // #144: `video_url` enforces request-level raw byte budget before decoding/ffmpeg.
+        let vid_part = parse_json(&format!(
+            r#"[{{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,{big_b64}"}}}}]"#
+        )).unwrap();
+        let mut tiny_vid_budget = ImageBudget::with_limits(64, 1_000_000).with_raw_byte_limit(1024);
+        assert!(
+            extract_multimodal_content_budget(Some(&vid_part), true, &mut tiny_vid_budget)
+                .unwrap_err()
+                .contains("raw image bytes")
+        );
+        // #145: multi-remote-image preparation fetches sequentially with strictly shrinking caps so
+        // concurrent workers can never transiently overshoot `WENFENG_MAX_IMAGE_RAW_MB`.
+        let tiny_png_raw = vision::decode_base64(tiny_png_b64).unwrap();
+        let png_len = tiny_png_raw.len();
+        let remote_srcs = vec![
+            ImageSource::HttpUrl("https://example.com/1.png".into()),
+            ImageSource::HttpUrl("https://example.com/2.png".into()),
+            ImageSource::HttpUrl("https://example.com/3.png".into()),
+        ];
+        let mut seen_caps = Vec::new();
+        let mut b_ok = ImageBudget::with_limits(64, 1_000_000).with_raw_byte_limit(png_len * 2);
+        let ok_imgs = prepare_images_parallel_budget_with(
+            &remote_srcs[..2],
+            &VisionConfig::default(),
+            &mut b_ok,
+            |_, cap| {
+                seen_caps.push(cap);
+                if png_len > cap {
+                    Err(format!("downloaded raw image bytes ({png_len}) exceed limit ({cap})"))
+                } else {
+                    Ok(tiny_png_raw.clone())
+                }
+            },
+        ).unwrap();
+        assert_eq!(ok_imgs.len(), 2);
+        assert_eq!(b_ok.used_raw_bytes, png_len * 2);
+        assert_eq!(seen_caps, vec![png_len * 2, png_len]);
+
+        let mut seen_caps_err = Vec::new();
+        let mut b_err = ImageBudget::with_limits(64, 1_000_000).with_raw_byte_limit(png_len * 2);
+        let err = prepare_images_parallel_budget_with(
+            &remote_srcs,
+            &VisionConfig::default(),
+            &mut b_err,
+            |_, cap| {
+                seen_caps_err.push(cap);
+                if png_len > cap {
+                    Err(format!("downloaded raw image bytes ({png_len}) exceed limit ({cap})"))
+                } else {
+                    Ok(tiny_png_raw.clone())
+                }
+            },
+        ).unwrap_err();
+        assert!(err.contains("raw image bytes"));
+        assert_eq!(seen_caps_err, vec![png_len * 2, png_len, 0]);
     }
 
     #[test]
