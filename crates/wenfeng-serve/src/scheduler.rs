@@ -948,6 +948,16 @@ impl SlotLease {
         metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
         metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// Transitions this lease into the `ultra_long_inflight` accounting bucket once its sequence
+    /// crosses `ULTRA_LONG_CTX_TOKENS` during decode (decremented automatically in `Drop`), so
+    /// new >256K admissions observe slots that grew past 256K mid-generation (#113).
+    pub fn mark_ultra_long_if_crossed(&mut self, seq_len: usize) {
+        if !self.is_ultra_long && seq_len > ULTRA_LONG_CTX_TOKENS {
+            self.is_ultra_long = true;
+            self.ultra_long_inflight.fetch_add(1, Ordering::AcqRel);
+        }
+    }
 }
 
 impl Drop for SlotLease {
@@ -973,12 +983,15 @@ impl Drop for SlotLease {
 pub const MAX_MODEL_CONTEXT: usize = 1_048_576;
 pub const ULTRA_LONG_CTX_TOKENS: usize = 262_144;
 
-pub fn effective_max_context_tokens() -> usize {
-    std::env::var("WENFENG_MAX_CONTEXT_TOKENS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
+pub fn effective_max_context_tokens_from(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
         .map(|v| v.clamp(4096, MAX_MODEL_CONTEXT))
         .unwrap_or(MAX_MODEL_CONTEXT)
+}
+
+pub fn effective_max_context_tokens() -> usize {
+    let raw = std::env::var("WENFENG_MAX_CONTEXT_TOKENS").ok();
+    effective_max_context_tokens_from(raw.as_deref())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -3815,13 +3815,14 @@ const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 200_000;
 
 fn max_output_tokens_limit() -> u32 {
     static LIM: OnceLock<u32> = OnceLock::new();
-    *LIM.get_or_init(|| {
+    let base = *LIM.get_or_init(|| {
         std::env::var("WENFENG_MAX_OUTPUT_TOKENS")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|&v| v >= 1 && v <= MAX_MODEL_CONTEXT as u32)
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
-    })
+    });
+    base.min(crate::scheduler::effective_max_context_tokens() as u32)
 }
 
 fn validate_sampling_request(val: &JsonVal, require_max_tokens: bool) -> Result<(), (&'static str, &'static str)> {
@@ -4354,9 +4355,69 @@ fn prepare_images_parallel(srcs: &[ImageSource], vc: &VisionConfig) -> Result<Ve
     Ok(out)
 }
 
+/// Request-scoped multimodal admission budget shared across all messages / input items /
+/// `tool_result` / `function_call_output` blocks in a single HTTP request (#104.1 / PR #107).
+/// Caps BOTH total image/frame count (`WENFENG_MAX_IMAGES_PER_REQUEST`, default 64) AND total
+/// decoded LLM image tokens (`<= effective_max_context_tokens()`).
+struct ImageBudget {
+    used_images: usize,
+    max_images: usize,
+    used_tokens: usize,
+    max_tokens: usize,
+}
+
+impl ImageBudget {
+    fn new() -> Self {
+        Self {
+            used_images: 0,
+            max_images: max_images_per_request(),
+            used_tokens: 0,
+            max_tokens: crate::scheduler::effective_max_context_tokens(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits(max_images: usize, max_tokens: usize) -> Self {
+        Self { used_images: 0, max_images, used_tokens: 0, max_tokens }
+    }
+
+    fn reserve_images(&mut self, count: usize) -> Result<(), String> {
+        if self.used_images.saturating_add(count) > self.max_images {
+            return Err(format!(
+                "too many images in one request (max {}; set WENFENG_MAX_IMAGES_PER_REQUEST to raise)",
+                self.max_images
+            ));
+        }
+        self.used_images += count;
+        Ok(())
+    }
+
+    fn record_prepared(&mut self, imgs: &[PreparedImage]) -> Result<(), String> {
+        for img in imgs {
+            self.used_tokens = self.used_tokens.saturating_add(img.total_llm_tokens());
+            if self.used_tokens > self.max_tokens {
+                return Err(format!(
+                    "decoded image tokens ({}) exceed effective context limit ({})",
+                    self.used_tokens, self.max_tokens
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 fn extract_multimodal_content(
     v: Option<&JsonVal>,
     allow_vision: bool,
+) -> Result<(String, Vec<PreparedImage>), String> {
+    extract_multimodal_content_budget(v, allow_vision, &mut ImageBudget::new())
+}
+
+fn extract_multimodal_content_budget(
+    v: Option<&JsonVal>,
+    allow_vision: bool,
+    budget: &mut ImageBudget,
 ) -> Result<(String, Vec<PreparedImage>), String> {
     let Some(val) = v else {
         return Ok((String::new(), Vec::new()));
@@ -4374,7 +4435,6 @@ fn extract_multimodal_content(
     } else {
         return Ok((String::new(), Vec::new()));
     };
-    let max_imgs = max_images_per_request();
     let vc = VisionConfig::default();
     let mut out = String::new();
     let mut pending_srcs: Vec<ImageSource> = Vec::new();
@@ -4383,9 +4443,7 @@ fn extract_multimodal_content(
             if !allow_vision {
                 return Err("Image/vision inputs are not supported by this deployment (vision tensors not loaded).".into());
             }
-            if pending_srcs.len() >= max_imgs {
-                return Err(format!("too many images in one request (max {max_imgs}; set WENFENG_MAX_IMAGES_PER_REQUEST to raise)"));
-            }
+            budget.reserve_images(1)?;
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
@@ -4428,9 +4486,7 @@ fn extract_multimodal_content(
                 let vsrc = parse_image_url_str(vurl);
                 vision::extract_video_keyframes(&vsrc, max_frames)?
             };
-            if pending_srcs.len() + frame_srcs.len() > max_imgs {
-                return Err(format!("too many images/frames in one request (max {max_imgs})"));
-            }
+            budget.reserve_images(frame_srcs.len())?;
             for fsrc in frame_srcs {
                 if !out.is_empty() {
                     out.push_str("\n\n");
@@ -4459,6 +4515,7 @@ fn extract_multimodal_content(
         }
     }
     let images = prepare_images_parallel(&pending_srcs, &vc)?;
+    budget.record_prepared(&images)?;
     Ok((out, images))
 }
 
@@ -4964,15 +5021,16 @@ fn handle_models(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
     let modalities = if state.has_vision { "[\"text\",\"image\"]" } else { "[\"text\"]" };
     let vis_flag = if state.has_vision { "true" } else { "false" };
     let ids = state.plugins.lock().unwrap().active_model_ids(&state.sched.cfg.model_name);
+    let eff_cap = crate::scheduler::effective_max_context_tokens();
     let max_out = max_output_tokens_limit();
     let kv_pages_total = state.sched.cfg.max_kv_pages;
     let kv_capacity_tokens = (kv_pages_total / 5) * 128;
-    let eff_ctx = MAX_MODEL_CONTEXT.min(kv_capacity_tokens);
+    let eff_ctx = eff_cap.min(kv_capacity_tokens);
     let items: Vec<String> = ids
         .iter()
         .map(|id| {
             format!(
-                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{MAX_MODEL_CONTEXT},\"context_length\":{MAX_MODEL_CONTEXT},\"context_window\":{MAX_MODEL_CONTEXT},\"max_input_tokens\":{MAX_MODEL_CONTEXT},\"effective_context_tokens\":{eff_ctx},\"kv_pages_total\":{kv_pages_total},\"kv_capacity_tokens\":{kv_capacity_tokens},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"max_thinking_tokens\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"vision_box_2d\":true,\"lora\":true,\"lora_trust_audit\":true,\"glp\":true,\"swarm_fanout\":true,\"swarm_slash\":true,\"priority_queue\":true,\"prefix_pin_ttl\":true,\"confidence_audit\":true,\"context_intel\":true,\"state_hmac_isolation\":true,\"events_sse\":true}}}}",
+                "{{\"id\":\"{}\",\"object\":\"model\",\"created\":1766188800,\"owned_by\":\"WenFeng\",\"max_model_len\":{eff_cap},\"context_length\":{eff_cap},\"context_window\":{eff_cap},\"max_input_tokens\":{eff_cap},\"effective_context_tokens\":{eff_ctx},\"kv_pages_total\":{kv_pages_total},\"kv_capacity_tokens\":{kv_capacity_tokens},\"max_output_tokens\":{max_out},\"input_modalities\":{modalities},\"modalities\":{modalities},\"supported_thinking_params\":[\"enable_thinking\",\"thinking\",\"reasoning_effort\",\"max_thinking_tokens\",\"chat_template_kwargs.thinking\"],\"capabilities\":{{\"tools\":true,\"tool_choice\":[\"none\",\"auto\",\"required\",\"function\"],\"thinking\":true,\"reasoning\":true,\"vision\":{vis_flag},\"streaming\":true,\"json_mode\":true,\"vision_box_2d\":true,\"lora\":true,\"lora_trust_audit\":true,\"glp\":true,\"swarm_fanout\":true,\"swarm_slash\":true,\"priority_queue\":true,\"prefix_pin_ttl\":true,\"confidence_audit\":true,\"context_intel\":true,\"state_hmac_isolation\":true,\"events_sse\":true}}}}",
                 json_escape(id)
             )
         })
@@ -5193,7 +5251,7 @@ fn apply_opt_in_context_overflow(
     {
         return;
     }
-    let max_body_tokens = MAX_MODEL_CONTEXT.saturating_sub(reserved_prefix_tokens);
+    let max_body_tokens = crate::scheduler::effective_max_context_tokens().saturating_sub(reserved_prefix_tokens);
     let mut bytes_per_tok_est = 3.0f64;
     for _round in 0..3 {
         if prompt_ids.len() <= max_body_tokens {
@@ -5258,11 +5316,12 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         );
     }
     let mut messages = Vec::new();
+    let mut img_budget = ImageBudget::new();
     let mut loop_test = false;
     if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
         for m in arr {
             let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
-            let (content, images) = match extract_multimodal_content(m.get("content"), state.has_vision) {
+            let (content, images) = match extract_multimodal_content_budget(m.get("content"), state.has_vision, &mut img_budget) {
                 Ok(x) => x,
                 Err(e) => {
                     let err_body = format!(
@@ -6093,19 +6152,59 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     }
 }
 
+/// Fail-closed parser for `POST /v1/tokenize` (#105 / PR #111): accepts `prompt`, `content`,
+/// or `text` (string or content-block array), rejects missing/empty/non-string input and
+/// non-boolean `add_special_tokens`.
+fn parse_tokenize_input(val: &JsonVal) -> Result<(String, bool), (&'static str, &'static str, &'static str)> {
+    let add_special = match val.get("add_special_tokens") {
+        None | Some(JsonVal::Null) => false,
+        Some(JsonVal::Bool(b)) => *b,
+        Some(_) => {
+            return Err((
+                "add_special_tokens",
+                "invalid_parameter",
+                "add_special_tokens must be a boolean",
+            ));
+        }
+    };
+    let raw = val
+        .get("prompt")
+        .or_else(|| val.get("content"))
+        .or_else(|| val.get("text"));
+    let Some(v) = raw else {
+        return Err((
+            "prompt",
+            "missing_parameter",
+            "missing required 'prompt' (or 'content'/'text') field",
+        ));
+    };
+    let prompt = match v {
+        JsonVal::Str(s) => s.clone(),
+        JsonVal::Arr(_) => extract_content_text(Some(v)),
+        _ => {
+            return Err((
+                "prompt",
+                "invalid_parameter",
+                "prompt must be a non-empty string or content array",
+            ));
+        }
+    };
+    if prompt.is_empty() {
+        return Err(("prompt", "invalid_parameter", "prompt must be non-empty"));
+    }
+    Ok((prompt, add_special))
+}
+
 fn handle_tokenize(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
         return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
-    let add_special = val
-        .get("add_special_tokens")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let prompt = val
-        .get("prompt")
-        .or_else(|| val.get("content"))
-        .map(|v| extract_content_text(Some(v)))
-        .unwrap_or_default();
+    let (prompt, add_special) = match parse_tokenize_input(&val) {
+        Ok(x) => x,
+        Err((param, code, msg)) => {
+            return send_structured_error(stream, "400 Bad Request", "invalid_request_error", param, code, msg);
+        }
+    };
     let ids = state.tok.encode(&prompt, add_special);
     let mut arr = String::with_capacity(ids.len() * 7 + 2);
     arr.push('[');
@@ -6115,8 +6214,9 @@ fn handle_tokenize(stream: &mut TcpStream, state: &AppState, body: &str) -> std:
         let _ = write!(arr, "{id}");
     }
     arr.push(']');
+    let eff_cap = crate::scheduler::effective_max_context_tokens();
     let resp = format!(
-        "{{\"count\":{},\"max_model_len\":1048576,\"tokens\":{arr}}}",
+        "{{\"count\":{},\"max_model_len\":{eff_cap},\"tokens\":{arr}}}",
         ids.len()
     );
     send_http(stream, "200 OK", "application/json", &resp)
@@ -6489,8 +6589,7 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
             messages.push(ChatMessage::text("system", stxt));
         }
     }
-    let max_imgs = max_images_per_request();
-    let mut total_imgs = 0usize;
+    let mut img_budget = ImageBudget::new();
     let vc = VisionConfig::default();
     if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
         for m in arr {
@@ -6508,11 +6607,9 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
                         if !has_vision {
                             return Err("Image/vision inputs are not supported by this deployment (vision tensors not loaded; modalities: [\"text\"]).".into());
                         }
-                        if total_imgs >= max_imgs {
-                            return Err(format!("too many images in one request (max {max_imgs}; set WENFENG_MAX_IMAGES_PER_REQUEST to raise)"));
-                        }
-                        total_imgs += 1;
+                        img_budget.reserve_images(1)?;
                         let prep = prepare_image(&src, &vc)?;
+                        img_budget.record_prepared(std::slice::from_ref(&prep))?;
                         if !content.is_empty() {
                             content.push_str("\n\n");
                         }
@@ -6540,7 +6637,7 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
                         "tool_result" => {
                             let tid = blk.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let is_err = blk.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
-                            let (mut body_txt, tr_imgs) = extract_multimodal_content(blk.get("content"), has_vision)?;
+                            let (mut body_txt, tr_imgs) = extract_multimodal_content_budget(blk.get("content"), has_vision, &mut img_budget)?;
                             if is_err {
                                 if body_txt.is_empty() {
                                     body_txt = "[Error] Tool execution failed.".to_string();
@@ -7121,14 +7218,20 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         );
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
+            let gpu_err = LAST_GEN_GPU_ERROR.with(|c| c.get());
             if aborted && !hit_stop && !io_failed.get() {
                 if block_open {
                     let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
                 }
-                let _ = write_anthropic_sse(stream, "error", "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"inference aborted (KV/resource limit)\"}}");
+                let (_, msg) = abort_error_info(gpu_err);
+                let _ = write_anthropic_sse(
+                    stream,
+                    "error",
+                    &format!("{{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"{msg}\"}}}}"),
+                );
                 let _ = finish_sse(stream);
             }
-            if !LAST_GEN_GPU_ERROR.with(|c| c.get()) {
+            if !gpu_err {
                 state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(());
@@ -7309,8 +7412,17 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             },
         );
         if aborted && !hit_stop {
-            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
-            return send_http(stream, "500 Internal Server Error", "application/json", "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"inference aborted\"}}");
+            let gpu_err = LAST_GEN_GPU_ERROR.with(|c| c.get());
+            if !gpu_err {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            }
+            let (_, msg) = abort_error_info(gpu_err);
+            return send_http(
+                stream,
+                "500 Internal Server Error",
+                "application/json",
+                &format!("{{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"{msg}\"}}}}"),
+            );
         }
         think_text.push_str(&think_dec.finish());
         let rem = ans_dec.finish();
@@ -7426,6 +7538,7 @@ fn append_responses_input_messages(
     has_vision: bool,
     messages: &mut Vec<ChatMessage>,
 ) -> Result<(), String> {
+    let mut img_budget = ImageBudget::new();
     if let Some(arr) = input_val.as_arr() {
         if arr.is_empty() {
             return Ok(());
@@ -7449,7 +7562,7 @@ fn append_responses_input_messages(
                     let (out_txt, out_imgs) = match item.get("output") {
                         Some(JsonVal::Str(s)) => (s.clone(), Vec::new()),
                         Some(other) => {
-                            let (txt, imgs) = extract_multimodal_content(Some(other), has_vision)?;
+                            let (txt, imgs) = extract_multimodal_content_budget(Some(other), has_vision, &mut img_budget)?;
                             if !txt.is_empty() || !imgs.is_empty() {
                                 (txt, imgs)
                             } else {
@@ -7509,18 +7622,18 @@ fn append_responses_input_messages(
                     }
                 } else {
                     let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
-                    let (txt, imgs) = extract_multimodal_content(item.get("content"), has_vision)?;
+                    let (txt, imgs) = extract_multimodal_content_budget(item.get("content"), has_vision, &mut img_budget)?;
                     messages.push(ChatMessage::multimodal(role, txt, imgs));
                 }
             }
         } else {
-            let (txt, imgs) = extract_multimodal_content(Some(input_val), has_vision)?;
+            let (txt, imgs) = extract_multimodal_content_budget(Some(input_val), has_vision, &mut img_budget)?;
             if !txt.is_empty() || !imgs.is_empty() {
                 messages.push(ChatMessage::multimodal("user", txt, imgs));
             }
         }
     } else {
-        let (txt, imgs) = extract_multimodal_content(Some(input_val), has_vision)?;
+        let (txt, imgs) = extract_multimodal_content_budget(Some(input_val), has_vision, &mut img_budget)?;
         if !txt.is_empty() || !imgs.is_empty() {
             messages.push(ChatMessage::multimodal("user", txt, imgs));
         }
@@ -7530,7 +7643,7 @@ fn append_responses_input_messages(
 
 fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"invalid json\",\"type\":\"invalid_request_error\",\"code\":\"invalid_json\"}}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let (resolved_model, plugin) = match resolve_model_openai(stream, state, &val) {
         Ok(x) => x,
@@ -8230,11 +8343,17 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         );
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
+            let gpu_err = LAST_GEN_GPU_ERROR.with(|c| c.get());
             if aborted && !hit_stop && !io_failed.get() {
-                let _ = write_anthropic_sse(stream, "error", "{\"type\":\"error\",\"message\":\"inference aborted (KV/resource limit)\"}");
+                let (code, msg) = abort_error_info(gpu_err);
+                let _ = write_anthropic_sse(
+                    stream,
+                    "error",
+                    &format!("{{\"type\":\"error\",\"code\":\"{code}\",\"message\":\"{msg}\"}}"),
+                );
                 let _ = finish_sse(stream);
             }
-            if !LAST_GEN_GPU_ERROR.with(|c| c.get()) {
+            if !gpu_err {
                 state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(());
@@ -8472,8 +8591,12 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         },
     );
     if aborted && !hit_stop {
-        state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
-        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":{\"message\":\"inference aborted\",\"type\":\"server_error\"}}");
+        let gpu_err = LAST_GEN_GPU_ERROR.with(|c| c.get());
+        if !gpu_err {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+        }
+        let (code, msg) = abort_error_info(gpu_err);
+        return send_structured_error(stream, "500 Internal Server Error", "server_error", "", code, msg);
     }
     think_text.push_str(&think_dec.finish());
     let dec_tail = ans_dec.finish();
@@ -8705,7 +8828,7 @@ fn handle_nll(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::
         })
         .is_err()
     {
-        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
+        return send_structured_error(stream, "500 Internal Server Error", "server_error", "", "engine_error", "gpu channel closed");
     }
     match reply_rx.recv_timeout(Duration::from_secs(900)) {
         Ok(Ok(r)) => {
@@ -8811,7 +8934,7 @@ fn handle_probe_hidden(stream: &mut TcpStream, state: &AppState, body: &str) -> 
         })
         .is_err()
     {
-        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
+        return send_structured_error(stream, "500 Internal Server Error", "server_error", "", "engine_error", "gpu channel closed");
     }
     match reply_rx.recv_timeout(Duration::from_secs(120)) {
         Ok(Ok(vec_f32)) => {
@@ -10426,7 +10549,32 @@ fn resolve_cache_pin_ttl_secs(val: &JsonVal) -> Result<u64, (String, String)> {
         .unwrap_or(DEFAULT_CACHE_PIN_TTL_SECS))
 }
 
-/// Unified OpenAI-style structured error envelope (Issues #65, #78, #79):
+/// Classifies an aborted generation into `(code, message)` consistently across all four HTTP
+/// protocols (#104.2 / PR #108), distinguishing GPU/vision engine faults from KV/client aborts.
+fn abort_error_info(gpu_err: bool) -> (&'static str, &'static str) {
+    if gpu_err {
+        ("engine_error", "inference aborted due to GPU/vision engine error")
+    } else {
+        ("inference_aborted", "inference aborted (KV/resource limit)")
+    }
+}
+
+/// Builds the unified OpenAI-style structured error JSON body; empty `param` serializes as `null` (#104.3 / PR #109).
+fn structured_error_body(err_type: &str, param: &str, code: &str, message: &str) -> String {
+    let param_json = if param.is_empty() {
+        "null".to_string()
+    } else {
+        format!("\"{}\"", json_escape(param))
+    };
+    format!(
+        "{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"param\":{param_json},\"code\":\"{}\"}}}}",
+        json_escape(message),
+        err_type,
+        json_escape(code),
+    )
+}
+
+/// Unified OpenAI-style structured error envelope (Issues #65, #78, #79, #104):
 /// `{"error":{"message":...,"type":...,"param":...,"code":...}}`.
 fn send_structured_error(
     stream: &mut TcpStream,
@@ -10436,13 +10584,7 @@ fn send_structured_error(
     code: &str,
     message: &str,
 ) -> std::io::Result<()> {
-    let body = format!(
-        "{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"param\":\"{}\",\"code\":\"{}\"}}}}",
-        json_escape(message),
-        err_type,
-        json_escape(param),
-        json_escape(code),
-    );
+    let body = structured_error_body(err_type, param, code, message);
     send_http(stream, status, "application/json", &body)
 }
 
@@ -12124,7 +12266,7 @@ fn dispatch_http_request(
             }
         }
         ("OPTIONS", _) => send_http(write_stream, "204 No Content", "text/plain", ""),
-        _ => send_http(write_stream, "404 Not Found", "application/json", "{\"error\":\"not found\"}"),
+        _ => send_structured_error(write_stream, "404 Not Found", "invalid_request_error", "", "not_found", "not found"),
     }
 }
 
@@ -12178,13 +12320,14 @@ fn handle_connection_inner(stream: TcpStream, state: Arc<AppState>) {
             }
             HttpReadResult::BadRequest(msg) => {
                 CONN_KEEP_ALIVE.with(|c| c.set(false));
-                let body = format!("{{\"error\":\"{}\"}}", json_escape(msg));
+                let body = structured_error_body("invalid_request_error", "", "invalid_request", msg);
                 let _ = send_http(&mut write_stream, "400 Bad Request", "application/json", &body);
                 return;
             }
             HttpReadResult::TooLarge => {
                 CONN_KEEP_ALIVE.with(|c| c.set(false));
-                let body = format!("{{\"error\":\"payload exceeds {} MiB limit\"}}", max_body / (1024 * 1024));
+                let msg = format!("payload exceeds {} MiB limit", max_body / (1024 * 1024));
+                let body = structured_error_body("invalid_request_error", "body", "payload_too_large", &msg);
                 let _ = send_http(&mut write_stream, "413 Payload Too Large", "application/json", &body);
                 return;
             }
@@ -12207,12 +12350,8 @@ fn handle_connection_inner(stream: TcpStream, state: Arc<AppState>) {
                 eprintln!("[WenFeng Serve] RECOVERED panic in HTTP handler ({} {})", req.method, req.path);
                 CONN_KEEP_ALIVE.with(|c| c.set(false));
                 if !CONN_SSE_STARTED.with(|c| c.get()) {
-                    let _ = send_http(
-                        &mut write_stream,
-                        "500 Internal Server Error",
-                        "application/json",
-                        "{\"error\":{\"message\":\"internal server error\",\"type\":\"server_error\"}}",
-                    );
+                    let body = structured_error_body("server_error", "", "internal_error", "internal server error");
+                    let _ = send_http(&mut write_stream, "500 Internal Server Error", "application/json", &body);
                 }
                 break;
             }
@@ -12429,7 +12568,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
                     ACTIVE_HTTP_CONNS.fetch_sub(1, Ordering::AcqRel);
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let cors = cors_headers();
-                    let body = "{\"error\":\"http connection limit reached, retry shortly\"}";
+                    let body = structured_error_body("server_error", "", "connection_limit", "http connection limit reached, retry shortly");
                     let resp = format!(
                         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{body}",
                         body.len()
@@ -14354,5 +14493,59 @@ mod tests {
             assert!(!sse_wire_is_idle(), "active stream must emit zero redundant heartbeats");
             *c.borrow_mut() = prev;
         });
+    }
+
+    #[test]
+    fn test_issues_104_105_106_113_fixes() {
+        // #104.1: Shared per-request ImageBudget caps count across messages AND decoded token budget
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let two_imgs = parse_json(&format!(
+            r#"[{{"type":"image_url","image_url":{{"url":"{png}"}}}},{{"type":"image_url","image_url":{{"url":"{png}"}}}}]"#
+        ))
+        .unwrap();
+        let one_img = parse_json(&format!(r#"[{{"type":"image_url","image_url":{{"url":"{png}"}}}}]"#)).unwrap();
+        let mut budget = ImageBudget::with_limits(3, 1_000_000);
+        let (_, i1) = extract_multimodal_content_budget(Some(&two_imgs), true, &mut budget).unwrap();
+        assert_eq!(i1.len(), 2);
+        let (_, i2) = extract_multimodal_content_budget(Some(&one_img), true, &mut budget).unwrap();
+        assert_eq!(i2.len(), 1);
+        assert!(
+            extract_multimodal_content_budget(Some(&one_img), true, &mut budget)
+                .unwrap_err()
+                .contains("too many images"),
+            "4th image across messages must fail closed"
+        );
+        let mut tok_budget = ImageBudget::with_limits(10, 1);
+        assert!(
+            extract_multimodal_content_budget(Some(&one_img), true, &mut tok_budget)
+                .unwrap_err()
+                .contains("decoded image tokens"),
+            "exceeding decoded image token budget must fail closed"
+        );
+
+        // #104.2 & #104.3: GPU error classification + structured_error_body null param
+        assert_eq!(abort_error_info(true).0, "engine_error");
+        assert_eq!(abort_error_info(false).0, "inference_aborted");
+        let eb_null = parse_json(&structured_error_body("server_error", "", "engine_error", "gpu \"err\"")).unwrap();
+        assert!(matches!(eb_null.get("error").unwrap().get("param"), Some(JsonVal::Null)));
+        assert_eq!(eb_null.get("error").unwrap().get("code").and_then(|v| v.as_str()), Some("engine_error"));
+        let eb_param = parse_json(&structured_error_body("invalid_request_error", "prompt", "missing_parameter", "missing")).unwrap();
+        assert_eq!(eb_param.get("error").unwrap().get("param").and_then(|v| v.as_str()), Some("prompt"));
+
+        // #105: /v1/tokenize fail-closed & text alias
+        assert_eq!(parse_tokenize_input(&parse_json(r#"{"prompt":"hi"}"#).unwrap()).unwrap(), ("hi".to_string(), false));
+        assert_eq!(parse_tokenize_input(&parse_json(r#"{"text":"hi","add_special_tokens":true}"#).unwrap()).unwrap(), ("hi".to_string(), true));
+        assert_eq!(parse_tokenize_input(&parse_json(r#"{"content":[{"type":"text","text":"ok"}]}"#).unwrap()).unwrap(), ("ok".to_string(), false));
+        assert_eq!(parse_tokenize_input(&parse_json("{}").unwrap()).unwrap_err().1, "missing_parameter");
+        assert_eq!(parse_tokenize_input(&parse_json(r#"{"prompt":""}"#).unwrap()).unwrap_err().1, "invalid_parameter");
+        assert_eq!(parse_tokenize_input(&parse_json(r#"{"prompt":123}"#).unwrap()).unwrap_err().1, "invalid_parameter");
+        assert_eq!(parse_tokenize_input(&parse_json(r#"{"prompt":"hi","add_special_tokens":"yes"}"#).unwrap()).unwrap_err().0, "add_special_tokens");
+
+        // #106: effective_max_context_tokens_from clamping & fallback
+        assert_eq!(crate::scheduler::effective_max_context_tokens_from(None), 1_048_576);
+        assert_eq!(crate::scheduler::effective_max_context_tokens_from(Some("65536")), 65_536);
+        assert_eq!(crate::scheduler::effective_max_context_tokens_from(Some("100")), 4_096);
+        assert_eq!(crate::scheduler::effective_max_context_tokens_from(Some("99999999")), 1_048_576);
+        assert_eq!(crate::scheduler::effective_max_context_tokens_from(Some("abc")), 1_048_576);
     }
 }

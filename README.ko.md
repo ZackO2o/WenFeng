@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
-  <img src="https://img.shields.io/badge/Tests-270%2F270_PASS-3b82f6?style=flat-square" alt="270/270 Tests" />
+  <img src="https://img.shields.io/badge/Tests-274%2F274_PASS-3b82f6?style=flat-square" alt="274/274 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -50,24 +50,26 @@
 | **긴 코드/문서 읽기 (콜드 입력)** | **`32K` `2.0초` · `131K` `7.7초` · `262K` `15.8초`** | 최대 **`17.0K tok/s`** 콜드 입력 속도, 캐시 재사용 시 **`6–21 ms`** 즉시 응답. |
 | **긴 문맥 정확도 &amp; 기억력** | **`16K–131K` 검색 `24/24` 통과 · `0` NaN/Inf** | 모든 깊이에서 100% 정확 회수, 원본과 일치하는 로그 우도 (`short 1.2957` / `32K 0.5546`). |
 | **4명 × 16K 동시 혼합 부하** | **총 `15.52초` · 최대 멈춤 `0.57초`** | `100%` 완료 및 끊김 없는 부드러운 스트리밍. |
-| **안정성 &amp; 하드웨어 보호** | **Xid `0` · 크래시 `0` · Swap `0 MiB`** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% 동일 재현, `270/270` 단위 · `16/16` 라이브 API 통과. |
+| **안정성 &amp; 하드웨어 보호** | **Xid `0` · 크래시 `0` · Swap `0 MiB`** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% 동일 재현, `274/274` 단위 · `16/16` 라이브 API 통과. |
 
 ---
 
 ## 빠른 시작
 
+필수 환경: **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibverbs-dev`**, **`liburing-dev`**.
+
 ```bash
 # 1. 공식 가중치를 Node 0 에만 다운로드 (Worker 는 0 GiB)
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 빌드 · 단위 테스트 (270/270) · SASS 감사 (271/271)
+# 2. 빌드 · 단위 테스트 (274/274) · SASS 감사 (271/271)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
 
-# 3. 4노드 클러스터 실행 & 내장 벤치마크
+# 3. 4노드 펌웨어 점검 · 시스템 튜닝 · 클러스터 실행 & 내장 벤치마크
 export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100.13
-./scripts/launch_cluster.sh check-fw && ./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
+./scripts/launch_cluster.sh check-fw && ./scripts/launch_cluster.sh tune && ./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite all
 ```
 

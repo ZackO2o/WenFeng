@@ -3066,8 +3066,22 @@ pub fn spawn_gpu_coordinator(
                     })
                     .collect()
             };
-            let (packed_jobs, packed_total_m, starved_pidx) =
+            let (mut packed_jobs, mut packed_total_m, starved_pidx) =
                 plan_short_pack_and_starvation(&sched_cands, max_pack_m, now, srtf_starve_turns);
+            // #104.5: Keep full-vocab GPU Gumbel rows (`T>0, top_p>=1, top_k<=0`) homogeneous inside
+            // packed `LM_HEAD_SLOT_ENDS` batches so a concurrent non-Gumbel request never forces a
+            // Gumbel row onto the top-256 fallback (preserving 100% cold-vs-replay parity).
+            let is_gumbel_row = |c: &SlotSampleCfg| -> bool {
+                c.temperature > 0.0 && c.top_k <= 0 && (!c.top_p.is_finite() || c.top_p >= 0.9999)
+            };
+            if packed_jobs.len() >= 2 {
+                let first_gumbel = is_gumbel_row(&active[packed_jobs[0]].sample_cfg);
+                packed_jobs.retain(|&idx| is_gumbel_row(&active[idx].sample_cfg) == first_gumbel);
+                packed_total_m = packed_jobs
+                    .iter()
+                    .map(|&idx| active[idx].prompt_len.saturating_sub(active[idx].prefill_cursor))
+                    .sum();
+            }
             // Also allow packing >=2 concurrent short GPU-masked `json_schema`/`json_object` prefills
             // into ONE batched `LM_HEAD_SLOT_ENDS` masked forward pass (eliminates 6x serial prefill ramp!).
             let (json_packed_jobs, json_packed_m) = if starved_pidx.is_none() && packed_jobs.len() < 2 {
@@ -3968,6 +3982,10 @@ pub fn spawn_gpu_coordinator(
                 // Isolate >256K ultra-long decode slots from <=256K batches so one 1M session's
                 // 832 MB indexer scan never drags concurrent short-context users into slow batches,
                 // while keeping the ultra-long slot's own `is_same_slot` K-read amortization intact.
+                for &i in &normal_dec {
+                    let hlen = active[i].history.len();
+                    active[i].lease.mark_ultra_long_if_crossed(hlen);
+                }
                 let has_short_normal = normal_dec.iter().any(|&i| active[i].history.len() <= crate::scheduler::ULTRA_LONG_CTX_TOKENS);
                 let has_ultra_normal = normal_dec.iter().any(|&i| active[i].history.len() > crate::scheduler::ULTRA_LONG_CTX_TOKENS);
                 let dec_indices = if has_short_normal && has_ultra_normal {
