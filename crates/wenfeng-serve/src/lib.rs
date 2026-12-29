@@ -489,6 +489,42 @@ fn send_http_no_retry(stream: &mut TcpStream, status: &str, content_type: &str, 
     send_http_inner(stream, status, content_type, body, Some("x-should-retry: false"))
 }
 
+fn http_error_log_enabled() -> bool {
+    std::env::var("WENFENG_HTTP_ERROR_LOG").as_deref() != Ok("0")
+}
+
+/// Redacts secrets BEFORE truncation and folds control chars to single spaces so 4xx/5xx
+/// error log previews stay single-line and never leak tokens/keys crossing the 180-char boundary.
+fn http_error_log_preview(body: &str) -> String {
+    let redacted = crate::swarm_ctrl::redact_secrets(body);
+    let mut out = String::with_capacity(redacted.len().min(180));
+    let mut chars = 0usize;
+    let mut prev_ws = false;
+    for ch in redacted.chars() {
+        if chars >= 180 {
+            break;
+        }
+        if ch.is_control() {
+            if !prev_ws {
+                out.push(' ');
+                chars += 1;
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            chars += 1;
+            prev_ws = ch == ' ';
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn log_http_error(status: &str, body: &str) {
+    if (status.starts_with('4') || status.starts_with('5')) && http_error_log_enabled() {
+        eprintln!("[WenFeng HTTP] status={status} body={}", http_error_log_preview(body));
+    }
+}
+
 fn send_http_inner(
     stream: &mut TcpStream,
     status: &str,
@@ -499,10 +535,7 @@ fn send_http_inner(
     if status.starts_with('5') {
         CONN_KEEP_ALIVE.with(|c| c.set(false));
     }
-    if status.starts_with('4') || status.starts_with('5') {
-        let preview: String = body.chars().take(180).collect();
-        eprintln!("[WenFeng HTTP] status={status} body={preview}");
-    }
+    log_http_error(status, body);
     let ka = CONN_KEEP_ALIVE.with(|c| c.get());
     let conn_hdr = if ka {
         format!("Connection: keep-alive\r\nKeep-Alive: timeout={KEEP_ALIVE_IDLE_SECS}, max={KEEP_ALIVE_MAX_REQS}")
@@ -875,16 +908,27 @@ fn qualified_tool_name(name: &str, ns_val: Option<&JsonVal>) -> String {
     }
 }
 
-/// Returns true when a `tools` element is a built-in/server tool descriptor (e.g. OpenAI
-/// Responses `{"type":"web_search"}` / `{"type":"computer_use_preview"}` / `{"type":"code_interpreter"}`
-/// / `{"type":"file_search"}` / `{"type":"local_shell"}` / `{"type":"apply_patch"}` / `{"type":"mcp", ...}`)
-/// that legitimately identifies itself via non-empty `"type"` (other than `"function"`/`"custom"`)
-/// rather than a callable function `"name"`.
+/// Returns true when a `tools` element is an allowlisted hosted/built-in tool descriptor
+/// (OpenAI Responses / Chat built-ins that legitimately identify themselves via `"type"`
+/// rather than a callable function `"name"`). Unknown tool types fail closed with HTTP 400.
 #[inline]
 fn is_builtin_typed_tool(item: &JsonVal) -> bool {
     matches!(
         item.get("type").and_then(|v| v.as_str()),
-        Some(t) if !t.is_empty() && !matches!(t, "function" | "custom")
+        Some(
+            "web_search"
+                | "web_search_preview"
+                | "web_search_preview_2025_03_11"
+                | "web_search_2025_08_26"
+                | "file_search"
+                | "computer_use_preview"
+                | "code_interpreter"
+                | "image_generation"
+                | "local_shell"
+                | "shell"
+                | "apply_patch"
+                | "mcp"
+        )
     ) && item.get("function").is_none()
 }
 
@@ -4387,11 +4431,41 @@ fn prepare_images_parallel(srcs: &[ImageSource], vc: &VisionConfig) -> Result<Ve
 
 /// Request-scoped multimodal admission budget shared across all messages / input items /
 /// `tool_result` / `function_call_output` blocks in a single HTTP request (#104.1 / PR #107).
-/// Caps BOTH total image/frame count (`WENFENG_MAX_IMAGES_PER_REQUEST`, default 64) AND total
-/// decoded LLM image tokens (`<= effective_max_context_tokens()`).
+fn max_image_raw_bytes_per_request() -> usize {
+    std::env::var("WENFENG_MAX_IMAGE_RAW_MB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|mb| mb.clamp(1, 1024) * 1024 * 1024)
+        .unwrap_or(128 * 1024 * 1024)
+}
+
+fn estimate_image_source_raw_bytes(src: &ImageSource) -> usize {
+    match src {
+        ImageSource::RawBytes(b) => b.len(),
+        ImageSource::Base64(s) => (s.len() / 4).saturating_mul(3),
+        ImageSource::DataUrl(s) => {
+            if let Some((meta, payload)) = s.split_once(',') {
+                if meta.to_ascii_lowercase().contains(";base64") {
+                    (payload.len() / 4).saturating_mul(3)
+                } else {
+                    payload.len()
+                }
+            } else {
+                s.len()
+            }
+        }
+        ImageSource::HttpUrl(_) => 0,
+    }
+}
+
+/// Caps total image/frame count (`WENFENG_MAX_IMAGES_PER_REQUEST`, default 64), pre-decode
+/// raw image payload bytes (`WENFENG_MAX_IMAGE_RAW_MB`, default 128 MiB), AND total decoded
+/// LLM image tokens (`<= effective_max_context_tokens()`).
 struct ImageBudget {
     used_images: usize,
     max_images: usize,
+    used_raw_bytes: usize,
+    max_raw_bytes: usize,
     used_tokens: usize,
     max_tokens: usize,
 }
@@ -4401,6 +4475,8 @@ impl ImageBudget {
         Self {
             used_images: 0,
             max_images: max_images_per_request(),
+            used_raw_bytes: 0,
+            max_raw_bytes: max_image_raw_bytes_per_request(),
             used_tokens: 0,
             max_tokens: crate::scheduler::effective_max_context_tokens(),
         }
@@ -4408,7 +4484,20 @@ impl ImageBudget {
 
     #[cfg(test)]
     fn with_limits(max_images: usize, max_tokens: usize) -> Self {
-        Self { used_images: 0, max_images, used_tokens: 0, max_tokens }
+        Self {
+            used_images: 0,
+            max_images,
+            used_raw_bytes: 0,
+            max_raw_bytes: 128 * 1024 * 1024,
+            used_tokens: 0,
+            max_tokens,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_raw_byte_limit(mut self, max_raw_bytes: usize) -> Self {
+        self.max_raw_bytes = max_raw_bytes;
+        self
     }
 
     fn reserve_images(&mut self, count: usize) -> Result<(), String> {
@@ -4419,6 +4508,18 @@ impl ImageBudget {
             ));
         }
         self.used_images += count;
+        Ok(())
+    }
+
+    fn reserve_raw_bytes(&mut self, bytes: usize) -> Result<(), String> {
+        let next = self.used_raw_bytes.saturating_add(bytes);
+        if next > self.max_raw_bytes {
+            return Err(format!(
+                "total raw image bytes ({}) exceed request limit ({}; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
+                next, self.max_raw_bytes
+            ));
+        }
+        self.used_raw_bytes = next;
         Ok(())
     }
 
@@ -4474,6 +4575,7 @@ fn extract_multimodal_content_budget(
                 return Err("Image/vision inputs are not supported by this deployment (vision tensors not loaded).".into());
             }
             budget.reserve_images(1)?;
+            budget.reserve_raw_bytes(estimate_image_source_raw_bytes(&src))?;
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
@@ -4518,6 +4620,7 @@ fn extract_multimodal_content_budget(
             };
             budget.reserve_images(frame_srcs.len())?;
             for fsrc in frame_srcs {
+                budget.reserve_raw_bytes(estimate_image_source_raw_bytes(&fsrc))?;
                 if !out.is_empty() {
                     out.push_str("\n\n");
                 }
@@ -4551,6 +4654,7 @@ fn extract_multimodal_content_budget(
 
 fn send_http_retry(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
     CONN_KEEP_ALIVE.with(|c| c.set(false));
+    log_http_error("429 Too Many Requests", body);
     let cors = cors_headers();
     let resp = format!(
         "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{body}",
@@ -4562,6 +4666,7 @@ fn send_http_retry(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
 
 fn send_http_503_retry(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
     CONN_KEEP_ALIVE.with(|c| c.set(false));
+    log_http_error("503 Service Unavailable", body);
     let cors = cors_headers();
     let resp = format!(
         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 2\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{body}",
@@ -5097,50 +5202,106 @@ enum CrossTurnLoopAction {
 }
 
 fn is_automated_context_injection(m: &ChatMessage) -> bool {
-    if m.role != "user" || !m.images.is_empty() || m.content.len() > 2048 {
+    if m.role != "user" || !m.images.is_empty() {
         return false;
     }
     let tr = m.content.trim();
+    // User-wrapped tool outputs (`<tool_result>` / `<tool_response>`) frequently exceed 2 KB;
+    // recognize them before applying the short-injection length cap.
+    if tr.starts_with("<tool_result") || tr.starts_with("<tool_response") {
+        return true;
+    }
+    if m.content.len() > 2048 {
+        return false;
+    }
     tr.starts_with("<time-context")
         || tr.starts_with("<time_context")
         || tr.starts_with("<system-reminder")
         || tr.starts_with("<environment_context")
-        || tr.starts_with("<tool_result")
-        || tr.starts_with("<tool_response")
         || tr.starts_with("Current time:")
         || tr.starts_with("current time:")
-        || tr.contains("time-context")
-        || tr.contains("time_context")
+}
+
+/// Returns true only when ASCII digit run `bytes[start..end]` looks like a volatile timestamp,
+/// date/time field, long epoch/UUID-style ID (>=10 digits), or rotating filename stem (`rdp62061.png`,
+/// `shot-1234.png`, `file_20261229.log`). Keeps short numeric arguments (coordinates `x:100`, ports
+/// `8001`, page/case indices `page_1`/`case_0001`) distinct so legitimate numeric iteration never trips.
+fn loop_digit_run_is_volatile(bytes: &[u8], start: usize, end: usize) -> bool {
+    let len = end - start;
+    if len >= 10 {
+        return true;
+    }
+    let prev = if start > 0 { Some(bytes[start - 1]) } else { None };
+    let next = bytes.get(end).copied();
+    // Clock time component (`HH:MM` / `HH:MM:SS` — requires a digit on the other side of `:`, never JSON `"x":100`).
+    let is_time_sep = (prev == Some(b':') && start >= 2 && bytes[start - 2].is_ascii_digit())
+        || (next == Some(b':') && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit());
+    if is_time_sep && len <= 4 {
+        return true;
+    }
+    // Date component (`YYYY-MM-DD` / `YYYY/MM/DD` — requires a digit neighbor across `-` or `/`).
+    let date_left = matches!(prev, Some(b'-' | b'/')) && start >= 2 && bytes[start - 2].is_ascii_digit();
+    let date_right = matches!(next, Some(b'-' | b'/')) && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit();
+    if (date_left || date_right) && (len == 4 || (len == 2 && (date_left && date_right || prev == Some(b'-') || prev == Some(b'/')))) {
+        return true;
+    }
+    // Rotating filename/stem counters (`rdp62061.png`, `shot-1234.png`, `file_20261229.log`, `tmp12345`).
+    if len >= 4 {
+        if prev.is_some_and(|b| b.is_ascii_alphabetic()) {
+            return true;
+        }
+        if next == Some(b'.') {
+            let ext_len = bytes[end + 1..].iter().take_while(|b| b.is_ascii_alphabetic()).count();
+            if (2..=5).contains(&ext_len) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Normalizes a tool-call or assistant-reply signature for cross-turn loop comparison:
-/// collapses ASCII digit runs (`0-9+` -> `#`) and whitespace runs so repeating identical commands
-/// with rotating timestamps/temp filenames (e.g. `rdp62061.png` vs `rdp62062.png`) are caught
-/// while genuinely distinct commands/files stay distinct.
+/// folds whitespace runs and volatile digit runs (timestamps, dates, long IDs, rotating filenames)
+/// while preserving meaningful numeric arguments (coordinates, ports, page numbers).
 fn normalize_loop_sig(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().min(2048));
-    let mut in_digits = false;
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len().min(2048));
+    let mut i = 0usize;
     let mut in_ws = false;
-    for ch in s.trim().chars() {
-        if out.len() >= 2048 {
-            break;
-        }
-        if ch.is_ascii_digit() {
-            if !in_digits {
+    while i < bytes.len() && out.len() < 2048 {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if loop_digit_run_is_volatile(bytes, start, i) {
                 out.push('#');
-                in_digits = true;
+            } else {
+                let take = (i - start).min(2048 - out.len());
+                out.push_str(&trimmed[start..start + take]);
             }
             in_ws = false;
-        } else if ch.is_whitespace() {
+        } else if b.is_ascii_whitespace() {
             if !in_ws {
                 out.push(' ');
                 in_ws = true;
             }
-            in_digits = false;
+            i += 1;
+        } else if let Some(ch) = trimmed[i..].chars().next() {
+            if ch.is_whitespace() {
+                if !in_ws {
+                    out.push(' ');
+                    in_ws = true;
+                }
+            } else {
+                out.push(ch);
+                in_ws = false;
+            }
+            i += ch.len_utf8();
         } else {
-            out.push(ch);
-            in_digits = false;
-            in_ws = false;
+            break;
         }
     }
     out
@@ -14665,11 +14826,73 @@ mod tests {
         let (has_t2, names2) = configure_tools_for_request(&req_only_bi, &mut msgs2);
         assert!(!has_t2 && names2.is_empty());
 
-        // Malformed tools (including explicit function:null) still fail closed with 400.
+        // Malformed & unknown typed tools fail closed with 400 (#118).
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[123]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{}]}"#), false).unwrap_err().0, "tools");
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"bogus"}]}"#), false).unwrap_err().0, "tools");
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search","function":{}}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{}}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":null,"name":"x"}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"custom"}]}"#), false).unwrap_err().0, "tools");
+    }
+
+    #[test]
+    fn test_issues_114_to_120_guard_redaction_and_image_raw_budget() {
+        // #114: context-aware digit normalization keeps coordinates/ports/pages distinct, folds rotating filenames/timestamps.
+        assert_ne!(
+            normalize_loop_sig(r#"click {"x":100,"y":200}"#),
+            normalize_loop_sig(r#"click {"x":110,"y":200}"#)
+        );
+        assert_ne!(normalize_loop_sig("read page_1 port=8001 case_0001"), normalize_loop_sig("read page_2 port=8002 case_0002"));
+        assert_eq!(
+            normalize_loop_sig("click --out rdp62061.png --at 2026-12-29 16:31:00 id=1798531116"),
+            normalize_loop_sig("click --out rdp62062.png --at 2026-12-29 16:32:05 id=1798539999")
+        );
+        assert_eq!(normalize_loop_sig("save shot-1234.png file_20261229.log"), normalize_loop_sig("save shot-9876.png file_20261230.log"));
+
+        // #115: genuine user mentioning time_context / time-context resets loop guard.
+        let mut loop_msgs = vec![ChatMessage::text("user", "start")];
+        for k in 1..=5 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">snap rdp6206{k}.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            loop_msgs.push(a);
+            // #116: long (>2 KB) user-wrapped <tool_result> still recognized as automated feedback.
+            loop_msgs.push(ChatMessage::text("user", &format!("<tool_result>saved rdp6206{k}.png {}</tool_result>", "x".repeat(2400))));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&loop_msgs), CrossTurnLoopAction::Break { .. }));
+        let mut human_reset = loop_msgs.clone();
+        human_reset.push(ChatMessage::text("user", "Please explain how time_context and time-context work here."));
+        assert_eq!(detect_cross_turn_tool_loop(&human_reset), CrossTurnLoopAction::None);
+
+        // #114 end-to-end: 5 distinct click coordinates do NOT trigger loop guard.
+        let mut coord_msgs = vec![ChatMessage::text("user", "scan row")];
+        for k in 0..5 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"click\"><｜DSML｜ parameter name=\"x\" string=\"false\">{}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+                100 + k * 10
+            ));
+            coord_msgs.push(a);
+            coord_msgs.push(ChatMessage::text("tool", "ok"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&coord_msgs), CrossTurnLoopAction::None);
+
+        // #117: HTTP error preview redacts secrets BEFORE truncation and strips control chars.
+        let secret_body = format!("{{\"error\":\"The model 'sk-live-FAKE1234567890abcdef' does not exist\nline2\"}}");
+        let prev = http_error_log_preview(&secret_body);
+        assert!(!prev.contains("sk-live-FAKE1234567890abcdef"), "secret leaked: {prev}");
+        assert!(!prev.contains('\n') && !prev.contains('\r'), "control char leaked: {prev}");
+
+        // #120: pre-decode raw byte budget rejects oversized image payload before parallel decode.
+        let big_b64 = "A".repeat(4000); // ~3000 estimated raw bytes
+        let part = parse_json(&format!(r#"[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{big_b64}"}}}}]"#)).unwrap();
+        let mut tiny_raw_budget = ImageBudget::with_limits(64, 1_000_000).with_raw_byte_limit(1024);
+        assert!(
+            extract_multimodal_content_budget(Some(&part), true, &mut tiny_raw_budget)
+                .unwrap_err()
+                .contains("raw image bytes")
+        );
     }
 }
