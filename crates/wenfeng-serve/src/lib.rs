@@ -894,19 +894,24 @@ fn extract_tool_names(tools_arr: &[JsonVal]) -> Vec<String> {
 
 fn val_contains_image_part(v: Option<&JsonVal>) -> bool {
     let Some(val) = v else { return false; };
-    if let Some(arr) = val.as_arr() {
-        for part in arr {
-            if let Some(t) = part.get("type").and_then(|x| x.as_str()) {
-                if matches!(t, "image_url" | "input_image" | "image" | "video_url" | "input_video" | "video") {
-                    return true;
-                }
-            }
-            if part.get("image_url").is_some() || part.get("video_url").is_some() {
+    let parts: &[JsonVal] = if let Some(arr) = val.as_arr() {
+        arr
+    } else if matches!(val, JsonVal::Obj(_)) {
+        std::slice::from_ref(val)
+    } else {
+        return false;
+    };
+    for part in parts {
+        if let Some(t) = part.get("type").and_then(|x| x.as_str()) {
+            if matches!(t, "image_url" | "input_image" | "image" | "video_url" | "input_video" | "video") {
                 return true;
             }
-            if val_contains_image_part(part.get("content")) {
-                return true;
-            }
+        }
+        if part.get("image_url").is_some() || part.get("video_url").is_some() {
+            return true;
+        }
+        if val_contains_image_part(part.get("content")) || val_contains_image_part(part.get("output")) {
+            return true;
         }
     }
     false
@@ -1769,6 +1774,26 @@ enum DsmlPhase {
     ContainerBody,
 }
 
+/// Incremental live tool-call stream events emitted by `DsmlScanner` / `StreamToolParser`
+/// as `<｜DSML｜invoke>` parameters arrive token-by-token (so large `write_file` / `edit_file`
+/// calls stream their header & JSON argument deltas live instead of buffering silently).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LiveToolEvent {
+    Start { name: String },
+    ArgsDelta(String),
+    End(ParsedToolCall),
+}
+
+#[derive(Debug, Clone)]
+struct LiveParamState {
+    name: String,
+    string_attr: Option<String>,
+    /// True only for explicit `string="true"` where JSON value is unconditionally `"json_escape(raw)"`.
+    streaming_string: bool,
+    /// Absolute byte offset in the scanner buffer up to which raw value bytes have been emitted.
+    emitted_to: usize,
+}
+
 /// Incremental, O(N) DSML block scanner (streaming integration). Mirrors the
 /// one-shot rules above exactly; the chunk-invariance fuzz test pins the
 /// equivalence: any chunking of a block yields the same calls as a whole-block
@@ -1804,6 +1829,12 @@ pub(crate) struct DsmlScanner {
     /// True once at least one nested DSML tag (e.g. `parameter`) was seen inside the current
     /// `InvokeBody`; distinguishes genuine truncated invokes from isolated inline prose mentions.
     saw_body_tag: bool,
+    /// Opt-in live incremental tool-call streaming (used by SSE handlers).
+    live_stream: bool,
+    live_started: bool,
+    live_param_count: usize,
+    live_param: Option<LiveParamState>,
+    live_events: Vec<LiveToolEvent>,
 }
 
 impl DsmlScanner {
@@ -1826,6 +1857,84 @@ impl DsmlScanner {
             container_depth: 0,
             invoke_depth: 0,
             saw_body_tag: false,
+            live_stream: false,
+            live_started: false,
+            live_param_count: 0,
+            live_param: None,
+            live_events: Vec::new(),
+        }
+    }
+
+    pub(crate) fn new_live() -> Self {
+        let mut sc = Self::new();
+        sc.live_stream = true;
+        sc
+    }
+
+    pub(crate) fn is_live_started(&self) -> bool {
+        self.live_started
+    }
+
+    pub(crate) fn take_live_events(&mut self) -> Vec<LiveToolEvent> {
+        std::mem::take(&mut self.live_events)
+    }
+
+    fn emit_live_open_invoke(&mut self) {
+        if self.live_stream && !self.strip_mode && !self.live_started {
+            self.live_started = true;
+            self.live_param_count = 0;
+            self.live_events.push(LiveToolEvent::Start { name: self.fname.clone() });
+            self.live_events.push(LiveToolEvent::ArgsDelta("{".to_string()));
+        }
+    }
+
+    fn flush_live_param_prefix(&mut self, s: &str, up_to: usize) {
+        if !self.live_stream || self.strip_mode || self.param_depth > 0 {
+            return;
+        }
+        let Some(lp) = self.live_param.as_mut() else { return };
+        if !lp.streaming_string || up_to <= lp.emitted_to || up_to > s.len() {
+            return;
+        }
+        let mut safe_end = up_to;
+        while safe_end > lp.emitted_to && !s.is_char_boundary(safe_end) {
+            safe_end -= 1;
+        }
+        if safe_end > lp.emitted_to {
+            let chunk = json_escape(&s[lp.emitted_to..safe_end]);
+            lp.emitted_to = safe_end;
+            if !chunk.is_empty() {
+                self.live_events.push(LiveToolEvent::ArgsDelta(chunk));
+            }
+        }
+    }
+
+    fn finish_live_param(&mut self, s: &str, value_end: usize) {
+        if !self.live_stream || self.strip_mode {
+            self.live_param = None;
+            return;
+        }
+        let Some(lp) = self.live_param.take() else { return };
+        if lp.streaming_string {
+            let mut tail = String::new();
+            if value_end > lp.emitted_to && value_end <= s.len() {
+                tail.push_str(&json_escape(&s[lp.emitted_to..value_end]));
+            }
+            tail.push('"');
+            self.live_events.push(LiveToolEvent::ArgsDelta(tail));
+        } else {
+            let raw_val = if self.value_start <= value_end && value_end <= s.len() {
+                &s[self.value_start..value_end]
+            } else {
+                ""
+            };
+            let json_v = dsml_param_value_to_json(raw_val, lp.string_attr.as_deref());
+            let comma = if self.live_param_count > 0 { "," } else { "" };
+            self.live_events.push(LiveToolEvent::ArgsDelta(format!(
+                "{comma}\"{}\":{json_v}",
+                json_escape(&lp.name)
+            )));
+            self.live_param_count += 1;
         }
     }
 
@@ -1835,6 +1944,9 @@ impl DsmlScanner {
         self.body_start = self.body_start.saturating_sub(k);
         self.container_body_start = self.container_body_start.saturating_sub(k);
         self.value_start = self.value_start.saturating_sub(k);
+        if let Some(lp) = self.live_param.as_mut() {
+            lp.emitted_to = lp.emitted_to.saturating_sub(k);
+        }
         if let Some((a, b)) = self.pending_candidate.as_mut() {
             *a = a.saturating_sub(k);
             *b = b.saturating_sub(k);
@@ -1900,11 +2012,12 @@ impl DsmlScanner {
     /// are dropped silently instead of raising a fatal parse error.
     pub(crate) fn feed_allowed(&mut self, s: &str, mode: DsmlScanMode, valid_tool_names: &[String]) -> DsmlStep {
         // Resolve a pending R2c candidate first.
-        if let Some((_ts, he)) = self.pending_candidate {
+        if let Some((ts, he)) = self.pending_candidate {
             match structural_lookahead(s, he, mode) {
                 Lookahead::NeedMore => return DsmlStep::Wait,
                 Lookahead::Accept => {
                     // Value terminated at the candidate; resume structural scan.
+                    self.finish_live_param(s, ts);
                     self.pending_candidate = None;
                     self.param_depth = 0;
                     self.phase = DsmlPhase::InvokeBody;
@@ -2053,15 +2166,30 @@ impl DsmlScanner {
                         return match parse_dsml_invoke_body(body) {
                             Ok(args_json) => {
                                 let call = ParsedToolCall { name: self.fname.clone(), arguments_json: args_json };
+                                let step_calls = if self.live_started {
+                                    self.live_events.push(LiveToolEvent::ArgsDelta("}".to_string()));
+                                    self.live_events.push(LiveToolEvent::End(call));
+                                    self.live_started = false;
+                                    self.live_param_count = 0;
+                                    self.live_param = None;
+                                    vec![]
+                                } else {
+                                    vec![call]
+                                };
                                 if self.in_container {
                                     self.container_emitted_structural = true;
                                     self.phase = DsmlPhase::ContainerBody;
-                                    DsmlStep::Step { drain_to: t.header_end, calls: vec![call], block_done: false }
+                                    DsmlStep::Step { drain_to: t.header_end, calls: step_calls, block_done: false }
                                 } else {
-                                    DsmlStep::Step { drain_to: t.header_end, calls: vec![call], block_done: true }
+                                    DsmlStep::Step { drain_to: t.header_end, calls: step_calls, block_done: true }
                                 }
                             }
-                            Err(failure) => DsmlStep::Failed { failure },
+                            Err(failure) => {
+                                self.live_started = false;
+                                self.live_param_count = 0;
+                                self.live_param = None;
+                                DsmlStep::Failed { failure }
+                            }
                         };
                     }
                     if t.is_close && is_container_alias(&t.word) && self.in_container {
@@ -2083,9 +2211,24 @@ impl DsmlScanner {
                             Ok(args_json) => {
                                 self.container_emitted_structural = true;
                                 let call = ParsedToolCall { name: self.fname.clone(), arguments_json: args_json };
-                                DsmlStep::Step { drain_to: t.header_end, calls: vec![call], block_done: true }
+                                let step_calls = if self.live_started {
+                                    self.live_events.push(LiveToolEvent::ArgsDelta("}".to_string()));
+                                    self.live_events.push(LiveToolEvent::End(call));
+                                    self.live_started = false;
+                                    self.live_param_count = 0;
+                                    self.live_param = None;
+                                    vec![]
+                                } else {
+                                    vec![call]
+                                };
+                                DsmlStep::Step { drain_to: t.header_end, calls: step_calls, block_done: true }
                             }
-                            Err(failure) => DsmlStep::Failed { failure },
+                            Err(failure) => {
+                                self.live_started = false;
+                                self.live_param_count = 0;
+                                self.live_param = None;
+                                DsmlStep::Failed { failure }
+                            }
                         };
                     }
                     if !t.is_close && is_param_alias(&t.word) {
@@ -2104,8 +2247,58 @@ impl DsmlScanner {
                             }
                         }
                         self.saw_body_tag = true;
+                        let live_ok = self.live_stream
+                            && !self.strip_mode
+                            && !self.fname.is_empty()
+                            && dsml_name_allowed(&self.fname, valid_tool_names);
+                        let pname = if live_ok {
+                            extract_xml_attr(&t.header, "name").unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let string_attr = if live_ok {
+                            extract_xml_attr(&t.header, "string")
+                        } else {
+                            None
+                        };
                         if t.self_closing {
+                            if live_ok && !pname.is_empty() {
+                                self.emit_live_open_invoke();
+                                let v = if string_attr.as_deref().is_some_and(|x| x.eq_ignore_ascii_case("false")) {
+                                    "null"
+                                } else {
+                                    "\"\""
+                                };
+                                let comma = if self.live_param_count > 0 { "," } else { "" };
+                                self.live_events.push(LiveToolEvent::ArgsDelta(format!(
+                                    "{comma}\"{}\":{v}",
+                                    json_escape(&pname)
+                                )));
+                                self.live_param_count += 1;
+                            }
                             continue; // zero-value parameter; body parser handles semantics
+                        }
+                        if live_ok && !pname.is_empty() {
+                            self.emit_live_open_invoke();
+                            let streaming_string = string_attr
+                                .as_deref()
+                                .is_some_and(|x| x.eq_ignore_ascii_case("true"));
+                            if streaming_string {
+                                let comma = if self.live_param_count > 0 { "," } else { "" };
+                                self.live_events.push(LiveToolEvent::ArgsDelta(format!(
+                                    "{comma}\"{}\":\"",
+                                    json_escape(&pname)
+                                )));
+                                self.live_param_count += 1;
+                            }
+                            self.live_param = Some(LiveParamState {
+                                name: pname,
+                                string_attr,
+                                streaming_string,
+                                emitted_to: t.header_end,
+                            });
+                        } else {
+                            self.live_param = None;
                         }
                         // Enter value scan (R2).
                         self.value_start = t.header_end;
@@ -2122,6 +2315,7 @@ impl DsmlScanner {
                             // R2b rescue over the whole remainder, else explicit failure (unless tool name is unoffered).
                             match r2b_scan_value(s, self.value_start) {
                                 Some((ve, _)) => {
+                                    self.finish_live_param(s, ve);
                                     self.param_depth = 0;
                                     self.phase = DsmlPhase::InvokeBody;
                                     self.cursor = ve;
@@ -2143,13 +2337,16 @@ impl DsmlScanner {
                             }
                         }
                         self.advance_wait_watermark(s);
+                        self.flush_live_param_prefix(s, self.cursor);
                         return DsmlStep::Wait;
                     };
                     let Some(t) = dsml_tag_at(s, ts) else {
+                        self.flush_live_param_prefix(s, ts);
                         self.hdr_pending = Some((ts, ts));
                         if mode == DsmlScanMode::Eof {
                             match r2b_scan_value(s, self.value_start) {
                                 Some((ve, _)) => {
+                                    self.finish_live_param(s, ve);
                                     self.param_depth = 0;
                                     self.phase = DsmlPhase::InvokeBody;
                                     self.cursor = ve;
@@ -2190,10 +2387,12 @@ impl DsmlScanner {
                         match structural_lookahead(s, t.header_end, mode) {
                             Lookahead::NeedMore => {
                                 // R2c: the only legal waiting state.
+                                self.flush_live_param_prefix(s, ts);
                                 self.pending_candidate = Some((ts, t.header_end));
                                 return DsmlStep::Wait;
                             }
                             Lookahead::Accept => {
+                                self.finish_live_param(s, ts);
                                 self.param_depth = 0;
                                 self.phase = DsmlPhase::InvokeBody;
                                 self.cursor = t.header_end;
@@ -4168,7 +4367,11 @@ fn extract_multimodal_content(
         }
         return Ok((s.to_string(), Vec::new()));
     }
-    let Some(arr) = val.as_arr() else {
+    let arr: &[JsonVal] = if let Some(a) = val.as_arr() {
+        a
+    } else if matches!(val, JsonVal::Obj(_)) {
+        std::slice::from_ref(val)
+    } else {
         return Ok((String::new(), Vec::new()));
     };
     let max_imgs = max_images_per_request();
@@ -5142,13 +5345,65 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         let mut hit_stop = false;
         let io_failed = std::cell::Cell::new(false);
         let mut tool_parser = if has_tools {
-            StreamToolParser::new(true, valid_tool_names.clone())
+            StreamToolParser::new_live_streaming(true, valid_tool_names.clone())
         } else {
             StreamToolParser::new_suppress()
         };
         let mut tool_calls_emitted = false;
         let mut role_sent = false;
+        let mut live_openai_idx: Option<usize> = None;
         let stream_cell = std::cell::RefCell::new(stream);
+
+        let emit_openai_live = |st: &mut TcpStream,
+                                events: Vec<LiveToolEvent>,
+                                next_idx: &mut usize,
+                                role_sent: &mut bool,
+                                live_idx: &mut Option<usize>,
+                                tc_emitted: &mut bool|
+         -> bool {
+            for ev in events {
+                match ev {
+                    LiveToolEvent::Start { name } => {
+                        let idx = *next_idx;
+                        *next_idx += 1;
+                        let role_pfx = if !*role_sent {
+                            *role_sent = true;
+                            "\"role\":\"assistant\",\"content\":null,"
+                        } else {
+                            ""
+                        };
+                        let hdr_chunk = format!(
+                            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{{role_pfx}\"tool_calls\":[{{\"index\":{idx},\"id\":\"{call_prefix}_{idx}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"\"}}}}]}},\"finish_reason\":null}}]}}",
+                            unix_ts(),
+                            json_escape(&name)
+                        );
+                        if write_sse_data(st, &hdr_chunk).is_err() {
+                            return false;
+                        }
+                        *live_idx = Some(idx);
+                    }
+                    LiveToolEvent::ArgsDelta(delta) => {
+                        if let Some(idx) = *live_idx {
+                            for slice in split_utf8_chunks(&delta, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                                let arg_chunk = format!(
+                                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{idx},\"function\":{{\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}",
+                                    unix_ts(),
+                                    json_escape(slice)
+                                );
+                                if write_sse_data(st, &arg_chunk).is_err() {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    LiveToolEvent::End(_call) => {
+                        *live_idx = None;
+                        *tc_emitted = true;
+                    }
+                }
+            }
+            true
+        };
 
         let emit_openai_calls = |st: &mut TcpStream, calls: &[ParsedToolCall], next_idx: &mut usize, role_sent: &mut bool| -> bool {
             if calls.is_empty() {
@@ -5273,11 +5528,25 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     let (emit, stopped) = stop_flt.push(&piece_s);
                     if stopped { hit_stop = true; }
                     let (prose_now, calls_now) = tool_parser.push_content(&emit);
+                    let live_now = tool_parser.take_live_tool_events();
                     if !prose_now.is_empty() {
                         if !emit_openai_text(&mut stream_cell.borrow_mut(), "content", &prose_now, &mut role_sent) {
                             io_failed.set(true);
                             return false;
                         }
+                    }
+                    if !live_now.is_empty()
+                        && !emit_openai_live(
+                            &mut stream_cell.borrow_mut(),
+                            live_now,
+                            &mut tool_parser.next_call_idx,
+                            &mut role_sent,
+                            &mut live_openai_idx,
+                            &mut tool_calls_emitted,
+                        )
+                    {
+                        io_failed.set(true);
+                        return false;
                     }
                     if !calls_now.is_empty() {
                         tool_calls_emitted = true;
@@ -5339,8 +5608,12 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                 let (e1, st1) = stop_flt.push(&dec_tail);
                 if st1 { hit_stop = true; }
                 let (p1, c1) = tool_parser.push_content(&e1);
+                let l1 = tool_parser.take_live_tool_events();
                 if wire_ok && !p1.is_empty() {
                     wire_ok = emit_openai_text(stream, "content", &p1, &mut role_sent);
+                }
+                if wire_ok && !l1.is_empty() {
+                    wire_ok = emit_openai_live(stream, l1, &mut tool_parser.next_call_idx, &mut role_sent, &mut live_openai_idx, &mut tool_calls_emitted);
                 }
                 if wire_ok && !c1.is_empty() {
                     tool_calls_emitted = true;
@@ -5351,9 +5624,13 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             let flt_tail = stop_flt.finish();
             let (p1, c1) = tool_parser.push_content(&flt_tail);
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
+            let l_rem = tool_parser.take_live_tool_events();
             let rem_prose = format!("{p1}{p2}");
             if wire_ok && !rem_prose.is_empty() {
                 wire_ok = emit_openai_text(stream, "content", &rem_prose, &mut role_sent);
+            }
+            if wire_ok && !l_rem.is_empty() {
+                wire_ok = emit_openai_live(stream, l_rem, &mut tool_parser.next_call_idx, &mut role_sent, &mut live_openai_idx, &mut tool_calls_emitted);
             }
             let mut rem_calls = c1;
             rem_calls.extend(c2);
@@ -6370,13 +6647,71 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         let mut stop_flt = StopFilter::new(&params.stop);
         let mut hit_stop = false;
         let mut tool_parser = if has_tools {
-            StreamToolParser::new(true, valid_tool_names.clone())
+            StreamToolParser::new_live_streaming(true, valid_tool_names.clone())
         } else {
             StreamToolParser::new_suppress()
         };
         let mut emitted_tool_use = false;
         let io_failed = std::cell::Cell::new(false);
         let stream_cell = std::cell::RefCell::new(stream);
+
+        let emit_anth_live = |st: &mut TcpStream,
+                              events: Vec<LiveToolEvent>,
+                              bidx: &mut usize,
+                              bopen: &mut bool,
+                              next_cid: &mut usize,
+                              emitted_tu: &mut bool|
+         -> bool {
+            for ev in events {
+                match ev {
+                    LiveToolEvent::Start { name } => {
+                        if *bopen {
+                            if write_anthropic_sse(st, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{}}}", *bidx)).is_err() {
+                                return false;
+                            }
+                            *bidx += 1;
+                            *bopen = false;
+                        }
+                        let cid = *next_cid;
+                        *next_cid += 1;
+                        let tid = format!("{toolu_prefix}_{cid}");
+                        let start_ev = format!(
+                            "{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"{}\",\"input\":{{}}}}}}",
+                            *bidx, json_escape(&tid), json_escape(&name)
+                        );
+                        if write_anthropic_sse(st, "content_block_start", &start_ev).is_err() {
+                            return false;
+                        }
+                        *bopen = true;
+                    }
+                    LiveToolEvent::ArgsDelta(delta) => {
+                        if *bopen {
+                            for slice in split_utf8_chunks(&delta, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                                let delta_ev = format!(
+                                    "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}}}",
+                                    *bidx, json_escape(slice)
+                                );
+                                if write_anthropic_sse(st, "content_block_delta", &delta_ev).is_err() {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    LiveToolEvent::End(_call) => {
+                        if *bopen {
+                            let stop_ev = format!("{{\"type\":\"content_block_stop\",\"index\":{}}}", *bidx);
+                            if write_anthropic_sse(st, "content_block_stop", &stop_ev).is_err() {
+                                return false;
+                            }
+                            *bidx += 1;
+                            *bopen = false;
+                        }
+                        *emitted_tu = true;
+                    }
+                }
+            }
+            true
+        };
 
         let open_block = |st: &mut TcpStream, bidx: usize, is_t: bool| -> std::io::Result<()> {
             let blk = if is_t {
@@ -6558,6 +6893,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                     let (emit, stopped) = stop_flt.push(&piece);
                     if stopped { hit_stop = true; }
                     let (prose_now, calls_now) = tool_parser.push_content(&emit);
+                    let live_now = tool_parser.take_live_tool_events();
                     if !prose_now.is_empty() {
                         if !block_open {
                             if open_block(&mut stream_cell.borrow_mut(), block_idx, false).is_err() {
@@ -6570,6 +6906,19 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                             io_failed.set(true);
                             return false;
                         }
+                    }
+                    if !live_now.is_empty()
+                        && !emit_anth_live(
+                            &mut stream_cell.borrow_mut(),
+                            live_now,
+                            &mut block_idx,
+                            &mut block_open,
+                            &mut tool_parser.next_call_idx,
+                            &mut emitted_tool_use,
+                        )
+                    {
+                        io_failed.set(true);
+                        return false;
                     }
                     if !calls_now.is_empty() {
                         emitted_tool_use = true;
@@ -6648,6 +6997,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 let (e1, st1) = stop_flt.push(&ans_tail);
                 if st1 { hit_stop = true; }
                 let (p1, c1) = tool_parser.push_content(&e1);
+                let l1 = tool_parser.take_live_tool_events();
                 if wire_ok && !p1.is_empty() {
                     if !block_open {
                         wire_ok = open_block(stream, block_idx, false).is_ok();
@@ -6656,6 +7006,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                     if wire_ok {
                         wire_ok = emit_anth_text(stream, block_idx, false, &p1).is_ok();
                     }
+                }
+                if wire_ok && !l1.is_empty() {
+                    wire_ok = emit_anth_live(stream, l1, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx, &mut emitted_tool_use);
                 }
                 if wire_ok && !c1.is_empty() {
                     emitted_tool_use = true;
@@ -6666,6 +7019,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             let flt_tail = stop_flt.finish();
             let (p1, c1) = tool_parser.push_content(&flt_tail);
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
+            let l_rem = tool_parser.take_live_tool_events();
             let rem_prose = format!("{p1}{p2}");
             if wire_ok && !rem_prose.is_empty() {
                 if !block_open {
@@ -6675,6 +7029,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 if wire_ok {
                     wire_ok = emit_anth_text(stream, block_idx, false, &rem_prose).is_ok();
                 }
+            }
+            if wire_ok && !l_rem.is_empty() {
+                wire_ok = emit_anth_live(stream, l_rem, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx, &mut emitted_tool_use);
             }
             let mut rem_calls = c1;
             rem_calls.extend(c2);
@@ -6915,19 +7272,23 @@ fn append_responses_input_messages(
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let out_txt = match item.get("output") {
-                        Some(JsonVal::Str(s)) => s.clone(),
+                    let (out_txt, out_imgs) = match item.get("output") {
+                        Some(JsonVal::Str(s)) => (s.clone(), Vec::new()),
                         Some(other) => {
-                            let extracted = extract_content_text(Some(other));
-                            if !extracted.is_empty() {
-                                extracted
+                            let (txt, imgs) = extract_multimodal_content(Some(other), has_vision)?;
+                            if !txt.is_empty() || !imgs.is_empty() {
+                                (txt, imgs)
                             } else {
-                                other.to_json_string()
+                                (other.to_json_string(), Vec::new())
                             }
                         }
-                        None => String::new(),
+                        None => (String::new(), Vec::new()),
                     };
-                    let mut m = ChatMessage::text("tool", out_txt);
+                    let mut m = if out_imgs.is_empty() {
+                        ChatMessage::text("tool", out_txt)
+                    } else {
+                        ChatMessage::multimodal("tool", out_txt, out_imgs)
+                    };
                     if !call_id.is_empty() {
                         m.tool_call_id = Some(call_id);
                     }
@@ -7326,15 +7687,147 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         let mut in_think = params.thinking;
         let mut full_text = String::new();
         let mut tool_parser = if has_tools {
-            StreamToolParser::new(true, valid_tool_names.clone())
+            StreamToolParser::new_live_streaming(true, valid_tool_names.clone())
         } else {
             StreamToolParser::new_suppress()
         };
         let mut emitted_calls: Vec<(usize, usize, ParsedToolCall)> = Vec::new(); // (out_idx, cid, call)
         let io_failed = std::cell::Cell::new(false);
         let stream_cell = std::cell::RefCell::new(stream);
+        let reason_item_id = format!("{item_id}_rs");
+        let mut reason_output_idx: Option<usize> = None;
+        let mut reason_closed = false;
         let mut msg_output_idx: Option<usize> = None;
+        let mut live_resp_tool: Option<(usize, usize)> = None; // (out_idx, cid)
         let mut next_output_idx: usize = if swarm_reasoning_item_json.is_some() { 1 } else { 0 };
+
+        let emit_resp_reasoning = |s_ref: &mut TcpStream,
+                                   delta: &str,
+                                   r_oidx: &mut Option<usize>,
+                                   next_oidx: &mut usize,
+                                   seq_ref: &std::cell::Cell<usize>,
+                                   t_acc: &mut String|
+         -> bool {
+            if delta.is_empty() {
+                return true;
+            }
+            let ridx = match *r_oidx {
+                Some(i) => i,
+                None => {
+                    let i = *next_oidx;
+                    *next_oidx += 1;
+                    *r_oidx = Some(i);
+                    let s_ra = next_seq(seq_ref);
+                    let r_added = format!(
+                        "{{\"type\":\"response.output_item.added\",\"sequence_number\":{s_ra},\"output_index\":{i},\"item\":{{\"id\":\"{reason_item_id}\",\"type\":\"reasoning\",\"status\":\"in_progress\",\"summary\":[],\"content\":[]}}}}"
+                    );
+                    if write_anthropic_sse(s_ref, "response.output_item.added", &r_added).is_err() {
+                        return false;
+                    }
+                    i
+                }
+            };
+            t_acc.push_str(delta);
+            for slice in split_utf8_chunks(delta, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                let s_rd = next_seq(seq_ref);
+                let d_ev = format!(
+                    "{{\"type\":\"response.reasoning_text.delta\",\"sequence_number\":{s_rd},\"item_id\":\"{reason_item_id}\",\"output_index\":{ridx},\"content_index\":0,\"delta\":\"{}\"}}",
+                    json_escape(slice)
+                );
+                if write_anthropic_sse(s_ref, "response.reasoning_text.delta", &d_ev).is_err() {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let close_resp_reasoning = |s_ref: &mut TcpStream,
+                                    r_oidx: Option<usize>,
+                                    r_closed: &mut bool,
+                                    seq_ref: &std::cell::Cell<usize>,
+                                    t_acc: &str|
+         -> bool {
+            let Some(ridx) = r_oidx else { return true; };
+            if *r_closed {
+                return true;
+            }
+            *r_closed = true;
+            let esc = json_escape(t_acc);
+            let s_rdn = next_seq(seq_ref);
+            let r_txt_done = format!(
+                "{{\"type\":\"response.reasoning_text.done\",\"sequence_number\":{s_rdn},\"item_id\":\"{reason_item_id}\",\"output_index\":{ridx},\"content_index\":0,\"text\":\"{esc}\"}}"
+            );
+            let s_idn = next_seq(seq_ref);
+            let r_item_done = format!(
+                "{{\"type\":\"response.output_item.done\",\"sequence_number\":{s_idn},\"output_index\":{ridx},\"item\":{{\"id\":\"{reason_item_id}\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[],\"content\":[{{\"type\":\"reasoning_text\",\"text\":\"{esc}\"}}]}}}}"
+            );
+            write_anthropic_sse(s_ref, "response.reasoning_text.done", &r_txt_done).is_ok()
+                && write_anthropic_sse(s_ref, "response.output_item.done", &r_item_done).is_ok()
+        };
+
+        let emit_resp_live = |s_ref: &mut TcpStream,
+                              events: Vec<LiveToolEvent>,
+                              next_cid: &mut usize,
+                              next_oidx: &mut usize,
+                              seq_ref: &std::cell::Cell<usize>,
+                              live_tool: &mut Option<(usize, usize)>,
+                              emitted: &mut Vec<(usize, usize, ParsedToolCall)>|
+         -> bool {
+            for ev in events {
+                match ev {
+                    LiveToolEvent::Start { name } => {
+                        let cid = *next_cid;
+                        *next_cid += 1;
+                        let out_idx = *next_oidx;
+                        *next_oidx += 1;
+                        let s_add = next_seq(seq_ref);
+                        let added_ev = format!(
+                            "{{\"type\":\"response.output_item.added\",\"sequence_number\":{s_add},\"output_index\":{out_idx},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"\",\"status\":\"in_progress\"}}}}",
+                            json_escape(&name)
+                        );
+                        if write_anthropic_sse(s_ref, "response.output_item.added", &added_ev).is_err() {
+                            return false;
+                        }
+                        *live_tool = Some((out_idx, cid));
+                    }
+                    LiveToolEvent::ArgsDelta(delta) => {
+                        if let Some((out_idx, cid)) = *live_tool {
+                            for slice in split_utf8_chunks(&delta, SSE_TOOL_ARGS_CHUNK_BYTES) {
+                                let s_del = next_seq(seq_ref);
+                                let delta_ev = format!(
+                                    "{{\"type\":\"response.function_call_arguments.delta\",\"sequence_number\":{s_del},\"item_id\":\"{call_prefix}_{cid}\",\"output_index\":{out_idx},\"delta\":\"{}\"}}",
+                                    json_escape(slice)
+                                );
+                                if write_anthropic_sse(s_ref, "response.function_call_arguments.delta", &delta_ev).is_err() {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    LiveToolEvent::End(c) => {
+                        if let Some((out_idx, cid)) = live_tool.take() {
+                            let s_fc = next_seq(seq_ref);
+                            let fc_ev = format!(
+                                "{{\"type\":\"response.function_call_arguments.done\",\"sequence_number\":{s_fc},\"item_id\":\"{call_prefix}_{cid}\",\"call_id\":\"{call_prefix}_{cid}\",\"output_index\":{out_idx},\"name\":\"{}\",\"arguments\":\"{}\"}}",
+                                json_escape(&c.name), json_escape(&c.arguments_json)
+                            );
+                            let s_dn = next_seq(seq_ref);
+                            let done_ev = format!(
+                                "{{\"type\":\"response.output_item.done\",\"sequence_number\":{s_dn},\"output_index\":{out_idx},\"item\":{{\"id\":\"{call_prefix}_{cid}\",\"type\":\"function_call\",\"call_id\":\"{call_prefix}_{cid}\",\"name\":\"{}\",\"arguments\":\"{}\",\"status\":\"completed\"}}}}",
+                                json_escape(&c.name), json_escape(&c.arguments_json)
+                            );
+                            if write_anthropic_sse(s_ref, "response.function_call_arguments.done", &fc_ev).is_err()
+                                || write_anthropic_sse(s_ref, "response.output_item.done", &done_ev).is_err()
+                            {
+                                return false;
+                            }
+                            emitted.push((out_idx, cid, c));
+                        }
+                    }
+                }
+            }
+            true
+        };
 
         let emit_resp_calls = |s_ref: &mut TcpStream,
                                calls: Vec<ParsedToolCall>,
@@ -7401,8 +7894,31 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     }
                     let raw_tail = think_dec.finish();
                     let (t_emit, calls) = tool_parser.push_reasoning(&raw_tail);
-                    think_text.push_str(&t_emit);
-                    think_text.push_str(&tool_parser.flush_reasoning_boundary());
+                    let mut combined = t_emit;
+                    combined.push_str(&tool_parser.flush_reasoning_boundary());
+                    if !combined.is_empty()
+                        && !emit_resp_reasoning(
+                            &mut stream_cell.borrow_mut(),
+                            &combined,
+                            &mut reason_output_idx,
+                            &mut next_output_idx,
+                            &seq_no,
+                            &mut think_text,
+                        )
+                    {
+                        io_failed.set(true);
+                        return false;
+                    }
+                    if !close_resp_reasoning(
+                        &mut stream_cell.borrow_mut(),
+                        reason_output_idx,
+                        &mut reason_closed,
+                        &seq_no,
+                        &think_text,
+                    ) {
+                        io_failed.set(true);
+                        return false;
+                    }
                     if !calls.is_empty()
                         && !emit_resp_calls(
                             &mut stream_cell.borrow_mut(),
@@ -7427,7 +7943,19 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     let piece = think_dec.push_bytes(raw_b);
                     if !piece.is_empty() {
                         let (t_emit, calls) = tool_parser.push_reasoning(&piece);
-                        think_text.push_str(&t_emit);
+                        if !t_emit.is_empty()
+                            && !emit_resp_reasoning(
+                                &mut stream_cell.borrow_mut(),
+                                &t_emit,
+                                &mut reason_output_idx,
+                                &mut next_output_idx,
+                                &seq_no,
+                                &mut think_text,
+                            )
+                        {
+                            io_failed.set(true);
+                            return false;
+                        }
                         if !calls.is_empty()
                             && !emit_resp_calls(
                                 &mut stream_cell.borrow_mut(),
@@ -7449,6 +7977,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 let (emit, stopped) = stop_flt.push(&piece);
                 if stopped { hit_stop = true; }
                 let (prose, calls) = tool_parser.push_content(&emit);
+                let live_ev = tool_parser.take_live_tool_events();
                 if !prose.is_empty() {
                     let midx = match msg_output_idx {
                         Some(i) => i,
@@ -7479,6 +8008,20 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                             return false;
                         }
                     }
+                }
+                if !live_ev.is_empty()
+                    && !emit_resp_live(
+                        &mut stream_cell.borrow_mut(),
+                        live_ev,
+                        &mut tool_parser.next_call_idx,
+                        &mut next_output_idx,
+                        &seq_no,
+                        &mut live_resp_tool,
+                        &mut emitted_calls,
+                    )
+                {
+                    io_failed.set(true);
+                    return false;
                 }
                 if !calls.is_empty()
                     && !emit_resp_calls(
@@ -7543,8 +8086,13 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             let raw_t = think_dec.finish();
             let (t1, c1) = tool_parser.push_reasoning(&raw_t);
             let (t2, c2) = tool_parser.finish_with_length(hit_length);
-            think_text.push_str(&t1);
-            think_text.push_str(&t2);
+            let rem_think = format!("{t1}{t2}");
+            if wire_ok && !rem_think.is_empty() {
+                wire_ok = emit_resp_reasoning(stream, &rem_think, &mut reason_output_idx, &mut next_output_idx, &seq_no, &mut think_text);
+            }
+            if wire_ok {
+                wire_ok = close_resp_reasoning(stream, reason_output_idx, &mut reason_closed, &seq_no, &think_text);
+            }
             let mut all_c = c1;
             all_c.extend(c2);
             if wire_ok && !all_c.is_empty() {
@@ -7562,6 +8110,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             tail.push_str(&stop_flt.finish());
             let (p1, c1) = tool_parser.push_content(&tail);
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
+            let l_rem = tool_parser.take_live_tool_events();
             let rem = format!("{p1}{p2}");
             if wire_ok && !rem.is_empty() {
                 let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, &seq_no, stream, &mut wire_ok);
@@ -7578,6 +8127,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                         break;
                     }
                 }
+            }
+            if wire_ok && !l_rem.is_empty() {
+                wire_ok = emit_resp_live(stream, l_rem, &mut tool_parser.next_call_idx, &mut next_output_idx, &seq_no, &mut live_resp_tool, &mut emitted_calls);
             }
             let mut all_c = c1;
             all_c.extend(c2);
@@ -7625,6 +8177,15 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         let mut ordered_items: Vec<(usize, String)> = Vec::new();
         if let Some(reason_json) = swarm_reasoning_item_json {
             ordered_items.push((0, reason_json));
+        }
+        if let Some(ridx) = reason_output_idx {
+            ordered_items.push((
+                ridx,
+                format!(
+                    "{{\"id\":\"{reason_item_id}\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[],\"content\":[{{\"type\":\"reasoning_text\",\"text\":\"{}\"}}]}}",
+                    json_escape(&think_text)
+                ),
+            ));
         }
         if let Some(midx) = msg_output_idx {
             ordered_items.push((
@@ -7817,6 +8378,15 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             "{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}",
             json_escape(&final_txt)
         ));
+    }
+    if !think_text.is_empty() {
+        out_items.insert(
+            0,
+            format!(
+                "{{\"id\":\"{item_id}_rs\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[],\"content\":[{{\"type\":\"reasoning_text\",\"text\":\"{}\"}}]}}",
+                json_escape(&think_text)
+            ),
+        );
     }
     let (status_str, incomplete_details) =
         if !hit_stop && comp_toks >= params.max_tokens {
@@ -12592,6 +13162,36 @@ mod tests {
         assert_eq!(msgs[2].role, "tool");
         assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_99"));
         assert_eq!(msgs[2].content, "Sunny 24C");
+
+        // Multimodal `function_call_output` (array & single-object `input_image`) must decode via
+        // Vision Engine rather than dumping raw base64 JSON as literal text (fixes blind tool loops).
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let mm_req = parse_json(&format!(
+            r#"{{"input":[
+                {{"role":"user","content":"Click login"}},
+                {{"type":"function_call","call_id":"call_img","name":"read_image","arguments":"{{\"path\":\"a.png\"}}"}},
+                {{"type":"function_call_output","call_id":"call_img","output":[
+                    {{"type":"input_text","text":"screenshot captured"}},
+                    {{"type":"input_image","image_url":"data:image/png;base64,{png_b64}"}}
+                ]}},
+                {{"type":"function_call_output","call_id":"call_img2","output":{{"type":"input_image","image_url":"data:image/png;base64,{png_b64}"}}}}
+            ]}}"#
+        ))
+        .unwrap();
+        assert!(request_has_image_input(&mm_req), "request_has_image_input must detect images inside function_call_output");
+        let mut mm_msgs = Vec::new();
+        append_responses_input_messages(mm_req.get("input").unwrap(), true, &mut mm_msgs).unwrap();
+        assert_eq!(mm_msgs.len(), 4);
+        assert_eq!(mm_msgs[2].role, "tool");
+        assert_eq!(mm_msgs[2].images.len(), 1, "array function_call_output must decode 1 image");
+        assert!(mm_msgs[2].content.contains("screenshot captured") && mm_msgs[2].content.contains(IMG_SENTINEL));
+        assert!(!mm_msgs[2].content.contains("iVBORw0KGgo"), "base64 must NEVER leak as literal text");
+        assert_eq!(mm_msgs[3].role, "tool");
+        assert_eq!(mm_msgs[3].images.len(), 1, "single-object function_call_output must decode 1 image");
+        assert!(mm_msgs[3].content.contains(IMG_SENTINEL));
+        // Vision-disabled deployment must fail closed with an error rather than silently blinding the model
+        let mut mm_no_vis = Vec::new();
+        assert!(append_responses_input_messages(mm_req.get("input").unwrap(), false, &mut mm_no_vis).is_err());
 
         // Strict sampling validation rejects out-of-range / wrong-type params cleanly
         let bad_temp = parse_json(r#"{"temperature": 2.5}"#).unwrap();

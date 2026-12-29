@@ -11,7 +11,8 @@ use crate::{
     dsml_block_startable, dsml_name_allowed, dsml_tag_at, find_next_dsml_tag,
     find_top_level_json_objects, parse_json_tool_calls, parse_model_tool_calls,
     parse_model_tool_calls_ex, strip_dsml_tool_blocks_preserve_ws, DsmlScanMode, DsmlScanner,
-    DsmlStep, FAIL_MALFORMED_STRUCTURE, ParsedToolCall, ToolParseFailure, ToolParseOutcome,
+    DsmlStep, FAIL_MALFORMED_STRUCTURE, LiveToolEvent, ParsedToolCall, ToolParseFailure,
+    ToolParseOutcome,
 };
 
 const TRIGGERS_BASE: &[&str] = &[
@@ -487,6 +488,8 @@ pub struct StreamToolParser {
     emitted_after_last_strip: bool,
     leading_ws_buf: String,
     last_prose_byte: Option<u8>,
+    live_tool_streaming: bool,
+    live_tool_events: Vec<LiveToolEvent>,
     pub next_call_idx: usize,
 }
 
@@ -515,8 +518,22 @@ impl StreamToolParser {
             emitted_after_last_strip: false,
             leading_ws_buf: String::new(),
             last_prose_byte: None,
+            live_tool_streaming: false,
+            live_tool_events: Vec::new(),
             next_call_idx: 0,
         }
+    }
+
+    /// Opt-in live incremental tool-call streaming mode for SSE endpoints: streams valid DSML
+    /// tool-call headers & JSON argument deltas token-by-token via `take_live_tool_events()`.
+    pub(crate) fn new_live_streaming(watch_json: bool, valid_names: Vec<String>) -> Self {
+        let mut p = Self::new(watch_json, valid_names);
+        p.live_tool_streaming = true;
+        p
+    }
+
+    pub(crate) fn take_live_tool_events(&mut self) -> Vec<LiveToolEvent> {
+        std::mem::take(&mut self.live_tool_events)
     }
 
     /// Suppress-only mode for requests with NO declared tools (or `tool_choice: "none"`):
@@ -546,6 +563,8 @@ impl StreamToolParser {
             emitted_after_last_strip: false,
             leading_ws_buf: String::new(),
             last_prose_byte: None,
+            live_tool_streaming: false,
+            live_tool_events: Vec::new(),
             next_call_idx: 0,
         }
     }
@@ -770,7 +789,11 @@ impl StreamToolParser {
                 let hdr_over = sc
                     .hdr_pending_bytes(self.tool_buf.len())
                     .map_or(false, |b| b > MAX_TOOL_HEADER_BUFFER_BYTES);
-                match sc.feed_allowed(&self.tool_buf, DsmlScanMode::BufferEnd, &self.valid_names) {
+                let step = sc.feed_allowed(&self.tool_buf, DsmlScanMode::BufferEnd, &self.valid_names);
+                if self.live_tool_streaming && !self.suppress_mode {
+                    self.live_tool_events.extend(sc.take_live_events());
+                }
+                match step {
                     DsmlStep::Failed { failure } => {
                         // Definitive structural damage: drop the whole block (never
                         // leak raw markup) and surface the failure once. A failed turn
@@ -1034,7 +1057,11 @@ impl StreamToolParser {
                     }
                     self.tool_buf.drain(..pos);
                     self.scan_pos = 0;
-                    self.dsml_scan = Some(DsmlScanner::new());
+                    self.dsml_scan = Some(if self.live_tool_streaming && !self.suppress_mode {
+                        DsmlScanner::new_live()
+                    } else {
+                        DsmlScanner::new()
+                    });
                     continue;
                 }
             }
@@ -1487,13 +1514,54 @@ impl StreamToolParser {
             }
         }
         if !self.tool_buf.is_empty() {
-            let rem = std::mem::take(&mut self.tool_buf);
+            let mut rem = std::mem::take(&mut self.tool_buf);
             if reasoning {
                 let cleaned = scrub_reasoning_tail(&rem);
                 if !cleaned.is_empty() {
                     emit_text.push_str(&cleaned);
                 }
             } else {
+                // If an active live-streaming DSML invoke was already started, finish it through
+                // the live scanner with Eof semantics first so we never duplicate or drop its tail!
+                if !self.suppress_mode {
+                    if let Some(mut sc) = self.dsml_scan.take() {
+                        if sc.is_live_started() {
+                            loop {
+                                let step = sc.feed_allowed(&rem, DsmlScanMode::Eof, &self.valid_names);
+                                self.live_tool_events.extend(sc.take_live_events());
+                                match step {
+                                    DsmlStep::Step { drain_to, calls, block_done } => {
+                                        let allowed: Vec<ParsedToolCall> = calls
+                                            .into_iter()
+                                            .filter(|c| dsml_name_allowed(&c.name, &self.valid_names))
+                                            .collect();
+                                        emit_calls.extend(allowed);
+                                        let k = drain_to.min(rem.len());
+                                        rem.drain(..k);
+                                        sc.rebase(k);
+                                        if block_done || rem.is_empty() {
+                                            break;
+                                        }
+                                    }
+                                    DsmlStep::Failed { failure } => {
+                                        if !hit_length {
+                                            self.set_parse_error(failure);
+                                        }
+                                        rem.clear();
+                                        break;
+                                    }
+                                    DsmlStep::Wait => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                if rem.is_empty() {
+                    self.dsml_scan = None;
+                    self.dsml_gate = 0;
+                    self.scan_pos = 0;
+                    return (emit_text, emit_calls);
+                }
                 // Even when hitting max_tokens in answer mode, salvage any complete tool call already closed in tool_buf!
                 if !self.suppress_mode {
                     if let Some(parsed) = parse_model_tool_calls(&rem, &self.valid_names) {
@@ -2685,5 +2753,121 @@ mod tests {
         let (t1, _) = p_math.push_content("a <");
         let (t2, _) = p_math.finish_with_length(true);
         assert_eq!(format!("{t1}{t2}"), "a <");
+    }
+
+    #[test]
+    fn test_live_incremental_dsml_tool_streaming_exact_parity() {
+        let payload = concat!(
+            "Sure, writing the file now.\n\n",
+            "<｜DSML｜function_calls>\n",
+            "<｜DSML｜invoke name=\"write_file\">\n",
+            "<｜DSML｜parameter name=\"path\" string=\"true\">src/app.rs</｜DSML｜parameter>\n",
+            "<｜DSML｜parameter name=\"overwrite\" string=\"false\">true</｜DSML｜parameter>\n",
+            "<｜DSML｜parameter name=\"content\" string=\"true\">fn main() {\n",
+            "    // 中文注释 & \"quotes\" & literal </｜DSML｜parameter> inside code\n",
+            "    println!(\"hello\\nworld\");\n",
+            "}\n",
+            "</｜DSML｜parameter>\n",
+            "<｜DSML｜parameter name=\"empty_note\" string=\"true\"/>\n",
+            "</｜DSML｜invoke>\n",
+            "<｜DSML｜invoke name=\"bash\">\n",
+            "<｜DSML｜parameter name=\"command\" string=\"true\">cargo check</｜DSML｜parameter>\n",
+            "</｜DSML｜invoke>\n",
+            "</｜DSML｜function_calls>"
+        );
+        let valid = vec!["write_file".to_string(), "bash".to_string()];
+        let close_invoke_pos = payload.find("</｜DSML｜invoke>").unwrap();
+
+        for chunk_sz in [1usize, 5, 13, 64] {
+            let mut p = StreamToolParser::new_live_streaming(true, valid.clone());
+            let mut prose = String::new();
+            let mut live_before_close = 0usize;
+            let mut started_before_close = false;
+            let mut cur_name: Option<String> = None;
+            let mut cur_args = String::new();
+            let mut finished_calls: Vec<(String, String, ParsedToolCall)> = Vec::new();
+            let mut fallback_calls = Vec::new();
+
+            let mut i = 0;
+            while i < payload.len() {
+                let mut end = (i + chunk_sz).min(payload.len());
+                while end < payload.len() && !payload.is_char_boundary(end) {
+                    end += 1;
+                }
+                let (t, c) = p.push_content(&payload[i..end]);
+                prose.push_str(&t);
+                fallback_calls.extend(c);
+                for ev in p.take_live_tool_events() {
+                    match ev {
+                        LiveToolEvent::Start { name } => {
+                            assert!(cur_name.is_none());
+                            if end <= close_invoke_pos {
+                                started_before_close = true;
+                            }
+                            cur_name = Some(name);
+                            cur_args.clear();
+                        }
+                        LiveToolEvent::ArgsDelta(d) => {
+                            if end <= close_invoke_pos {
+                                live_before_close += 1;
+                            }
+                            cur_args.push_str(&d);
+                        }
+                        LiveToolEvent::End(call) => {
+                            let nm = cur_name.take().expect("End without Start");
+                            finished_calls.push((nm, std::mem::take(&mut cur_args), call));
+                        }
+                    }
+                }
+                i = end;
+            }
+            let (tf, cf) = p.finish();
+            prose.push_str(&tf);
+            fallback_calls.extend(cf);
+            for ev in p.take_live_tool_events() {
+                match ev {
+                    LiveToolEvent::Start { name } => {
+                        cur_name = Some(name);
+                        cur_args.clear();
+                    }
+                    LiveToolEvent::ArgsDelta(d) => cur_args.push_str(&d),
+                    LiveToolEvent::End(call) => {
+                        let nm = cur_name.take().expect("End without Start");
+                        finished_calls.push((nm, std::mem::take(&mut cur_args), call));
+                    }
+                }
+            }
+
+            assert!(p.take_parse_error().is_none(), "chunk={chunk_sz} unexpected parse error");
+            assert!(fallback_calls.is_empty(), "live-streamed calls must not duplicate in fallback_calls");
+            assert!(cur_name.is_none(), "unclosed live call");
+            assert_eq!(prose, "Sure, writing the file now.\n\n");
+            assert!(started_before_close, "chunk={chunk_sz}: Start must fire BEFORE </invoke>");
+            assert!(live_before_close >= 4, "chunk={chunk_sz}: ArgsDelta must stream incrementally before </invoke> (got {live_before_close})");
+            assert_eq!(finished_calls.len(), 2);
+
+            for (nm, streamed_json, call) in &finished_calls {
+                assert_eq!(nm, &call.name);
+                assert_eq!(streamed_json, &call.arguments_json, "chunk={chunk_sz}: streamed JSON must match ParsedToolCall byte-for-byte");
+                assert!(crate::json::parse_json(streamed_json).is_ok(), "streamed JSON must be valid JSON: {streamed_json}");
+            }
+        }
+
+        // Invalid tool name, inline prose mention, and suppress mode must NEVER emit live events!
+        let guard_cases = [
+            ("Use `<｜DSML｜invoke name=\"bash\">` in docs only.", false),
+            ("<｜DSML｜function_calls><｜DSML｜invoke name=\"unoffered_tool\"><｜DSML｜parameter name=\"x\" string=\"true\">abc</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>", false),
+            ("<｜DSML｜function_calls><｜DSML｜invoke name=\"bash\"><｜DSML｜parameter name=\"command\" string=\"true\">ls</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>", true),
+        ];
+        for (sample, suppress) in guard_cases {
+            let mut p = if suppress {
+                StreamToolParser::new_suppress()
+            } else {
+                StreamToolParser::new_live_streaming(true, valid.clone())
+            };
+            let _ = p.push_content(sample);
+            let _ = p.finish();
+            assert!(p.take_live_tool_events().is_empty(), "must emit 0 live events for {sample:?} (suppress={suppress})");
+        }
     }
 }
