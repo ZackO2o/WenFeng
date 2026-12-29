@@ -7170,6 +7170,65 @@ fn ensure_json_object_args(args_json: &str) -> String {
     "{}".to_string()
 }
 
+/// Splits `live_events` when a live tool block is already open:
+/// returns `(closing_events_for_open_tool, remaining_events_after_close)`.
+/// Leading `ArgsDelta` events up to and including the first `End` belong to the
+/// currently open tool block and must flush/close BEFORE trailing prose opens a new text block.
+fn split_closing_live_events(
+    events: Vec<LiveToolEvent>,
+) -> (Vec<LiveToolEvent>, Vec<LiveToolEvent>) {
+    if let Some(pos) = events.iter().position(|e| matches!(e, LiveToolEvent::End(_))) {
+        let mut head = events;
+        let tail = head.split_off(pos + 1);
+        (head, tail)
+    } else if let Some(pos) = events.iter().position(|e| matches!(e, LiveToolEvent::Start { .. })) {
+        let mut head = events;
+        let tail = head.split_off(pos);
+        (head, tail)
+    } else {
+        (events, Vec::new())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AnthDispatchStep<'a> {
+    Live(Vec<LiveToolEvent>),
+    EnsureNotTool,
+    Prose(&'a str),
+}
+
+/// Orders `(prose, live_events)` for Anthropic Messages SSE so that an already-open `tool_use`
+/// block always flushes its remaining deltas and closes BEFORE trailing prose opens a new `text`
+/// block (`text_delta` is never sent into a `tool_use` block index).
+fn plan_anthropic_prose_and_live<'a>(
+    prose: &'a str,
+    live_events: Vec<LiveToolEvent>,
+    tool_block_open: bool,
+) -> Vec<AnthDispatchStep<'a>> {
+    let mut steps = Vec::with_capacity(4);
+    if tool_block_open {
+        let (closing, remaining) = split_closing_live_events(live_events);
+        if !closing.is_empty() {
+            steps.push(AnthDispatchStep::Live(closing));
+        }
+        if !prose.is_empty() {
+            steps.push(AnthDispatchStep::EnsureNotTool);
+            steps.push(AnthDispatchStep::Prose(prose));
+        }
+        if !remaining.is_empty() {
+            steps.push(AnthDispatchStep::Live(remaining));
+        }
+    } else {
+        if !prose.is_empty() {
+            steps.push(AnthDispatchStep::Prose(prose));
+        }
+        if !live_events.is_empty() {
+            steps.push(AnthDispatchStep::Live(live_events));
+        }
+    }
+    steps
+}
+
 fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
         return send_http(stream, "400 Bad Request", "application/json", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"invalid json\"}}");
@@ -7361,6 +7420,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         }
         let mut block_idx = pre_block_idx;
         let mut block_open = false;
+        let mut block_is_tool = false;
         let mut in_think = params.thinking;
         let mut think_dec = Utf8StreamDecoder::default();
         let mut ans_dec = Utf8StreamDecoder::default();
@@ -7379,6 +7439,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                               events: Vec<LiveToolEvent>,
                               bidx: &mut usize,
                               bopen: &mut bool,
+                              btool: &mut bool,
                               next_cid: &mut usize,
                               emitted_tu: &mut bool|
          -> bool {
@@ -7391,6 +7452,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                             }
                             *bidx += 1;
                             *bopen = false;
+                            *btool = false;
                         }
                         let cid = *next_cid;
                         *next_cid += 1;
@@ -7403,9 +7465,10 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                             return false;
                         }
                         *bopen = true;
+                        *btool = true;
                     }
                     LiveToolEvent::ArgsDelta(delta) => {
-                        if *bopen {
+                        if *bopen && *btool {
                             for slice in split_utf8_chunks(&delta, SSE_TOOL_ARGS_CHUNK_BYTES) {
                                 let delta_ev = format!(
                                     "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}}}",
@@ -7425,6 +7488,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                             }
                             *bidx += 1;
                             *bopen = false;
+                            *btool = false;
                         }
                         *emitted_tu = true;
                     }
@@ -7614,34 +7678,57 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                     if stopped { hit_stop = true; }
                     let (prose_now, calls_now) = tool_parser.push_content(&emit);
                     let live_now = tool_parser.take_live_tool_events();
-                    if !prose_now.is_empty() {
-                        if !block_open {
-                            if open_block(&mut stream_cell.borrow_mut(), block_idx, false).is_err() {
-                                io_failed.set(true);
-                                return false;
+                    for step in plan_anthropic_prose_and_live(&prose_now, live_now, block_open && block_is_tool) {
+                        let ok = match step {
+                            AnthDispatchStep::Live(evs) => emit_anth_live(
+                                &mut stream_cell.borrow_mut(),
+                                evs,
+                                &mut block_idx,
+                                &mut block_open,
+                                &mut block_is_tool,
+                                &mut tool_parser.next_call_idx,
+                                &mut emitted_tool_use,
+                            ),
+                            AnthDispatchStep::EnsureNotTool => {
+                                if block_open && block_is_tool {
+                                    if write_anthropic_sse(
+                                        &mut stream_cell.borrow_mut(),
+                                        "content_block_stop",
+                                        &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"),
+                                    )
+                                    .is_err()
+                                    {
+                                        false
+                                    } else {
+                                        block_idx += 1;
+                                        block_open = false;
+                                        block_is_tool = false;
+                                        true
+                                    }
+                                } else {
+                                    true
+                                }
                             }
-                            block_open = true;
-                        }
-                        if emit_anth_text(&mut stream_cell.borrow_mut(), block_idx, false, &prose_now).is_err() {
+                            AnthDispatchStep::Prose(text) => {
+                                let mut opened_ok = true;
+                                if !block_open {
+                                    opened_ok = open_block(&mut stream_cell.borrow_mut(), block_idx, false).is_ok();
+                                    if opened_ok {
+                                        block_open = true;
+                                        block_is_tool = false;
+                                    }
+                                }
+                                opened_ok && emit_anth_text(&mut stream_cell.borrow_mut(), block_idx, false, text).is_ok()
+                            }
+                        };
+                        if !ok {
                             io_failed.set(true);
                             return false;
                         }
                     }
-                    if !live_now.is_empty()
-                        && !emit_anth_live(
-                            &mut stream_cell.borrow_mut(),
-                            live_now,
-                            &mut block_idx,
-                            &mut block_open,
-                            &mut tool_parser.next_call_idx,
-                            &mut emitted_tool_use,
-                        )
-                    {
-                        io_failed.set(true);
-                        return false;
-                    }
                     if !calls_now.is_empty() {
                         emitted_tool_use = true;
+                        block_is_tool = false;
                         if !emit_anth_calls(&mut stream_cell.borrow_mut(), &calls_now, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx) {
                             io_failed.set(true);
                             return false;
@@ -7724,20 +7811,52 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 if st1 { hit_stop = true; }
                 let (p1, c1) = tool_parser.push_content(&e1);
                 let l1 = tool_parser.take_live_tool_events();
-                if wire_ok && !p1.is_empty() {
-                    if !block_open {
-                        wire_ok = open_block(stream, block_idx, false).is_ok();
-                        block_open = true;
-                    }
-                    if wire_ok {
-                        wire_ok = emit_anth_text(stream, block_idx, false, &p1).is_ok();
-                    }
-                }
-                if wire_ok && !l1.is_empty() {
-                    wire_ok = emit_anth_live(stream, l1, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx, &mut emitted_tool_use);
+                for step in plan_anthropic_prose_and_live(&p1, l1, block_open && block_is_tool) {
+                    if !wire_ok { break; }
+                    wire_ok = match step {
+                        AnthDispatchStep::Live(evs) => emit_anth_live(
+                            stream,
+                            evs,
+                            &mut block_idx,
+                            &mut block_open,
+                            &mut block_is_tool,
+                            &mut tool_parser.next_call_idx,
+                            &mut emitted_tool_use,
+                        ),
+                        AnthDispatchStep::EnsureNotTool => {
+                            if block_open && block_is_tool {
+                                let ok = write_anthropic_sse(
+                                    stream,
+                                    "content_block_stop",
+                                    &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"),
+                                )
+                                .is_ok();
+                                if ok {
+                                    block_idx += 1;
+                                    block_open = false;
+                                    block_is_tool = false;
+                                }
+                                ok
+                            } else {
+                                true
+                            }
+                        }
+                        AnthDispatchStep::Prose(text) => {
+                            let mut ok = true;
+                            if !block_open {
+                                ok = open_block(stream, block_idx, false).is_ok();
+                                if ok {
+                                    block_open = true;
+                                    block_is_tool = false;
+                                }
+                            }
+                            ok && emit_anth_text(stream, block_idx, false, text).is_ok()
+                        }
+                    };
                 }
                 if wire_ok && !c1.is_empty() {
                     emitted_tool_use = true;
+                    block_is_tool = false;
                     wire_ok = emit_anth_calls(stream, &c1, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
                 }
             }
@@ -7747,17 +7866,48 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
             let l_rem = tool_parser.take_live_tool_events();
             let rem_prose = format!("{p1}{p2}");
-            if wire_ok && !rem_prose.is_empty() {
-                if !block_open {
-                    wire_ok = open_block(stream, block_idx, false).is_ok();
-                    block_open = true;
-                }
-                if wire_ok {
-                    wire_ok = emit_anth_text(stream, block_idx, false, &rem_prose).is_ok();
-                }
-            }
-            if wire_ok && !l_rem.is_empty() {
-                wire_ok = emit_anth_live(stream, l_rem, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx, &mut emitted_tool_use);
+            for step in plan_anthropic_prose_and_live(&rem_prose, l_rem, block_open && block_is_tool) {
+                if !wire_ok { break; }
+                wire_ok = match step {
+                    AnthDispatchStep::Live(evs) => emit_anth_live(
+                        stream,
+                        evs,
+                        &mut block_idx,
+                        &mut block_open,
+                        &mut block_is_tool,
+                        &mut tool_parser.next_call_idx,
+                        &mut emitted_tool_use,
+                    ),
+                    AnthDispatchStep::EnsureNotTool => {
+                        if block_open && block_is_tool {
+                            let ok = write_anthropic_sse(
+                                stream,
+                                "content_block_stop",
+                                &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"),
+                            )
+                            .is_ok();
+                            if ok {
+                                block_idx += 1;
+                                block_open = false;
+                                block_is_tool = false;
+                            }
+                            ok
+                        } else {
+                            true
+                        }
+                    }
+                    AnthDispatchStep::Prose(text) => {
+                        let mut ok = true;
+                        if !block_open {
+                            ok = open_block(stream, block_idx, false).is_ok();
+                            if ok {
+                                block_open = true;
+                                block_is_tool = false;
+                            }
+                        }
+                        ok && emit_anth_text(stream, block_idx, false, text).is_ok()
+                    }
+                };
             }
             let mut rem_calls = c1;
             rem_calls.extend(c2);
@@ -8758,6 +8908,25 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 if stopped { hit_stop = true; }
                 let (prose, calls) = tool_parser.push_content(&emit);
                 let live_ev = tool_parser.take_live_tool_events();
+                let (closing_live, remaining_live) = if live_resp_tool.is_some() {
+                    split_closing_live_events(live_ev)
+                } else {
+                    (Vec::new(), live_ev)
+                };
+                if !closing_live.is_empty()
+                    && !emit_resp_live(
+                        &mut stream_cell.borrow_mut(),
+                        closing_live,
+                        &mut tool_parser.next_call_idx,
+                        &mut next_output_idx,
+                        &seq_no,
+                        &mut live_resp_tool,
+                        &mut emitted_calls,
+                    )
+                {
+                    io_failed.set(true);
+                    return false;
+                }
                 if !prose.is_empty() {
                     let midx = match msg_output_idx {
                         Some(i) => i,
@@ -8789,10 +8958,10 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                         }
                     }
                 }
-                if !live_ev.is_empty()
+                if !remaining_live.is_empty()
                     && !emit_resp_live(
                         &mut stream_cell.borrow_mut(),
-                        live_ev,
+                        remaining_live,
                         &mut tool_parser.next_call_idx,
                         &mut next_output_idx,
                         &seq_no,
@@ -8897,6 +9066,14 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             let (p1, c1) = tool_parser.push_content(&tail);
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
             let l_rem = tool_parser.take_live_tool_events();
+            let (closing_rem, remaining_rem) = if live_resp_tool.is_some() {
+                split_closing_live_events(l_rem)
+            } else {
+                (Vec::new(), l_rem)
+            };
+            if wire_ok && !closing_rem.is_empty() {
+                wire_ok = emit_resp_live(stream, closing_rem, &mut tool_parser.next_call_idx, &mut next_output_idx, &seq_no, &mut live_resp_tool, &mut emitted_calls);
+            }
             let rem = format!("{p1}{p2}");
             if wire_ok && !rem.is_empty() {
                 let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, &seq_no, stream, &mut wire_ok);
@@ -8914,8 +9091,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     }
                 }
             }
-            if wire_ok && !l_rem.is_empty() {
-                wire_ok = emit_resp_live(stream, l_rem, &mut tool_parser.next_call_idx, &mut next_output_idx, &seq_no, &mut live_resp_tool, &mut emitted_calls);
+            if wire_ok && !remaining_rem.is_empty() {
+                wire_ok = emit_resp_live(stream, remaining_rem, &mut tool_parser.next_call_idx, &mut next_output_idx, &seq_no, &mut live_resp_tool, &mut emitted_calls);
             }
             let mut all_c = c1;
             all_c.extend(c2);
@@ -10479,6 +10656,8 @@ where
             .collect();
     }
     // Fast path 2: `content_bytes` appears contiguously after a stripped leading wrapper (e.g. `</｜DSML｜ calls>`).
+    // Include any leading token that straddles `off` (`start < off && end > off`, e.g. `"\nHello"` after `...\n`)
+    // so `format_chat_logprobs_json_with` can trim the leading prefix instead of dropping the first content token.
     if let Some(off) = full_bytes
         .windows(content_bytes.len())
         .position(|w| w == content_bytes)
@@ -10486,7 +10665,7 @@ where
         let end_off = off + content_bytes.len();
         return spans
             .into_iter()
-            .filter(|&(start, _, _)| start >= off && start < end_off)
+            .filter(|&(start, end, _)| end > off && start < end_off)
             .map(|(_, _, idx)| idx)
             .collect();
     }
@@ -10537,7 +10716,23 @@ where
         }
         let remaining = content_bytes.len() - consumed;
         let raw_full = decode_bytes(tid);
-        let raw_b = &raw_full[..raw_full.len().min(remaining)];
+        let raw_slice = if consumed == 0
+            && !content_bytes.starts_with(&raw_full[..raw_full.len().min(remaining)])
+        {
+            let mut lead = 0usize;
+            for skip in 1..raw_full.len() {
+                let tail = &raw_full[skip..];
+                let cmp_len = tail.len().min(remaining);
+                if cmp_len > 0 && content_bytes[..cmp_len] == tail[..cmp_len] {
+                    lead = skip;
+                    break;
+                }
+            }
+            &raw_full[lead..]
+        } else {
+            raw_full
+        };
+        let raw_b = &raw_slice[..raw_slice.len().min(remaining)];
         let Some(raw_lp) = gen_lps.get(idx).copied().flatten() else { continue };
         if raw_lp.is_nan() {
             continue;
@@ -15286,5 +15481,146 @@ mod tests {
                 .unwrap_err()
                 .contains("raw image bytes")
         );
+    }
+
+    #[test]
+    fn test_anthropic_live_tool_tail_stops_tool_before_trailing_prose() {
+        // Reproduces StopFilter holding `</｜DSML｜invoke>OK` until flush while live tool block 0 is open:
+        // tool block 0 MUST receive `}` and `content_block_stop(0)` BEFORE text block 1 opens for `"OK"`.
+        let mut stop_flt = StopFilter::new(&["Z".repeat(22)]);
+        let mut parser = StreamToolParser::new_live_streaming(true, vec!["f".to_string()]);
+        let mut block_idx = 0usize;
+        let mut block_open = false;
+        let mut block_is_tool = false;
+        let mut wire: Vec<String> = Vec::new();
+
+        let feed_step = |prose: &str,
+                         live_events: Vec<LiveToolEvent>,
+                         block_idx: &mut usize,
+                         block_open: &mut bool,
+                         block_is_tool: &mut bool,
+                         wire: &mut Vec<String>| {
+            for step in plan_anthropic_prose_and_live(prose, live_events, *block_open && *block_is_tool) {
+                match step {
+                    AnthDispatchStep::EnsureNotTool => {
+                        if *block_open && *block_is_tool {
+                            wire.push(format!("stop({block_idx})"));
+                            *block_idx += 1;
+                            *block_open = false;
+                            *block_is_tool = false;
+                        }
+                    }
+                    AnthDispatchStep::Prose(text) => {
+                        if !*block_open {
+                            wire.push(format!("start_text({block_idx})"));
+                            *block_open = true;
+                            *block_is_tool = false;
+                        }
+                        assert!(!*block_is_tool, "text_delta must NEVER be emitted into an open tool_use block!");
+                        wire.push(format!("text_delta({block_idx},{text})"));
+                    }
+                    AnthDispatchStep::Live(evs) => {
+                        for ev in evs {
+                            match ev {
+                                LiveToolEvent::Start { name } => {
+                                    if *block_open {
+                                        wire.push(format!("stop({block_idx})"));
+                                        *block_idx += 1;
+                                        *block_open = false;
+                                        *block_is_tool = false;
+                                    }
+                                    wire.push(format!("start_tool({block_idx},{name})"));
+                                    *block_open = true;
+                                    *block_is_tool = true;
+                                }
+                                LiveToolEvent::ArgsDelta(d) => {
+                                    assert!(*block_open && *block_is_tool);
+                                    wire.push(format!("json_delta({block_idx},{d})"));
+                                }
+                                LiveToolEvent::End(_) => {
+                                    wire.push(format!("stop({block_idx})"));
+                                    *block_idx += 1;
+                                    *block_open = false;
+                                    *block_is_tool = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let raw = r#"<｜DSML｜invoke name="f"><｜DSML｜parameter name="x" string="true"/></｜DSML｜invoke>OK"#;
+        let (e1, stopped) = stop_flt.push(raw);
+        assert!(!stopped);
+        let (p1, _) = parser.push_content(&e1);
+        let l1 = parser.take_live_tool_events();
+        feed_step(&p1, l1, &mut block_idx, &mut block_open, &mut block_is_tool, &mut wire);
+        assert!(block_open && block_is_tool, "tool block 0 must be open before StopFilter tail flushes");
+
+        let flt_tail = stop_flt.finish();
+        let (p2, _) = parser.push_content(&flt_tail);
+        let (p3, _) = parser.finish_with_length(false);
+        let l_rem = parser.take_live_tool_events();
+        let rem_prose = format!("{p2}{p3}");
+        feed_step(&rem_prose, l_rem, &mut block_idx, &mut block_open, &mut block_is_tool, &mut wire);
+        if block_open {
+            wire.push(format!("stop({block_idx})"));
+        }
+
+        let stop0 = wire.iter().position(|e| e == "stop(0)").expect("tool block 0 must stop");
+        let start1 = wire.iter().position(|e| e == "start_text(1)").expect("text block 1 must open");
+        let text1 = wire.iter().position(|e| e == "text_delta(1,OK)").expect("trailing prose must emit in text block 1");
+        assert!(stop0 < start1 && start1 < text1, "invalid SSE event ordering: {wire:?}");
+        assert!(!wire.iter().any(|e| e.starts_with("text_delta(0,")), "text_delta leaked into tool block 0: {wire:?}");
+    }
+
+    #[test]
+    fn test_align_logprobs_retains_straddling_leading_token_after_stripped_wrapper() {
+        // Token 0 = `"</｜DSML｜ calls>"`, Token 1 = `"\nHello"`, Token 2 = `" world"`.
+        // Stripping `"</｜DSML｜ calls>\n"` splits inside Token 1; logprobs MUST retain `"Hello"`
+        // so `concat(logprobs.content[*].bytes) == b"Hello world"`.
+        let toks = [10i32, 11, 12];
+        let lps = [Some(-0.1), Some(-0.2), Some(-0.3)];
+        let ans_idx = [0usize, 1, 2];
+        let decode = |tid: i32| -> &'static [u8] {
+            match tid {
+                10 => "</｜DSML｜ calls>".as_bytes(),
+                11 => b"\nHello",
+                12 => b" world",
+                _ => b"",
+            }
+        };
+        let aligned = align_logprob_indices_to_content(&toks, &ans_idx, b"Hello world", decode);
+        assert_eq!(aligned, vec![1, 2]);
+        let json = format_chat_logprobs_json_with(&toks, &lps, &aligned, b"Hello world", 0, decode);
+        let parsed = parse_json(&json).expect("valid logprobs json");
+        let arr = parsed.get("content").and_then(|v| v.as_arr()).expect("content array");
+        assert_eq!(arr.len(), 2);
+        let mut concat_bytes = Vec::new();
+        for item in arr {
+            for b in item.get("bytes").and_then(|v| v.as_arr()).unwrap() {
+                concat_bytes.push(b.as_i64().unwrap() as u8);
+            }
+        }
+        assert_eq!(concat_bytes, b"Hello world");
+
+        // Double-straddling token (`"\nHello\n\n"` trimmed on both ends to `"Hello"`).
+        let toks2 = [10i32, 13];
+        let lps2 = [Some(-0.1), Some(-0.25)];
+        let decode2 = |tid: i32| -> &'static [u8] {
+            match tid {
+                10 => "</｜DSML｜ calls>".as_bytes(),
+                13 => b"\nHello\n\n",
+                _ => b"",
+            }
+        };
+        let aligned2 = align_logprob_indices_to_content(&toks2, &[0, 1], b"Hello", decode2);
+        assert_eq!(aligned2, vec![1]);
+        let json2 = format_chat_logprobs_json_with(&toks2, &lps2, &aligned2, b"Hello", 0, decode2);
+        let parsed2 = parse_json(&json2).expect("valid double-straddle logprobs json");
+        let arr2 = parsed2.get("content").and_then(|v| v.as_arr()).unwrap();
+        assert_eq!(arr2.len(), 1);
+        assert_eq!(arr2[0].get("token").and_then(|v| v.as_str()), Some("Hello"));
     }
 }

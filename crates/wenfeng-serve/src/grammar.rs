@@ -298,19 +298,32 @@ impl JsonSchemaSpec {
         ];
         // Per-property / anyOf-subschema allowlist: only keywords the compiler reads for
         // property validation. `enum`/`anyOf` keep their dedicated checks (all-string
-        // enum; no enum inside anyOf); `description`/`title`/`default` stay accepted
-        // because the compiler provably ignores them. `$ref` is deliberately absent:
-        // property-level refs are not enforced by `from_json_val` and stay rejected.
-        // Every other keyword (`pattern`, `const`, `format`, `minimum`/`maximum`/...,
-        // `items`, `oneOf`, `allOf`, `not`, `patternProperties`, `dependencies`,
-        // `propertyNames`, `if`/`then`/`else`, `contains`, `unevaluatedProperties`,
-        // nested `properties`, ...) now errors here instead of being silently ignored.
+        const ALLOWED_ROOT_REF_SIBLING_KEYWORDS: [&str; 7] = [
+            "$defs",
+            "$ref",
+            "$schema",
+            "default",
+            "definitions",
+            "description",
+            "title",
+        ];
+        // Per-property allowlist: only keywords the compiler reads for property validation.
+        // `enum`/`anyOf` keep their dedicated checks; `$ref` is deliberately absent.
         const ALLOWED_PROPERTY_KEYWORDS: [&str; 7] = [
             "$schema",
             "anyOf",
             "default",
             "description",
             "enum",
+            "title",
+            "type",
+        ];
+        // `anyOf` subschema allowlist: the compiler only reads each branch's `type`,
+        // so nested `anyOf` and `enum` must be rejected fail-closed.
+        const ALLOWED_ANYOF_SUBSCHEMA_KEYWORDS: [&str; 5] = [
+            "$schema",
+            "default",
+            "description",
             "title",
             "type",
         ];
@@ -332,9 +345,18 @@ impl JsonSchemaSpec {
         // schemas keep their previous behaviour, now fail-closed on unknown keywords.
         let mut visited: Vec<&str> = Vec::new();
         let obj = match Self::resolve_ref_strict(schema, schema, &mut visited)? {
-            Some(target) => target
-                .as_obj()
-                .ok_or("'$ref' target must be a JSON object")?,
+            Some(target) => {
+                if let Some(outer_obj) = schema.as_obj() {
+                    check_keywords(
+                        outer_obj,
+                        &ALLOWED_ROOT_REF_SIBLING_KEYWORDS,
+                        "'schema' ($ref root)",
+                    )?;
+                }
+                target
+                    .as_obj()
+                    .ok_or("'$ref' target must be a JSON object")?
+            }
             None => schema.as_obj().ok_or("'schema' must be a JSON object")?,
         };
         // Root keywords outside the allowlist are rejected (fail-closed) before any
@@ -387,6 +409,11 @@ impl JsonSchemaSpec {
             if let Some(t) = pobj.get("type") {
                 valid_type(t).map_err(|e| format!("{where_}: {e}"))?;
             }
+            if pobj.get("type").is_some() && pobj.get("anyOf").is_some() {
+                return Err(format!(
+                    "{where_}: combining 'type' with 'anyOf' is not supported by the strict constraint engine"
+                ));
+            }
             if let Some(en) = pobj.get("enum") {
                 let arr = en
                     .as_arr()
@@ -401,6 +428,19 @@ impl JsonSchemaSpec {
                         ));
                     }
                 }
+                if let Some(t) = pobj.get("type") {
+                    let mask = Self::parse_type_mask(Some(t));
+                    if (mask & SCHEMA_TYPE_STRING) == 0 {
+                        return Err(format!(
+                            "{where_}: all-string 'enum' conflicts with non-string 'type'"
+                        ));
+                    }
+                }
+                if pobj.get("anyOf").is_some() {
+                    return Err(format!(
+                        "{where_}: combining 'enum' with 'anyOf' is not supported by the strict constraint engine"
+                    ));
+                }
             }
             if let Some(any) = pobj.get("anyOf") {
                 let arr = any
@@ -414,13 +454,17 @@ impl JsonSchemaSpec {
                         .as_obj()
                         .ok_or_else(|| format!("{where_}: 'anyOf' entries must be JSON objects"))?;
                     // anyOf subschemas are allowlist-checked too — the compiler only
-                    // reads their `type`, so anything else must not slip through.
-                    check_keywords(sobj, &ALLOWED_PROPERTY_KEYWORDS, &format!("{where_} anyOf"))?;
+                    // reads their `type`, so nested `anyOf`/`enum` or other keywords must not slip through.
                     if sobj.get("enum").is_some() {
                         return Err(format!(
                             "{where_}: 'enum' inside 'anyOf' is not enforced by the strict constraint engine"
                         ));
                     }
+                    check_keywords(
+                        sobj,
+                        &ALLOWED_ANYOF_SUBSCHEMA_KEYWORDS,
+                        &format!("{where_} anyOf"),
+                    )?;
                     if let Some(t) = sobj.get("type") {
                         valid_type(t).map_err(|e| format!("{where_} anyOf: {e}"))?;
                     }
@@ -432,8 +476,11 @@ impl JsonSchemaSpec {
     }
 
     #[inline]
-    fn has_key_prefix(&self, prefix: &[u8]) -> bool {
-        self.props.iter().any(|p| p.name.starts_with(prefix))
+    fn has_unseen_key_prefix(&self, prefix: &[u8], seen_mask: u64) -> bool {
+        self.props
+            .iter()
+            .enumerate()
+            .any(|(i, p)| (seen_mask & (1u64 << i)) == 0 && p.name.starts_with(prefix))
     }
 
     #[inline]
@@ -631,8 +678,10 @@ impl JsonGrammarFsm {
         }
         if let Some(ref sc) = self.schema {
             mix(&mut h, sc.fingerprint);
-            // Mask seen_req_mask with required_mask so optional properties never split cache keys!
-            mix(&mut h, self.seen_req_mask & sc.required_mask);
+            // Include the full seen-property bitmask (both required and optional properties):
+            // duplicate root keys are rejected for ALL declared properties, so omitting optional
+            // bits would poison the LRU mask cache across states with different seen optional keys.
+            mix(&mut h, self.seen_req_mask);
             mix(&mut h, self.active_prop.map_or(u64::MAX, |i| i as u64));
             if !self.cur_key_buf.is_empty() {
                 mix(&mut h, 0xAAAA_5555);
@@ -746,8 +795,13 @@ impl JsonGrammarFsm {
                     return true;
                 }
                 if b == b'"' {
-                    if self.at_root_obj() && self.schema.is_some() {
-                        self.cur_key_buf.clear();
+                    if self.at_root_obj() {
+                        if let Some(ref sc) = self.schema {
+                            if !sc.additional_properties && self.all_root_props_seen(sc) {
+                                return false;
+                            }
+                            self.cur_key_buf.clear();
+                        }
                     }
                     self.phase = Phase::InString {
                         in_key: true,
@@ -763,8 +817,13 @@ impl JsonGrammarFsm {
                     return true;
                 }
                 if b == b'"' {
-                    if self.at_root_obj() && self.schema.is_some() {
-                        self.cur_key_buf.clear();
+                    if self.at_root_obj() {
+                        if let Some(ref sc) = self.schema {
+                            if !sc.additional_properties && self.all_root_props_seen(sc) {
+                                return false;
+                            }
+                            self.cur_key_buf.clear();
+                        }
                     }
                     self.phase = Phase::InString {
                         in_key: true,
@@ -792,6 +851,13 @@ impl JsonGrammarFsm {
                 match self.stack.last().copied() {
                     Some(Container::Object) => {
                         if b == b',' {
+                            if self.at_root_obj() {
+                                if let Some(ref sc) = self.schema {
+                                    if !sc.additional_properties && self.all_root_props_seen(sc) {
+                                        return false;
+                                    }
+                                }
+                            }
                             self.phase = Phase::ExpectObjKey;
                             true
                         } else if b == b'}' {
@@ -857,14 +923,12 @@ impl JsonGrammarFsm {
                         _ => false,
                     }
                 } else if b == b'\\' {
-                    // Reject backslash escapes when enforcing strict root keys or string enums so
-                    // escaped bytes cannot bypass prefix/exact schema validation.
-                    if in_key && self.at_root_obj() {
-                        if let Some(ref sc) = self.schema {
-                            if !sc.additional_properties {
-                                return false;
-                            }
-                        }
+                    // Reject backslash escapes in schema-governed root object keys (even when
+                    // `additionalProperties: true`, since escaped bytes are not decoded into
+                    // `cur_key_buf` and could otherwise falsely satisfy `required` or bypass
+                    // declared property types) and in string-enum values.
+                    if in_key && self.at_root_obj() && self.schema.is_some() {
+                        return false;
                     } else if !in_key && self.stack.len() == 1 && self.stack[0] == Container::Object {
                         if let (Some(ref sc), Some(idx)) = (&self.schema, self.active_prop) {
                             if !sc.props[idx].str_enums.is_empty() {
@@ -916,7 +980,9 @@ impl JsonGrammarFsm {
                     if in_key && self.at_root_obj() {
                         if let Some(ref sc) = self.schema {
                             self.cur_key_buf.push(b);
-                            if !sc.additional_properties && !sc.has_key_prefix(&self.cur_key_buf) {
+                            if !sc.additional_properties
+                                && !sc.has_unseen_key_prefix(&self.cur_key_buf, self.seen_req_mask)
+                            {
                                 return false;
                             }
                         }
@@ -1942,5 +2008,128 @@ mod tests {
         // Once whitespace terminates the number -> ExpectCommaOrClose with all props seen forces `}`!
         assert!(fsm.step_byte(b' '));
         assert_eq!(fsm.next_forced_literal().as_deref(), Some("}"));
+    }
+
+    #[test]
+    fn test_optional_key_mask_lru_never_poisons_duplicate_key_check() {
+        let sc = Arc::new(
+            JsonSchemaSpec::validate_strict(&schema_val(
+                r#"{"type":"object","properties":{"a":{"type":"boolean"},"b":{"type":"boolean"},"ab":{"type":"boolean"}},"additionalProperties":false}"#,
+            ))
+            .expect("valid schema"),
+        );
+        let pieces = ["<s>", "</s>", "\"", "b", "true", "}", ","];
+        let quote_tok = 2usize;
+
+        let build_state = |prefix: &[u8]| {
+            let mut fsm = JsonGrammarFsm::with_schema(Arc::clone(&sc), false);
+            for &b in prefix {
+                assert!(fsm.step_byte(b), "prefix byte {} failed", b as char);
+            }
+            fsm
+        };
+
+        // Prefix A: `{"b":true,"a` -> closing `"` is legal (key `a` unseen).
+        // Prefix B: `{"a":true,"a` -> closing `"` is illegal (`a` already seen; only `ab` remains).
+        for order in [true, false] {
+            let vocab = JsonVocabTable::from_pieces(&pieces);
+            let fsm_a = build_state(br#"{"b":true,"a"#);
+            let fsm_b = build_state(br#"{"a":true,"a"#);
+            assert!(fsm_a.try_step_token(quote_tok as i32, &vocab).is_some());
+            assert!(fsm_b.try_step_token(quote_tok as i32, &vocab).is_none());
+
+            let (mask_a, mask_b) = if order {
+                let ma = fsm_a.build_mask_words(&vocab);
+                let mb = fsm_b.build_mask_words(&vocab);
+                (ma, mb)
+            } else {
+                let mb = fsm_b.build_mask_words(&vocab);
+                let ma = fsm_a.build_mask_words(&vocab);
+                (ma, mb)
+            };
+            assert_eq!((mask_a[0] >> quote_tok) & 1, 1, "order={order}: A must allow closing quote");
+            assert_eq!((mask_b[0] >> quote_tok) & 1, 0, "order={order}: B must reject duplicate key quote");
+        }
+    }
+
+    #[test]
+    fn test_additional_properties_false_blocks_dead_end_comma_and_seen_key_prefix() {
+        let sc = Arc::new(
+            JsonSchemaSpec::validate_strict(&schema_val(
+                r#"{"type":"object","properties":{"alpha":{"type":"integer"},"beta":{"type":"integer"}},"required":["alpha"],"additionalProperties":false}"#,
+            ))
+            .expect("valid schema"),
+        );
+        let mut fsm = JsonGrammarFsm::with_schema(Arc::clone(&sc), false);
+        for &b in br#"{"alpha":1,"# {
+            assert!(fsm.step_byte(b));
+        }
+        assert!(fsm.step_byte(b'"'));
+        // `"alpha"` is already seen and no other property starts with `a` -> `'a'` must be rejected
+        // immediately so the FSM cannot walk into an all-zero vocab bitmask dead-end!
+        let mut probe_dup = fsm.clone();
+        assert!(!probe_dup.step_byte(b'a'), "already-seen key prefix must be blocked");
+
+        for &b in br#"beta":2 "# {
+            assert!(fsm.step_byte(b));
+        }
+        // All declared properties are now seen with additionalProperties=false -> `,` must be rejected!
+        let mut probe_comma = fsm.clone();
+        assert!(!probe_comma.step_byte(b','), "comma after all declared properties must be blocked");
+        assert!(fsm.step_byte(b'}'));
+        assert!(fsm.is_complete());
+    }
+
+    #[test]
+    fn test_escaped_root_key_cannot_falsely_satisfy_required_property() {
+        let sc = Arc::new(
+            JsonSchemaSpec::validate_strict(&schema_val(
+                r#"{"type":"object","properties":{"a":{"type":"boolean"}},"required":["a"],"additionalProperties":true}"#,
+            ))
+            .expect("valid schema"),
+        );
+        let mut ok_fsm = JsonGrammarFsm::with_schema(Arc::clone(&sc), false);
+        for &b in br#"{"a":true}"# {
+            assert!(ok_fsm.step_byte(b));
+        }
+        assert!(ok_fsm.is_complete());
+
+        let mut esc_fsm = JsonGrammarFsm::with_schema(Arc::clone(&sc), false);
+        let mut all_ok = true;
+        for &b in br#"{"a\u0062":true}"# {
+            if !esc_fsm.step_byte(b) {
+                all_ok = false;
+                break;
+            }
+        }
+        assert!(!all_ok && !esc_fsm.is_complete(), "escaped key must never falsely satisfy required property 'a'");
+    }
+
+    #[test]
+    fn test_validate_strict_rejects_ref_siblings_type_anyof_nested_anyof_and_type_enum_conflict() {
+        // Root $ref with unenforced sibling keywords must fail closed.
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(
+            r##"{"$ref":"#/$defs/X","minProperties":2,"$defs":{"X":{"type":"object","properties":{"a":{"type":"string"}}}}}"##
+        ))
+        .is_err());
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(
+            r##"{"$ref":"#/$defs/X","required":["a"],"$defs":{"X":{"type":"object","properties":{"a":{"type":"string"}}}}}"##
+        ))
+        .is_err());
+        // Combining `type` with `anyOf` on the same property must fail closed (compiler ignores anyOf).
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(
+            r#"{"type":"object","properties":{"x":{"type":["string","boolean"],"anyOf":[{"type":"boolean"},{"type":"null"}]}},"required":["x"],"additionalProperties":false}"#
+        ))
+        .is_err());
+        // Nested `anyOf` inside an `anyOf` branch must fail closed.
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(
+            r#"{"type":"object","properties":{"x":{"anyOf":[{"anyOf":[{"type":"integer"}]}]}}}"#
+        ))
+        .is_err());
+        // Non-string `type` combined with all-string `enum` must fail closed.
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(
+            r#"{"type":"object","properties":{"x":{"type":"integer","enum":["a","b"]}}}"#
+        ))
+        .is_err());
     }
 }

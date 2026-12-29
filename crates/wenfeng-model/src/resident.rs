@@ -2282,6 +2282,35 @@ impl PagedKvPool {
         }
     }
 
+    /// Pre-validates that all `n_blocks` prefix blocks in `tokens` can be installed without
+    /// hitting a quarantined (`tainted`) cache entry or a distinct-block hash collision.
+    pub fn can_install_imported_prefix_chain(
+        &self,
+        tokens: &[i32],
+        n_blocks: usize,
+    ) -> Result<(), String> {
+        let mut parent_h = 0u64;
+        for k in 0..n_blocks {
+            let mut chunk = [0i32; PREFIX_BLOCK_TOKENS];
+            chunk.copy_from_slice(&tokens[k * PREFIX_BLOCK_TOKENS..(k + 1) * PREFIX_BLOCK_TOKENS]);
+            let h = hash_prefix_block(parent_h, &chunk);
+            if let Some(existing) = self.prefix_cache.get(&h) {
+                if existing.tainted {
+                    return Err(format!(
+                        "cannot import snapshot: prefix block {k} is quarantined (tainted) in KV cache"
+                    ));
+                }
+                if existing.tokens != chunk || existing.mm_hash != 0 {
+                    return Err(format!(
+                        "cannot import snapshot: prefix block {k} collided with a distinct resident block"
+                    ));
+                }
+            }
+            parent_h = h;
+        }
+        Ok(())
+    }
+
     /// Installs 4-node NVMe-imported pages directly into `prefix_cache` (`share_to_prefix_cache` dual-write!),
     /// deduplicating any already-cached blocks without leaking pages and returning the pinned chain hashes.
     pub fn install_imported_prefix_chain(
