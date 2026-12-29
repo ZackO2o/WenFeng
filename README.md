@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
-  <img src="https://img.shields.io/badge/Tests-270%2F270_PASS-3b82f6?style=flat-square" alt="270/270 Tests" />
+  <img src="https://img.shields.io/badge/Tests-272%2F272_PASS-3b82f6?style=flat-square" alt="272/272 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -50,7 +50,7 @@ Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in
 | **Reading Long Codebases (Cold Input)** | **`32K` in `2.0 s` · `131K` in `7.7 s` · `262K` in `15.8 s`** | Cold input throughput up to **`17.0K tok/s`**; repeat reads of cached prompts respond in **`6–21 ms`**. |
 | **Long-Context Accuracy** | **`24 / 24` recall (`16K–131K`) · `0` NaN/Inf** | Full long-context retrieval across every depth (`16K`, `32K`, `65K`, `131K`), exact native log-likelihood (`short 1.2957` / `32K 0.5546`). |
 | **4 Users × 16K Heavy Mixed Load** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion across all 4 simultaneous long-prompt streams with smooth, stall-free streaming. |
-| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` crashes · `0 MiB` swap** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% repeatable output, `270/270` unit tests PASS, `16/16` live API checks PASS. |
+| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` crashes · `0 MiB` swap** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% repeatable output, `272/272` unit tests PASS, `16/16` live API checks PASS. |
 
 ---
 
@@ -63,7 +63,7 @@ Requires **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibver
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. Build, run all 270 unit tests, and audit zero-spill CUDA kernels (271/271)
+# 2. Build, run all 272 unit tests, and audit zero-spill CUDA kernels (271/271)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
@@ -81,7 +81,7 @@ export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.
 ### Useful Options &amp; Hot-Plug LoRA
 
 - **KV Cache Capacity**: Default paged KV pool is `131,072` pages per node (**`3.36M` tokens**). Set `WENFENG_KV_PAGES=262144` (or `--kv-pages 262144`) to expand to **`6.71M` hot tokens** — details in [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md).
-- **CLI Subcommands &amp; Toggles**: `wenfeng` ships `serve`, `worker`, `swarm`, `inspect`, `plan-memory`, `probe`, `bench`, and `audit-sass`. Key performance toggles `WENFENG_SEG_GRAPH=1` (CUDA Graph decode) and `WENFENG_SPEC_MEM=1` (lossless draft memory) are enabled by default (`0` to disable).
+- **CLI Subcommands &amp; Toggles**: `wenfeng` ships `serve`, `worker`, `swarm`, `inspect`, `plan-memory`, `probe`, `bench`, and `audit-sass`, plus diagnostic `bench-ring4` and `bench-engram`. Key performance toggles `WENFENG_SEG_GRAPH=1` (CUDA Graph decode) and `WENFENG_SPEC_MEM=1` (lossless draft memory) are enabled by default (`0` to disable).
 - **Hot-Plug LoRA / Zero-Restart Baking**:
 ```bash
 # Load a PEFT LoRA adapter live without restarting

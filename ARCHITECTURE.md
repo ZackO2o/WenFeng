@@ -48,6 +48,8 @@ The `WenFeng` workspace compiles with **zero crates.io dependencies** (pure Rust
 - **128B-Coalesced `L2::evict_first` `m16` TC & 48-SM BF16 Warp-GEMV Router**: Pure-lossless decode (`dec_nvfp4=0`) routes `M >= 2` through 128B full-cache-line `K_STAGE=128` `evict_first` `m16` MXFP8 Tensor Core kernels (`ntc_gemm_mxfp8_m16_*`) and a 48-SM 384-warp exact BF16 router (`ntc_router_bf16_smallm_kernel`), lifting lossless decode to **`226.4 tok/s`** (`C=1` ZH), **`185.5–196.2 tok/s`** (`C=1` Code), **`1,373.1 tok/s`** (`C=32` Code, `+42.9%`), and **`1,856.2 tok/s`** (`C=64` Code, `+56.2%`).
 - **Opt-In `--mode turbo` (`20,451–22,242 tok/s` Approximate)**: Explicitly opt-in mode enabling `VEC16_UE4M3` NVFP4 prefill dense projections (`L1..L38`), `MXFP4` MoE activations, and Quest-256 hierarchical page indexing, with its measured NLL delta (`+0.0107`–`+0.0188`) documented in [`docs/NLL_PROVENANCE.md`](docs/NLL_PROVENANCE.md).
 
+- **>256K Ultra-Long-Context Guard (`52b11a8`)**: Prompts above `262,144` tokens are admitted under `WENFENG_MAX_ULTRA_LONG_SLOTS` (default `1`; `0` = unlimited) while short requests backfill and queue tickets age normally; their SP4 interleave target is clamped to `<= 220 ms` (`WENFENG_ILV_TARGET_MS`, default `620`), mixed short/ultra decode batches are isolated with a 1-in-3 ultra tick, and default thinking is capped at `2048` tokens (`WENFENG_LONG_CTX_THINK_CAP`) unless an explicit thinking budget is supplied or effort > 90. `WENFENG_MAX_CONTEXT_TOKENS` (default `1,048,576`) caps admission; `/v1/models` reports the effective limit.
+
 ### 3.2 Exact Full-Scan `131K` L2-Slab `MXFP8` Indexer (Lossless) vs Opt-In Quest-256 (Turbo)
 - **True Native `--mode lossless` Default**: Runs 100% full-scan `MXFP8 × MXFP8` Top-512 Sparse Indexing (`np4_idx_q16_mxfp8_l2slab_top512_kernel` with `131,072`-entry `16.5 MiB` L2-resident K-slabs, `325.6 TFLOP/s` = `86%` GB10 FP8 peak) in both prefill and decode with zero page dropping (`13,444.0 tok/s` / `71.75 s` True 1M 3-NIAH `3/3` exact).
 - **Opt-In `--mode turbo` Quest (`arXiv:2406.10774`)**: Lazily maintains per-64-token-page `[min, max]` bounding boxes (`nr_idx_update_page_bbox_kernel` / `np4_idx_q8_quest_mxfp4_top512_kernel`) when explicitly enabled via `--mode turbo`, reaching `20,736.5 tok/s` on 1M cold prefill (`47.26 s`).
@@ -104,13 +106,14 @@ The `WenFeng` workspace compiles with **zero crates.io dependencies** (pure Rust
 WENFENG_MODE=lossless                 # FP8 dense + NVFP4 MoE + 100% Full Top-6
 WENFENG_MAX_CONCURRENCY=32            # 32 concurrent active KV slots
 WENFENG_KV_PAGES=262144               # 6.71M hot KV tokens (6x 1M context; default 131072 = 3.36M tokens)
+WENFENG_MAX_CONTEXT_TOKENS=1048576    # Admission context cap (clamped 4096..=1048576; /v1/models reports it)
 WENFENG_VISION=1                      # Load 32L BF16 vision tensors from HF Safetensors (only literal "0" disables; must match on all 4 ranks)
 WENFENG_VISION_DP=1                   # 4-rank parallel Vision DP (~926 MiB/rank; literal "0" restores Rank-0-only; must match on all 4 ranks)
 WENFENG_VISION_LRU_MB=512             # Cross-request image-embedding LRU cache MiB (0 disables; optimization only)
 WENFENG_MAX_IMAGES_PER_REQUEST=64     # Max image/frame blocks accepted per HTTP request before parallel CPU decode
 WENFENG_KV_L2_MIB=512                 # TieredKvStore L2 RAM snapshot cache budget MiB
 WENFENG_KV_L3_MIB=4096                # TieredKvStore L3 NVMe snapshot cache budget MiB (<WENFENG_STATE_DIR>/tiered-l3)
-WENFENG_STATE_DIR=/tmp/wenfeng-states # Root directory for /v1/state/* snapshots and tiered-l3 cache
+WENFENG_STATE_DIR=/tmp/wenfeng-snapshots # Root directory for /v1/state/* snapshots and tiered-l3 cache
 WENFENG_SEG_GRAPH=1                   # Multi-layer in-graph RDMA mailbox CUDA Graphs
 WENFENG_SPEC_MEM=1                    # 4-way LFU lossless SpecMem (active on T=0 & T>0)
 WENFENG_INTERACTIVE_CHUNK=4096        # Interactive SP4 slice for mixed prefill+decode
@@ -120,6 +123,9 @@ WENFENG_WATCHDOG_SECS=90              # GPU stall watchdog (0 disables; exit 3 f
 WENFENG_L2_PERSIST_MB=0               # Optional static persisting-L2 for d_h4 (clamped <= 12 MiB; 0 = full 24 MiB MoE L2)
 WENFENG_INTERLEAVE_MIN_REM=8192       # Min remaining SP4 prefill tokens before interactive interleave (18432 -> 8192)
 WENFENG_INTERACTIVE_BURST=2           # Interactive decode burst during interleave (clamped 1..=16)
+WENFENG_ILV_TARGET_MS=620             # SP4 interactive interleave target ms (clamped 80..=1000; >256K clamps to <=220)
+WENFENG_MAX_ULTRA_LONG_SLOTS=1        # Max concurrent >256K-token sessions (default 1; 0 = unlimited)
+WENFENG_LONG_CTX_THINK_CAP=2048       # Default thinking budget cap for >256K prompts (0 = off; explicit budget or effort >90 bypasses)
 WENFENG_MAX_PACK_M=512                # Max packed M for lossless short-prefill bursts (64..=8192; 1024 turbo)
 WENFENG_ROCE_TIMEOUT=16               # IB QP timeout exponent (0..=31; Ring4 2-way RTR + bcast credit ACK)
 ```
