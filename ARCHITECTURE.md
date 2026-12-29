@@ -121,6 +121,7 @@ WENFENG_SPEC_MEM=1                    # 4-way LFU lossless SpecMem (active on T=
 WENFENG_INTERACTIVE_CHUNK=4096        # Interactive SP4 slice for mixed prefill+decode
 WENFENG_QUEUE_TIMEOUT_SECS=180        # Fair FIFO admission timeout before HTTP 429
 WENFENG_MAX_HTTP_BODY_MB=256          # Max HTTP request body (clamped 16..=1024 MiB; 413 above limit)
+WENFENG_HTTP_ERROR_LOG=1              # Log redacted 4xx/5xx response previews (<=180 chars) to stderr (0 disables)
 WENFENG_WATCHDOG_SECS=90              # GPU stall watchdog (0 disables; exit 3 for systemd restart)
 WENFENG_L2_PERSIST_MB=0               # Optional static persisting-L2 for d_h4 (clamped <= 12 MiB; 0 = full 24 MiB MoE L2)
 WENFENG_INTERLEAVE_MIN_REM=8192       # Min remaining SP4 prefill tokens before interactive interleave (18432 -> 8192)

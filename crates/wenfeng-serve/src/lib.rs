@@ -489,6 +489,34 @@ fn send_http_no_retry(stream: &mut TcpStream, status: &str, content_type: &str, 
     send_http_inner(stream, status, content_type, body, Some("x-should-retry: false"))
 }
 
+/// Redacts secrets and collapses control characters in a 4xx/5xx log preview so error logs
+/// never persist API keys / user identifiers verbatim or inject extra lines into `head.log`.
+fn http_error_log_preview(body: &str) -> String {
+    let redacted = redact_secrets(body);
+    let mut out = String::with_capacity(180);
+    let mut chars = 0usize;
+    for ch in redacted.chars() {
+        if chars >= 180 {
+            break;
+        }
+        if ch.is_control() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+                chars += 1;
+            }
+        } else {
+            out.push(ch);
+            chars += 1;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// `WENFENG_HTTP_ERROR_LOG=0` opts out of the 4xx/5xx response-preview log lines.
+fn http_error_log_enabled() -> bool {
+    std::env::var("WENFENG_HTTP_ERROR_LOG").as_deref() != Ok("0")
+}
+
 fn send_http_inner(
     stream: &mut TcpStream,
     status: &str,
@@ -499,8 +527,8 @@ fn send_http_inner(
     if status.starts_with('5') {
         CONN_KEEP_ALIVE.with(|c| c.set(false));
     }
-    if status.starts_with('4') || status.starts_with('5') {
-        let preview: String = body.chars().take(180).collect();
+    if (status.starts_with('4') || status.starts_with('5')) && http_error_log_enabled() {
+        let preview = http_error_log_preview(body);
         eprintln!("[WenFeng HTTP] status={status} body={preview}");
     }
     let ka = CONN_KEEP_ALIVE.with(|c| c.get());
@@ -14671,5 +14699,26 @@ mod tests {
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{}}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":null,"name":"x"}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"custom"}]}"#), false).unwrap_err().0, "tools");
+    }
+
+    #[test]
+    fn test_http_error_log_preview_redacts_secrets_and_controls() {
+        let body = "{\"error\":{\"message\":\"The model 'sk-live-abcdefghijklmnopqrstuvwxyz0123456789' does not exist\\nnext line\"}}";
+        let p = http_error_log_preview(body);
+        assert!(!p.contains("abcdefghijklmnopqrstuvwxyz"), "secret tail leaked: {p}");
+        assert!(p.contains("[REDACTED_SECRET]"), "secret should be redacted: {p}");
+        assert!(p.contains("The model"), "non-secret context should remain: {p}");
+        assert!(!p.chars().any(|c| c.is_control()), "control chars must be collapsed: {p}");
+        assert!(p.chars().count() <= 180, "preview cap exceeded: {}", p.chars().count());
+
+        let long = "a".repeat(500);
+        let p2 = http_error_log_preview(&long);
+        assert_eq!(p2.chars().count(), 180);
+
+        // A plain model name / state id is still logged (now visible only in a bounded preview).
+        let p3 = http_error_log_preview("{\"error\":{\"message\":\"The model 'no-such-model-xyz' does not exist\"}}");
+        assert!(p3.contains("no-such-model-xyz"));
+        // Control characters are replaced by a single space rather than a raw newline/tab.
+        assert_eq!(http_error_log_preview("a\r\n\tb"), "a b");
     }
 }
