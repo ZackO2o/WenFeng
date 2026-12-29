@@ -158,6 +158,26 @@ thread_local! {
     static LAST_GEN_GPU_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Stable error code/message for an aborted generation. GPU/vision engine failures are reported as
+/// `engine_error` on every protocol (not as a client abort), matching chat/completions.
+#[inline]
+fn abort_error_code(gpu_err: bool) -> &'static str {
+    if gpu_err {
+        "engine_error"
+    } else {
+        "inference_aborted"
+    }
+}
+
+#[inline]
+fn abort_error_message(gpu_err: bool) -> &'static str {
+    if gpu_err {
+        "inference failed due to GPU/vision engine error"
+    } else {
+        "inference aborted"
+    }
+}
+
 fn next_unique_id(prefix: &str) -> String {
     let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{}-{seq:06x}", unix_ts())
@@ -6598,14 +6618,24 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         );
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
+            let gpu_err = LAST_GEN_GPU_ERROR.with(|c| c.get());
             if aborted && !hit_stop && !io_failed.get() {
                 if block_open {
                     let _ = write_anthropic_sse(stream, "content_block_stop", &format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}"));
                 }
-                let _ = write_anthropic_sse(stream, "error", "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"inference aborted (KV/resource limit)\"}}");
+                let msg = if gpu_err {
+                    "inference failed due to GPU/vision engine error"
+                } else {
+                    "inference aborted (KV/resource limit)"
+                };
+                let _ = write_anthropic_sse(
+                    stream,
+                    "error",
+                    &format!("{{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"{msg}\"}}}}"),
+                );
                 let _ = finish_sse(stream);
             }
-            if !LAST_GEN_GPU_ERROR.with(|c| c.get()) {
+            if !gpu_err {
                 state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(());
@@ -6778,8 +6808,17 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             },
         );
         if aborted && !hit_stop {
-            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
-            return send_http(stream, "500 Internal Server Error", "application/json", "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"inference aborted\"}}");
+            let gpu_err = LAST_GEN_GPU_ERROR.with(|c| c.get());
+            if !gpu_err {
+                state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+            }
+            let msg = if gpu_err {
+                "inference failed due to GPU/vision engine error"
+            } else {
+                "inference aborted"
+            };
+            let body = format!("{{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"{msg}\"}}}}");
+            return send_http(stream, "500 Internal Server Error", "application/json", &body);
         }
         think_text.push_str(&think_dec.finish());
         let rem = ans_dec.finish();
@@ -7512,11 +7551,17 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         );
         let stream = stream_cell.into_inner();
         if io_failed.get() || (aborted && !hit_stop) {
+            let gpu_err = LAST_GEN_GPU_ERROR.with(|c| c.get());
             if aborted && !hit_stop && !io_failed.get() {
-                let _ = write_anthropic_sse(stream, "error", "{\"type\":\"error\",\"message\":\"inference aborted (KV/resource limit)\"}");
+                let msg = if gpu_err {
+                    "inference failed due to GPU/vision engine error"
+                } else {
+                    "inference aborted (KV/resource limit)"
+                };
+                let _ = write_anthropic_sse(stream, "error", &format!("{{\"type\":\"error\",\"message\":\"{msg}\"}}"));
                 let _ = finish_sse(stream);
             }
-            if !LAST_GEN_GPU_ERROR.with(|c| c.get()) {
+            if !gpu_err {
                 state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(());
@@ -7736,8 +7781,18 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         },
     );
     if aborted && !hit_stop {
-        state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
-        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":{\"message\":\"inference aborted\",\"type\":\"server_error\"}}");
+        let gpu_err = LAST_GEN_GPU_ERROR.with(|c| c.get());
+        if !gpu_err {
+            state.sched.metrics.requests_aborted.fetch_add(1, Ordering::Relaxed);
+        }
+        return send_structured_error(
+            stream,
+            "500 Internal Server Error",
+            "server_error",
+            "",
+            abort_error_code(gpu_err),
+            abort_error_message(gpu_err),
+        );
     }
     think_text.push_str(&think_dec.finish());
     let dec_tail = ans_dec.finish();
@@ -13529,5 +13584,14 @@ mod tests {
             assert!(!sse_wire_is_idle(), "active stream must emit zero redundant heartbeats");
             *c.borrow_mut() = prev;
         });
+    }
+
+    #[test]
+    fn test_abort_error_classification_distinguishes_gpu_errors() {
+        assert_eq!(abort_error_code(false), "inference_aborted");
+        assert_eq!(abort_error_message(false), "inference aborted");
+        assert_eq!(abort_error_code(true), "engine_error");
+        assert_eq!(abort_error_message(true), "inference failed due to GPU/vision engine error");
+        assert_ne!(abort_error_code(true), abort_error_code(false));
     }
 }
