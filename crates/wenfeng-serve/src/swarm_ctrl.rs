@@ -726,16 +726,52 @@ pub fn redact_secrets(input: &str) -> String {
         s.replace_range(start..end_pos, "[REDACTED_PRIVATE_KEY]");
         search_from = start + "[REDACTED_PRIVATE_KEY]".len();
     }
-    // 2. Scrub prefixed bearer/API tokens
+    // 2. Scrub prefixed bearer/API tokens, `Bearer <token>`, and standalone JWTs (`eyJ... . ... . ...`)
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < bytes.len() {
+        let boundary_ok = i == 0 || !is_token_char(bytes[i - 1]);
+        // 2a. `Bearer <token>` (case-insensitive, token >= 8 URL/JWT-safe chars; byte-slice to avoid UTF-8 boundary panic)
+        if boundary_ok
+            && bytes.len().saturating_sub(i) >= 15
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+            && bytes[i + 6].is_ascii_whitespace()
+        {
+            let mut ts = i + 6;
+            while ts < bytes.len() && bytes[ts].is_ascii_whitespace() {
+                ts += 1;
+            }
+            let mut te = ts;
+            while te < bytes.len() && (is_token_char(bytes[te]) || matches!(bytes[te], b'.' | b'~' | b'+' | b'/' | b'=')) {
+                te += 1;
+            }
+            if te - ts >= 8 {
+                out.push_str(&s[i..ts]);
+                out.push_str("[REDACTED_SECRET]");
+                i = te;
+                continue;
+            }
+        }
+        // 2b. Standalone JWT-shaped token (`eyJ` + >= 2 dots + >= 16 chars)
+        if boundary_ok && bytes[i..].starts_with(b"eyJ") {
+            let mut te = i + 3;
+            let mut dots = 0usize;
+            while te < bytes.len() && (is_token_char(bytes[te]) || bytes[te] == b'.') {
+                if bytes[te] == b'.' {
+                    dots += 1;
+                }
+                te += 1;
+            }
+            if dots >= 2 && te - i >= 16 {
+                out.push_str("[REDACTED_SECRET]");
+                i = te;
+                continue;
+            }
+        }
         let mut matched: Option<usize> = None;
         for &(pref, min_tail) in SECRET_PREFIXES {
             if bytes[i..].starts_with(pref.as_bytes()) {
-                // Ensure prefix starts at a word/delimiter boundary
-                let boundary_ok = i == 0 || !is_token_char(bytes[i - 1]);
                 if !boundary_ok {
                     continue;
                 }

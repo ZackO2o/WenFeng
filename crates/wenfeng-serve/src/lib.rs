@@ -3414,6 +3414,11 @@ fn configure_tools_for_request(
                 messages,
                 "Tool calling is disabled for this turn (tool_choice=\"none\", no tools available). Do NOT call or simulate any tools and do NOT output tool_calls JSON, XML <invoke>, or DSML tags; directly explain in plain text if a requested action requires unavailable tools.",
             );
+        } else if matches!(tc_mode, ToolChoiceMode::Required | ToolChoiceMode::Function(_)) {
+            inject_system_note(
+                messages,
+                "No locally callable tools are available for this request (hosted/built-in tools are not executed by this server). The requested tool_choice cannot be satisfied; do NOT call or simulate any tools, and explain in plain text that the requested tool is unavailable.",
+            );
         }
         return (false, Vec::new());
     };
@@ -3467,6 +3472,11 @@ fn configure_tools_for_request(
             inject_system_note(
                 messages,
                 "Tool calling is disabled for this turn (tool_choice=\"none\", no tools available). Do NOT call or simulate any tools and do NOT output tool_calls JSON, XML <invoke>, or DSML tags; directly explain in plain text if a requested action requires unavailable tools.",
+            );
+        } else if matches!(tc_mode, ToolChoiceMode::Required | ToolChoiceMode::Function(_)) {
+            inject_system_note(
+                messages,
+                "No locally callable tools are available for this request (hosted/built-in tools are not executed by this server). The requested tool_choice cannot be satisfied; do NOT call or simulate any tools, and explain in plain text that the requested tool is unavailable.",
             );
         }
         return (false, Vec::new());
@@ -5216,10 +5226,21 @@ fn is_automated_context_injection(m: &ChatMessage) -> bool {
     }
     tr.starts_with("<time-context")
         || tr.starts_with("<time_context")
+        || tr.starts_with("[time-context")
+        || tr.starts_with("[time_context")
+        || tr.starts_with("time-context:")
+        || tr.starts_with("time_context:")
+        || tr.starts_with("Time context:")
         || tr.starts_with("<system-reminder")
         || tr.starts_with("<environment_context")
         || tr.starts_with("Current time:")
         || tr.starts_with("current time:")
+        || tr.starts_with("Current time ")
+        || tr.starts_with("当前时间:")
+        || tr.starts_with("当前时间：")
+        || tr.starts_with("[当前时间")
+        || ((tr.starts_with("<context") || tr.starts_with("<injected") || tr.starts_with("<!--"))
+            && (tr.contains("time-context") || tr.contains("time_context")))
 }
 
 /// Returns true only when ASCII digit run `bytes[start..end]` looks like a volatile timestamp,
@@ -5358,7 +5379,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         return CrossTurnLoopAction::None;
     }
 
-    let mut rev_sigs: Vec<(String, &str)> = Vec::with_capacity(16); // (normalized_sig, raw_dsml_for_names)
+    let mut rev_sigs: Vec<(String, &str)> = Vec::with_capacity(32); // (normalized_sig, raw_dsml_for_names)
     for m in messages.iter().rev() {
         match m.role.as_str() {
             "tool" | "system" | "developer" => continue,
@@ -5368,7 +5389,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     let trimmed = dsml.trim();
                     if !trimmed.is_empty() {
                         rev_sigs.push((normalize_loop_sig(trimmed), trimmed));
-                        if rev_sigs.len() >= 16 {
+                        if rev_sigs.len() >= 32 {
                             break;
                         }
                         continue;
@@ -5377,7 +5398,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 let c_trim = m.content.trim();
                 if c_trim.len() >= 48 {
                     rev_sigs.push((format!("TXT:{}", normalize_loop_sig(c_trim)), ""));
-                    if rev_sigs.len() >= 16 {
+                    if rev_sigs.len() >= 32 {
                         break;
                     }
                 } else {
@@ -5393,8 +5414,18 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
     rev_sigs.reverse();
     let n = rev_sigs.len();
 
-    for p in 1..=3usize {
-        let min_cycles = if p == 1 { 4 } else { 3 };
+    // 1. Exact periodic cycle detection for periods p = 1..=8 (catches A->B->C->D period-4+
+    //    greedy limit cycles under CSA2/SWA-128 long contexts, not just p=1..=3!).
+    for p in 1..=8usize {
+        let (min_cycles, break_cycles) = if p == 1 {
+            (4usize, 5usize)
+        } else if p <= 3 {
+            (3usize, 5usize)
+        } else {
+            // For p=4..=8, 2 exact back-to-back cycles (8..16 identical calls) is already a clear
+            // limit cycle -> Pivot immediately; 3 cycles (12..24 calls) -> hard Break!
+            (2usize, 3usize)
+        };
         if n < p * min_cycles {
             continue;
         }
@@ -5407,7 +5438,42 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         if cycles >= min_cycles {
             let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|(_, r)| *r).collect();
             let tools = summarize_dsml_tool_names(&raw_tail);
-            return if cycles >= 5 {
+            return if cycles >= break_cycles {
+                CrossTurnLoopAction::Break { period: p, cycles, tools }
+            } else {
+                CrossTurnLoopAction::Pivot { period: p, cycles, tools }
+            };
+        }
+    }
+
+    // 2. Shuffled-cycle / stagnation-set detector: catches stuck agents cycling through <=4
+    //    identical tool calls in varying order (e.g. A,B,C,D -> A,C,B,D after temperature pivot)
+    //    while keeping distinct numeric iteration (unique_count == window) 100% false-positive free.
+    for (win, is_break) in [(14usize, true), (10usize, false)] {
+        if n < win {
+            continue;
+        }
+        let slice = &rev_sigs[n - win..n];
+        if !slice.iter().all(|(s, _)| !s.starts_with("TXT:")) {
+            continue;
+        }
+        let mut uniq: Vec<(&str, usize)> = Vec::new();
+        for (sig, _) in slice {
+            if let Some(entry) = uniq.iter_mut().find(|(s, _)| *s == sig.as_str()) {
+                entry.1 += 1;
+            } else {
+                uniq.push((sig.as_str(), 1));
+            }
+        }
+        let tail4_all_repeated = slice[win - 4..]
+            .iter()
+            .all(|(sig, _)| uniq.iter().any(|(u, cnt)| *u == sig.as_str() && *cnt >= 2));
+        if uniq.len() <= 4 && tail4_all_repeated {
+            let p = uniq.len().max(1);
+            let cycles = win / p;
+            let raw_tail: Vec<&str> = slice.iter().map(|(_, r)| *r).collect();
+            let tools = summarize_dsml_tool_names(&raw_tail);
+            return if is_break {
                 CrossTurnLoopAction::Break { period: p, cycles, tools }
             } else {
                 CrossTurnLoopAction::Pivot { period: p, cycles, tools }
@@ -5441,11 +5507,11 @@ fn apply_cross_turn_tool_loop_guard(
                     "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times with identical arguments and no state change. Do NOT repeat these identical tool calls again. Diagnose why the action did not take effect (e.g. wrong coordinates, missing Enter key/focus, stale state, or unreachable target), try a materially different approach, or stop calling tools and report the blocker to the user."
                 ));
             }
-            if params.temperature < 0.35 {
-                params.temperature = 0.35;
+            if params.temperature < 0.45 {
+                params.temperature = 0.45;
             }
-            if params.top_p < 0.90 {
-                params.top_p = 0.90;
+            if params.top_p < 0.92 {
+                params.top_p = 0.92;
             }
             metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
             metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
@@ -5461,11 +5527,11 @@ fn apply_cross_turn_tool_loop_guard(
             }
             *has_tools = false;
             params.has_tools = false;
-            if params.temperature < 0.35 {
-                params.temperature = 0.35;
+            if params.temperature < 0.45 {
+                params.temperature = 0.45;
             }
-            if params.top_p < 0.90 {
-                params.top_p = 0.90;
+            if params.top_p < 0.92 {
+                params.top_p = 0.92;
             }
             metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
             metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
@@ -6828,6 +6894,15 @@ fn write_anthropic_sse(stream: &mut TcpStream, event: &str, data: &str) -> std::
 /// `/v1/messages` and `/v1/messages/count_tokens` so token counts include `tool_use`, `tool_result`
 /// with `is_error` / multimodal images, `thinking`, and `image` blocks accurately).
 fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatMessage>, String> {
+    let mut img_budget = ImageBudget::new();
+    parse_anthropic_messages_with_budget(val, has_vision, &mut img_budget)
+}
+
+fn parse_anthropic_messages_with_budget(
+    val: &JsonVal,
+    has_vision: bool,
+    img_budget: &mut ImageBudget,
+) -> Result<Vec<ChatMessage>, String> {
     let mut messages = Vec::new();
     if let Some(sys_s) = val.get("system") {
         let stxt = extract_content_text(Some(sys_s));
@@ -6835,7 +6910,6 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
             messages.push(ChatMessage::text("system", stxt));
         }
     }
-    let mut img_budget = ImageBudget::new();
     let vc = VisionConfig::default();
     if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
         for m in arr {
@@ -6854,6 +6928,7 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
                             return Err("Image/vision inputs are not supported by this deployment (vision tensors not loaded; modalities: [\"text\"]).".into());
                         }
                         img_budget.reserve_images(1)?;
+                        img_budget.reserve_raw_bytes(estimate_image_source_raw_bytes(&src))?;
                         let prep = prepare_image(&src, &vc)?;
                         img_budget.record_prepared(std::slice::from_ref(&prep))?;
                         if !content.is_empty() {
@@ -6883,7 +6958,7 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
                         "tool_result" => {
                             let tid = blk.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let is_err = blk.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
-                            let (mut body_txt, tr_imgs) = extract_multimodal_content_budget(blk.get("content"), has_vision, &mut img_budget)?;
+                            let (mut body_txt, tr_imgs) = extract_multimodal_content_budget(blk.get("content"), has_vision, img_budget)?;
                             if is_err {
                                 if body_txt.is_empty() {
                                     body_txt = "[Error] Tool execution failed.".to_string();
@@ -9012,6 +9087,21 @@ fn handle_anthropic_count_tokens(stream: &mut TcpStream, state: &AppState, body:
             return send_http(stream, "400 Bad Request", "application/json", &err_body);
         }
     };
+    if !messages.iter().any(|m| m.role != "system") {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages: must be a non-empty array\"}}",
+        );
+    }
+    if let Err((param, msg)) = validate_sampling_request(&val, false) {
+        let err_body = format!(
+            "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"{param}: {}\"}}}}",
+            json_escape(msg)
+        );
+        return send_http(stream, "400 Bad Request", "application/json", &err_body);
+    }
     let _ = configure_tools_for_request(&val, &mut messages);
     let (params, effort_str) = extract_sampling(&val, state, false);
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
@@ -14825,6 +14915,15 @@ mod tests {
         let mut msgs2 = vec![ChatMessage::text("user", "hi")];
         let (has_t2, names2) = configure_tools_for_request(&req_only_bi, &mut msgs2);
         assert!(!has_t2 && names2.is_empty());
+        // #128: unsatisfiable tool_choice:"required" with built-in-only or empty tools injects explicit guidance.
+        let req_bi_req = v(r#"{"tools":[{"type":"web_search"}],"tool_choice":"required"}"#);
+        let mut msgs3 = vec![ChatMessage::text("user", "search")];
+        let (has_t3, _) = configure_tools_for_request(&req_bi_req, &mut msgs3);
+        assert!(!has_t3 && msgs3[0].content.contains("No locally callable tools are available"));
+        let req_empty_req = v(r#"{"tool_choice":"required"}"#);
+        let mut msgs4 = vec![ChatMessage::text("user", "search")];
+        let (has_t4, _) = configure_tools_for_request(&req_empty_req, &mut msgs4);
+        assert!(!has_t4 && msgs4[0].content.contains("No locally callable tools are available"));
 
         // Malformed & unknown typed tools fail closed with 400 (#118).
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[123]}"#), false).unwrap_err().0, "tools");
@@ -14879,18 +14978,78 @@ mod tests {
         }
         assert_eq!(detect_cross_turn_tool_loop(&coord_msgs), CrossTurnLoopAction::None);
 
-        // #117: HTTP error preview redacts secrets BEFORE truncation and strips control chars.
-        let secret_body = format!("{{\"error\":\"The model 'sk-live-FAKE1234567890abcdef' does not exist\nline2\"}}");
-        let prev = http_error_log_preview(&secret_body);
+        // #117 & #129: HTTP error preview redacts secrets, Bearer tokens, and JWTs BEFORE truncation (UTF-8 safe).
+        let secret_body = "{\"error\":\"模型不存在 'sk-live-FAKE1234567890abcdef' Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.FAKEsignature1234567890 does not exist\nline2\"}";
+        let prev = http_error_log_preview(secret_body);
         assert!(!prev.contains("sk-live-FAKE1234567890abcdef"), "secret leaked: {prev}");
+        assert!(!prev.contains("FAKEsignature1234567890"), "Bearer/JWT leaked: {prev}");
         assert!(!prev.contains('\n') && !prev.contains('\r'), "control char leaked: {prev}");
+        let jwt_only = http_error_log_preview("bad id eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.SIG9876543210");
+        assert!(!jwt_only.contains("SIG9876543210"), "standalone JWT leaked: {jwt_only}");
 
-        // #120: pre-decode raw byte budget rejects oversized image payload before parallel decode.
+        // Period-4..8 & shuffled-cycle cross-turn loop breaker (production 31-min A->B->C->D loop!).
+        let cmds4 = [
+            "check_node",
+            "check_playwright",
+            "check_local_pkg",
+            "check_test_deps",
+        ];
+        let mut p4_msgs = vec![ChatMessage::text("user", "verify browser UI")];
+        for cyc in 0..3 {
+            for (k, cmd) in cmds4.iter().enumerate() {
+                if cyc == 1 && k == 3 {
+                    p4_msgs.push(ChatMessage::text("user", "[time-context] 2026-12-29 20:10:00"));
+                }
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">{cmd}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                p4_msgs.push(a);
+                p4_msgs.push(ChatMessage::text("tool", "not found"));
+            }
+            if cyc == 1 {
+                assert!(
+                    matches!(detect_cross_turn_tool_loop(&p4_msgs), CrossTurnLoopAction::Pivot { period: 4, cycles: 2, .. }),
+                    "period-4 cycle must Pivot after 2 cycles"
+                );
+            }
+        }
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&p4_msgs), CrossTurnLoopAction::Break { period: 4, cycles: 3, .. }),
+            "period-4 cycle must Break at 3 cycles"
+        );
+        // Shuffled 4-command stagnation (A,B,C,D -> A,C,B,D -> B,A,D,C -> C,D) must Break at 14 turns.
+        let shuf = [0, 1, 2, 3, 0, 2, 1, 3, 1, 0, 3, 2, 2, 3];
+        let mut shuf_msgs = vec![ChatMessage::text("user", "verify ui")];
+        for &idx in &shuf {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">{}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+                cmds4[idx]
+            ));
+            shuf_msgs.push(a);
+            shuf_msgs.push(ChatMessage::text("tool", "not found"));
+        }
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&shuf_msgs), CrossTurnLoopAction::Break { .. }),
+            "shuffled 4-command stagnation must Break at 14 turns"
+        );
+
+        // #120 & #126: pre-decode raw byte budget rejects oversized payload on BOTH chat and Anthropic image paths.
         let big_b64 = "A".repeat(4000); // ~3000 estimated raw bytes
         let part = parse_json(&format!(r#"[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{big_b64}"}}}}]"#)).unwrap();
         let mut tiny_raw_budget = ImageBudget::with_limits(64, 1_000_000).with_raw_byte_limit(1024);
         assert!(
             extract_multimodal_content_budget(Some(&part), true, &mut tiny_raw_budget)
+                .unwrap_err()
+                .contains("raw image bytes")
+        );
+        let anth_req = parse_json(&format!(
+            r#"{{"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{big_b64}"}}}}]}}]}}"#
+        )).unwrap();
+        let mut tiny_anth_budget = ImageBudget::with_limits(64, 1_000_000).with_raw_byte_limit(1024);
+        assert!(
+            parse_anthropic_messages_with_budget(&anth_req, true, &mut tiny_anth_budget)
                 .unwrap_err()
                 .contains("raw image bytes")
         );
