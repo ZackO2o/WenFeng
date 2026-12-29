@@ -5097,20 +5097,26 @@ enum CrossTurnLoopAction {
 }
 
 fn is_automated_context_injection(m: &ChatMessage) -> bool {
-    if m.role != "user" || !m.images.is_empty() || m.content.len() > 2048 {
+    if m.role != "user" || !m.images.is_empty() {
         return false;
     }
     let tr = m.content.trim();
+    // Wrapped tool results are commonly large (command output / file contents); recognize
+    // them before the short-injection length cap so long-output loops are not missed (#116).
+    if tr.starts_with("<tool_result") || tr.starts_with("<tool_response") {
+        return true;
+    }
+    if m.content.len() > 2048 {
+        return false;
+    }
+    // Structured markers only: a genuine user message that merely *mentions* `time_context`
+    // / `time-context` must still reset the loop guard (#115).
     tr.starts_with("<time-context")
         || tr.starts_with("<time_context")
         || tr.starts_with("<system-reminder")
         || tr.starts_with("<environment_context")
-        || tr.starts_with("<tool_result")
-        || tr.starts_with("<tool_response")
         || tr.starts_with("Current time:")
         || tr.starts_with("current time:")
-        || tr.contains("time-context")
-        || tr.contains("time_context")
 }
 
 /// Normalizes a tool-call or assistant-reply signature for cross-turn loop comparison:
@@ -14671,5 +14677,62 @@ mod tests {
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{}}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":null,"name":"x"}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"custom"}]}"#), false).unwrap_err().0, "tools");
+    }
+
+    #[test]
+    fn test_cross_turn_loop_guard_auto_injection_edges() {
+        let mk_asst = |d: &str| {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(d.to_string());
+            a
+        };
+        let mk_dsml = |k: usize| {
+            format!("<｜DSML｜function_calls><｜DSML｜invoke name=\"run_command\"><｜DSML｜parameter name=\"cmd\" string=\"true\">click --out rdp6206{k}.png</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>")
+        };
+        let mk_loop = |pad: usize| {
+            let mut msgs = vec![ChatMessage::text("user", "Click RDP")];
+            let pad = "x".repeat(pad);
+            for k in 1..=5 {
+                msgs.push(mk_asst(&mk_dsml(k)));
+                msgs.push(ChatMessage::text(
+                    "user",
+                    format!("<tool_result>saved rdp6206{k}.png {pad}</tool_result>"),
+                ));
+                msgs.push(ChatMessage::text("user", format!("Current time: 2026-12-29 16:3{k}:00")));
+            }
+            msgs
+        };
+
+        // A user-wrapped tool result longer than 2 KB is still automated feedback (#116).
+        let long_result = format!("<tool_result>saved rdp6206.png {}</tool_result>", "x".repeat(2200));
+        assert!(is_automated_context_injection(&ChatMessage::text("user", long_result)));
+        let long_msgs = mk_loop(2200);
+        assert!(matches!(
+            detect_cross_turn_tool_loop(&long_msgs),
+            CrossTurnLoopAction::Break { period: 1, cycles: 5, .. }
+        ));
+        // Short control still triggers (regression).
+        assert!(matches!(
+            detect_cross_turn_tool_loop(&mk_loop(100)),
+            CrossTurnLoopAction::Break { period: 1, cycles: 5, .. }
+        ));
+
+        // Genuine user turns that merely mention time_context / time-context must reset (#115).
+        for tail in [
+            "Please explain how time_context works in this project.",
+            "The time-context parser seems broken; please fix it.",
+            "Please try pressing Enter instead.",
+        ] {
+            let mut msgs = mk_loop(100);
+            msgs.push(ChatMessage::text("user", tail));
+            assert_eq!(
+                detect_cross_turn_tool_loop(&msgs),
+                CrossTurnLoopAction::None,
+                "genuine user tail must reset: {tail}"
+            );
+        }
+        // Long user text that only mentions a wrapper marker mid-sentence is not automated feedback.
+        let prose = format!("Here is the log you asked about: <tool_result> {}</tool_result>", "x".repeat(2200));
+        assert!(!is_automated_context_injection(&ChatMessage::text("user", prose)));
     }
 }
