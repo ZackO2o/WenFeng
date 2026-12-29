@@ -9012,6 +9012,21 @@ fn handle_anthropic_count_tokens(stream: &mut TcpStream, state: &AppState, body:
             return send_http(stream, "400 Bad Request", "application/json", &err_body);
         }
     };
+    if !messages.iter().any(|m| m.role != "system") {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages: must be a non-empty array\"}}",
+        );
+    }
+    if let Err((_param, msg)) = validate_sampling_request(&val, false) {
+        let err_body = format!(
+            "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"{}\"}}}}",
+            json_escape(&msg)
+        );
+        return send_http(stream, "400 Bad Request", "application/json", &err_body);
+    }
     let _ = configure_tools_for_request(&val, &mut messages);
     let (params, effort_str) = extract_sampling(&val, state, false);
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
