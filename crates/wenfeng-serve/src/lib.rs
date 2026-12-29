@@ -929,6 +929,7 @@ fn is_builtin_typed_tool(item: &JsonVal) -> bool {
             "web_search"
                 | "web_search_preview"
                 | "web_search_preview_2025_03_11"
+                | "web_search_20250305"
                 | "web_search_2025_08_26"
                 | "file_search"
                 | "computer_use_preview"
@@ -951,9 +952,20 @@ fn tool_raw_name(item: &JsonVal) -> Option<&str> {
         .filter(|n| !n.is_empty())
 }
 
+/// A tool is locally callable only when it has a function name AND is not a hosted/built-in
+/// typed descriptor. A named `{"type":"web_search","name":"web_search"}` or Anthropic
+/// `{"type":"web_search_20250305","name":"web_search"}` must stay hosted (not rendered into
+/// `## Tools` and not counted by the #136 fail-closed check) even though it carries a name.
+fn tool_is_locally_callable(item: &JsonVal) -> bool {
+    tool_raw_name(item).is_some() && !is_builtin_typed_tool(item)
+}
+
 fn extract_tool_names(tools_arr: &[JsonVal]) -> Vec<String> {
     let mut names = Vec::new();
     for item in tools_arr {
+        if is_builtin_typed_tool(item) {
+            continue;
+        }
         let fn_obj = item.get("function").unwrap_or(item);
         let ns_val = item.get("namespace").or_else(|| fn_obj.get("namespace"));
         if let Some(raw_n) = tool_raw_name(item) {
@@ -3450,6 +3462,9 @@ fn configure_tools_for_request(
     // and Python `json.dumps` formatting:
     let mut flat_schemas = Vec::with_capacity(arr.len());
     for item in arr {
+        if is_builtin_typed_tool(item) {
+            continue;
+        }
         let Some(raw_name) = tool_raw_name(item) else {
             // Skip nameless hosted/built-in tool descriptors (e.g. `{"type":"web_search"}`)
             // so they are never interpolated as broken nameless schemas into `## Tools`.
@@ -4168,7 +4183,7 @@ fn validate_sampling_request_ex(
         let has_callable = val
             .get("tools")
             .and_then(|v| v.as_arr())
-            .is_some_and(|arr| arr.iter().any(|it| tool_raw_name(it).is_some()));
+            .is_some_and(|arr| arr.iter().any(tool_is_locally_callable));
         if !has_callable {
             return Err((
                 "tool_choice",
@@ -15357,6 +15372,19 @@ mod tests {
         assert_eq!(validate_sampling_request(&req_empty_arr_named, false).unwrap_err().0, "tool_choice");
         assert_eq!(validate_sampling_request(&req_bi_req, false).unwrap_err().0, "tool_choice");
         assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search"}],"tool_choice":"auto"}"#), false).is_ok());
+        // #142: hosted/built-in descriptors that also carry a `name` are still NOT local tools.
+        let req_named_bi = v(r#"{"tools":[{"type":"web_search","name":"web_search"}]}"#);
+        let mut msgs_nbi = vec![ChatMessage::text("user", "search")];
+        let (has_t_nbi, names_nbi) = configure_tools_for_request(&req_named_bi, &mut msgs_nbi);
+        assert!(!has_t_nbi && names_nbi.is_empty());
+        assert!(!msgs_nbi[0].content.contains("web_search"));
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search","name":"web_search"}],"tool_choice":"required"}"#), false).unwrap_err().0, "tool_choice");
+        assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search","name":"web_search"}],"tool_choice":"auto"}"#), false).is_ok());
+        assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}],"tool_choice":"required"}"#), false).unwrap_err().0, "tool_choice");
+        assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}],"tool_choice":"auto"}"#), false).is_ok());
+        // Local function tools (with or without a namespace) remain callable.
+        assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{"name":"get_weather"}}],"tool_choice":"required"}"#), false).is_ok());
+        assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","namespace":{"name":"inventory"},"function":{"name":"lookup"}}],"tool_choice":"required"}"#), false).is_ok());
 
         // Malformed & unknown typed tools fail closed with 400 (#118).
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[123]}"#), false).unwrap_err().0, "tools");
