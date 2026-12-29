@@ -126,7 +126,15 @@ fn peer_socket_alive(stream: &TcpStream) -> bool {
 
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_HTTP_CONNS: AtomicUsize = AtomicUsize::new(0);
+static IN_FLIGHT_HTTP_REQS: AtomicUsize = AtomicUsize::new(0);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+struct InFlightReqGuard;
+impl Drop for InFlightReqGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_HTTP_REQS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[cfg(unix)]
 extern "C" fn handle_shutdown_signal(_sig: i32) {
@@ -5239,6 +5247,7 @@ fn is_automated_context_injection(m: &ChatMessage) -> bool {
         || tr.starts_with("当前时间:")
         || tr.starts_with("当前时间：")
         || tr.starts_with("[当前时间")
+        || tr.starts_with("上下文注入")
         || ((tr.starts_with("<context") || tr.starts_with("<injected") || tr.starts_with("<!--"))
             && (tr.contains("time-context") || tr.contains("time_context")))
 }
@@ -5264,6 +5273,13 @@ fn loop_digit_run_is_volatile(bytes: &[u8], start: usize, end: usize) -> bool {
     let date_left = matches!(prev, Some(b'-' | b'/')) && start >= 2 && bytes[start - 2].is_ascii_digit();
     let date_right = matches!(next, Some(b'-' | b'/')) && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit();
     if (date_left || date_right) && (len == 4 || (len == 2 && (date_left && date_right || prev == Some(b'-') || prev == Some(b'/')))) {
+        return true;
+    }
+    // Compact timestamps / temp IDs inside filenames (`shot_20261229_203011.png`, `rdp-123456-click.png`).
+    if len >= 6
+        && (matches!(prev, Some(b'_' | b'-' | b'T' | b't'))
+            || matches!(next, Some(b'_' | b'-' | b'T' | b't' | b'Z' | b'z')))
+    {
         return true;
     }
     // Rotating filename/stem counters (`rdp62061.png`, `shot-1234.png`, `file_20261229.log`, `tmp12345`).
@@ -5574,38 +5590,40 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         }
     }
 
-    // 2. Shuffled-cycle / stagnation-set detector: catches stuck agents cycling through <=4
-    //    identical tool calls in varying order (e.g. A,B,C,D -> A,C,B,D after temperature pivot)
-    //    while keeping distinct numeric iteration (unique_count == window) 100% false-positive free.
-    for (win, is_break) in [(14usize, true), (10usize, false)] {
-        if n < win {
-            continue;
-        }
-        let slice = &rev_sigs[n - win..n];
-        if !slice.iter().all(|(s, _)| !s.starts_with("TXT:")) {
-            continue;
-        }
-        let mut uniq: Vec<(&str, usize)> = Vec::new();
-        for (sig, _) in slice {
-            if let Some(entry) = uniq.iter_mut().find(|(s, _)| *s == sig.as_str()) {
-                entry.1 += 1;
-            } else {
-                uniq.push((sig.as_str(), 1));
+    // 2. Shuffled-cycle / post-Break relapse detector: catches stuck agents cycling through <=4
+    //    identical tool calls in varying order (or immediately relapsing after a prior `Break`
+    //    plain-text turn + `"继续"`), while keeping distinct numeric iteration 100% false-positive free.
+    if !rev_sigs[n - 1].0.starts_with("TXT:") {
+        let tool_sigs: Vec<&(String, &str)> =
+            rev_sigs.iter().filter(|(s, _)| !s.starts_with("TXT:")).collect();
+        let tn = tool_sigs.len();
+        for (win, is_break) in [(12usize, true), (10usize, false)] {
+            if tn < win {
+                continue;
             }
-        }
-        let tail4_all_repeated = slice[win - 4..]
-            .iter()
-            .all(|(sig, _)| uniq.iter().any(|(u, cnt)| *u == sig.as_str() && *cnt >= 2));
-        if uniq.len() <= 4 && tail4_all_repeated {
-            let p = uniq.len().max(1);
-            let cycles = win / p;
-            let raw_tail: Vec<&str> = slice.iter().map(|(_, r)| *r).collect();
-            let tools = summarize_dsml_tool_names(&raw_tail);
-            return if is_break {
-                CrossTurnLoopAction::Break { period: p, cycles, tools }
-            } else {
-                CrossTurnLoopAction::Pivot { period: p, cycles, tools }
-            };
+            let slice = &tool_sigs[tn - win..tn];
+            let mut uniq: Vec<(&str, usize)> = Vec::new();
+            for (sig, _) in slice {
+                if let Some(entry) = uniq.iter_mut().find(|(s, _)| *s == sig.as_str()) {
+                    entry.1 += 1;
+                } else {
+                    uniq.push((sig.as_str(), 1));
+                }
+            }
+            let tail4_all_repeated = slice[win - 4..]
+                .iter()
+                .all(|(sig, _)| uniq.iter().any(|(u, cnt)| *u == sig.as_str() && *cnt >= 2));
+            if uniq.len() <= 4 && tail4_all_repeated {
+                let p = uniq.len().max(1);
+                let cycles = win / p;
+                let raw_tail: Vec<&str> = slice.iter().map(|(_, r)| *r).collect();
+                let tools = summarize_dsml_tool_names(&raw_tail);
+                return if is_break {
+                    CrossTurnLoopAction::Break { period: p, cycles, tools }
+                } else {
+                    CrossTurnLoopAction::Pivot { period: p, cycles, tools }
+                };
+            }
         }
     }
     CrossTurnLoopAction::None
@@ -12822,7 +12840,9 @@ fn handle_connection_inner(stream: TcpStream, state: Arc<AppState>) {
             &mut send_continue,
         ) {
             HttpReadResult::Ok(mut r) => {
-                r.keep_alive = r.keep_alive && (req_idx + 1 < KEEP_ALIVE_MAX_REQS);
+                r.keep_alive = r.keep_alive
+                    && (req_idx + 1 < KEEP_ALIVE_MAX_REQS)
+                    && !SHUTDOWN_REQUESTED.load(Ordering::Relaxed);
                 r
             }
             HttpReadResult::BadRequest(msg) => {
@@ -12843,9 +12863,13 @@ fn handle_connection_inner(stream: TcpStream, state: Arc<AppState>) {
         CONN_KEEP_ALIVE.with(|c| c.set(req.keep_alive));
         CONN_IS_HEAD.with(|c| c.set(req.method == "HEAD"));
         CONN_SSE_STARTED.with(|c| c.set(false));
-        let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            dispatch_http_request(&mut write_stream, &state, &req)
-        }));
+        let dispatched = {
+            IN_FLIGHT_HTTP_REQS.fetch_add(1, Ordering::AcqRel);
+            let _req_guard = InFlightReqGuard;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dispatch_http_request(&mut write_stream, &state, &req)
+            }))
+        };
         match dispatched {
             Ok(Ok(())) => {
                 if !CONN_KEEP_ALIVE.with(|c| c.get()) {
@@ -13056,9 +13080,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(45)
                 .clamp(5, 300);
-            eprintln!("[WenFeng Serve] Shutdown signal received; stopping new accepts and draining active HTTP connections (up to {drain_secs}s)...");
+            eprintln!("[WenFeng Serve] Shutdown signal received; stopping new accepts and draining in-flight HTTP requests (up to {drain_secs}s)...");
             let drain_dl = Instant::now() + Duration::from_secs(drain_secs);
-            while ACTIVE_HTTP_CONNS.load(Ordering::Acquire) > 0 && Instant::now() < drain_dl {
+            while IN_FLIGHT_HTTP_REQS.load(Ordering::Acquire) > 0 && Instant::now() < drain_dl {
                 thread::sleep(Duration::from_millis(50));
             }
             if let Some(ref tx) = state.gpu_tx {
@@ -13067,7 +13091,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
                 let _ = ack_rx.recv_timeout(Duration::from_secs(10));
             }
             eprintln!(
-                "[WenFeng Serve] Graceful drain finished (remaining_conns={}); exiting cleanly.",
+                "[WenFeng Serve] Graceful drain finished (in_flight_reqs={}, open_conns={}); exiting cleanly.",
+                IN_FLIGHT_HTTP_REQS.load(Ordering::Acquire),
                 ACTIVE_HTTP_CONNS.load(Ordering::Acquire)
             );
             break;
@@ -15262,6 +15287,28 @@ mod tests {
             matches!(detect_cross_turn_tool_loop(&rdp_msgs), CrossTurnLoopAction::Break { period: 2, cycles: 4, .. }),
             "2-command read_image + restart + 继续 must trigger Break at 4 cycles"
         );
+        // 3) Post-Break relapse (`TXT` explanation -> `"继续"` -> repeats `A, B` again) + compact timestamp filenames + `上下文注入`
+        let mut relapse = rdp_msgs.clone();
+        relapse.push(ChatMessage::text("assistant", "I am stuck on the RDP screen after 4 identical attempts; please verify credentials."));
+        relapse.push(ChatMessage::text("user", "继续"));
+        relapse.push(ChatMessage::text("user", "上下文注入 · time-context 2026-12-29 20:40:00"));
+        let mut ra1 = ChatMessage::text("assistant", "");
+        ra1.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">click_arrow</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+        relapse.push(ra1);
+        relapse.push(ChatMessage::text("tool", "ok"));
+        let mut ra2 = ChatMessage::text("assistant", "");
+        ra2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">rdp62061.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+        relapse.push(ra2);
+        relapse.push(ChatMessage::text("tool", "Image loaded"));
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&relapse), CrossTurnLoopAction::Pivot { .. }),
+            "post-Break relapse after 继续 must Pivot immediately on 1 repeated cycle"
+        );
+        assert_eq!(
+            normalize_loop_sig("shot_20261229_203011.png rdp-123456-click.png"),
+            normalize_loop_sig("shot_20261230_204559.png rdp-987654-click.png")
+        );
+
         // Genuine human image question after assistant still resets!
         let mut human_img = rdp_msgs.clone();
         human_img.push(ChatMessage::text("assistant", "I am stuck on the RDP screen."));
