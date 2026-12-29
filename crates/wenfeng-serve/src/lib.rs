@@ -875,17 +875,37 @@ fn qualified_tool_name(name: &str, ns_val: Option<&JsonVal>) -> String {
     }
 }
 
-/// Returns true when a `tools` element is a built-in/server tool descriptor (e.g. OpenAI
+/// Returns true when a `tools` element is a known built-in/server tool descriptor (e.g. OpenAI
 /// Responses `{"type":"web_search"}` / `{"type":"computer_use_preview"}` / `{"type":"code_interpreter"}`
 /// / `{"type":"file_search"}` / `{"type":"local_shell"}` / `{"type":"apply_patch"}` / `{"type":"mcp", ...}`)
 /// that legitimately identifies itself via non-empty `"type"` (other than `"function"`/`"custom"`)
 /// rather than a callable function `"name"`.
+///
+/// This is deliberately an allowlist (not "any non-empty `type`"): unknown/misspelled tool
+/// objects must keep failing closed with HTTP 400 (issue #19). Extend the list when a new
+/// hosted tool type is actually supported/accepted.
 #[inline]
 fn is_builtin_typed_tool(item: &JsonVal) -> bool {
-    matches!(
-        item.get("type").and_then(|v| v.as_str()),
-        Some(t) if !t.is_empty() && !matches!(t, "function" | "custom")
-    ) && item.get("function").is_none()
+    const BUILTIN_TYPED_TOOLS: &[&str] = &[
+        "web_search",
+        "web_search_preview",
+        "web_search_preview_2025_03_11",
+        "web_search_2025_08_26",
+        "file_search",
+        "computer_use_preview",
+        "code_interpreter",
+        "image_generation",
+        "local_shell",
+        "apply_patch",
+        "mcp",
+    ];
+    let Some(t) = item.get("type").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    !t.is_empty()
+        && !matches!(t, "function" | "custom")
+        && item.get("function").is_none()
+        && BUILTIN_TYPED_TOOLS.contains(&t)
 }
 
 #[inline]
@@ -14665,11 +14685,42 @@ mod tests {
         let (has_t2, names2) = configure_tools_for_request(&req_only_bi, &mut msgs2);
         assert!(!has_t2 && names2.is_empty());
 
-        // Malformed tools (including explicit function:null) still fail closed with 400.
+        // Additional hosted tool families / dated web_search variants are accepted without a name.
+        for ok_bi in [
+            r#"{"tools":[{"type":"web_search_preview_2025_03_11"}]}"#,
+            r#"{"tools":[{"type":"web_search_2025_08_26"}]}"#,
+            r#"{"tools":[{"type":"file_search"}]}"#,
+            r#"{"tools":[{"type":"computer_use_preview"}]}"#,
+            r#"{"tools":[{"type":"code_interpreter"}]}"#,
+            r#"{"tools":[{"type":"image_generation"}]}"#,
+            r#"{"tools":[{"type":"apply_patch"}]}"#,
+            r#"{"tools":[{"type":"mcp","server_label":"srv"}]}"#,
+        ] {
+            let v_ok = v(ok_bi);
+            assert!(validate_sampling_request(&v_ok, false).is_ok(), "{ok_bi} must be accepted");
+            let mut bi_msgs = vec![ChatMessage::text("user", "hi")];
+            let (bi_has, bi_names) = configure_tools_for_request(&v_ok, &mut bi_msgs);
+            assert!(!bi_has && bi_names.is_empty(), "{ok_bi} must not become a local function tool");
+        }
+
+        // Malformed tools (including explicit function:null and unknown typed tool objects) still fail closed with 400.
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[123]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{}}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":null,"name":"x"}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"custom"}]}"#), false).unwrap_err().0, "tools");
+        for bad_bi in [
+            r#"{"tools":[{"type":"bogus"}]}"#,
+            r#"{"tools":[{"type":"web_search_bogus"}]}"#,
+            r#"{"tools":[{"type":"mcp_bogus"}]}"#,
+            r#"{"tools":[{"type":"web_search","function":{}}]}"#,
+        ] {
+            let v_bad = v(bad_bi);
+            assert_eq!(
+                validate_sampling_request(&v_bad, false).unwrap_err().0,
+                "tools",
+                "{bad_bi} must be rejected"
+            );
+        }
     }
 }
