@@ -2467,6 +2467,35 @@ fn pop_vision_microbatch(
     (wave, wave_dups)
 }
 
+/// Resolve within-wave duplicate image spans from the embeddings just produced for this wave.
+///
+/// The 32L ViT embedding LRU cache is an optimization, not a correctness dependency: it can be
+/// disabled (`WENFENG_VISION_LRU_MB=0`) or too small to hold even one embedding (`put` is a
+/// no-op when `sz > max_bytes`). Resolving duplicates only through the cache therefore silently
+/// dropped their `vision_spans` (the duplicate image's placeholder tokens were then pre-filled
+/// with plain token embeddings, and the corrupted KV / last-hidden snapshot could be reused).
+/// Prefer the freshly encoded wave results and fall back to the cache for cross-request reuse.
+fn resolve_wave_duplicate_spans(
+    encoded: &[([u64; 2], usize, Arc<Vec<u16>>)],
+    dups: &[(usize, usize, [u64; 2])],
+) -> Result<Vec<(usize, usize, Arc<Vec<u16>>)>, String> {
+    let mut out = Vec::with_capacity(dups.len());
+    for &(pos, n_tok, hash) in dups {
+        let emb = encoded
+            .iter()
+            .find(|(h, n, _)| *h == hash && *n == n_tok)
+            .map(|(_, _, e)| Arc::clone(e))
+            .or_else(|| crate::vision::vision_embed_cache_get(hash, n_tok))
+            .ok_or_else(|| {
+                format!(
+                    "vision duplicate span pos={pos} n_tok={n_tok} hash={hash:?} missing from encoded wave and LRU cache"
+                )
+            })?;
+        out.push((pos, n_tok, emb));
+    }
+    Ok(out)
+}
+
 pub fn spawn_gpu_coordinator(
     mut engine: ResidentClusterEngine,
     kv_pool: Arc<Mutex<PagedKvPool>>,
@@ -2860,20 +2889,28 @@ pub fn spawn_gpu_coordinator(
                     match engine.encode_image_spans_dp_head(&refs) {
                         Ok(encoded_list) => {
                             let j = &mut active[vidx];
+                            let mut local_encoded: Vec<([u64; 2], usize, Arc<Vec<u16>>)> =
+                                Vec::with_capacity(wave.len());
                             for ((pos, hash, img), emb) in wave.into_iter().zip(encoded_list.into_iter()) {
                                 let n_tok = img.total_llm_tokens();
                                 let arc_emb = Arc::new(emb);
                                 crate::vision::vision_embed_cache_put(hash, n_tok, Arc::clone(&arc_emb));
+                                local_encoded.push((hash, n_tok, Arc::clone(&arc_emb)));
                                 j.vision_spans.push((pos, n_tok, arc_emb));
                             }
-                            for (pos, n_tok, hash) in wave_dups {
-                                if let Some(cached) = crate::vision::vision_embed_cache_get(hash, n_tok) {
-                                    j.vision_spans.push((pos, n_tok, cached));
+                            match resolve_wave_duplicate_spans(&local_encoded, &wave_dups) {
+                                Ok(dup_spans) => {
+                                    for (pos, n_tok, arc_emb) in dup_spans {
+                                        j.vision_spans.push((pos, n_tok, arc_emb));
+                                    }
+                                    j.last_prefill_progress = Instant::now();
+                                    if has_ready_decode {
+                                        skip_prefill_this_tick = true;
+                                    }
                                 }
-                            }
-                            j.last_prefill_progress = Instant::now();
-                            if has_ready_decode {
-                                skip_prefill_this_tick = true;
+                                Err(e) => {
+                                    vis_failed = Some(e);
+                                }
                             }
                         }
                         Err(e) => {
@@ -7118,6 +7155,35 @@ mod fatal_tests {
         spans.sort_by_key(|&(pos, _, _)| pos);
         let positions: Vec<usize> = spans.iter().map(|&(p, _, _)| p).collect();
         assert_eq!(positions, vec![10, 20, 30, 40, 50, 60]);
+    }
+
+    #[test]
+    fn test_issue85_duplicate_spans_resolve_without_lru_cache() {
+        use std::sync::Arc;
+        use super::resolve_wave_duplicate_spans;
+
+        let emb_a = Arc::new(vec![7u16; 4]);
+        let emb_b = Arc::new(vec![9u16; 4]);
+        let encoded = vec![
+            ([11u64, 22u64], 4usize, Arc::clone(&emb_a)),
+            ([33u64, 44u64], 4usize, Arc::clone(&emb_b)),
+        ];
+        // Two duplicate positions for image A; resolve from newly encoded spans (no cache put/get).
+        let dups = vec![(30usize, 4usize, [11u64, 22u64]), (40usize, 4usize, [11u64, 22u64])];
+        let out = resolve_wave_duplicate_spans(&encoded, &dups)
+            .expect("within-wave duplicates must resolve from wave encodings even with LRU disabled");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, 30);
+        assert_eq!(out[0].1, 4);
+        assert_eq!(*out[0].2, vec![7u16; 4]);
+        assert_eq!(out[1].0, 40);
+        assert_eq!(*out[1].2, vec![7u16; 4]);
+
+        // A duplicate hash that is neither in this wave nor cached must be a hard error, never a
+        // silent drop that would corrupt the prompt.
+        let missing = vec![(50usize, 4usize, [99u64, 100u64])];
+        let err = resolve_wave_duplicate_spans(&encoded, &missing).unwrap_err();
+        assert!(err.contains("missing from encoded wave"), "unexpected error: {err}");
     }
 
     #[test]
