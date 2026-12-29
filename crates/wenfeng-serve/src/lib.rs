@@ -3414,6 +3414,11 @@ fn configure_tools_for_request(
                 messages,
                 "Tool calling is disabled for this turn (tool_choice=\"none\", no tools available). Do NOT call or simulate any tools and do NOT output tool_calls JSON, XML <invoke>, or DSML tags; directly explain in plain text if a requested action requires unavailable tools.",
             );
+        } else if matches!(tc_mode, ToolChoiceMode::Required | ToolChoiceMode::Function(_)) {
+            inject_system_note(
+                messages,
+                "No locally callable tools are available for this request (hosted/built-in tools are not executed by this server). The requested tool_choice cannot be satisfied; do NOT call or simulate any tools, and explain in plain text that the requested tool is unavailable.",
+            );
         }
         return (false, Vec::new());
     };
@@ -3467,6 +3472,14 @@ fn configure_tools_for_request(
             inject_system_note(
                 messages,
                 "Tool calling is disabled for this turn (tool_choice=\"none\", no tools available). Do NOT call or simulate any tools and do NOT output tool_calls JSON, XML <invoke>, or DSML tags; directly explain in plain text if a requested action requires unavailable tools.",
+            );
+        } else if matches!(tc_mode, ToolChoiceMode::Required | ToolChoiceMode::Function(_)) {
+            // #128: with only hosted/built-in (or no) tools there is nothing locally callable;
+            // tell the model the required choice cannot be satisfied instead of silently
+            // degrading to plain text with no explanation.
+            inject_system_note(
+                messages,
+                "No locally callable tools are available for this request (hosted/built-in tools are not executed by this server). The requested tool_choice cannot be satisfied; do NOT call or simulate any tools, and explain in plain text that the requested tool is unavailable.",
             );
         }
         return (false, Vec::new());
@@ -14825,6 +14838,26 @@ mod tests {
         let mut msgs2 = vec![ChatMessage::text("user", "hi")];
         let (has_t2, names2) = configure_tools_for_request(&req_only_bi, &mut msgs2);
         assert!(!has_t2 && names2.is_empty());
+
+        // #128: tool_choice required / named with only built-in (or no) tools must explain the limitation.
+        let req_builtin_required = v(r#"{"tools":[{"type":"web_search"}],"tool_choice":"required"}"#);
+        let mut msgs_req = vec![ChatMessage::text("user", "hi")];
+        let (has_req, names_req) = configure_tools_for_request(&req_builtin_required, &mut msgs_req);
+        assert!(!has_req && names_req.is_empty());
+        assert!(
+            msgs_req[0].content.contains("cannot be satisfied"),
+            "required with built-in-only must add a limitation note: {}",
+            msgs_req[0].content
+        );
+        let req_no_tools_required = v(r#"{"tool_choice":"required"}"#);
+        let mut msgs_req2 = vec![ChatMessage::text("user", "hi")];
+        let (has_req2, _) = configure_tools_for_request(&req_no_tools_required, &mut msgs_req2);
+        assert!(!has_req2);
+        assert!(
+            msgs_req2[0].content.contains("cannot be satisfied"),
+            "required with no tools must add a limitation note: {}",
+            msgs_req2[0].content
+        );
 
         // Malformed & unknown typed tools fail closed with 400 (#118).
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[123]}"#), false).unwrap_err().0, "tools");
