@@ -161,6 +161,26 @@ impl Default for SlotSampleCfg {
     }
 }
 
+/// Mirrors the cold-path LM-head backend selection (`can_gpu_gumbel`).
+///
+/// The exact-replay fast path must use the same sampler as a cold prefill; otherwise the same
+/// prompt + seed can pick a different first token on a cache hit (cold: full-vocab GPU Gumbel;
+/// replay: top-64/rank -> CPU top-256, which cannot see a token that only full-vocab Gumbel noise
+/// lifts above the top-256 set). Mode 2 selects the full-vocab Gumbel replay kernel.
+#[inline]
+fn replay_sample_mode(sample_cfg: &SlotSampleCfg) -> i32 {
+    let gumbel = sample_cfg.temperature > 0.0
+        && sample_cfg.top_k <= 0
+        && (!sample_cfg.top_p.is_finite() || sample_cfg.top_p >= 0.9999);
+    if sample_cfg.temperature <= 0.0 || sample_cfg.top_k == 1 {
+        0
+    } else if gumbel {
+        2
+    } else {
+        1
+    }
+}
+
 #[inline]
 fn splitmix64_f32_u24(mut x: u64) -> f32 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1365,23 +1385,82 @@ impl ResidentClusterEngine {
 
     /// 0-Layer `< 1.5 ms` Exact-Hit TTFT Replay: runs ONLY the TP4 LM head on `d_last_hidden_snap[snap_id]`!
     pub fn replay_lm_head_snap_head(&mut self, snap_id: i32, sample_cfg: SlotSampleCfg) -> Result<i32, String> {
-        let mode: i32 = if sample_cfg.temperature <= 0.0 || sample_cfg.top_k == 1 { 0 } else { 1 };
+        let mode = replay_sample_mode(&sample_cfg);
+        let replay_inv_temp = if mode == 2 && sample_cfg.temperature > 0.0 && sample_cfg.temperature.is_finite() {
+            1.0f32 / sample_cfg.temperature.clamp(1e-4, 4.0)
+        } else {
+            0.0f32
+        };
+        let replay_seed = sample_cfg.seed;
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&CMD_OP_LM_HEAD_REPLAY.to_le_bytes());
         hdr[4..8].copy_from_slice(&snap_id.to_le_bytes());
         hdr[8..12].copy_from_slice(&mode.to_le_bytes());
         self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast_cmd LM_HEAD_REPLAY rc={e}"))?;
-        self.execute_lm_head_replay_local(snap_id, mode, sample_cfg)
+        if mode == 2 {
+            // Workers must use the same Gumbel temperature/seed so every rank's local top-1 key
+            // is drawn from the same full-vocab distribution as the cold path.
+            let mut rp = [0u8; 16];
+            rp[0..4].copy_from_slice(&replay_inv_temp.to_le_bytes());
+            rp[4..12].copy_from_slice(&replay_seed.to_le_bytes());
+            self.ring
+                .bcast_cmd(&mut rp)
+                .map_err(|e| format!("bcast_cmd LM_HEAD_REPLAY params rc={e}"))?;
+        }
+        self.execute_lm_head_replay_local(snap_id, mode, sample_cfg, replay_inv_temp, replay_seed)
     }
 
-    fn execute_lm_head_replay_local(&mut self, snap_id: i32, mode: i32, sample_cfg: SlotSampleCfg) -> Result<i32, String> {
+    fn execute_lm_head_replay_local(
+        &mut self,
+        snap_id: i32,
+        mode: i32,
+        sample_cfg: SlotSampleCfg,
+        replay_inv_temp: f32,
+        replay_seed: u64,
+    ) -> Result<i32, String> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (snap_id, mode, sample_cfg);
+            let _ = (snap_id, mode, sample_cfg, replay_inv_temp, replay_seed);
             return Err("replay_lm_head_snap requires Linux CUDA build".to_string());
         }
         #[cfg(target_os = "linux")]
         {
+            if mode == 2 {
+                // Full-vocab GPU Gumbel (same sampler as the cold path when T>0, top_k<=0, top_p>=0.9999).
+                let mut loc_id = 0i32;
+                let mut loc_sc = 0.0f32;
+                let rc = unsafe {
+                    wenfeng_kernels::nr_engine_lm_head_replay_snap(
+                        self.gpu, snap_id, 2, replay_inv_temp, replay_seed, &mut loc_id, &mut loc_sc,
+                    )
+                };
+                if rc != 0 { return Err(format!("lm_head_replay gumbel rc={rc}")); }
+                let global_id = if loc_id >= 0 { self.rank * (VOCAB_LOCAL as i32) + loc_id } else { -1 };
+                let mut send_b = [0u8; 8];
+                send_b[0..4].copy_from_slice(&global_id.to_le_bytes());
+                send_b[4..8].copy_from_slice(&loc_sc.to_le_bytes());
+                let mut recv_4x = [0u8; 32];
+                self.ring
+                    .allgather_bytes(&send_b, &mut recv_4x)
+                    .map_err(|e| format!("AG replay gumbel rc={e}"))?;
+                let mut best_id = -1i32;
+                let mut best_sc = f32::NEG_INFINITY;
+                let mut any_bad = false;
+                for rr in 0..4 {
+                    let off = rr * 8;
+                    let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
+                    let sc = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
+                    if tid < 0 || !sc.is_finite() {
+                        any_bad = true;
+                        continue;
+                    }
+                    if sc > best_sc || (sc == best_sc && (best_id < 0 || tid < best_id)) {
+                        best_sc = sc;
+                        best_id = tid;
+                    }
+                }
+                return Ok(if any_bad { -1 } else { best_id });
+            }
             if mode == 1 {
                 let mut loc_ids = [0i32; 64];
                 let mut loc_lgs = [f32::NEG_INFINITY; 64];
@@ -3678,7 +3757,19 @@ impl ResidentClusterEngine {
                 CMD_OP_LM_HEAD_REPLAY => {
                     let snap_id = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
                     let mode = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
-                    let _ = self.execute_lm_head_replay_local(snap_id, mode, SlotSampleCfg::default())?;
+                    let mut replay_inv_temp = 0.0f32;
+                    let mut replay_seed = 0u64;
+                    if mode == 2 {
+                        let mut rp = [0u8; 16];
+                        self.ring
+                            .bcast_cmd(&mut rp)
+                            .map_err(|e| format!("worker recv LM_HEAD_REPLAY params rc={e}"))?;
+                        replay_inv_temp = f32::from_le_bytes(rp[0..4].try_into().unwrap());
+                        replay_seed = u64::from_le_bytes(rp[4..12].try_into().unwrap());
+                    }
+                    let _ = self.execute_lm_head_replay_local(
+                        snap_id, mode, SlotSampleCfg::default(), replay_inv_temp, replay_seed,
+                    )?;
                 }
                 CMD_OP_COPY_KV_PAGES => {
                     let n = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
@@ -6559,6 +6650,22 @@ mod spec_sampling_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_replay_sample_mode_matches_cold_backend_selection() {
+        let cfg = |temperature: f32, top_p: f32, top_k: i32| SlotSampleCfg { temperature, top_p, top_k, seed: 7 };
+        // Greedy / top_k=1 -> argmax path
+        assert_eq!(replay_sample_mode(&cfg(0.0, 1.0, 0)), 0);
+        assert_eq!(replay_sample_mode(&cfg(2.0, 1.0, 1)), 0);
+        // T>0 with default top_p/top_k -> full-vocab GPU Gumbel (cold: can_gpu_gumbel)
+        assert_eq!(replay_sample_mode(&cfg(2.0, 1.0, 0)), 2);
+        assert_eq!(replay_sample_mode(&cfg(0.7, 1.0, 0)), 2);
+        assert_eq!(replay_sample_mode(&cfg(1.0, f32::INFINITY, 0)), 2);
+        assert_eq!(replay_sample_mode(&cfg(1.0, 0.9999, 0)), 2);
+        // top_p < 0.9999 or top_k > 0 -> top-256 CPU path
+        assert_eq!(replay_sample_mode(&cfg(2.0, 0.95, 0)), 1);
+        assert_eq!(replay_sample_mode(&cfg(2.0, 1.0, 40)), 1);
     }
 
     #[derive(Default)]
