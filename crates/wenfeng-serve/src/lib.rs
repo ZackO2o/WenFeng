@@ -5001,6 +5001,178 @@ fn apply_opt_in_context_guard(val: &JsonVal, messages: &mut [ChatMessage]) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CrossTurnLoopAction {
+    None,
+    Pivot { period: usize, cycles: usize, tools: String },
+    Break { period: usize, cycles: usize, tools: String },
+}
+
+fn is_automated_context_injection(m: &ChatMessage) -> bool {
+    if m.role != "user" || !m.images.is_empty() || m.content.len() > 512 {
+        return false;
+    }
+    let tr = m.content.trim();
+    tr.starts_with("<time-context")
+        || tr.starts_with("<system-reminder")
+        || tr.starts_with("<environment_context")
+        || tr.contains("time-context")
+}
+
+fn summarize_dsml_tool_names(dsml_slices: &[&str]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for dsml in dsml_slices {
+        let mut pos = 0usize;
+        while let Some((ts, _)) = find_next_dsml_tag(dsml, pos, false) {
+            let Some(t) = dsml_tag_at(dsml, ts) else { break };
+            pos = t.header_end;
+            if !t.is_close && is_invoke_alias(&t.word) {
+                if let Some(nm) = extract_xml_attr(&t.header, "name")
+                    .or_else(|| extract_xml_attr(&t.header, "function"))
+                {
+                    if !nm.is_empty() && !names.contains(&nm) {
+                        names.push(nm);
+                    }
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        "tool_call".to_string()
+    } else {
+        names.join(" -> ")
+    }
+}
+
+/// Detects cross-turn cyclic agent tool-call stagnation (e.g. `Click RDP` <-> `read_image`
+/// repeating byte-identically across consecutive HTTP turns where single-turn guards cannot see).
+/// Returns `Pivot` at cycles 3..=4 (p=2..=3) or 4 (p=1), and `Break` at cycles >= 5.
+fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction {
+    // Only trigger when the conversation is currently awaiting the model right after tool execution
+    // (allowing a trailing automated `time-context` / system reminder injection).
+    let mut last_non_auto_role: Option<&str> = None;
+    for m in messages.iter().rev() {
+        if matches!(m.role.as_str(), "system" | "developer") || is_automated_context_injection(m) {
+            continue;
+        }
+        last_non_auto_role = Some(m.role.as_str());
+        break;
+    }
+    if last_non_auto_role != Some("tool") {
+        return CrossTurnLoopAction::None;
+    }
+
+    let mut rev_sigs: Vec<&str> = Vec::with_capacity(16);
+    for m in messages.iter().rev() {
+        match m.role.as_str() {
+            "tool" | "system" | "developer" => continue,
+            "user" if is_automated_context_injection(m) => continue,
+            "assistant" => {
+                if let Some(dsml) = m.dsml_calls.as_deref() {
+                    let trimmed = dsml.trim();
+                    if !trimmed.is_empty() {
+                        rev_sigs.push(trimmed);
+                        if rev_sigs.len() >= 16 {
+                            break;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    if rev_sigs.len() < 4 {
+        return CrossTurnLoopAction::None;
+    }
+    rev_sigs.reverse();
+    let n = rev_sigs.len();
+
+    for p in 1..=3usize {
+        let min_cycles = if p == 1 { 4 } else { 3 };
+        if n < p * min_cycles {
+            continue;
+        }
+        let tail = &rev_sigs[n - p..n];
+        let mut cycles = 1usize;
+        while n >= p * (cycles + 1)
+            && &rev_sigs[n - p * (cycles + 1)..n - p * cycles] == tail
+        {
+            cycles += 1;
+        }
+        if cycles >= min_cycles {
+            let tools = summarize_dsml_tool_names(tail);
+            return if cycles >= 5 {
+                CrossTurnLoopAction::Break { period: p, cycles, tools }
+            } else {
+                CrossTurnLoopAction::Pivot { period: p, cycles, tools }
+            };
+        }
+    }
+    CrossTurnLoopAction::None
+}
+
+/// Two-stage cross-turn anti-stagnation guard (enabled by default; disable with
+/// `WENFENG_CROSS_TURN_LOOP_GUARD=0`). Appends the directive to the **tail** of the last
+/// `tool`/`user` message so 99.9% of the KV prefix cache stays intact!
+fn apply_cross_turn_tool_loop_guard(
+    messages: &mut [ChatMessage],
+    has_tools: &mut bool,
+    params: &mut SamplingParams,
+    metrics: &crate::scheduler::ServerMetrics,
+) -> CrossTurnLoopAction {
+    if !*has_tools
+        || !params.loop_guard
+        || std::env::var("WENFENG_CROSS_TURN_LOOP_GUARD").as_deref() == Ok("0")
+    {
+        return CrossTurnLoopAction::None;
+    }
+    let action = detect_cross_turn_tool_loop(messages);
+    match &action {
+        CrossTurnLoopAction::None => {}
+        CrossTurnLoopAction::Pivot { period, cycles, tools } => {
+            if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "tool" || m.role == "user") {
+                last.content.push_str(&format!(
+                    "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times with identical arguments and no state change. Do NOT repeat these identical tool calls again. Diagnose why the action did not take effect (e.g. wrong coordinates, missing Enter key/focus, stale state, or unreachable target), try a materially different approach, or stop calling tools and report the blocker to the user."
+                ));
+            }
+            if params.temperature < 0.35 {
+                params.temperature = 0.35;
+            }
+            if params.top_p < 0.90 {
+                params.top_p = 0.90;
+            }
+            metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+            metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "[WenFeng CrossTurnLoopGuard] stage=pivot period={period} cycles={cycles} tools={tools}"
+            );
+        }
+        CrossTurnLoopAction::Break { period, cycles, tools } => {
+            if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "tool" || m.role == "user") {
+                last.content.push_str(&format!(
+                    "\n\n[WenFeng Loop Guard] Circuit breaker triggered: the exact same tool-call sequence ({tools}) has repeated {cycles} consecutive times without progress. Tool execution is paused for this turn. Do NOT attempt another tool call; clearly summarize what you tried, why it is stuck, and what the user should verify or adjust."
+                ));
+            }
+            *has_tools = false;
+            params.has_tools = false;
+            if params.temperature < 0.35 {
+                params.temperature = 0.35;
+            }
+            if params.top_p < 0.90 {
+                params.top_p = 0.90;
+            }
+            metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+            metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "[WenFeng CrossTurnLoopGuard] stage=break period={period} cycles={cycles} tools={tools} (tools paused for this turn)"
+            );
+        }
+    }
+    action
+}
+
 /// Strictly opt-in fail-closed overflow distillation (`context_overflow: "distill"`, OFF by default).
 /// Iteratively tightens byte budget (up to 3 rounds, handling dense CJK/code token ratios) while
 /// never touching messages that hold `template_special_ranges` or images.
@@ -5167,7 +5339,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     }
     // `/swarm` is a meta-command: its specialists and Coordinator must not inherit the request's
     // tool directive (#58 / PR #72), and invalid `/swarm` option values fail closed with 400 (#62).
-    let (has_tools, valid_tool_names, swarm_slash_early) = match configure_tools_unless_swarm(&val, &mut messages) {
+    let (mut has_tools, valid_tool_names, swarm_slash_early) = match configure_tools_unless_swarm(&val, &mut messages) {
         Ok(triple) => triple,
         Err(reason) => {
             let err_body = format!(
@@ -5263,6 +5435,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
+    apply_cross_turn_tool_loop_guard(&mut messages, &mut has_tools, &mut params, &state.sched.metrics);
     if let Some(swarm_spec) = swarm_slash_early.or_else(|| detect_swarm_slash_request(&messages)) {
         if want_chat_logprobs {
             return send_http(
@@ -6491,7 +6664,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         );
         return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
-    let (has_tools, valid_tool_names, swarm_slash_early) = match configure_tools_unless_swarm(&val, &mut messages) {
+    let (mut has_tools, valid_tool_names, swarm_slash_early) = match configure_tools_unless_swarm(&val, &mut messages) {
         Ok(triple) => triple,
         Err(reason) => {
             let err_body = format!(
@@ -6506,6 +6679,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
     params.has_tools = has_tools;
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
+    apply_cross_turn_tool_loop_guard(&mut messages, &mut has_tools, &mut params, &state.sched.metrics);
     let msg_id = next_unique_id("msg_wenfeng");
     let toolu_prefix = next_unique_id("toolu_wenfeng");
     let sig_prefix = next_unique_id("wenfeng_sig");
@@ -7424,7 +7598,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         return send_http(stream, "400 Bad Request", "application/json", &err_body);
     }
     let clean_messages = if should_store { Some(messages.clone()) } else { None };
-    let (has_tools, valid_tool_names, swarm_slash_early) = match configure_tools_unless_swarm(&val, &mut messages) {
+    let (mut has_tools, valid_tool_names, swarm_slash_early) = match configure_tools_unless_swarm(&val, &mut messages) {
         Ok(triple) => triple,
         Err(reason) => {
             let err_body = format!(
@@ -7490,6 +7664,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
+    apply_cross_turn_tool_loop_guard(&mut messages, &mut has_tools, &mut params, &state.sched.metrics);
     let resp_id = next_unique_id("resp_wenfeng");
     let item_id = next_unique_id("msg_resp");
     let call_prefix = next_unique_id("fc_wenfeng");
@@ -13192,6 +13367,56 @@ mod tests {
         // Vision-disabled deployment must fail closed with an error rather than silently blinding the model
         let mut mm_no_vis = Vec::new();
         assert!(append_responses_input_messages(mm_req.get("input").unwrap(), false, &mut mm_no_vis).is_err());
+
+        // Cross-turn cyclic tool-call loop guard (catches `Click RDP` <-> `read_image` death spirals!)
+        let click_dsml = "<｜DSML｜function_calls><｜DSML｜invoke name=\"run_command\"><｜DSML｜parameter name=\"cmd\" string=\"true\">click_arrow</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+        let img_dsml = "<｜DSML｜function_calls><｜DSML｜invoke name=\"read_image\"><｜DSML｜parameter name=\"path\" string=\"true\">rdp.png</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+        let mk_asst = |d: &str| {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(d.to_string());
+            a
+        };
+        let mut loop_msgs = vec![ChatMessage::text("user", "Log into RDP")];
+        for cycle in 0..3 {
+            loop_msgs.push(mk_asst(click_dsml));
+            loop_msgs.push(ChatMessage::text("tool", "ok"));
+            if cycle == 1 {
+                // Automated time-context injection mid-loop must NOT mask detection!
+                loop_msgs.push(ChatMessage::text("user", "<time-context>15:59</time-context>"));
+            }
+            loop_msgs.push(mk_asst(img_dsml));
+            loop_msgs.push(ChatMessage::text("tool", "same screenshot"));
+        }
+        assert!(matches!(
+            detect_cross_turn_tool_loop(&loop_msgs),
+            CrossTurnLoopAction::Pivot { period: 2, cycles: 3, .. }
+        ));
+        // 2 more cycles -> Stage 2 circuit breaker!
+        for _ in 0..2 {
+            loop_msgs.push(mk_asst(click_dsml));
+            loop_msgs.push(ChatMessage::text("tool", "ok"));
+            loop_msgs.push(mk_asst(img_dsml));
+            loop_msgs.push(ChatMessage::text("tool", "same screenshot"));
+        }
+        assert!(matches!(
+            detect_cross_turn_tool_loop(&loop_msgs),
+            CrossTurnLoopAction::Break { period: 2, cycles: 5, .. }
+        ));
+        // Genuine human user turn immediately resets the guard
+        let mut reset_msgs = loop_msgs.clone();
+        reset_msgs.push(ChatMessage::text("user", "Please try pressing Enter instead"));
+        assert_eq!(detect_cross_turn_tool_loop(&reset_msgs), CrossTurnLoopAction::None);
+        // Normal iterative coding (different args each turn) must NEVER trigger
+        let norm_msgs = vec![
+            ChatMessage::text("user", "Fix tests"),
+            mk_asst("<｜DSML｜function_calls><｜DSML｜invoke name=\"bash\"><｜DSML｜parameter name=\"cmd\" string=\"true\">cargo test</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>"),
+            ChatMessage::text("tool", "1 failed"),
+            mk_asst("<｜DSML｜function_calls><｜DSML｜invoke name=\"edit_file\"><｜DSML｜parameter name=\"path\" string=\"true\">a.rs</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>"),
+            ChatMessage::text("tool", "edited"),
+            mk_asst("<｜DSML｜function_calls><｜DSML｜invoke name=\"bash\"><｜DSML｜parameter name=\"cmd\" string=\"true\">cargo test</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>"),
+            ChatMessage::text("tool", "ok"),
+        ];
+        assert_eq!(detect_cross_turn_tool_loop(&norm_msgs), CrossTurnLoopAction::None);
 
         // Strict sampling validation rejects out-of-range / wrong-type params cleanly
         let bad_temp = parse_json(r#"{"temperature": 2.5}"#).unwrap();
