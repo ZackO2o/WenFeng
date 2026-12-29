@@ -3370,20 +3370,23 @@ pub fn spawn_gpu_coordinator(
                 let rem_total = job.prompt_len.saturating_sub(start);
                 let in_swa_bridge = job.fork_snap_pos > 0 && start < job.fork_snap_pos;
                 let job_has_plugins = job.plugin.has_active();
-                // On-Demand 8-Segment Layer-Boundary Interleaved SP4 Prefill + Prefill Bypass!
-                // When active decode OR another concurrent request is present alongside a large cold prefill (>= 8K),
-                // keep FULL 16K weight-amortization chunks and yield at layer boundaries (~120ms/seg) to serve
-                // decode tokens AND bypass short queries (`<= 256t` / `<= 1024t`)! Zero overhead when solo!
+                // On-Demand Adaptive Layer-Boundary Interleaved SP4 Prefill + Prefill Bypass!
+                // Active for ALL large SP4 prefills (>= sp4_interleave_min_rem), including solo prefills,
+                // so newly arriving short/cached queries bypass at the next ~300ms layer boundary instead
+                // of stalling behind a 1.85s non-interleaved 32K chunk! Solo keeps full `base_chunk` (32K).
                 let has_other_active = has_ready_decode || active_count > 1;
                 let want_sp4_interleave = sp4_interleave_on
-                    && has_other_active
                     && !in_swa_bridge
                     && !job_has_plugins
                     && rem_total >= sp4_interleave_min_rem;
                 let pchunk = if in_swa_bridge {
                     if has_ready_decode { base_chunk.min(2048) } else { base_chunk }
                 } else if want_sp4_interleave {
-                    base_chunk.min(sp4_interleave_chunk)
+                    if has_other_active {
+                        base_chunk.min(sp4_interleave_chunk).min(interactive_chunk.max(8192))
+                    } else {
+                        base_chunk
+                    }
                 } else if has_ready_decode {
                     // When non-interleaved (129..8191t, plugins, JSON-FSM), bound prefill slice to <= 2048
                     // so joining prefills never pause active decode streams for a full 40L 8K+ pass!
@@ -3595,7 +3598,7 @@ pub fn spawn_gpu_coordinator(
                         let hb_ref = &wd_hb_ms;
                         let mut cb = |eng: &mut ResidentClusterEngine| -> Result<(), String> {
                             hb_ref.store(now_epoch_ms(), Ordering::Release);
-                            run_interleave_boundary_step(
+                            let did_dec = run_interleave_boundary_step(
                                 eng,
                                 &rx,
                                 &mut deferred_cmds,
@@ -3605,7 +3608,21 @@ pub fn spawn_gpu_coordinator(
                                 &metrics,
                                 &json_vocab,
                                 &shield_vocab,
-                            )
+                            )?;
+                            if did_dec {
+                                let _ = run_interleave_boundary_step(
+                                    eng,
+                                    &rx,
+                                    &mut deferred_cmds,
+                                    &mut active,
+                                    job_slot_id,
+                                    &mut spec_mem,
+                                    &metrics,
+                                    &json_vocab,
+                                    &shield_vocab,
+                                )?;
+                            }
+                            Ok(())
                         };
                         engine.forward_batch_head_ced_sampled_interleaved(
                             &slots, &toks, &poss, &et4, lm_mode, ced_target, scfg, &mut cb,
@@ -5340,7 +5357,7 @@ fn run_interleave_boundary_step(
     metrics: &Arc<ServerMetrics>,
     json_vocab: &Arc<JsonVocabTable>,
     shield_vocab: &Arc<GlpShieldVocab>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // 1. Admit ONLY lightweight non-vision Infer requests during SP4 suspension!
     // Defer synchronous control/eval/plugin/state/vision commands until the suspended SP4 chunk completes
     // so they can never re-entrantly overwrite suspended GPU carry state (`d_h4`, `d_pre_mix`, CED SWA).
@@ -5493,7 +5510,7 @@ fn run_interleave_boundary_step(
         active.remove(idx);
     }
     if dec_indices.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     // Re-collect indices cleanly if any OOM removal shifted indices
     if !kv_oom_indices.is_empty() {
@@ -5504,7 +5521,7 @@ fn run_interleave_boundary_step(
             }
         }
         if dec_indices.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -5767,7 +5784,7 @@ fn run_interleave_boundary_step(
     }
     // Restore clean plugin state (`off`) before resuming the suspended base SP4 prefill chunk!
     let _ = engine.set_batch_plugins_head(&[], &[], &[], &[]);
-    Ok(())
+    Ok(b_dec > 0 || !json_slot_ids.is_empty())
 }
 
 /// Fatal GPU/RDMA error classifier (pure so it can be unit-tested; `exit_if_fatal_cluster_err`

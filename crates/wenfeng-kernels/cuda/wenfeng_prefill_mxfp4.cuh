@@ -10815,36 +10815,85 @@ struct Np4IdxGrpMeta {
 
 __global__ __launch_bounds__(32, 1)
 void np4_idx_build_groups_kernel(
-    const int32_t* __restrict__ slots, // [M]
-    int M,
+    const int32_t* __restrict__ slots,     // [M]
+    const int32_t* __restrict__ positions, // [M]
+    int M, int ratio,
     Np4IdxGrpMeta* __restrict__ meta
 ) {
+    __shared__ int grp_pages[128];
+    __shared__ int sp_arr[48];
     if (threadIdx.x != 0) return;
     int g = 0;
     int i = 0;
+    int active_grps = 0;
+    int64_t total_pages = 0;
     while (i < M && g < 128) {
         const int s = slots[i];
         int j = i + 1;
         while (j < M && slots[j] == s && (j - i) < 16) ++j;
+        int max_cl = 0;
+        for (int q = i; q < j; ++q) {
+            const int cl = (positions[q] + 1) / ratio;
+            if (cl > max_cl) max_cl = cl;
+        }
+        const int np = (max_cl > 512) ? ((max_cl + 63) >> 6) : 0;
         meta->grp_beg[g]  = i;
         meta->grp_len[g]  = j - i;
         meta->grp_slot[g] = s;
+        grp_pages[g] = np;
+        if (np > 0) {
+            ++active_grps;
+            total_pages += np;
+        }
         ++g;
         i = j;
     }
     meta->num_grps = g;
-    if (g <= 0) {
+    if (g <= 0 || active_grps == 0) {
         for (int c = 0; c < 48; ++c) { meta->cta_grp[c] = -1; meta->cta_sub[c] = 0; }
         for (int q = 0; q < M; ++q)  { meta->row_part_base[q] = 0; meta->row_nsplits[q] = 0; }
         return;
     }
     if (g <= 48) {
-        const int base_sp = 48 / g;
-        const int rem_sp  = 48 % g;
+        // Weighted proportional 48-SM split across active groups (>512 tokens):
+        // inactive <=512 groups get 0 SMs so 200K+1K gives 48/48 SMs to 200K (2x faster!)
+        // and 200K+32K gives ~41/7 SMs instead of wasting half the GPU on equal 24/24!
+        int assigned = 0;
+        const int rem_budget = 48 - active_grps;
+        for (int gi = 0; gi < g; ++gi) {
+            if (grp_pages[gi] <= 0) {
+                sp_arr[gi] = 0;
+            } else {
+                const int extra = (total_pages > 0)
+                    ? static_cast<int>((static_cast<int64_t>(rem_budget) * grp_pages[gi]) / total_pages)
+                    : 0;
+                sp_arr[gi] = 1 + extra;
+                assigned += sp_arr[gi];
+            }
+        }
+        while (assigned < 48) {
+            int best_gi = -1;
+            int64_t best_num = -1;
+            int64_t best_den = 1;
+            for (int gi = 0; gi < g; ++gi) {
+                if (grp_pages[gi] <= 0) continue;
+                // Pick group maximizing grp_pages[gi] / sp_arr[gi] (integer cross-multiply)
+                const int64_t num = grp_pages[gi];
+                const int64_t den = sp_arr[gi];
+                if (best_gi < 0 || num * best_den > best_num * den) {
+                    best_gi = gi;
+                    best_num = num;
+                    best_den = den;
+                }
+            }
+            if (best_gi < 0) break;
+            ++sp_arr[best_gi];
+            ++assigned;
+        }
         int cta_cur = 0;
         int part_cur = 0;
         for (int gi = 0; gi < g; ++gi) {
-            const int sp = base_sp + ((gi < rem_sp) ? 1 : 0);
+            const int sp = sp_arr[gi];
             meta->grp_splits[gi]   = sp;
             meta->grp_part_off[gi] = part_cur;
             for (int s = 0; s < sp && cta_cur < 48; ++s) {

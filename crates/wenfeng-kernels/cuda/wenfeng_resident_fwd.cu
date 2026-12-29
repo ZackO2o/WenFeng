@@ -2899,6 +2899,26 @@ extern "C" int nr_engine_layer_attn_batch(
                     part_v, part_i, M, src_idx, ratio);
                 np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
                     part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
+            } else if (!is_same_slot && !c->prefill_mxfp4 && M >= 2 && M <= 128 && c->d_idx_grp_meta != nullptr && max_cl > kNIdxTopK && max_cl <= 1048576) {
+                if (max_cl <= 65536) {
+                    np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
+                    np4_idx_paged_grouped_score_mxfp8_kernel<<<48, 256, sizeof(Np4IdxGrpScoreFp8Smem), c->stream>>>(
+                        c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
+                        c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
+                        c->d_idx_blk_scores, 65536, src_idx, ratio);
+                    np4_idx_radix_top512_batch_kernel<<<M, 256, 0, c->stream>>>(
+                        c->d_idx_blk_scores, c->d_pos, c->d_topk, M, 65536, ratio);
+                } else {
+                    float*   part_v = c->d_idx_blk_scores;
+                    int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
+                    np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
+                    np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
+                        c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
+                        c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
+                        c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio);
+                    np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
+                        part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
+                }
             } else if (!use_48sm_paged && M >= 4 && M <= kNMaxSpBatch && is_same_slot && !c->prefill_mxfp4) {
                 if (max_cl > kNIdxTopK && max_cl <= 1048576) {
                     if (c->idxk_cache_slot != h_slots[0] || c->idxk_cache_src != src_idx || c->idxk_cache_len < max_cl) {
@@ -4061,7 +4081,7 @@ extern "C" int nr_engine_launch_segment_ag4(
             nr_tail64_rope_batch_kernel<<<dim3(32, M), 32, 0, c->copy_stream>>>(c->d_iq, freqs, c->d_pos, M, 32, kNIdxDim);
             if (!c->prefill_mxfp4) {
                 if (eff_need_idx == 1 && M <= 128 && c->d_idx_grp_meta != nullptr) {
-                    np4_idx_build_groups_kernel<<<1, 32, 0, c->copy_stream>>>(c->d_slots, M, c->d_idx_grp_meta);
+                    np4_idx_build_groups_kernel<<<1, 32, 0, c->copy_stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
                     np4_idx_paged_grouped_score_mxfp8_kernel<<<48, 256, sizeof(Np4IdxGrpScoreFp8Smem), c->copy_stream>>>(
                         c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
                         c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
@@ -4081,7 +4101,7 @@ extern "C" int nr_engine_launch_segment_ag4(
                 } else if (eff_need_idx == 2 && M <= 128 && c->d_idx_grp_meta != nullptr) {
                     float*   part_v = c->d_idx_blk_scores;
                     int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
-                    np4_idx_build_groups_kernel<<<1, 32, 0, c->copy_stream>>>(c->d_slots, M, c->d_idx_grp_meta);
+                    np4_idx_build_groups_kernel<<<1, 32, 0, c->copy_stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
                     np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->copy_stream>>>(
                         c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
                         c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
@@ -4195,7 +4215,7 @@ extern "C" int nr_engine_launch_segment_ag4(
             nr_tail64_rope_batch_kernel<<<dim3(32, M), 32, 0, c->stream>>>(c->d_iq, freqs, c->d_pos, M, 32, kNIdxDim);
             if (!c->prefill_mxfp4) {
                 if (eff_need_idx == 1 && M <= 128 && c->d_idx_grp_meta != nullptr) {
-                    np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, M, c->d_idx_grp_meta);
+                    np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
                     np4_idx_paged_grouped_score_mxfp8_kernel<<<48, 256, sizeof(Np4IdxGrpScoreFp8Smem), c->stream>>>(
                         c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
                         c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
@@ -4215,7 +4235,7 @@ extern "C" int nr_engine_launch_segment_ag4(
                 } else if (eff_need_idx == 2 && M <= 128 && c->d_idx_grp_meta != nullptr) {
                     float*   part_v = c->d_idx_blk_scores;
                     int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
-                    np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, M, c->d_idx_grp_meta);
+                    np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
                     np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
                         c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
                         c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
