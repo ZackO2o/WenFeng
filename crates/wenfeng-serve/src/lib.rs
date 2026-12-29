@@ -5219,6 +5219,68 @@ enum CrossTurnLoopAction {
     Break { period: usize, cycles: usize, tools: String },
 }
 
+/// Returns true when `text` contains a concrete date/time payload (`2026-12-29`,
+/// `2026-12-29T20:40:00Z`, `20:40:00`, ...). Used to tell harness-injected time context
+/// (`time-context: 2026-12-29 20:40:00`) apart from a genuine user sentence that merely
+/// starts with a time-context phrase (`time-context: please explain this project.`).
+fn has_time_payload(text: &str) -> bool {
+    let b = text.as_bytes();
+    let digit = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
+    for i in 0..b.len() {
+        // YYYY-MM-DD or YYYY/MM/DD
+        if i + 10 <= b.len()
+            && digit(i)
+            && digit(i + 1)
+            && digit(i + 2)
+            && digit(i + 3)
+            && matches!(b[i + 4], b'-' | b'/')
+            && digit(i + 5)
+            && digit(i + 6)
+            && b[i + 7] == b[i + 4]
+            && digit(i + 8)
+            && digit(i + 9)
+        {
+            return true;
+        }
+        // H:MM or HH:MM (also catches the time part of ISO timestamps).
+        if digit(i) && b.get(i + 1) == Some(&b':') && digit(i + 2) && digit(i + 3) {
+            return true;
+        }
+        if i + 5 <= b.len()
+            && digit(i)
+            && digit(i + 1)
+            && b[i + 2] == b':'
+            && digit(i + 3)
+            && digit(i + 4)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bare time-context prefixes are only automated when followed by an actual timestamp.
+/// Structured tags (`<time-context...`, `[time-context...`) and `上下文注入` wrappers are
+/// recognized separately without this payload requirement.
+fn starts_with_timestamped_context(tr: &str) -> bool {
+    const PREFIXES: [&str; 8] = [
+        "time-context:",
+        "time_context:",
+        "Time context:",
+        "Current time:",
+        "current time:",
+        "Current time ",
+        "当前时间:",
+        "当前时间：",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = tr.strip_prefix(prefix) {
+            return has_time_payload(rest);
+        }
+    }
+    false
+}
+
 fn is_automated_context_injection(m: &ChatMessage) -> bool {
     if m.role != "user" || !m.images.is_empty() {
         return false;
@@ -5236,16 +5298,9 @@ fn is_automated_context_injection(m: &ChatMessage) -> bool {
         || tr.starts_with("<time_context")
         || tr.starts_with("[time-context")
         || tr.starts_with("[time_context")
-        || tr.starts_with("time-context:")
-        || tr.starts_with("time_context:")
-        || tr.starts_with("Time context:")
+        || starts_with_timestamped_context(tr)
         || tr.starts_with("<system-reminder")
         || tr.starts_with("<environment_context")
-        || tr.starts_with("Current time:")
-        || tr.starts_with("current time:")
-        || tr.starts_with("Current time ")
-        || tr.starts_with("当前时间:")
-        || tr.starts_with("当前时间：")
         || tr.starts_with("[当前时间")
         || tr.starts_with("上下文注入")
         || ((tr.starts_with("<context") || tr.starts_with("<injected") || tr.starts_with("<!--"))
@@ -15255,6 +15310,52 @@ mod tests {
         let mut human_reset = loop_msgs.clone();
         human_reset.push(ChatMessage::text("user", "Please explain how time_context and time-context work here."));
         assert_eq!(detect_cross_turn_tool_loop(&human_reset), CrossTurnLoopAction::None);
+
+        // #138: bare time-context / Current time / 当前时间 prefixes must NOT swallow a real user
+        // turn unless the message actually carries a date/time payload. Structured tags and
+        // `上下文注入` wrappers keep working as automated injections.
+        for genuine in [
+            "当前时间: 为什么这个请求会报错？",
+            "当前时间：解释一下这个项目",
+            "time-context: please explain this project.",
+            "time_context: please explain this project.",
+            "Time context: please explain this project.",
+            "Current time: please explain this project.",
+            "current time: please explain this project.",
+            "Current time please explain this project.",
+        ] {
+            let m = ChatMessage::text("user", genuine);
+            assert!(!is_automated_context_injection(&m), "genuine user turn must not be automated: {genuine:?}");
+            let mut human = loop_msgs.clone();
+            human.push(m);
+            assert_eq!(
+                detect_cross_turn_tool_loop(&human),
+                CrossTurnLoopAction::None,
+                "genuine user turn must reset the loop guard: {genuine:?}"
+            );
+        }
+        for injected in [
+            "time-context: 2026-12-29 20:40:00",
+            "time_context: 2026-12-29 20:40:00",
+            "Time context: 2026-12-29 20:40:00",
+            "Current time: 2026-12-29 20:40:00",
+            "current time: 20:40",
+            "Current time 2026-12-29T20:40:00Z",
+            "当前时间: 2026-12-29 20:40:00",
+            "当前时间：2026-12-29 20:40:00",
+            "上下文注入 · time-context 2026-12-29 20:40:00",
+            "[time-context] 2026-12-29 20:10:00",
+            "<time-context>2026-12-29 20:10:00</time-context>",
+        ] {
+            let m = ChatMessage::text("user", injected);
+            assert!(is_automated_context_injection(&m), "harness injection must still be automated: {injected:?}");
+        }
+        let mut auto_injected = loop_msgs.clone();
+        auto_injected.push(ChatMessage::text("user", "当前时间: 2026-12-29 20:40:00"));
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&auto_injected), CrossTurnLoopAction::Break { .. }),
+            "timestamped harness injection must NOT reset an existing loop"
+        );
 
         // #114 end-to-end: 5 distinct click coordinates do NOT trigger loop guard.
         let mut coord_msgs = vec![ChatMessage::text("user", "scan row")];
