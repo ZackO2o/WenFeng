@@ -499,6 +499,10 @@ fn send_http_inner(
     if status.starts_with('5') {
         CONN_KEEP_ALIVE.with(|c| c.set(false));
     }
+    if status.starts_with('4') || status.starts_with('5') {
+        let preview: String = body.chars().take(180).collect();
+        eprintln!("[WenFeng HTTP] status={status} body={preview}");
+    }
     let ka = CONN_KEEP_ALIVE.with(|c| c.get());
     let conn_hdr = if ka {
         format!("Connection: keep-alive\r\nKeep-Alive: timeout={KEEP_ALIVE_IDLE_SECS}, max={KEEP_ALIVE_MAX_REQS}")
@@ -5067,14 +5071,53 @@ enum CrossTurnLoopAction {
 }
 
 fn is_automated_context_injection(m: &ChatMessage) -> bool {
-    if m.role != "user" || !m.images.is_empty() || m.content.len() > 512 {
+    if m.role != "user" || !m.images.is_empty() || m.content.len() > 2048 {
         return false;
     }
     let tr = m.content.trim();
     tr.starts_with("<time-context")
+        || tr.starts_with("<time_context")
         || tr.starts_with("<system-reminder")
         || tr.starts_with("<environment_context")
+        || tr.starts_with("<tool_result")
+        || tr.starts_with("<tool_response")
+        || tr.starts_with("Current time:")
+        || tr.starts_with("current time:")
         || tr.contains("time-context")
+        || tr.contains("time_context")
+}
+
+/// Normalizes a tool-call or assistant-reply signature for cross-turn loop comparison:
+/// collapses ASCII digit runs (`0-9+` -> `#`) and whitespace runs so repeating identical commands
+/// with rotating timestamps/temp filenames (e.g. `rdp62061.png` vs `rdp62062.png`) are caught
+/// while genuinely distinct commands/files stay distinct.
+fn normalize_loop_sig(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(2048));
+    let mut in_digits = false;
+    let mut in_ws = false;
+    for ch in s.trim().chars() {
+        if out.len() >= 2048 {
+            break;
+        }
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+                in_digits = true;
+            }
+            in_ws = false;
+        } else if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+            in_digits = false;
+        } else {
+            out.push(ch);
+            in_digits = false;
+            in_ws = false;
+        }
+    }
+    out
 }
 
 fn summarize_dsml_tool_names(dsml_slices: &[&str]) -> String {
@@ -5102,25 +5145,33 @@ fn summarize_dsml_tool_names(dsml_slices: &[&str]) -> String {
     }
 }
 
-/// Detects cross-turn cyclic agent tool-call stagnation (e.g. `Click RDP` <-> `read_image`
-/// repeating byte-identically across consecutive HTTP turns where single-turn guards cannot see).
+/// Detects cross-turn cyclic agent stagnation (both repeating tool calls with exact or
+/// digit-normalized arguments AND repeating identical assistant replies across consecutive HTTP
+/// turns where single-turn guards cannot see).
 /// Returns `Pivot` at cycles 3..=4 (p=2..=3) or 4 (p=1), and `Break` at cycles >= 5.
 fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction {
-    // Only trigger when the conversation is currently awaiting the model right after tool execution
-    // (allowing a trailing automated `time-context` / system reminder injection).
-    let mut last_non_auto_role: Option<&str> = None;
+    // Only trigger when the conversation is awaiting the model after tool/automated feedback
+    // (never immediately after a fresh genuine human `user` turn).
+    let mut saw_tool_or_auto = false;
     for m in messages.iter().rev() {
-        if matches!(m.role.as_str(), "system" | "developer") || is_automated_context_injection(m) {
+        if matches!(m.role.as_str(), "system" | "developer") {
             continue;
         }
-        last_non_auto_role = Some(m.role.as_str());
-        break;
+        if m.role == "tool" || is_automated_context_injection(m) {
+            saw_tool_or_auto = true;
+            continue;
+        }
+        if m.role == "assistant" {
+            break;
+        }
+        // Genuine human user message right at the tail resets any prior loop!
+        return CrossTurnLoopAction::None;
     }
-    if last_non_auto_role != Some("tool") {
+    if !saw_tool_or_auto {
         return CrossTurnLoopAction::None;
     }
 
-    let mut rev_sigs: Vec<&str> = Vec::with_capacity(16);
+    let mut rev_sigs: Vec<(String, &str)> = Vec::with_capacity(16); // (normalized_sig, raw_dsml_for_names)
     for m in messages.iter().rev() {
         match m.role.as_str() {
             "tool" | "system" | "developer" => continue,
@@ -5129,10 +5180,18 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 if let Some(dsml) = m.dsml_calls.as_deref() {
                     let trimmed = dsml.trim();
                     if !trimmed.is_empty() {
-                        rev_sigs.push(trimmed);
+                        rev_sigs.push((normalize_loop_sig(trimmed), trimmed));
                         if rev_sigs.len() >= 16 {
                             break;
                         }
+                        continue;
+                    }
+                }
+                let c_trim = m.content.trim();
+                if c_trim.len() >= 48 {
+                    rev_sigs.push((format!("TXT:{}", normalize_loop_sig(c_trim)), ""));
+                    if rev_sigs.len() >= 16 {
+                        break;
                     }
                 } else {
                     break;
@@ -5152,15 +5211,15 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         if n < p * min_cycles {
             continue;
         }
-        let tail = &rev_sigs[n - p..n];
         let mut cycles = 1usize;
         while n >= p * (cycles + 1)
-            && &rev_sigs[n - p * (cycles + 1)..n - p * cycles] == tail
+            && (0..p).all(|k| rev_sigs[n - p * (cycles + 1) + k].0 == rev_sigs[n - p * cycles + k].0)
         {
             cycles += 1;
         }
         if cycles >= min_cycles {
-            let tools = summarize_dsml_tool_names(tail);
+            let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|(_, r)| *r).collect();
+            let tools = summarize_dsml_tool_names(&raw_tail);
             return if cycles >= 5 {
                 CrossTurnLoopAction::Break { period: p, cycles, tools }
             } else {
@@ -13545,6 +13604,18 @@ mod tests {
         let mut reset_msgs = loop_msgs.clone();
         reset_msgs.push(ChatMessage::text("user", "Please try pressing Enter instead"));
         assert_eq!(detect_cross_turn_tool_loop(&reset_msgs), CrossTurnLoopAction::None);
+        // Rotating numeric filenames + plain-text `Current time:` + user-wrapped `<tool_result>` must still trigger!
+        let mut rot_msgs = vec![ChatMessage::text("user", "Click RDP")];
+        for k in 1..=4 {
+            let d = format!("<｜DSML｜function_calls><｜DSML｜invoke name=\"run_command\"><｜DSML｜parameter name=\"cmd\" string=\"true\">click --out rdp6206{k}.png</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>");
+            rot_msgs.push(mk_asst(&d));
+            rot_msgs.push(ChatMessage::text("user", format!("<tool_result>saved rdp6206{k}.png</tool_result>")));
+            rot_msgs.push(ChatMessage::text("user", format!("Current time: 2026-12-29 16:3{k}:00")));
+        }
+        assert!(matches!(
+            detect_cross_turn_tool_loop(&rot_msgs),
+            CrossTurnLoopAction::Pivot { period: 1, cycles: 4, .. }
+        ));
         // Normal iterative coding (different args each turn) must NEVER trigger
         let norm_msgs = vec![
             ChatMessage::text("user", "Fix tests"),
