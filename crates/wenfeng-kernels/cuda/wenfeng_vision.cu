@@ -45,6 +45,8 @@ struct NrVisionCtx {
     size_t   arena_bytes;
     uint8_t* d_scratch;
     size_t   scratch_cap;
+    uint16_t* h_align_pinned;
+    size_t    h_align_cap;
     cublasHandle_t cublas;
     cudaStream_t   stream;
 
@@ -583,6 +585,11 @@ extern "C" void nr_vision_trim_scratch(void* handle) {
         ctx->d_scratch = nullptr;
         ctx->scratch_cap = 0;
     }
+    if (ctx->h_align_pinned) {
+        cudaFreeHost(ctx->h_align_pinned);
+        ctx->h_align_pinned = nullptr;
+        ctx->h_align_cap = 0;
+    }
 }
 
 extern "C" void nr_vision_free(void* handle) {
@@ -591,6 +598,7 @@ extern "C" void nr_vision_free(void* handle) {
     if (ctx->cublas) cublasDestroy(ctx->cublas);
     if (ctx->stream) cudaStreamDestroy(ctx->stream);
     if (ctx->d_scratch) cudaFree(ctx->d_scratch);
+    if (ctx->h_align_pinned) cudaFreeHost(ctx->h_align_pinned);
     if (ctx->d_arena) cudaFree(ctx->d_arena);
     delete ctx;
 }
@@ -660,7 +668,18 @@ extern "C" int nr_vision_encode_span_bf16(
     cudaStream_t st = ctx->stream;
     cublasSetStream(ctx->cublas, st);
 
-    std::vector<uint16_t> h_align(static_cast<size_t>(M_llm) * out_dim);
+    const size_t align_elems = static_cast<size_t>(M_llm) * out_dim;
+    if (align_elems > ctx->h_align_cap) {
+        if (ctx->h_align_pinned) {
+            cudaFreeHost(ctx->h_align_pinned);
+            ctx->h_align_pinned = nullptr;
+            ctx->h_align_cap = 0;
+        }
+        cudaError_t herr = cudaHostAlloc(reinterpret_cast<void**>(&ctx->h_align_pinned), align_elems * 2ULL, cudaHostAllocDefault);
+        if (herr != cudaSuccess) return static_cast<int>(herr);
+        ctx->h_align_cap = align_elems;
+    }
+    uint16_t* h_align = ctx->h_align_pinned;
 
     err = cudaMemcpyAsync(d_patches, patches_bf16_host, static_cast<size_t>(N) * kVisPatchDim * 2, cudaMemcpyHostToDevice, st);
     if (err != cudaSuccess) goto cleanup;
@@ -705,7 +724,7 @@ extern "C" int nr_vision_encode_span_bf16(
         if (err != cudaSuccess) goto cleanup;
         nv_add_bias_bf16_kernel<<<(tot_a + 255) / 256, 256, 0, st>>>(
             d_a2, reinterpret_cast<const __nv_bfloat16*>(ctx->aligner_w2_b), M_llm, out_dim);
-        err = cudaMemcpyAsync(h_align.data(), d_a2, tot_a * 2, cudaMemcpyDeviceToHost, st);
+        err = cudaMemcpyAsync(h_align, d_a2, tot_a * 2, cudaMemcpyDeviceToHost, st);
         if (err != cudaSuccess) goto cleanup;
     }
 
@@ -717,7 +736,7 @@ extern "C" int nr_vision_encode_span_bf16(
         dst += out_dim;
         for (int hr = 0; hr < n_llm_h; ++hr) {
             const size_t row_elems = static_cast<size_t>(n_llm_w) * out_dim;
-            std::memcpy(dst, h_align.data() + static_cast<size_t>(hr) * row_elems, row_elems * 2);
+            std::memcpy(dst, h_align + static_cast<size_t>(hr) * row_elems, row_elems * 2);
             dst += row_elems;
             std::memcpy(dst, ctx->h_img_newline.data(), out_dim * 2);
             dst += out_dim;

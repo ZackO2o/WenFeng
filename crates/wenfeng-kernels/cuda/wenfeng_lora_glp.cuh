@@ -110,10 +110,11 @@ void nr_lora_stage_a_bf16_kernel(
 
     float acc = 0.0f;
     if (grp8 > 0) {
+        const size_t m_grp = static_cast<size_t>((M + 127) & ~127);
         for (int i = tid; i < k8; i += 256) {
             const int g = i / grp8;
             const int il = i - g * grp8;
-            const size_t x_idx = (static_cast<size_t>(g) * static_cast<size_t>(M) + static_cast<size_t>(m)) * static_cast<size_t>(grp8) + static_cast<size_t>(il);
+            const size_t x_idx = (static_cast<size_t>(g) * m_grp + static_cast<size_t>(m)) * static_cast<size_t>(grp8) + static_cast<size_t>(il);
             const uint4 xv = __ldg(x8_base + x_idx);
             const uint4 av = __ldg(a8 + i);
             const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
@@ -445,7 +446,8 @@ void wf_lora_tile32_stage_a_kernel(
                         } else if (grp8 > 0) {
                             const int g  = idx_k / grp8;
                             const int il = idx_k - g * grp8;
-                            const size_t x_idx = (static_cast<size_t>(g) * static_cast<size_t>(M) + static_cast<size_t>(gm)) * static_cast<size_t>(grp8) + static_cast<size_t>(il);
+                            const size_t m_grp = static_cast<size_t>((M + 127) & ~127);
+                            const size_t x_idx = (static_cast<size_t>(g) * m_grp + static_cast<size_t>(gm)) * static_cast<size_t>(grp8) + static_cast<size_t>(il);
                             xv = __ldg(x8_base + x_idx);
                         } else {
                             xv = __ldg(x8_base + static_cast<size_t>(gm) * static_cast<size_t>(k8) + static_cast<size_t>(idx_k));

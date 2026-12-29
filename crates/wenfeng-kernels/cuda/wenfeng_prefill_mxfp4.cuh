@@ -4170,7 +4170,31 @@ void np4_mqa64_fp16_v2_t_kernel(
             return;
         }
     } else {
-        if (m_loc >= M_sp) return;
+        if (m_loc >= M_sp) {
+            if (!swz_o_sc) return;
+            const int M_pad = (M_sp + 127) & ~127;
+            if (m_loc >= M_pad) return;
+            const size_t swz_grp_stride = static_cast<size_t>(M_pad) * 128ULL;
+            const int swz_rt = m_loc >> 7, swz_rin = m_loc & 127;
+            const size_t swz_row_off = static_cast<size_t>(swz_rt) * 32ULL * 512ULL
+                                     + static_cast<size_t>(swz_rin & 31) * 16ULL
+                                     + static_cast<size_t>(swz_rin >> 5) * 4ULL;
+            {
+                const int grp = tid >> 5, k4 = tid & 31;
+                *reinterpret_cast<uint32_t*>(
+                    O_sc + static_cast<size_t>(grp) * swz_grp_stride + swz_row_off + static_cast<size_t>(k4) * 512ULL) = 0x7F7F7F7Fu;
+            }
+            uint8_t* o_base = reinterpret_cast<uint8_t*>(O_fp8);
+            const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+            #pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                const int u = tid + it * 256;
+                const int grp = u >> 8, u_in_grp = u & 255;
+                uint4* dst4 = reinterpret_cast<uint4*>(o_base + (static_cast<size_t>(grp) * static_cast<size_t>(M_pad) + m_loc) * 4096ULL) + u_in_grp;
+                np4_st_dev_cs_v4(dst4, z4);
+            }
+            return;
+        }
     }
     const int m_glob = m_off + m_loc, same_slot_p0 = positions[0];
     const int wid = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -4593,7 +4617,8 @@ void np4_mqa64_fp16_v2_t_kernel(
     }
     uint8_t* om_s = O_sc + static_cast<size_t>(m_loc) * 1024ULL;
     uint8_t* sm_sc = reinterpret_cast<uint8_t*>(&S.smKV[0][0]); // 1,024 B coalesced scale staging (0 extra SMEM!)
-    const size_t swz_grp_stride = static_cast<size_t>(M_sp) * 128ULL;
+    const int M_pad_mx = (M_sp + 127) & ~127;
+    const size_t swz_grp_stride = static_cast<size_t>(M_pad_mx) * 128ULL;
     const int swz_rt = m_loc >> 7, swz_rin = m_loc & 127;
     const size_t swz_row_off = static_cast<size_t>(swz_rt) * 32ULL * 512ULL
                              + static_cast<size_t>(swz_rin & 31) * 16ULL
@@ -4664,13 +4689,13 @@ void np4_mqa64_fp16_v2_t_kernel(
                 O_sc + static_cast<size_t>(grp) * swz_grp_stride + swz_row_off + static_cast<size_t>(k4) * 512ULL);
             *dst_s = sm_sc4[tid];
         }
-        // Group-major [8, M_sp, 4096] -> contiguous a_stride=4096 in wo_a (eliminates 32 KiB strided L2/TLB misses!)
+        // Group-major [8, M_pad_mx, 4096] -> contiguous a_stride=4096 in wo_a for ALL M_sp (100% batch=8 strided batched!)
         uint8_t* o_base = reinterpret_cast<uint8_t*>(O_fp8);
         #pragma unroll
         for (int it = 0; it < 8; ++it) {
             const int u = tid + it * 256;
             const int grp = u >> 8, u_in_grp = u & 255;
-            uint4* dst4 = reinterpret_cast<uint4*>(o_base + (static_cast<size_t>(grp) * static_cast<size_t>(M_sp) + m_loc) * 4096ULL) + u_in_grp;
+            uint4* dst4 = reinterpret_cast<uint4*>(o_base + (static_cast<size_t>(grp) * static_cast<size_t>(M_pad_mx) + m_loc) * 4096ULL) + u_in_grp;
             np4_st_dev_cs_v4(dst4, sm_o4[u]);
         }
     } else {
@@ -5259,7 +5284,7 @@ __global__ void np4_quant_bf16_to_mxfp8_swz_kernel(
             const int g_kb = grp_major_cols >> 5;
             const int grp  = k / g_kb;
             const int k_in = k - grp * g_kb;
-            src_off = (static_cast<size_t>(grp) * static_cast<size_t>(M) + static_cast<size_t>(m)) * static_cast<size_t>(grp_major_cols)
+            src_off = (static_cast<size_t>(grp) * static_cast<size_t>(M_pad) + static_cast<size_t>(m)) * static_cast<size_t>(grp_major_cols)
                     + static_cast<size_t>(k_in) * 32ULL;
         } else {
             src_off = static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(k) * 32ULL;

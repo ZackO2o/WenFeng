@@ -8058,11 +8058,11 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
         }
     }
 
-    // 3. 0-Spill MQA-64 V2+ with Direct Group-Major NVFP4 Epilogue (2x less DRAM write!) on L2..L38!
+    // 3. 0-Spill MQA-64 V2+ with Direct Group-Major Epilogue (100% batch=8 strided batched for ANY M_sp!)
     det_tick(2, det_t);
-    const int swz_o_sc = ((M_sp & 127) == 0) ? 1 : 0;
     const int M_pad_sp = (M_sp + 127) & ~127;
     const int use_attn64_fp8 = c->attn64_fp8;
+    const int swz_o_sc = (use_attn64_fp8 == 0 || (M_sp & 127) == 0) ? 1 : 0;
     if (L.sp4_nvfp4) {
         if (use_attn64_fp8 == 3) {
             np4_mqa64_fp8_v4_f16pv_kernel<true><<<M_pad_sp, 256, sizeof(Np4Fp8V4AttnSmem), c->stream>>>(
@@ -8091,7 +8091,7 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
             c->d_swa_fp8, c->d_swa_sc, c->d_comp_fp4, c->d_page_tbl, c->d_topk,
             L.attn_sink, freqs, c->d_o_fp8, c->d_o_sc, M_sp, m_off, layer_id, src_idx, ratio, swz_o_sc);
     } else {
-        np4_mqa64_fp16_v2_t_kernel<false, false><<<M_sp, 256, sizeof(Np4Fp16HalfRegQSmem), c->stream>>>(
+        np4_mqa64_fp16_v2_t_kernel<false, false><<<M_pad_sp, 256, sizeof(Np4Fp16HalfRegQSmem), c->stream>>>(
             reinterpret_cast<const __half*>(c->d_q_loc), c->d_slots + tok_off, c->d_pos + tok_off, c->d_kv_cur_fp8, c->d_kv_cur_sc,
             c->d_swa_fp8, c->d_swa_sc, c->d_comp_fp4, c->d_page_tbl, c->d_topk,
             L.attn_sink, freqs, c->d_o_fp8, c->d_o_sc, M_sp, m_off, layer_id, src_idx, ratio, swz_o_sc);
@@ -8155,19 +8155,20 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
         const bool need_wob_lora = nr_has_lora_target_sp4(c, layer_id, kLoraTgtWoB);
         if (!(swz_o_sc && np4_cublaslt_mxfp8_bf16_batched(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
                 L.woa_full_w, L.woa_full_swz[0], reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc,
-                c->d_o_mid, M_sp, 1024, 4096, 8))) {
+                c->d_o_mid, M_pad_sp, 1024, 4096, 8))) {
+            const int m_woa = swz_o_sc ? M_pad_sp : M_sp;
             for (int g = 0; g < 8; ++g) {
                 const uint8_t* a_ptr = swz_o_sc
-                    ? (reinterpret_cast<const uint8_t*>(c->d_o_fp8) + static_cast<size_t>(g) * static_cast<size_t>(M_sp) * 4096ULL)
+                    ? (reinterpret_cast<const uint8_t*>(c->d_o_fp8) + static_cast<size_t>(g) * static_cast<size_t>(M_pad_sp) * 4096ULL)
                     : reinterpret_cast<const uint8_t*>(c->d_o_fp8);
-                uint8_t* a_swz_p = swz_o_sc ? (c->d_o_sc + static_cast<size_t>(g) * static_cast<size_t>(M_sp) * 128ULL) : c->d_lt_a_swz;
+                uint8_t* a_swz_p = swz_o_sc ? (c->d_o_sc + static_cast<size_t>(g) * static_cast<size_t>(M_pad_sp) * 128ULL) : c->d_lt_a_swz;
                 __nv_bfloat16* y_ptr = swz_o_sc
-                    ? (c->d_o_mid + static_cast<size_t>(g) * static_cast<size_t>(M_sp) * 1024ULL)
+                    ? (c->d_o_mid + static_cast<size_t>(g) * static_cast<size_t>(M_pad_sp) * 1024ULL)
                     : (c->d_o_mid + g * 1024);
                 if (!np4_cublaslt_mxfp8_bf16(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
                         L.woa_full_w + static_cast<size_t>(g) * 1024ULL * 4096ULL, L.woa_full_swz[g],
                         a_ptr, c->d_o_sc, a_swz_p,
-                        y_ptr, M_sp, 1024, 4096,
+                        y_ptr, m_woa, 1024, 4096,
                         swz_o_sc ? 4096 : 32768, swz_o_sc ? 1024 : 8192, swz_o_sc ? 0 : (g * 4096), 0.0f, swz_o_sc != 0)) {
                     return -11;
                 }
@@ -8814,16 +8815,21 @@ extern "C" int nr_engine_export_kv_page_batch(
         int vrc = nr_vmm_ensure_page(c, max_pg);
         if (vrc != 0) return vrc;
     }
-    const size_t total_bytes = static_cast<size_t>(n_pages) * kNrKvPagePackBytes;
-    const size_t pid_bytes = ((static_cast<size_t>(n_pages) * 4ULL) + 255ULL) & ~255ULL;
-    if (c->d_lt_ws != nullptr && (pid_bytes + total_bytes) <= (64ULL << 20)) {
-        int32_t* d_pids = reinterpret_cast<int32_t*>(c->d_lt_ws);
-        uint8_t* d_pack = reinterpret_cast<uint8_t*>(c->d_lt_ws) + pid_bytes;
-        WENFENG_CHECK(cudaMemcpyAsync(d_pids, page_ids, static_cast<size_t>(n_pages) * 4ULL, cudaMemcpyHostToDevice, c->stream));
-        nr_kv_pages_gather_kernel<<<n_pages, 256, 0, c->stream>>>(
-            c->d_comp_fp4, reinterpret_cast<const uint8_t*>(c->d_idxk_fp8), c->d_idxk_sc, d_pids, d_pack, n_pages);
-        WENFENG_CHECK(cudaMemcpyAsync(out_buf, d_pack, total_bytes, cudaMemcpyDeviceToHost, c->stream));
-        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    if (c->d_lt_ws != nullptr) {
+        constexpr int kMaxChunkPages = static_cast<int>(((64ULL << 20) - 256ULL) / (kNrKvPagePackBytes + 4ULL));
+        for (int off = 0; off < n_pages; off += kMaxChunkPages) {
+            const int chunk = (n_pages - off < kMaxChunkPages) ? (n_pages - off) : kMaxChunkPages;
+            const size_t chunk_bytes = static_cast<size_t>(chunk) * kNrKvPagePackBytes;
+            const size_t pid_bytes = ((static_cast<size_t>(chunk) * 4ULL) + 255ULL) & ~255ULL;
+            int32_t* d_pids = reinterpret_cast<int32_t*>(c->d_lt_ws);
+            uint8_t* d_pack = reinterpret_cast<uint8_t*>(c->d_lt_ws) + pid_bytes;
+            WENFENG_CHECK(cudaMemcpyAsync(d_pids, page_ids + off, static_cast<size_t>(chunk) * 4ULL, cudaMemcpyHostToDevice, c->stream));
+            nr_kv_pages_gather_kernel<<<chunk, 256, 0, c->stream>>>(
+                c->d_comp_fp4, reinterpret_cast<const uint8_t*>(c->d_idxk_fp8), c->d_idxk_sc, d_pids, d_pack, chunk);
+            WENFENG_CHECK(cudaMemcpyAsync(
+                out_buf + static_cast<size_t>(off) * kNrKvPagePackBytes, d_pack, chunk_bytes, cudaMemcpyDeviceToHost, c->stream));
+            WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        }
         return 0;
     }
     for (int i = 0; i < n_pages; ++i) {
@@ -8854,16 +8860,21 @@ extern "C" int nr_engine_import_kv_page_batch(
         int vrc = nr_vmm_ensure_page(c, max_pg);
         if (vrc != 0) return vrc;
     }
-    const size_t total_bytes = static_cast<size_t>(n_pages) * kNrKvPagePackBytes;
-    const size_t pid_bytes = ((static_cast<size_t>(n_pages) * 4ULL) + 255ULL) & ~255ULL;
-    if (c->d_lt_ws != nullptr && (pid_bytes + total_bytes) <= (64ULL << 20)) {
-        int32_t* d_pids = reinterpret_cast<int32_t*>(c->d_lt_ws);
-        uint8_t* d_pack = reinterpret_cast<uint8_t*>(c->d_lt_ws) + pid_bytes;
-        WENFENG_CHECK(cudaMemcpyAsync(d_pids, page_ids, static_cast<size_t>(n_pages) * 4ULL, cudaMemcpyHostToDevice, c->stream));
-        WENFENG_CHECK(cudaMemcpyAsync(d_pack, in_buf, total_bytes, cudaMemcpyHostToDevice, c->stream));
-        nr_kv_pages_scatter_kernel<<<n_pages, 256, 0, c->stream>>>(
-            c->d_comp_fp4, reinterpret_cast<uint8_t*>(c->d_idxk_fp8), c->d_idxk_sc, c->d_idxk_pvalid, d_pids, d_pack, n_pages);
-        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    if (c->d_lt_ws != nullptr) {
+        constexpr int kMaxChunkPages = static_cast<int>(((64ULL << 20) - 256ULL) / (kNrKvPagePackBytes + 4ULL));
+        for (int off = 0; off < n_pages; off += kMaxChunkPages) {
+            const int chunk = (n_pages - off < kMaxChunkPages) ? (n_pages - off) : kMaxChunkPages;
+            const size_t chunk_bytes = static_cast<size_t>(chunk) * kNrKvPagePackBytes;
+            const size_t pid_bytes = ((static_cast<size_t>(chunk) * 4ULL) + 255ULL) & ~255ULL;
+            int32_t* d_pids = reinterpret_cast<int32_t*>(c->d_lt_ws);
+            uint8_t* d_pack = reinterpret_cast<uint8_t*>(c->d_lt_ws) + pid_bytes;
+            WENFENG_CHECK(cudaMemcpyAsync(d_pids, page_ids + off, static_cast<size_t>(chunk) * 4ULL, cudaMemcpyHostToDevice, c->stream));
+            WENFENG_CHECK(cudaMemcpyAsync(
+                d_pack, in_buf + static_cast<size_t>(off) * kNrKvPagePackBytes, chunk_bytes, cudaMemcpyHostToDevice, c->stream));
+            nr_kv_pages_scatter_kernel<<<chunk, 256, 0, c->stream>>>(
+                c->d_comp_fp4, reinterpret_cast<uint8_t*>(c->d_idxk_fp8), c->d_idxk_sc, c->d_idxk_pvalid, d_pids, d_pack, chunk);
+            WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        }
         return 0;
     }
     for (int i = 0; i < n_pages; ++i) {
