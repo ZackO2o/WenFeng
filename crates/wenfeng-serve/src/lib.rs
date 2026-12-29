@@ -4064,6 +4064,44 @@ fn max_images_per_request() -> usize {
         .unwrap_or(64)
 }
 
+/// Request-scoped image/frame budget shared across all messages/input items in one HTTP request.
+/// Keeping the counter here (instead of per `extract_multimodal_content` call) prevents a caller
+/// from bypassing `WENFENG_MAX_IMAGES_PER_REQUEST` by splitting images across multiple chat
+/// messages, Responses input items, or Anthropic content/tool_result blocks.
+#[derive(Clone, Copy)]
+struct ImageBudget {
+    used: usize,
+    max: usize,
+}
+
+impl ImageBudget {
+    fn new(max: usize) -> Self {
+        Self { used: 0, max }
+    }
+
+    fn remaining(&self) -> usize {
+        self.max.saturating_sub(self.used)
+    }
+
+    fn take(&mut self, count: usize, frames: bool) -> Result<(), String> {
+        if count > self.remaining() {
+            return Err(if frames {
+                format!(
+                    "too many images/frames in one request (max {}; set WENFENG_MAX_IMAGES_PER_REQUEST to raise)",
+                    self.max
+                )
+            } else {
+                format!(
+                    "too many images in one request (max {}; set WENFENG_MAX_IMAGES_PER_REQUEST to raise)",
+                    self.max
+                )
+            });
+        }
+        self.used += count;
+        Ok(())
+    }
+}
+
 /// Single source of truth for parsing OpenAI / Responses / Anthropic image content blocks.
 /// Returns `Ok(None)` for non-image blocks, `Ok(Some(src))` for valid image blocks, and
 /// `Err(...)` fail-closed when an image-typed block has a missing or non-string source (#88).
@@ -4155,9 +4193,19 @@ fn prepare_images_parallel(srcs: &[ImageSource], vc: &VisionConfig) -> Result<Ve
     Ok(out)
 }
 
+#[cfg(test)]
 fn extract_multimodal_content(
     v: Option<&JsonVal>,
     allow_vision: bool,
+) -> Result<(String, Vec<PreparedImage>), String> {
+    let mut budget = ImageBudget::new(max_images_per_request());
+    extract_multimodal_content_budget(v, allow_vision, &mut budget)
+}
+
+fn extract_multimodal_content_budget(
+    v: Option<&JsonVal>,
+    allow_vision: bool,
+    budget: &mut ImageBudget,
 ) -> Result<(String, Vec<PreparedImage>), String> {
     let Some(val) = v else {
         return Ok((String::new(), Vec::new()));
@@ -4171,7 +4219,6 @@ fn extract_multimodal_content(
     let Some(arr) = val.as_arr() else {
         return Ok((String::new(), Vec::new()));
     };
-    let max_imgs = max_images_per_request();
     let vc = VisionConfig::default();
     let mut out = String::new();
     let mut pending_srcs: Vec<ImageSource> = Vec::new();
@@ -4180,9 +4227,7 @@ fn extract_multimodal_content(
             if !allow_vision {
                 return Err("Image/vision inputs are not supported by this deployment (vision tensors not loaded).".into());
             }
-            if pending_srcs.len() >= max_imgs {
-                return Err(format!("too many images in one request (max {max_imgs}; set WENFENG_MAX_IMAGES_PER_REQUEST to raise)"));
-            }
+            budget.take(1, false)?;
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
@@ -4225,9 +4270,7 @@ fn extract_multimodal_content(
                 let vsrc = parse_image_url_str(vurl);
                 vision::extract_video_keyframes(&vsrc, max_frames)?
             };
-            if pending_srcs.len() + frame_srcs.len() > max_imgs {
-                return Err(format!("too many images/frames in one request (max {max_imgs})"));
-            }
+            budget.take(frame_srcs.len(), true)?;
             for fsrc in frame_srcs {
                 if !out.is_empty() {
                     out.push_str("\n\n");
@@ -4884,10 +4927,11 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     }
     let mut messages = Vec::new();
     let mut loop_test = false;
+    let mut img_budget = ImageBudget::new(max_images_per_request());
     if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
         for m in arr {
             let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
-            let (content, images) = match extract_multimodal_content(m.get("content"), state.has_vision) {
+            let (content, images) = match extract_multimodal_content_budget(m.get("content"), state.has_vision, &mut img_budget) {
                 Ok(x) => x,
                 Err(e) => {
                     let err_body = format!(
@@ -6039,8 +6083,7 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
             messages.push(ChatMessage::text("system", stxt));
         }
     }
-    let max_imgs = max_images_per_request();
-    let mut total_imgs = 0usize;
+    let mut img_budget = ImageBudget::new(max_images_per_request());
     let vc = VisionConfig::default();
     if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
         for m in arr {
@@ -6058,10 +6101,7 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
                         if !has_vision {
                             return Err("Image/vision inputs are not supported by this deployment (vision tensors not loaded; modalities: [\"text\"]).".into());
                         }
-                        if total_imgs >= max_imgs {
-                            return Err(format!("too many images in one request (max {max_imgs}; set WENFENG_MAX_IMAGES_PER_REQUEST to raise)"));
-                        }
-                        total_imgs += 1;
+                        img_budget.take(1, false)?;
                         let prep = prepare_image(&src, &vc)?;
                         if !content.is_empty() {
                             content.push_str("\n\n");
@@ -6090,7 +6130,7 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
                         "tool_result" => {
                             let tid = blk.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let is_err = blk.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
-                            let (mut body_txt, tr_imgs) = extract_multimodal_content(blk.get("content"), has_vision)?;
+                            let (mut body_txt, tr_imgs) = extract_multimodal_content_budget(blk.get("content"), has_vision, &mut img_budget)?;
                             if is_err {
                                 if body_txt.is_empty() {
                                     body_txt = "[Error] Tool execution failed.".to_string();
@@ -6895,6 +6935,7 @@ fn append_responses_input_messages(
     has_vision: bool,
     messages: &mut Vec<ChatMessage>,
 ) -> Result<(), String> {
+    let mut img_budget = ImageBudget::new(max_images_per_request());
     if let Some(arr) = input_val.as_arr() {
         if arr.is_empty() {
             return Ok(());
@@ -6974,18 +7015,18 @@ fn append_responses_input_messages(
                     }
                 } else {
                     let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
-                    let (txt, imgs) = extract_multimodal_content(item.get("content"), has_vision)?;
+                    let (txt, imgs) = extract_multimodal_content_budget(item.get("content"), has_vision, &mut img_budget)?;
                     messages.push(ChatMessage::multimodal(role, txt, imgs));
                 }
             }
         } else {
-            let (txt, imgs) = extract_multimodal_content(Some(input_val), has_vision)?;
+            let (txt, imgs) = extract_multimodal_content_budget(Some(input_val), has_vision, &mut img_budget)?;
             if !txt.is_empty() || !imgs.is_empty() {
                 messages.push(ChatMessage::multimodal("user", txt, imgs));
             }
         }
     } else {
-        let (txt, imgs) = extract_multimodal_content(Some(input_val), has_vision)?;
+        let (txt, imgs) = extract_multimodal_content_budget(Some(input_val), has_vision, &mut img_budget)?;
         if !txt.is_empty() || !imgs.is_empty() {
             messages.push(ChatMessage::multimodal("user", txt, imgs));
         }
@@ -13277,6 +13318,25 @@ mod tests {
         // Issue #92: per-request image cap triggers before decoding
         let too_many = format!("[{}]", vec![format!(r#"{{"type":"image_url","image_url":{{"url":"{PNG_1X1}"}}}}"#); 65].join(","));
         let err = extract_multimodal_content(Some(&parse_json(&too_many).unwrap()), true).unwrap_err();
+        assert!(err.contains("too many images"), "unexpected err: {err}");
+
+        // Issue #92 follow-up: the image budget must be shared across calls (messages/input items),
+        // not reset for every extract_multimodal_content call.
+        let two_imgs = format!(
+            r#"[{{"type":"image_url","image_url":{{"url":"{PNG_1X1}"}}}},{{"type":"image_url","image_url":{{"url":"{PNG_1X1}"}}}}]"#
+        );
+        let one_img = format!(r#"[{{"type":"image_url","image_url":{{"url":"{PNG_1X1}"}}}}]"#);
+        let two_arr = parse_json(&two_imgs).unwrap();
+        let one_arr = parse_json(&one_img).unwrap();
+        let mut req_budget = ImageBudget::new(3);
+        let (_, imgs) = extract_multimodal_content_budget(Some(&two_arr), true, &mut req_budget)
+            .expect("2 of 3 images must fit the request budget");
+        assert_eq!(imgs.len(), 2);
+        let (_, imgs) = extract_multimodal_content_budget(Some(&one_arr), true, &mut req_budget)
+            .expect("3rd of 3 images must fit the request budget");
+        assert_eq!(imgs.len(), 1);
+        let err = extract_multimodal_content_budget(Some(&one_arr), true, &mut req_budget)
+            .expect_err("4th image must be rejected by the shared request budget");
         assert!(err.contains("too many images"), "unexpected err: {err}");
 
         // Issue #90 & #97: fail closed on n>1, non-empty logit_bias, non-zero min_p, invalid/overlong stop
