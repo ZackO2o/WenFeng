@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/精度模式-100%25_原生无损-059669?style=flat-square" alt="100% 原生无损" />
   <img src="https://img.shields.io/badge/硬件安全-%E2%89%A4_2%2C200_MHz_锁频-14b8a6?style=flat-square" alt="安全锁频" />
   <img src="https://img.shields.io/badge/8人并发总吞吐-462_tok%2Fs-f59e0b?style=flat-square" alt="8人并发 462 tok/s" />
-  <img src="https://img.shields.io/badge/测试-276%2F276_PASS-3b82f6?style=flat-square" alt="276/276 通过" />
+  <img src="https://img.shields.io/badge/测试-284%2F284_PASS-3b82f6?style=flat-square" alt="284/284 通过" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -47,10 +47,11 @@
 |---|---:|---|
 | **单人打字输出（100% 无损）** | **JSON `316` · 代码 `100` · 长文 `71 tok/s`** | 结构化 JSON/表格瞬间出结果，写代码和长文输出流畅，所有输出均经目标模型 100% 无损校验。 |
 | **团队多人同时使用（并发代码）** | **`1人 152` · `2人 221` · `4人 292` · `8人 462 tok/s`** | 8 名开发者或 8 路并行 Agent 同时工作时总吞吐达 **`462 tok/s`**，无掉线、无卡死。 |
+| **长短上下文混合并发** | **`200K+32K` `122 tok/s` · `2×128K` `114 tok/s`** | 48-SM 按需比例 Split-K + SP4 预填充交织，在 `64K` 长输入同时保持交互会话首字 **`0.40–0.55 秒`**。 |
 | **读长代码库 / 长文档（首次冷读）** | **`32K` 仅 `2.0 秒` · `131K` 仅 `7.7 秒` · `262K` 仅 `15.8 秒`** | 冷读吞吐高达 **`17.0K tok/s`**；重复上下文命中缓存仅需 **`6–21 ms`** 即刻响应。 |
 | **长上下文准确度与记忆力** | **`16K–131K` 捞针 `24/24` 全中 · `0` 异常值** | 长文多跳检索 100% 精准命中，短文/32K 对数似然与原版完全一致（`1.2957` / `0.5546`）。 |
 | **4 人同时发 16K 长文并回复** | **总耗时 `15.52 秒` · 最大停顿 `0.57 秒`** | 4 路重负载并发 `100%` 完整输出，流式体验顺滑无长卡顿。 |
-| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` 崩溃 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,203 MHz`、温度 `52–59°C`、`T=0` 复现 100% 一致、`276/276` 单测与 `16/16` 接口回归全过。 |
+| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` 崩溃 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,203 MHz`、温度 `52–59°C`、`T=0` 复现 100% 一致、**`284/284`** 单测与 **`271/271`** CUDA 零溢出全过。 |
 
 ---
 
@@ -63,7 +64,7 @@
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 编译、跑完 276 项单元测试并做 CUDA 零溢出检查
+# 2. 编译、跑完 284 项单元测试并做 CUDA 零溢出检查
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

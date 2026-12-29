@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
-  <img src="https://img.shields.io/badge/Tests-276%2F276_PASS-3b82f6?style=flat-square" alt="276/276 Tests" />
+  <img src="https://img.shields.io/badge/Tests-284%2F284_PASS-3b82f6?style=flat-square" alt="284/284 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -47,10 +47,11 @@
 |---|---:|---|
 | **단일 사용자 출력 (무손실)** | **JSON `316` · 코드 `100` · 장문 `71 tok/s`** | 구조화 JSON/표를 즉시 생성하며 코드와 문서도 매끄럽게 출력 (100% 타깃 검증 무손실). |
 | **팀 동시 접속 (병렬 코드)** | **`1명 152` · `2명 221` · `4명 292` · `8명 462 tok/s`** | 8명 동시 접속 또는 8병렬 에이전트에서 합산 **`462 tok/s`** 로 안정 확장. |
+| **장·단문 혼합 동시 처리** | **`200K+32K` `122 tok/s` · `2×128K` `114 tok/s`** | 비례 48-SM Split-K + SP4 인터리빙으로 `64K` 프리필 중에도 대화 TTFT **`0.40–0.55초`** 유지. |
 | **긴 코드/문서 읽기 (콜드 입력)** | **`32K` `2.0초` · `131K` `7.7초` · `262K` `15.8초`** | 최대 **`17.0K tok/s`** 콜드 입력 속도, 캐시 재사용 시 **`6–21 ms`** 즉시 응답. |
 | **긴 문맥 정확도 &amp; 기억력** | **`16K–131K` 검색 `24/24` 통과 · `0` NaN/Inf** | 모든 깊이에서 100% 정확 회수, 원본과 일치하는 로그 우도 (`short 1.2957` / `32K 0.5546`). |
 | **4명 × 16K 동시 혼합 부하** | **총 `15.52초` · 최대 멈춤 `0.57초`** | `100%` 완료 및 끊김 없는 부드러운 스트리밍. |
-| **안정성 &amp; 하드웨어 보호** | **Xid `0` · 크래시 `0` · Swap `0 MiB`** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% 동일 재현, `276/276` 단위 · `16/16` 라이브 API 통과. |
+| **안정성 &amp; 하드웨어 보호** | **Xid `0` · 크래시 `0` · Swap `0 MiB`** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% 동일 재현, **`284/284`** 단위 · **`271/271`** 제로스필 CUDA 검증 통과. |
 
 ---
 
@@ -62,7 +63,7 @@
 # 1. 공식 가중치를 Node 0 에만 다운로드 (Worker 는 0 GiB)
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 빌드 · 단위 테스트 (276/276) · SASS 감사 (271/271)
+# 2. 빌드 · 단위 테스트 (284/284) · SASS 감사 (271/271)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

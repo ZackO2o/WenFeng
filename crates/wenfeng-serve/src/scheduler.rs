@@ -1931,6 +1931,11 @@ impl BatchScheduler {
         Ok((id, n_toks, swa_snap_id))
     }
 
+    #[inline]
+    fn state_is_expired(rec: &ResidentStateRecord, now: u64) -> bool {
+        rec.expires_at_ts.is_some_and(|exp| now >= exp)
+    }
+
     /// Reaps any resident state handles whose optional TTL (`expires_at_ts`) has elapsed
     /// (skipping handles currently protected by an active `StateExportLease`).
     fn reap_expired_states_locked(&self, st: &mut HashMap<String, ResidentStateRecord>) -> usize {
@@ -1938,9 +1943,7 @@ impl BatchScheduler {
         let protected = self.protected_state_ids(None);
         let expired: Vec<String> = st
             .values()
-            .filter(|r| {
-                r.expires_at_ts.is_some_and(|exp| now >= exp) && !protected.contains(&r.state_id)
-            })
+            .filter(|r| Self::state_is_expired(r, now) && !protected.contains(&r.state_id))
             .map(|r| r.state_id.clone())
             .collect();
         if expired.is_empty() {
@@ -1971,10 +1974,14 @@ impl BatchScheduler {
     ) -> Result<Option<u64>, String> {
         let mut st = self.states.lock().unwrap();
         self.reap_expired_states_locked(&mut st);
+        let now = unix_secs();
         let rec = st
             .get_mut(state_id)
             .ok_or_else(|| format!("unknown state_id '{state_id}'"))?;
-        let exp = ttl_secs.map(|s| unix_secs().saturating_add(s.max(1)));
+        if Self::state_is_expired(rec, now) {
+            return Err(format!("state_id '{state_id}' has expired"));
+        }
+        let exp = ttl_secs.map(|s| now.saturating_add(s.max(1)));
         rec.expires_at_ts = exp;
         if let Some(lbl) = label {
             if !lbl.trim().is_empty() {
@@ -1994,11 +2001,15 @@ impl BatchScheduler {
     ) -> Result<Option<u64>, String> {
         let mut st = self.states.lock().unwrap();
         self.reap_expired_states_locked(&mut st);
+        let now = unix_secs();
         let rec = st
             .get_mut(state_id)
             .ok_or_else(|| format!("unknown state_id '{state_id}'"))?;
+        if Self::state_is_expired(rec, now) {
+            return Err(format!("state_id '{state_id}' has expired"));
+        }
         if let Some(s) = ttl_secs {
-            rec.expires_at_ts = Some(unix_secs().saturating_add(s.max(1)));
+            rec.expires_at_ts = Some(now.saturating_add(s.max(1)));
         }
         if let Some(lbl) = label {
             if !lbl.trim().is_empty() {
@@ -2012,8 +2023,10 @@ impl BatchScheduler {
     pub fn list_pinned_states(&self) -> Vec<(String, Option<String>, usize, u64, Option<u64>)> {
         let mut st = self.states.lock().unwrap();
         self.reap_expired_states_locked(&mut st);
+        let now = unix_secs();
         let mut out: Vec<_> = st
             .values()
+            .filter(|r| !Self::state_is_expired(r, now))
             .map(|r| {
                 (
                     r.state_id.clone(),
@@ -2102,9 +2115,10 @@ impl BatchScheduler {
         let t0 = Instant::now();
         let mut st = self.states.lock().unwrap();
         self.reap_expired_states_locked(&mut st);
+        let now = unix_secs();
         let (prefix_hashes, tokens, unaligned_tail, kv_salt, expires_at_ts, label) =
             match st.get(src_state_id) {
-                Some(rec) => (
+                Some(rec) if !Self::state_is_expired(rec, now) => (
                     rec.prefix_hashes.clone(),
                     rec.tokens.clone(),
                     rec.unaligned_tail.clone(),
@@ -2112,7 +2126,7 @@ impl BatchScheduler {
                     rec.expires_at_ts,
                     rec.label.clone(),
                 ),
-                None => return Err(StatePinError::NotFound(src_state_id.to_string())),
+                _ => return Err(StatePinError::NotFound(src_state_id.to_string())),
             };
         let (new_id, n_toks, _) = self.register_state_chain_locked(
             &mut st,
@@ -2134,7 +2148,10 @@ impl BatchScheduler {
     pub fn get_state_tokens(&self, state_id: &str) -> Option<Vec<i32>> {
         let mut st = self.states.lock().unwrap();
         self.reap_expired_states_locked(&mut st);
-        st.get(state_id).map(|r| r.tokens.clone())
+        let now = unix_secs();
+        st.get(state_id)
+            .filter(|r| !Self::state_is_expired(r, now))
+            .map(|r| r.tokens.clone())
     }
 
     /// Stores the `< 128`-token unaligned tail alongside a resident state handle so `state_id` reuse
@@ -2158,7 +2175,9 @@ impl BatchScheduler {
     pub fn get_state_tokens_tail_and_salt(&self, state_id: &str) -> Option<(Vec<i32>, Vec<i32>, u64)> {
         let mut st = self.states.lock().unwrap();
         self.reap_expired_states_locked(&mut st);
+        let now = unix_secs();
         st.get(state_id)
+            .filter(|r| !Self::state_is_expired(r, now))
             .map(|r| (r.tokens.clone(), r.unaligned_tail.clone(), r.kv_salt))
     }
 
@@ -2239,20 +2258,30 @@ impl BatchScheduler {
         pin_state: bool,
     ) -> Result<(String, usize), StatePinError> {
         let n_blocks = imported_state_block_count(&tokens, pts);
-        if !pin_state {
-            // No resident handle is created; pages enter the unpinned prefix cache only.
-            let hashes = {
-                let mut p = self.kv_pool.lock().unwrap();
-                p.install_imported_prefix_chain(&tokens, pts, snap_id, false)
-            };
-            let id = self.next_state_id();
-            return Ok((id, hashes.len() * PREFIX_BLOCK_TOKENS));
-        }
         if n_blocks == 0 {
             self.kv_pool.lock().unwrap().abort_import_pages(pts, snap_id);
             return Err(StatePinError::InvalidRequest(
                 "snapshot has zero importable prefix blocks".into(),
             ));
+        }
+        if !pin_state {
+            // No resident handle is created; pages enter the unpinned prefix cache only.
+            let hashes = {
+                let mut p = self.kv_pool.lock().unwrap();
+                if let Err(msg) = p.can_install_imported_prefix_chain(&tokens, n_blocks) {
+                    p.abort_import_pages(pts, snap_id);
+                    return Err(StatePinError::InvalidRequest(msg));
+                }
+                p.install_imported_prefix_chain(&tokens, pts, snap_id, false)
+            };
+            if hashes.len() != n_blocks {
+                return Err(StatePinError::InvalidRequest(format!(
+                    "snapshot import installed only {}/{n_blocks} prefix blocks",
+                    hashes.len()
+                )));
+            }
+            let id = self.next_state_id();
+            return Ok((id, hashes.len() * PREFIX_BLOCK_TOKENS));
         }
 
         // Pre-compute the exact hash chain that `install_imported_prefix_chain` will install so
@@ -2260,6 +2289,7 @@ impl BatchScheduler {
         let incoming_hashes = compute_state_prefix_hashes(&tokens, n_blocks);
         let incoming_tokens = incoming_hashes.len() * PREFIX_BLOCK_TOKENS;
         let mut st = self.states.lock().unwrap();
+        self.reap_expired_states_locked(&mut st);
         let ledger = state_budget_entries(&st);
         let protected = self.protected_state_ids(None);
         let plan = match plan_state_pin_eviction(
@@ -2278,16 +2308,29 @@ impl BatchScheduler {
                 return Err(e);
             }
         };
-        self.log_state_pin_evictions(&plan, incoming_tokens);
-
         let hashes = {
             let mut p = self.kv_pool.lock().unwrap();
+            // Fail closed BEFORE evicting any existing state if any incoming block collides
+            // with a quarantined (`tainted`) or distinct resident prefix block.
+            if let Err(msg) = p.can_install_imported_prefix_chain(&tokens, n_blocks) {
+                p.abort_import_pages(pts, snap_id);
+                return Err(StatePinError::InvalidRequest(msg));
+            }
+            self.log_state_pin_evictions(&plan, incoming_tokens);
             for victim in &plan.evictions {
                 if let Some(old) = st.remove(victim) {
                     p.unpin_prefix_chain(&old.prefix_hashes);
                 }
             }
-            p.install_imported_prefix_chain(&tokens, pts, snap_id, true)
+            let installed = p.install_imported_prefix_chain(&tokens, pts, snap_id, true);
+            if installed.len() != n_blocks {
+                p.unpin_prefix_chain(&installed);
+                return Err(StatePinError::InvalidRequest(format!(
+                    "snapshot import installed only {}/{n_blocks} prefix blocks",
+                    installed.len()
+                )));
+            }
+            installed
         };
         let n_toks = hashes.len() * PREFIX_BLOCK_TOKENS;
         let aligned = tokens[..n_toks].to_vec();
@@ -3680,5 +3723,74 @@ mod tests {
         drop(short_lease);
         drop(lease);
         assert_eq!(sched.ultra_long_inflight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_commit_imported_state_rejects_tainted_prefix_block_without_empty_handle() {
+        let sched = BatchScheduler::new(ServerConfig {
+            max_concurrency: 4,
+            max_kv_pages: 512,
+            ..ServerConfig::default()
+        });
+        let tokens: Vec<i32> = (100..100 + PREFIX_BLOCK_TOKENS as i32).collect();
+        let (pts1, snap1) = sched.alloc_import_state_pages(1).expect("alloc 1");
+        let (sid1, n1) = sched
+            .commit_imported_state(tokens.clone(), &pts1, snap1, true)
+            .expect("initial import must succeed");
+        assert_eq!(n1, PREFIX_BLOCK_TOKENS);
+
+        let mut prompt = tokens.clone();
+        prompt.push(999);
+        let sp = SamplingParams::normalized(
+            0.0, 1.0, 0, None, 16, false, None, None, Vec::new(), &ThinkingGuardConfig::default(),
+        );
+        let lease = sched.acquire_slot(&sp, &prompt).expect("acquire slot");
+        assert_eq!(lease.prefix_match.matched_blocks, 1);
+        {
+            let mut p = sched.kv_pool.lock().unwrap();
+            p.taint_and_purge_slot_prefixes(lease.slot_id);
+        }
+        drop(lease);
+
+        let used_before = sched.kv_pool.lock().unwrap().used_pages();
+        let handles_before = sched.states.lock().unwrap().len();
+        let (pts2, snap2) = sched.alloc_import_state_pages(1).expect("alloc 2");
+        let err = sched
+            .commit_imported_state(tokens, &pts2, snap2, true)
+            .expect_err("re-importing tainted block must fail closed");
+        assert!(matches!(err, StatePinError::InvalidRequest(ref m) if m.contains("tainted")));
+        assert_eq!(sched.states.lock().unwrap().len(), handles_before);
+        assert_eq!(sched.kv_pool.lock().unwrap().used_pages(), used_before);
+        assert!(sched.unload_state(&sid1).is_ok());
+    }
+
+    #[test]
+    fn test_expired_export_leased_state_blocks_reuse_fork_and_renewal() {
+        let sched = BatchScheduler::new(ServerConfig {
+            max_concurrency: 4,
+            max_kv_pages: 512,
+            ..ServerConfig::default()
+        });
+        let tokens: Vec<i32> = (500..500 + PREFIX_BLOCK_TOKENS as i32).collect();
+        let (pts, snap) = sched.alloc_import_state_pages(1).expect("alloc");
+        let (sid, _) = sched
+            .commit_imported_state(tokens, &pts, snap, true)
+            .expect("commit");
+        sched
+            .set_state_ttl_and_label(&sid, Some(60), Some("live".into()))
+            .expect("set ttl");
+        let export_lease = sched.get_state_export_lease(&sid).expect("export lease");
+        sched.states.lock().unwrap().get_mut(&sid).unwrap().expires_at_ts = Some(0);
+
+        assert!(sched.get_state_tokens(&sid).is_none());
+        assert!(sched.get_state_tokens_tail_and_salt(&sid).is_none());
+        assert!(sched.renew_state_pin(&sid, Some(300), None).is_err());
+        assert!(sched.set_state_ttl_and_label(&sid, Some(300), None).is_err());
+        assert!(matches!(sched.fork_state(&sid), Err(StatePinError::NotFound(_))));
+        assert!(sched.get_state_export_lease(&sid).is_err());
+        assert!(sched.list_pinned_states().is_empty());
+        assert!(sched.kv_pool.lock().unwrap().used_pages() >= 5);
+        drop(export_lease);
+        assert_eq!(sched.reap_expired_states(), 1);
     }
 }

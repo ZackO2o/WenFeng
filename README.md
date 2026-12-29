@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
-  <img src="https://img.shields.io/badge/Tests-276%2F276_PASS-3b82f6?style=flat-square" alt="276/276 Tests" />
+  <img src="https://img.shields.io/badge/Tests-284%2F284_PASS-3b82f6?style=flat-square" alt="284/284 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -47,10 +47,11 @@ Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in
 |---|---:|---|
 | **Single-User Output (Lossless)** | **JSON `316` · Code `100` · Writing `71 tok/s`** | Instant structured JSON/table output, smooth code generation and prose — 100% target-verified lossless. |
 | **Team / Multi-User Scaling (Code)** | **`152` (`1u`) · `221` (`2u`) · `292` (`4u`) · `462 tok/s` (`8u`)** | Cleanly serves 8 concurrent developers or parallel coding agents at **`462 tok/s`** combined with zero drops. |
+| **Mixed Long-Context Concurrency** | **`200K+32K`: `122 tok/s` · `2×128K`: `114 tok/s`** | Proportional 48-SM split-K + SP4 prefill interleaving keeps concurrent interactive TTFT at **`0.40–0.55 s`** during `64K` prefills. |
 | **Reading Long Codebases (Cold Input)** | **`32K` in `2.0 s` · `131K` in `7.7 s` · `262K` in `15.8 s`** | Cold input throughput up to **`17.0K tok/s`**; repeat reads of cached prompts respond in **`6–21 ms`**. |
 | **Long-Context Accuracy** | **`24 / 24` recall (`16K–131K`) · `0` NaN/Inf** | Full long-context retrieval across every depth (`16K`, `32K`, `65K`, `131K`), exact native log-likelihood (`short 1.2957` / `32K 0.5546`). |
 | **4 Users × 16K Heavy Mixed Load** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion across all 4 simultaneous long-prompt streams with smooth, stall-free streaming. |
-| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` crashes · `0 MiB` swap** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% repeatable output, `276/276` unit tests PASS, `16/16` live API checks PASS. |
+| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` crashes · `0 MiB` swap** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% repeatable output, **`284/284`** unit tests PASS, **`271/271`** zero-spill CUDA kernels. |
 
 ---
 
@@ -63,7 +64,7 @@ Requires **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibver
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. Build, run all 276 unit tests, and audit zero-spill CUDA kernels (271/271)
+# 2. Build, run all 284 unit tests, and audit zero-spill CUDA kernels (271/271)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
