@@ -5113,22 +5113,110 @@ fn is_automated_context_injection(m: &ChatMessage) -> bool {
         || tr.contains("time_context")
 }
 
+/// True when the token prefix before `start` already contains a 4-digit date/year component
+/// followed by `-`/`/` separators (so month/day fields of `2026-12-29` fold, while `x-10`
+/// or negative coordinates stay significant).
+fn has_date_prefix(chars: &[char], start: usize) -> bool {
+    let mut j = start;
+    while j > 0 && (chars[j - 1].is_ascii_digit() || matches!(chars[j - 1], '-' | '/')) {
+        j -= 1;
+    }
+    let mut run = 0usize;
+    for &c in &chars[j..start] {
+        if c.is_ascii_digit() {
+            run += 1;
+            if run >= 4 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+/// Returns true when an ASCII digit run `chars[start..end]` is a volatile counter/timestamp
+/// component (filename suffix, date/time field, epoch-like id) rather than a significant short
+/// numeric argument (click coordinates, ports, page indices).
+fn loop_digit_run_is_volatile(chars: &[char], start: usize, end: usize) -> bool {
+    let len = end - start;
+    let prev = start.checked_sub(1).and_then(|i| chars.get(i)).copied();
+    let next = chars.get(end).copied();
+    let next2 = chars.get(end + 1).copied();
+    // Long ids/epochs are inherently rotating.
+    if len >= 10 {
+        return true;
+    }
+    // ISO date/time components: `2026-12-29`, `16:31:00`, `16:31`, `2026/12/29`.
+    let date_sep = |c: char| matches!(c, '-' | '/');
+    if len == 4 {
+        if let (Some(sep), Some(d)) = (next, next2) {
+            if date_sep(sep) && d.is_ascii_digit() {
+                return true;
+            }
+        }
+    }
+    if len <= 2 && next == Some(':') && next2.is_some_and(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if len <= 2 && prev == Some(':') {
+        return true;
+    }
+    if len <= 2 && prev.is_some_and(date_sep) && has_date_prefix(chars, start) {
+        return true;
+    }
+    // Filename counters: `rdp62061.png`, `file_20261229.log`, `shot-1234.png`; short
+    // `page_1.png` / `img_001.png` stay distinct.
+    let before_ext = next == Some('.') && next2.is_some_and(|c| c.is_ascii_alphabetic());
+    if before_ext && len >= 4 {
+        return true;
+    }
+    if before_ext && len >= 3 && prev.is_some_and(|c| c.is_ascii_alphabetic()) {
+        return true;
+    }
+    // Counter attached to an alphanumeric identifier.
+    if len >= 4
+        && (prev.is_some_and(|c| c.is_ascii_alphabetic())
+            || next.is_some_and(|c| c.is_ascii_alphabetic()))
+    {
+        return true;
+    }
+    // Underscore-prefixed long counter (`file_20261229`) but keep `case_0001` / `img_001` distinct.
+    if len >= 5 && prev == Some('_') {
+        return true;
+    }
+    false
+}
+
 /// Normalizes a tool-call or assistant-reply signature for cross-turn loop comparison:
-/// collapses ASCII digit runs (`0-9+` -> `#`) and whitespace runs so repeating identical commands
-/// with rotating timestamps/temp filenames (e.g. `rdp62061.png` vs `rdp62062.png`) are caught
-/// while genuinely distinct commands/files stay distinct.
+/// collapses whitespace runs and *volatile* digit runs (rotating timestamps and filename/temp
+/// counters such as `rdp62061.png` vs `rdp62062.png`) while keeping short significant numeric
+/// arguments (click coordinates, ports, page indices) distinct, so normal numeric iteration is
+/// not misclassified as a loop.
 fn normalize_loop_sig(s: &str) -> String {
+    let chars: Vec<char> = s.trim().chars().collect();
     let mut out = String::with_capacity(s.len().min(2048));
-    let mut in_digits = false;
     let mut in_ws = false;
-    for ch in s.trim().chars() {
+    let mut i = 0usize;
+    while i < chars.len() {
         if out.len() >= 2048 {
             break;
         }
+        let ch = chars[i];
         if ch.is_ascii_digit() {
-            if !in_digits {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            if loop_digit_run_is_volatile(&chars, start, i) {
                 out.push('#');
-                in_digits = true;
+            } else {
+                for &d in &chars[start..i] {
+                    if out.len() >= 2048 {
+                        break;
+                    }
+                    out.push(d);
+                }
             }
             in_ws = false;
         } else if ch.is_whitespace() {
@@ -5136,11 +5224,11 @@ fn normalize_loop_sig(s: &str) -> String {
                 out.push(' ');
                 in_ws = true;
             }
-            in_digits = false;
+            i += 1;
         } else {
             out.push(ch);
-            in_digits = false;
             in_ws = false;
+            i += 1;
         }
     }
     out
@@ -14671,5 +14759,75 @@ mod tests {
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{}}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":null,"name":"x"}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"custom"}]}"#), false).unwrap_err().0, "tools");
+    }
+
+    #[test]
+    fn test_loop_digit_normalization_is_context_aware() {
+        // Volatile timestamps / filename counters still normalize equal.
+        assert_eq!(
+            normalize_loop_sig("click --out rdp62061.png"),
+            normalize_loop_sig("click --out rdp62062.png")
+        );
+        assert_eq!(
+            normalize_loop_sig("run --since 2026-12-29 16:31:00"),
+            normalize_loop_sig("run --since 2026-12-30 17:32:01")
+        );
+        assert_eq!(
+            normalize_loop_sig("run --since 2026/12/29"),
+            normalize_loop_sig("run --since 2026/12/30")
+        );
+        assert_eq!(normalize_loop_sig("id=1798536633000"), normalize_loop_sig("id=1798536699000"));
+        // Short significant numeric arguments stay distinct.
+        assert_ne!(normalize_loop_sig("click x=100 y=200"), normalize_loop_sig("click x=110 y=200"));
+        assert_ne!(normalize_loop_sig("click x=1920 y=1080"), normalize_loop_sig("click x=1930 y=1080"));
+        assert_ne!(normalize_loop_sig("open page_1.png"), normalize_loop_sig("open page_2.png"));
+        assert_ne!(normalize_loop_sig("open port=8001"), normalize_loop_sig("open port=8002"));
+        assert_ne!(normalize_loop_sig("sleep 1"), normalize_loop_sig("sleep 2"));
+        assert_ne!(normalize_loop_sig("open case_0001"), normalize_loop_sig("open case_0002"));
+        // Whitespace folding is unchanged.
+        assert_eq!(normalize_loop_sig("a   b\tc"), normalize_loop_sig("a b c"));
+
+        let mk_asst = |d: &str| {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(d.to_string());
+            a
+        };
+        let mk_cmd = |cmd: &str| {
+            format!("<｜DSML｜function_calls><｜DSML｜invoke name=\"run_command\"><｜DSML｜parameter name=\"cmd\" string=\"true\">{cmd}</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>")
+        };
+
+        // Legitimate numeric-only iteration (click x=100..140) must NOT trigger the guard.
+        let mut numeric_msgs = vec![ChatMessage::text("user", "Click each list item")];
+        for k in 0..5 {
+            let d = format!(
+                "<｜DSML｜function_calls><｜DSML｜invoke name=\"click\"><｜DSML｜parameter name=\"x\" string=\"false\">{}</｜DSML｜parameter><｜DSML｜parameter name=\"y\" string=\"false\">200</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>",
+                100 + k * 10
+            );
+            numeric_msgs.push(mk_asst(&d));
+            numeric_msgs.push(ChatMessage::text("tool", "clicked"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&numeric_msgs), CrossTurnLoopAction::None);
+
+        // Rotating temp filenames still trigger (intended target of c4e2220).
+        let mut rot_msgs = vec![ChatMessage::text("user", "Click RDP")];
+        for k in 1..=5 {
+            rot_msgs.push(mk_asst(&mk_cmd(&format!("click --out rdp6206{k}.png"))));
+            rot_msgs.push(ChatMessage::text("tool", "clicked"));
+        }
+        assert!(matches!(
+            detect_cross_turn_tool_loop(&rot_msgs),
+            CrossTurnLoopAction::Break { period: 1, cycles: 5, .. }
+        ));
+
+        // Rotating timestamps in tool args still trigger.
+        let mut ts_msgs = vec![ChatMessage::text("user", "Wait for the event")];
+        for k in 1..=5 {
+            ts_msgs.push(mk_asst(&mk_cmd(&format!("tail --since 2026-12-29 16:3{k}:00"))));
+            ts_msgs.push(ChatMessage::text("tool", "no events"));
+        }
+        assert!(matches!(
+            detect_cross_turn_tool_loop(&ts_msgs),
+            CrossTurnLoopAction::Break { period: 1, cycles: 5, .. }
+        ));
     }
 }
