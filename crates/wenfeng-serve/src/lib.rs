@@ -6828,6 +6828,14 @@ fn write_anthropic_sse(stream: &mut TcpStream, event: &str, data: &str) -> std::
 /// `/v1/messages` and `/v1/messages/count_tokens` so token counts include `tool_use`, `tool_result`
 /// with `is_error` / multimodal images, `thinking`, and `image` blocks accurately).
 fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatMessage>, String> {
+    parse_anthropic_messages_with_budget(val, has_vision, &mut ImageBudget::new())
+}
+
+fn parse_anthropic_messages_with_budget(
+    val: &JsonVal,
+    has_vision: bool,
+    img_budget: &mut ImageBudget,
+) -> Result<Vec<ChatMessage>, String> {
     let mut messages = Vec::new();
     if let Some(sys_s) = val.get("system") {
         let stxt = extract_content_text(Some(sys_s));
@@ -6835,7 +6843,6 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
             messages.push(ChatMessage::text("system", stxt));
         }
     }
-    let mut img_budget = ImageBudget::new();
     let vc = VisionConfig::default();
     if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
         for m in arr {
@@ -6854,6 +6861,7 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
                             return Err("Image/vision inputs are not supported by this deployment (vision tensors not loaded; modalities: [\"text\"]).".into());
                         }
                         img_budget.reserve_images(1)?;
+                        img_budget.reserve_raw_bytes(estimate_image_source_raw_bytes(&src))?;
                         let prep = prepare_image(&src, &vc)?;
                         img_budget.record_prepared(std::slice::from_ref(&prep))?;
                         if !content.is_empty() {
@@ -6883,7 +6891,7 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
                         "tool_result" => {
                             let tid = blk.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let is_err = blk.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
-                            let (mut body_txt, tr_imgs) = extract_multimodal_content_budget(blk.get("content"), has_vision, &mut img_budget)?;
+                            let (mut body_txt, tr_imgs) = extract_multimodal_content_budget(blk.get("content"), has_vision, img_budget)?;
                             if is_err {
                                 if body_txt.is_empty() {
                                     body_txt = "[Error] Tool execution failed.".to_string();
@@ -14894,5 +14902,15 @@ mod tests {
                 .unwrap_err()
                 .contains("raw image bytes")
         );
+
+        // #126: Anthropic top-level `image` blocks must also honor the pre-decode raw byte budget.
+        let anth_big = format!(
+            r#"{{"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{}"}}}}]}}]}}"#,
+            "A".repeat(4000)
+        );
+        let anth_val = parse_json(&anth_big).unwrap();
+        let mut anth_budget = ImageBudget::with_limits(64, 1_000_000).with_raw_byte_limit(1024);
+        let anth_err = parse_anthropic_messages_with_budget(&anth_val, true, &mut anth_budget).unwrap_err();
+        assert!(anth_err.contains("raw image bytes"), "unexpected err: {anth_err}");
     }
 }
