@@ -56,6 +56,8 @@
 
 ## 빠른 시작
 
+요구 사항: **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, `libibverbs-dev`, `liburing-dev`.
+
 ```bash
 # 1. 공식 가중치를 Node 0 에만 다운로드 (Worker 는 0 GiB)
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
@@ -67,7 +69,9 @@ RUSTFLAGS="-D warnings" cargo test --release --workspace
 
 # 3. 4노드 클러스터 실행 & 내장 벤치마크
 export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100.13
-./scripts/launch_cluster.sh check-fw && ./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
+./scripts/launch_cluster.sh check-fw
+./scripts/launch_cluster.sh tune
+./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite all
 ```
 

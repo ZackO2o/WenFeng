@@ -56,6 +56,8 @@
 
 ## クイックスタート
 
+要件：**Rust `>= 1.80`**、**CUDA Toolkit `>= 13.0` (`sm_121a`)**、`libibverbs-dev`、`liburing-dev`。
+
 ```bash
 # 1. 公式重みを Node 0 のみにダウンロード（Worker は 0 GiB）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
@@ -67,7 +69,9 @@ RUSTFLAGS="-D warnings" cargo test --release --workspace
 
 # 3. 4 ノード起動 & 内蔵ベンチマーク
 export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100.13
-./scripts/launch_cluster.sh check-fw && ./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
+./scripts/launch_cluster.sh check-fw
+./scripts/launch_cluster.sh tune
+./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite all
 ```
 

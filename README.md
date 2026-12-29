@@ -81,7 +81,7 @@ export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.
 ### Useful Options &amp; Hot-Plug LoRA
 
 - **KV Cache Capacity**: Default paged KV pool is `131,072` pages per node (**`3.36M` tokens**). Set `WENFENG_KV_PAGES=262144` (or `--kv-pages 262144`) to expand to **`6.71M` hot tokens** — details in [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md).
-- **CLI Subcommands &amp; Toggles**: `wenfeng` ships `serve`, `worker`, `swarm`, `inspect`, `plan-memory`, `probe`, `bench`, and `audit-sass`. Key performance toggles `WENFENG_SEG_GRAPH=1` (CUDA Graph decode) and `WENFENG_SPEC_MEM=1` (lossless draft memory) are enabled by default (`0` to disable).
+- **CLI Subcommands &amp; Toggles**: `wenfeng` ships `serve`, `worker`, `swarm`, `inspect`, `plan-memory`, `probe`, `bench`, and `audit-sass`, plus diagnostic `bench-ring4` and `bench-engram`. Key performance toggles `WENFENG_SEG_GRAPH=1` (CUDA Graph decode) and `WENFENG_SPEC_MEM=1` (lossless draft memory) are enabled by default (`0` to disable).
 - **Hot-Plug LoRA / Zero-Restart Baking**:
 ```bash
 # Load a PEFT LoRA adapter live without restarting

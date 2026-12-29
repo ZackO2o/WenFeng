@@ -82,7 +82,7 @@ export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.
 
 - **上下文缓存池**：默认单节点 `131,072` 页（**`3.36M` tokens**）；设置 `WENFENG_KV_PAGES=262144` 可扩展至 **`6.71M` 热 tokens**，详见 [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md)。
 - **不停机挂载 LoRA / 29 秒零反向传播烘焙**：详见 [tools/wenfeng-lora-trainer/](tools/wenfeng-lora-trainer/)。
-- **安全建议**：四节点请保持一致的 NVIDIA 驱动、CUDA 与 ConnectX-7 固件（`check-fw` 自动检查）；公网部署请绑定 `HTTP_HOST=127.0.0.1` 走反代，或配置 `WENFENG_API_KEY` / `WENFENG_ADMIN_KEY`（详见 [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md)）。
+- **安全建议**：四节点请保持一致的 NVIDIA 驱动、CUDA 与 ConnectX-7 固件（`check-fw` 自动检查）；公网部署请绑定 `HTTP_HOST=127.0.0.1` 走反代，或配置 `WENFENG_API_KEY` / `WENFENG_ADMIN_KEY` / `WENFENG_PLUGIN_ROOT` / `WENFENG_STATE_HMAC_KEY`（详见 [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md)）。
 
 ---
 
