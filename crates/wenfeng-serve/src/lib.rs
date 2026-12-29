@@ -3417,15 +3417,19 @@ fn configure_tools_for_request(
         let had_prior_tools = messages
             .iter()
             .any(|m| m.role == "tool" || m.dsml_calls.is_some() || !m.tool_call_ids.is_empty());
-        if tc_mode == ToolChoiceMode::None || had_prior_tools || explicit_empty_tools {
-            inject_system_note(
-                messages,
-                "Tool calling is disabled for this turn (tool_choice=\"none\", no tools available). Do NOT call or simulate any tools and do NOT output tool_calls JSON, XML <invoke>, or DSML tags; directly explain in plain text if a requested action requires unavailable tools.",
-            );
-        } else if matches!(tc_mode, ToolChoiceMode::Required | ToolChoiceMode::Function(_)) {
+        // An explicit `required`/named choice is unsatisfiable whenever no local tools are
+        // callable, including when the client sent `tools: []` or this is a no-tools follow-up.
+        // Pick that note BEFORE the `tool_choice="none"`/`explicit_empty_tools` branch so
+        // `{"tools":[],"tool_choice":"required"}` does not claim the client requested `"none"`.
+        if matches!(tc_mode, ToolChoiceMode::Required | ToolChoiceMode::Function(_)) {
             inject_system_note(
                 messages,
                 "No locally callable tools are available for this request (hosted/built-in tools are not executed by this server). The requested tool_choice cannot be satisfied; do NOT call or simulate any tools, and explain in plain text that the requested tool is unavailable.",
+            );
+        } else if tc_mode == ToolChoiceMode::None || had_prior_tools || explicit_empty_tools {
+            inject_system_note(
+                messages,
+                "Tool calling is disabled for this turn (tool_choice=\"none\", no tools available). Do NOT call or simulate any tools and do NOT output tool_calls JSON, XML <invoke>, or DSML tags; directly explain in plain text if a requested action requires unavailable tools.",
             );
         }
         return (false, Vec::new());
@@ -15215,6 +15219,27 @@ mod tests {
         let mut msgs4 = vec![ChatMessage::text("user", "search")];
         let (has_t4, _) = configure_tools_for_request(&req_empty_req, &mut msgs4);
         assert!(!has_t4 && msgs4[0].content.contains("No locally callable tools are available"));
+        // #135: `tools: []` + required/named must also get the "cannot be satisfied" note,
+        // never the `tool_choice="none"` note (the empty array itself is not a `"none"` request).
+        let req_empty_arr_req = v(r#"{"tools":[],"tool_choice":"required"}"#);
+        let mut msgs5 = vec![ChatMessage::text("user", "search")];
+        let (has_t5, _) = configure_tools_for_request(&req_empty_arr_req, &mut msgs5);
+        assert!(!has_t5);
+        assert!(msgs5[0].content.contains("No locally callable tools are available"));
+        assert!(!msgs5[0].content.contains("tool_choice=\"none\""));
+        let req_empty_arr_named = v(r#"{"tools":[],"tool_choice":{"type":"function","function":{"name":"get_weather"}}}"#);
+        let mut msgs6 = vec![ChatMessage::text("user", "weather")];
+        let (has_t6, _) = configure_tools_for_request(&req_empty_arr_named, &mut msgs6);
+        assert!(!has_t6);
+        assert!(msgs6[0].content.contains("No locally callable tools are available"));
+        assert!(!msgs6[0].content.contains("tool_choice=\"none\""));
+        // Plain `tools: []` remains a request to disable local tool calling for this turn.
+        let req_empty_arr_auto = v(r#"{"tools":[]}"#);
+        let mut msgs7 = vec![ChatMessage::text("user", "hi")];
+        let (has_t7, _) = configure_tools_for_request(&req_empty_arr_auto, &mut msgs7);
+        assert!(!has_t7);
+        assert!(msgs7[0].content.contains("Tool calling is disabled for this turn"));
+        assert!(!msgs7[0].content.contains("No locally callable tools are available"));
 
         // Malformed & unknown typed tools fail closed with 400 (#118).
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[123]}"#), false).unwrap_err().0, "tools");
