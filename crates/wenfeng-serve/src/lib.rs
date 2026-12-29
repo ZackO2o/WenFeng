@@ -4176,6 +4176,31 @@ fn validate_sampling_request_ex(
             ));
         }
     }
+    // #141: A named `tool_choice` must name a tool that is actually present in `tools`.
+    // Otherwise the prompt asks the model to invoke an absent function and the model may
+    // substitute a different provided tool (or hallucinate an unlisted name).
+    if let ToolChoiceMode::Function(name) = parse_tool_choice(val) {
+        let matches_tool = val
+            .get("tools")
+            .and_then(|v| v.as_arr())
+            .is_some_and(|arr| {
+                arr.iter().any(|it| {
+                    let Some(raw_name) = tool_raw_name(it) else {
+                        return false;
+                    };
+                    let fn_val = it.get("function").unwrap_or(it);
+                    let ns_val = it.get("namespace").or_else(|| fn_val.get("namespace"));
+                    name.as_str() == raw_name
+                        || name == qualified_tool_name(raw_name, ns_val)
+                })
+            });
+        if !matches_tool {
+            return Err((
+                "tool_choice",
+                "named tool_choice must match a locally callable tool in 'tools'",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -15357,6 +15382,25 @@ mod tests {
         assert_eq!(validate_sampling_request(&req_empty_arr_named, false).unwrap_err().0, "tool_choice");
         assert_eq!(validate_sampling_request(&req_bi_req, false).unwrap_err().0, "tool_choice");
         assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search"}],"tool_choice":"auto"}"#), false).is_ok());
+        // #141: a named tool_choice must exist in tools (raw name or namespace-qualified name).
+        let named_ok = v(r#"{"tools":[{"type":"function","function":{"name":"get_weather"}}],"tool_choice":{"type":"function","function":{"name":"get_weather"}}}"#);
+        assert!(validate_sampling_request(&named_ok, false).is_ok());
+        let named_bad = v(r#"{"tools":[{"type":"function","function":{"name":"get_weather"}}],"tool_choice":{"type":"function","function":{"name":"delete_file"}}}"#);
+        assert_eq!(validate_sampling_request(&named_bad, false).unwrap_err().0, "tool_choice");
+        let anth_named_ok = v(r#"{"tools":[{"name":"get_weather"}],"tool_choice":{"type":"tool","name":"get_weather"}}"#);
+        assert!(validate_sampling_request(&anth_named_ok, false).is_ok());
+        let anth_named_bad = v(r#"{"tools":[{"name":"get_weather"}],"tool_choice":{"type":"tool","name":"delete_file"}}"#);
+        assert_eq!(validate_sampling_request(&anth_named_bad, false).unwrap_err().0, "tool_choice");
+        let ns_named = v(r#"{"tools":[{"type":"function","namespace":{"name":"inventory"},"function":{"name":"lookup"}}],"tool_choice":{"type":"function","function":{"name":"inventory::lookup"}}}"#);
+        assert!(validate_sampling_request(&ns_named, false).is_ok());
+        let ns_raw = v(r#"{"tools":[{"type":"function","namespace":{"name":"inventory"},"function":{"name":"lookup"}}],"tool_choice":{"type":"function","function":{"name":"lookup"}}}"#);
+        assert!(validate_sampling_request(&ns_raw, false).is_ok());
+        let ns_bad = v(r#"{"tools":[{"type":"function","namespace":{"name":"inventory"},"function":{"name":"lookup"}}],"tool_choice":{"type":"function","function":{"name":"missing"}}}"#);
+        assert_eq!(validate_sampling_request(&ns_bad, false).unwrap_err().0, "tool_choice");
+        let resp_named = v(r#"{"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}],"tool_choice":{"type":"function","name":"get_weather"}}"#);
+        assert!(validate_sampling_request(&resp_named, false).is_ok());
+        let resp_bad = v(r#"{"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}],"tool_choice":{"type":"function","name":"delete_file"}}"#);
+        assert_eq!(validate_sampling_request(&resp_bad, false).unwrap_err().0, "tool_choice");
 
         // Malformed & unknown typed tools fail closed with 400 (#118).
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[123]}"#), false).unwrap_err().0, "tools");
