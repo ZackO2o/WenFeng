@@ -5353,19 +5353,134 @@ fn summarize_dsml_tool_names(dsml_slices: &[&str]) -> String {
     }
 }
 
+/// Recognizes synthetic `role: "user"` image follow-ups injected right after a `role: "tool"`
+/// response (the standard OpenAI Chat Completions workaround for `read_image`/screenshot tools)
+/// without misclassifying genuine human image uploads after an `assistant` reply.
+fn is_tool_image_followup(messages: &[ChatMessage], idx: usize) -> bool {
+    let m = &messages[idx];
+    if m.role != "user" || m.images.is_empty() {
+        return false;
+    }
+    let mut prev_is_tool = false;
+    for prev in messages[..idx].iter().rev() {
+        if matches!(prev.role.as_str(), "system" | "developer") || is_automated_context_injection(prev) {
+            continue;
+        }
+        prev_is_tool = prev.role == "tool";
+        break;
+    }
+    if !prev_is_tool {
+        return false;
+    }
+    let clean = m.content.replace(IMG_SENTINEL, "");
+    let tr = clean.trim();
+    tr.is_empty()
+        || tr.starts_with("<tool_result")
+        || tr.starts_with("<tool_response")
+        || tr.starts_with("[image")
+        || tr.starts_with("Image")
+        || tr.starts_with("Attached image")
+        || tr.starts_with("Here is the image")
+        || tr.starts_with("Screenshot")
+        || tr.starts_with("读取图片")
+        || (tr.len() <= 256 && !tr.contains('?') && !tr.contains('？'))
+}
+
+/// Recognizes pure continuation / post-restart recovery nudges (e.g. `"继续"`, `"continue"`,
+/// harness interrupt notices) that carry no new task instructions, so resuming an interrupted
+/// session preserves prior loop detection instead of resetting the cycle counter to zero.
+fn is_resume_or_interrupt_nudge(m: &ChatMessage) -> bool {
+    if m.role != "user" || !m.images.is_empty() {
+        return false;
+    }
+    let tr = m.content.trim();
+    if tr.is_empty() || tr.len() > 512 {
+        return false;
+    }
+    let core = tr.trim_end_matches(|c: char| matches!(c, '.' | '!' | '。' | '！' | '~' | '…'));
+    if core.len() <= 96 {
+        if matches!(
+            core,
+            "继续"
+                | "请继续"
+                | "继续任务"
+                | "继续执行"
+                | "继续处理"
+                | "继续吧"
+                | "继续干"
+                | "重试"
+                | "重新尝试"
+                | "再试一次"
+                | "恢复"
+                | "恢复任务"
+        ) {
+            return true;
+        }
+        let low = core.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "continue"
+                | "please continue"
+                | "continue please"
+                | "continue task"
+                | "continue working"
+                | "continue from where you left off"
+                | "resume"
+                | "resume task"
+                | "keep going"
+                | "go on"
+                | "proceed"
+                | "retry"
+                | "try again"
+        ) {
+            return true;
+        }
+    }
+    let low = tr.to_ascii_lowercase();
+    let looks_like_notice = low.starts_with("[system")
+        || low.starts_with("<system")
+        || low.starts_with("[notice")
+        || low.starts_with("[retry")
+        || low.starts_with("[interrupt")
+        || low.starts_with("previous request")
+        || low.starts_with("the previous ")
+        || low.starts_with("request interrupted")
+        || low.starts_with("connection ")
+        || low.starts_with("stream ")
+        || tr.starts_with("上一轮")
+        || tr.starts_with("上次请求")
+        || tr.starts_with("连接中断")
+        || tr.starts_with("任务中断");
+    looks_like_notice
+        && (low.contains("interrupt")
+            || low.contains("aborted")
+            || low.contains("reset")
+            || low.contains("disconnect")
+            || low.contains("timeout")
+            || low.contains("retry")
+            || tr.contains("中断")
+            || tr.contains("重试")
+            || tr.contains("超时")
+            || tr.contains("断开"))
+}
+
 /// Detects cross-turn cyclic agent stagnation (both repeating tool calls with exact or
 /// digit-normalized arguments AND repeating identical assistant replies across consecutive HTTP
 /// turns where single-turn guards cannot see).
-/// Returns `Pivot` at cycles 3..=4 (p=2..=3) or 4 (p=1), and `Break` at cycles >= 5.
 fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction {
-    // Only trigger when the conversation is awaiting the model after tool/automated feedback
-    // (never immediately after a fresh genuine human `user` turn).
+    // Only trigger when the conversation is awaiting the model after tool/automated/resume feedback
+    // (never immediately after a fresh substantive human `user` turn).
     let mut saw_tool_or_auto = false;
-    for m in messages.iter().rev() {
+    for idx in (0..messages.len()).rev() {
+        let m = &messages[idx];
         if matches!(m.role.as_str(), "system" | "developer") {
             continue;
         }
-        if m.role == "tool" || is_automated_context_injection(m) {
+        if m.role == "tool"
+            || is_automated_context_injection(m)
+            || is_tool_image_followup(messages, idx)
+            || is_resume_or_interrupt_nudge(m)
+        {
             saw_tool_or_auto = true;
             continue;
         }
@@ -5380,10 +5495,18 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
     }
 
     let mut rev_sigs: Vec<(String, &str)> = Vec::with_capacity(32); // (normalized_sig, raw_dsml_for_names)
-    for m in messages.iter().rev() {
+    let mut skipped_short_asst = 0usize;
+    for idx in (0..messages.len()).rev() {
+        let m = &messages[idx];
         match m.role.as_str() {
             "tool" | "system" | "developer" => continue,
-            "user" if is_automated_context_injection(m) => continue,
+            "user"
+                if is_automated_context_injection(m)
+                    || is_tool_image_followup(messages, idx)
+                    || is_resume_or_interrupt_nudge(m) =>
+            {
+                continue;
+            }
             "assistant" => {
                 if let Some(dsml) = m.dsml_calls.as_deref() {
                     let trimmed = dsml.trim();
@@ -5401,6 +5524,11 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     if rev_sigs.len() >= 32 {
                         break;
                     }
+                } else if skipped_short_asst < 2 {
+                    // Empty or short truncated assistant turn left behind by a mid-stream restart
+                    // must not erase the preceding tool-call loop history.
+                    skipped_short_asst += 1;
+                    continue;
                 } else {
                     break;
                 }
@@ -5414,16 +5542,16 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
     rev_sigs.reverse();
     let n = rev_sigs.len();
 
-    // 1. Exact periodic cycle detection for periods p = 1..=8 (catches A->B->C->D period-4+
-    //    greedy limit cycles under CSA2/SWA-128 long contexts, not just p=1..=3!).
+    // 1. Exact periodic cycle detection for periods p = 1..=8 (catches p=2 `cmd <-> read_image`
+    //    and p=4+ `A->B->C->D` greedy limit cycles under CSA2/SWA-128 long contexts).
     for p in 1..=8usize {
         let (min_cycles, break_cycles) = if p == 1 {
             (4usize, 5usize)
-        } else if p <= 3 {
-            (3usize, 5usize)
+        } else if p == 2 {
+            (3usize, 4usize)
         } else {
-            // For p=4..=8, 2 exact back-to-back cycles (8..16 identical calls) is already a clear
-            // limit cycle -> Pivot immediately; 3 cycles (12..24 calls) -> hard Break!
+            // For p=3..=8, 2 exact back-to-back cycles (6..16 identical calls) is already a clear
+            // limit cycle -> Pivot immediately; 3 cycles (9..24 calls) -> hard Break!
             (2usize, 3usize)
         };
         if n < p * min_cycles {
@@ -7868,13 +7996,35 @@ fn append_responses_input_messages(
             it.get("role").is_some()
                 || matches!(
                     it.get("type").and_then(|v| v.as_str()),
-                    Some("function_call_output" | "function_call" | "message")
+                    Some("function_call_output" | "function_call" | "message" | "reasoning")
                 )
         });
         if is_structured_array {
+            let mut pending_reasoning: Option<String> = None;
             for item in arr {
                 let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if itype == "function_call_output" {
+                if itype == "reasoning" {
+                    // Preserve Responses API `reasoning` items on the upcoming assistant turn
+                    // instead of letting them fall through as bogus `role: "user"` messages
+                    // (which corrupt multi-turn templates and blind CrossTurnLoopGuard on replay!).
+                    let rtxt = extract_content_text(item.get("content"));
+                    let rtxt = if !rtxt.is_empty() {
+                        rtxt
+                    } else {
+                        extract_content_text(item.get("summary"))
+                    };
+                    if !rtxt.is_empty() {
+                        match pending_reasoning {
+                            Some(ref mut prev) => {
+                                prev.push('\n');
+                                prev.push_str(&rtxt);
+                            }
+                            None => pending_reasoning = Some(rtxt),
+                        }
+                    }
+                    continue;
+                } else if itype == "function_call_output" {
+                    pending_reasoning = None;
                     let call_id = item
                         .get("call_id")
                         .and_then(|v| v.as_str())
@@ -7924,6 +8074,15 @@ fn append_responses_input_messages(
                             // Merge consecutive `function_call` items (and attach to a preceding assistant
                             // message turn!) inside ONE `<｜DSML｜ calls>` container for exact template fidelity.
                             if let Some(prev) = messages.last_mut().filter(|m| m.role == "assistant") {
+                                if let Some(rc) = pending_reasoning.take() {
+                                    match prev.reasoning_content {
+                                        Some(ref mut existing) => {
+                                            existing.push('\n');
+                                            existing.push_str(&rc);
+                                        }
+                                        None => prev.reasoning_content = Some(rc),
+                                    }
+                                }
                                 prev.dsml_calls = Some(match prev.dsml_calls.take() {
                                     Some(existing) => merge_dsml_calls(&existing, &dsml),
                                     None => dsml,
@@ -7933,6 +8092,7 @@ fn append_responses_input_messages(
                                 }
                             } else {
                                 let mut m = ChatMessage::text("assistant", "");
+                                m.reasoning_content = pending_reasoning.take();
                                 m.dsml_calls = Some(dsml);
                                 if !call_id.is_empty() {
                                     m.tool_call_ids.push(call_id);
@@ -7942,9 +8102,20 @@ fn append_responses_input_messages(
                         }
                     }
                 } else {
-                    let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+                    let explicit_role = item.get("role").and_then(|v| v.as_str());
                     let (txt, imgs) = extract_multimodal_content_budget(item.get("content"), has_vision, &mut img_budget)?;
-                    messages.push(ChatMessage::multimodal(role, txt, imgs));
+                    // Skip unknown non-role metadata items (e.g. `item_reference`) with no content/images.
+                    if explicit_role.is_none() && txt.is_empty() && imgs.is_empty() {
+                        continue;
+                    }
+                    let role = explicit_role.unwrap_or("user").to_string();
+                    let mut m = ChatMessage::multimodal(role.clone(), txt, imgs);
+                    if role == "assistant" {
+                        m.reasoning_content = pending_reasoning.take();
+                    } else {
+                        pending_reasoning = None;
+                    }
+                    messages.push(m);
                 }
             }
         } else {
@@ -12880,8 +13051,13 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     }
     loop {
         if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
-            eprintln!("[WenFeng Serve] Shutdown signal received; stopping new accepts and draining active HTTP connections (up to 15s)...");
-            let drain_dl = Instant::now() + Duration::from_secs(15);
+            let drain_secs = std::env::var("WENFENG_SHUTDOWN_DRAIN_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(45)
+                .clamp(5, 300);
+            eprintln!("[WenFeng Serve] Shutdown signal received; stopping new accepts and draining active HTTP connections (up to {drain_secs}s)...");
+            let drain_dl = Instant::now() + Duration::from_secs(drain_secs);
             while ACTIVE_HTTP_CONNS.load(Ordering::Acquire) > 0 && Instant::now() < drain_dl {
                 thread::sleep(Duration::from_millis(50));
             }
@@ -15034,6 +15210,63 @@ mod tests {
             matches!(detect_cross_turn_tool_loop(&shuf_msgs), CrossTurnLoopAction::Break { .. }),
             "shuffled 4-command stagnation must Break at 14 turns"
         );
+
+        // Post-restart recovery & multimodal `read_image` follow-up loop-guard regression tests:
+        // 1) `/v1/responses` stateless replay with `type: "reasoning"` must attach to `assistant.reasoning_content`
+        //    (NEVER emit fake `role: "user"` turns) so 2-command loops are still caught.
+        let mut resp_items = Vec::new();
+        resp_items.push(r#"{"role":"user","content":"Log into RDP"}"#.to_string());
+        for c in 0..3 {
+            resp_items.push(format!(r#"{{"type":"reasoning","id":"rs_{c}a","content":[{{"type":"reasoning_text","text":"click arrow"}}]}}"#));
+            resp_items.push(format!(r#"{{"type":"function_call","call_id":"c_{c}a","name":"run_command","arguments":"{{\"cmd\":\"click_arrow\"}}"}}"#));
+            resp_items.push(format!(r#"{{"type":"function_call_output","call_id":"c_{c}a","output":"ok"}}"#));
+            resp_items.push(format!(r#"{{"type":"reasoning","id":"rs_{c}b","summary":[{{"type":"summary_text","text":"inspect screenshot"}}]}}"#));
+            resp_items.push(format!(r#"{{"type":"function_call","call_id":"c_{c}b","name":"read_image","arguments":"{{\"path\":\"rdp62061.png\"}}"}}"#));
+            resp_items.push(format!(r#"{{"type":"function_call_output","call_id":"c_{c}b","output":"loaded"}}"#));
+        }
+        let resp_replay = parse_json(&format!(r#"{{"input":[{}]}}"#, resp_items.join(","))).unwrap();
+        let mut replay_msgs = Vec::new();
+        append_responses_input_messages(resp_replay.get("input").unwrap(), true, &mut replay_msgs).unwrap();
+        assert_eq!(replay_msgs.iter().filter(|m| m.role == "user").count(), 1, "reasoning items must NEVER become fake user messages");
+        assert_eq!(replay_msgs[1].reasoning_content.as_deref(), Some("click arrow"));
+        assert!(matches!(
+            detect_cross_turn_tool_loop(&replay_msgs),
+            CrossTurnLoopAction::Pivot { period: 2, cycles: 3, .. }
+        ));
+        // 2) Chat Completions `read_image` user-image follow-up + mid-restart empty assistant + `"继续"` nudge
+        let tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let (_, sample_imgs) = extract_multimodal_content_budget(
+            Some(&parse_json(&format!(r#"[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{tiny_png}"}}}}]"#)).unwrap()),
+            true,
+            &mut ImageBudget::new(),
+        ).unwrap();
+        let mut rdp_msgs = vec![ChatMessage::text("user", "Log into RDP")];
+        for c in 0..4 {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">click_arrow</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            rdp_msgs.push(a1);
+            rdp_msgs.push(ChatMessage::text("tool", "ok"));
+            if c == 2 {
+                // Simulate mid-restart aborted empty assistant turn + user clicking "继续"
+                rdp_msgs.push(ChatMessage::text("assistant", ""));
+                rdp_msgs.push(ChatMessage::text("user", "继续"));
+            }
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">rdp62061.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            rdp_msgs.push(a2);
+            rdp_msgs.push(ChatMessage::text("tool", "Image loaded"));
+            rdp_msgs.push(ChatMessage::multimodal("user", IMG_SENTINEL, sample_imgs.clone()));
+        }
+        rdp_msgs.push(ChatMessage::text("user", "继续"));
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&rdp_msgs), CrossTurnLoopAction::Break { period: 2, cycles: 4, .. }),
+            "2-command read_image + restart + 继续 must trigger Break at 4 cycles"
+        );
+        // Genuine human image question after assistant still resets!
+        let mut human_img = rdp_msgs.clone();
+        human_img.push(ChatMessage::text("assistant", "I am stuck on the RDP screen."));
+        human_img.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} What error is shown here?"), sample_imgs));
+        assert_eq!(detect_cross_turn_tool_loop(&human_img), CrossTurnLoopAction::None);
 
         // #120 & #126: pre-decode raw byte budget rejects oversized payload on BOTH chat and Anthropic image paths.
         let big_b64 = "A".repeat(4000); // ~3000 estimated raw bytes
