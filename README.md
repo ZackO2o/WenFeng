@@ -12,64 +12,45 @@
 </p>
 
 <p align="center">
-  <strong>Zero-Dependency Rust + CUDA Engine for Running 552B <code>DeepSeek-V4.1-Flash-1214</code> on 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
-  <em>100% Native Lossless &middot; Safe <code>&le; 2,200 MHz</code> Clock Lock &middot; Reads Official Hugging Face Weights Directly &middot; 0 GiB Disk on Workers</em>
+  <strong>Zero-Dependency Rust + CUDA Inference Engine for Running 552B <code>DeepSeek-V4.1-Flash-1214</code> on 4&times; NVIDIA DGX Spark (GB10)</strong><br/>
+  <em>100% Native Lossless &middot; Safe <code>&le; 2,200 MHz</code> Clock Lock &middot; Direct Hugging Face Safetensors &middot; 0 GiB Disk on Workers</em>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/release-v1.23.0-10b981?style=flat-square" alt="Release v1.23.0" />
-  <img src="https://img.shields.io/badge/SparkModelBench_v5-87.8_%C2%B7_%231_2200MHz_Lossless-059669?style=flat-square" alt="SparkModelBench v5 87.8" />
-  <img src="https://img.shields.io/badge/Accuracy_%26_Long--Context-20%2F20_%C2%B7_24%2F24_Needles-14b8a6?style=flat-square" alt="Accuracy 20/20" />
-  <img src="https://img.shields.io/badge/8--User_Throughput-462.1_tok%2Fs_(%231)-f59e0b?style=flat-square" alt="8-User 462.1 tok/s" />
+  <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
+  <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
+  <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
   <img src="https://img.shields.io/badge/Tests-270%2F270_PASS-3b82f6?style=flat-square" alt="270/270 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
 ---
 
-## What WenFeng Does
+## How WenFeng Works
 
-- **Run stock Hugging Face weights directly**: Boots unmodified **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (including vision and 189 GiB conditional memory) straight from official `*.safetensors`. No offline weight conversion, no Python runtime, no external Rust crates, and **0 GiB local disk required on Worker nodes**.
-- **100% lossless &amp; hardware-safe by default**: Uses `--mode lossless` with zero accuracy-degrading quantization or pruning, and locks all 4 GPUs at **`<= 2,200 MHz`** to stay cool (`52–59°C`) and crash-free.
-- **Ready for daily apps &amp; coding agents**: Drop-in OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), vision, hot-plug LoRA adapters, and built-in multi-agent `/swarm` ([docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)).
+![WenFeng v1.23.0 — How It Works](assets/wenfeng_overview.jpg)
+
+- **Boot stock Hugging Face weights directly**: Runs the unmodified **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (text, 32-layer vision, and 189 GiB conditional memory) straight from official `*.safetensors`. No offline format conversion, no Python core, no external Rust crates, and **0 GiB model disk needed on Worker nodes**.
+- **100% native lossless &amp; hardware-safe by default**: Uses `--mode lossless` with zero accuracy-degrading quantization or pruning, and locks all 4 GPUs at **`<= 2,200 MHz`** to stay cool (`52–59°C`) and crash-free under sustained load.
+- **Drop-in ready for apps &amp; coding agents**: Full OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), multi-image vision, zero-restart LoRA hot-plugging, and built-in multi-agent `/swarm` ([docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)).
 
 ---
 
-## Real-World Performance at a Glance
+## Real-World Speed &amp; Reliability
 
-Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** with **all external API traffic shut off** (isolated local `127.0.0.1:8199`) using the unmodified official [Enntity/sparkmodelbench](https://github.com/Enntity/sparkmodelbench) Protocol v5 suite (`--effort low`, all 7 lanes, `VALIDATION_ERRORS: []`).
+![WenFeng v1.23.0 — Real-World Speed at a Glance](assets/wenfeng_performance.jpg)
 
-| What You Actually Care About | Measured Result (`--mode lossless`) | Plain-English Takeaway |
+Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in an isolated local environment (`127.0.0.1:8199`, zero external traffic, default `--mode lossless`):
+
+| Everyday Workload | Measured Result | What It Feels Like |
 |---|---:|---|
-| **Overall Score (SparkModelBench v5)** | **`87.8 / 100`** | **#1 among all `2,200 MHz` native-lossless engines** (official `leaderboard/build.py` verified, `0` validation errors). |
-| **Model Accuracy &amp; Long-Context Recall** | **`20.0 / 20.0`** (`24/24` needles) | **Zero accuracy loss**: `100%` needle recall from `16K` to `131K` tokens, exact native log-likelihood (`short 1.2957` / `32K 0.5546`, `0` NaN/Inf). |
-| **Coding &amp; Agent Task Quality** | **`12/12` checks pass** (`23.9 / 25.0`) | All `12/12` engineering tasks &amp; `15/15` decode gates passed verification (`16.0/16.0` check score; 1 exploratory PDF task passed all checks but finished at `304.1 s` vs. `300 s` timer). |
-| **Reading Long Codebases (Cold Input)** | **`32K` in `2.0 s` · `131K` in `7.7 s` · `262K` in `15.8 s`** | `12,169` (`8K`) / `16,356` (`32K`) / `16,871` (`65K`) / `16,956` (`131K`) / `16,631 tok/s` (`262K`). Repeat reads hit cache in **`6–21 ms`** (`6.0/6.0` replay score). |
-| **Single-User Output Speed** | **JSON `316.2` · Code `100.4` · Prose `71.3 tok/s`** | **#1 on the entire leaderboard for structured JSON/tables** (`316.2 tok/s`), 100% target-verified lossless. |
-| **Team / Multi-User Speed (Code)** | **`152` (`1u`) · `221` (`2u`) · `292` (`4u`) · `462.1 tok/s` (`8u`)** | **#1 on the entire leaderboard (`8.0/8.0`)** — `8` concurrent users get **`462.1 tok/s`** combined (`+143 tok/s` ahead of #2). |
-| **4 Users × 16K Mixed Load (`C4`)** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion (`3.0/3.0`) and smooth streaming with **`0.57 s`** max stall (`3.0/3.0`). |
-| **Stability &amp; Hardware Health** | **`0` GPU errors · `0` crashes · `0 MiB` swap** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% deterministic replay, `270/270` unit tests PASS, `16/16` live API checks PASS. |
-
----
-
-## Honest Comparison on the Public Leaderboard (`TP4 · DeepSeek-V4.1-Flash`)
-
-All peer rows below are taken verbatim from official [Enntity/sparkmodelbench](https://github.com/Enntity/sparkmodelbench) `tp4-512gb` runs scored together by `leaderboard/build.py` (including overclocked and reduced-precision engines for full transparency):
-
-| Engine (`4× DGX Spark`) | GPU Clock | Precision | Composite | 8-User Total | JSON / Code / Prose (`tok/s`) | 131K Cold Read | 4×16K Mixed (`C4`) |
-|---|---|---|---:|---:|---:|---:|---:|
-| **WenFeng v1.23.0** *(this repo)* | **`2,200 MHz`** | **Native Lossless** | **`87.8`** | **`462.1`** 🏆 | **`316.2`** 🏆 / `100.4` / `71.3` | `16,956 tok/s` | `15.52 s` |
-| `knapcio/ds41-fast v0.20.0` | `2,200 MHz` | Native Lossless | `86.5` | `312.4` | `187.9` / `136.5` / `92.4` | `18,040 tok/s` | `13.42 s` |
-| `Bonelli Pico W6 Native` | Uncapped | Native Lossless | `85.1` | `280.9` | `163.6` / `132.0` / `86.8` | `14,236 tok/s` | `14.32 s` |
-| `SparkSeek v0.7.0` | Uncapped | Native Lossless | `84.1` | `255.7` | `162.6` / `122.8` / `79.3` | `16,294 tok/s` | `15.81 s` |
-| `NaiZi v1.2.0` | `2,200 MHz` | Native Lossless | `83.4` | `307.1` | `133.1` / `102.2` / `72.8` | `17,512 tok/s` | `14.98 s` |
-| `Cohorra ds41-fast v1.0.0` | `2,520 MHz` *(OC)* | Native Lossless | `89.1` | `316.2` | `202.2` / `151.6` / `97.7` | `17,292 tok/s` | `13.15 s` |
-| `artik777 Wave 40 ST3` | `2,200 MHz` | Reduced *(MXFP4 act.)* | `96.2` | `318.5` | `266.5` / `163.1` / `124.1` | `22,803 tok/s` | `9.39 s` |
-
-- **Where WenFeng shines**: Highest multi-user concurrency on the entire board (**`462.1 tok/s` at 8 users**), fastest lossless JSON/structured output (**`316.2 tok/s`**), **#1 overall among `2,200 MHz` native-lossless engines**, zero dependencies, and direct stock-safetensors loading.
-- **Where peers are currently faster**: Single-user prose/code speed (`knapcio` / `Cohorra` / `artik777`), `C4` wall time, and cold prefill (`artik777` uses runtime MXFP4 prefill activations; `Cohorra` runs at `2,520 MHz`).
-
-> **Note on modes**: `--mode lossless` is the default and the only mode reported above. Opt-in `--mode turbo` is strictly separated and never used in official scores.
+| **Single-User Output (Lossless)** | **JSON `316` · Code `100` · Writing `71 tok/s`** | Instant structured JSON/table output, smooth code generation and prose — 100% target-verified lossless. |
+| **Team / Multi-User Scaling (Code)** | **`152` (`1u`) · `221` (`2u`) · `292` (`4u`) · `462 tok/s` (`8u`)** | Cleanly serves 8 concurrent developers or parallel coding agents at **`462 tok/s`** combined with zero drops. |
+| **Reading Long Codebases (Cold Input)** | **`32K` in `2.0 s` · `131K` in `7.7 s` · `262K` in `15.8 s`** | Cold input throughput up to **`17.0K tok/s`**; repeat reads of cached prompts respond in **`6–21 ms`**. |
+| **Long-Context Accuracy** | **`24 / 24` recall (`16K–131K`) · `0` NaN/Inf** | Full long-context retrieval across every depth (`16K`, `32K`, `65K`, `131K`), exact native log-likelihood (`short 1.2957` / `32K 0.5546`). |
+| **4 Users × 16K Heavy Mixed Load** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion across all 4 simultaneous long-prompt streams with smooth, stall-free streaming. |
+| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` crashes · `0 MiB` swap** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% repeatable output, `270/270` unit tests PASS, `16/16` live API checks PASS. |
 
 ---
 
@@ -78,11 +59,11 @@ All peer rows below are taken verbatim from official [Enntity/sparkmodelbench](h
 Requires **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibverbs-dev`**, and **`liburing-dev`**.
 
 ```bash
-# 1. Download official weights on Rank 0 only (Worker nodes need 0 GiB disk)
+# 1. Download official weights on Node 0 only (Worker nodes need 0 GiB disk)
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. Build, test (270/270), and verify zero-spill CUDA kernels (271/271)
+# 2. Build, run all 270 unit tests, and audit zero-spill CUDA kernels (271/271)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
@@ -118,8 +99,6 @@ python3 tools/wenfeng-lora-trainer/bake_orth_lora.py \
 ---
 
 ## Technical Deep-Dive Documentation
-
-All low-level CUDA kernel, RDMA, SASS, KV pool, and protocol details live in dedicated docs:
 
 | Path | What's Inside |
 |---|---|

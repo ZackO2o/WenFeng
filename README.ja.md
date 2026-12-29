@@ -18,50 +18,46 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/release-v1.23.0-10b981?style=flat-square" alt="Release v1.23.0" />
-  <img src="https://img.shields.io/badge/SparkModelBench_v5-87.8_%C2%B7_%231_2200MHz_Lossless-059669?style=flat-square" alt="SparkModelBench v5 87.8" />
-  <img src="https://img.shields.io/badge/Accuracy_%26_Long--Context-20%2F20_%C2%B7_24%2F24_Needles-14b8a6?style=flat-square" alt="Accuracy 20/20" />
-  <img src="https://img.shields.io/badge/8--User_Throughput-462.1_tok%2Fs_(%231)-f59e0b?style=flat-square" alt="8-User 462.1 tok/s" />
+  <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
+  <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
+  <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
   <img src="https://img.shields.io/badge/Tests-270%2F270_PASS-3b82f6?style=flat-square" alt="270/270 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
 ---
 
-## ひと目でわかる実測性能（外部トラフィック完全遮断・ローカル隔離測定）
+## 仕組みをひと目で理解
 
-**4&times; NVIDIA DGX Spark (GB10)**・**`<= 2,200 MHz` ロック**・外部 API 経路をすべて閉じた環境（`127.0.0.1:8199`）で、公式 [Enntity/sparkmodelbench](https://github.com/Enntity/sparkmodelbench) Protocol v5 全 7 レーンを実測した結果です（`VALIDATION_ERRORS: []`）。
+![WenFeng v1.23.0 — 仕組み](assets/wenfeng_overview.jpg)
 
-| 実用的な指標 | 実測値（`--mode lossless`） | わかりやすい目安 |
-|---|---:|---|
-| **公式総合スコア（SparkModelBench v5）** | **`87.8 / 100`** | **`2,200 MHz` ネイティブ無劣化エンジン #1**（公式検証エラー 0）。 |
-| **精度 &amp; 長文記憶** | **`20.0 / 20.0`**（`24/24` ニードル全正解） | `16K–131K` 長文検索 `100%` 正解・NLL 劣化なし（`short 1.2957` / `32K 0.5546`）。 |
-| **コーディング &amp; Agent タスク** | **`12/12` 検証合格**（`23.9 / 25.0`） | 全 12 タスク・15 ゲート合格（探索型 PDF タスク 1 件のみ全検証合格後に 304.1 秒で 300 秒上限を超過）。 |
-| **長文読み込み（冷態プリフィル）** | **`32K` `2.0 秒` · `131K` `7.7 秒` · `262K` `15.8 秒`** | `12.2K`（8K）/ `16.4K`（32K）/ `16.9K`（65K）/ `17.0K`（131K）/ `16.6K tok/s`（262K）。キャッシュ再利用は **`6–21 ms`**。 |
-| **単一ユーザー出力速度（無劣化）** | **JSON `316.2` · Code `100.4` · Prose `71.3 tok/s`** | **構造化 JSON/表出力は全リーダーボード #1**（`316.2 tok/s`）。 |
-| **チーム同時利用（コード生成）** | **`1人 152` · `2人 221` · `4人 292` · `8人 462.1 tok/s`** | **同時並列スループット全リーダーボード #1（`8.0/8.0`）** — 2 位に `+143 tok/s` の差。 |
-| **4 人×16K 混合負荷（`C4`）** | **合計 `15.52 秒` · 最大停止 `0.57 秒`** | `100%` 完了・滑らかなストリーミング（`max_gap 0.57 s`）。 |
-| **安定性 &amp; ハードウェア安全** | **Xid `0` · クラッシュ `0` · Swap `0 MiB`** | `2,184–2,203 MHz`、`52–59°C`、`T=0` 100% 再現、`270/270` 単体・`16/16` 本番 E2E 合格。 |
+- **公式重みをそのまま起動**：未改変の **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`**（Vision・189 GiB Engram を含む）を Hugging Face `*.safetensors` から直接読み込み。変換不要・コア Python 不要・外部 Rust クレートゼロ、**Worker 3 ノードはローカルディスク `0 GiB`**。
+- **100% 無劣化 &amp; 安全クロック運用**：デフォルト `--mode lossless` で精度劣化ゼロ、全 4 GPU を **`<= 2,200 MHz`** に固定して低温（`52–59°C`）・無停止で安定稼働。
+- **既存アプリにそのまま接続**：OpenAI / Anthropic API、画像入力、無停止 LoRA ホットロード、内蔵マルチエージェント `/swarm`（[docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md)）に対応。
 
 ---
 
-## 公式リーダーボード比較（`TP4 · DeepSeek-V4.1-Flash`）
+## 実測スピードと安定性
 
-| エンジン（`4× DGX Spark`） | クロック | 精度 | 総合 | 8人並列 | JSON / Code / Prose (`tok/s`) | 131K 冷読 | 4×16K 混合 |
-|---|---|---|---:|---:|---:|---:|---:|
-| **WenFeng v1.23.0** *(本リポジトリ)* | **`2,200 MHz`** | **ネイティブ無劣化** | **`87.8`** | **`462.1`** 🏆 | **`316.2`** 🏆 / `100.4` / `71.3` | `16,956` | `15.52 s` |
-| `knapcio/ds41-fast v0.20.0` | `2,200 MHz` | ネイティブ無劣化 | `86.5` | `312.4` | `187.9` / `136.5` / `92.4` | `18,040` | `13.42 s` |
-| `Bonelli Pico W6 Native` | 上限なし | ネイティブ無劣化 | `85.1` | `280.9` | `163.6` / `132.0` / `86.8` | `14,236` | `14.32 s` |
-| `SparkSeek v0.7.0` | 上限なし | ネイティブ無劣化 | `84.1` | `255.7` | `162.6` / `122.8` / `79.3` | `16,294` | `15.81 s` |
-| `NaiZi v1.2.0` | `2,200 MHz` | ネイティブ無劣化 | `83.4` | `307.1` | `133.1` / `102.2` / `72.8` | `17,512` | `14.98 s` |
-| `Cohorra ds41-fast v1.0.0` | `2,520 MHz` *(OC)* | ネイティブ無劣化 | `89.1` | `316.2` | `202.2` / `151.6` / `97.7` | `17,292` | `13.15 s` |
-| `artik777 Wave 40 ST3` | `2,200 MHz` | 縮約精度 *(MXFP4 活性)* | `96.2` | `318.5` | `266.5` / `163.1` / `124.1` | `22,803` | `9.39 s` |
+![WenFeng v1.23.0 — 実測スピード一覧](assets/wenfeng_performance.jpg)
+
+**4&times; NVIDIA DGX Spark (GB10)**・**`<= 2,200 MHz` ロック**・外部トラフィック遮断のローカル環境（`127.0.0.1:8199`、`--mode lossless`）での実測値：
+
+| 実用シナリオ | 実測値 | 体感の目安 |
+|---|---:|---|
+| **単一ユーザー出力（無劣化）** | **JSON `316` · Code `100` · Prose `71 tok/s`** | JSON や表を瞬時に出力し、コードや長文も滑らかに生成（100% ターゲット検証無劣化）。 |
+| **チーム同時利用（並列コード）** | **`1人 152` · `2人 221` · `4人 292` · `8人 462 tok/s`** | 8 人同時または 8 並列エージェントでも合計 **`462 tok/s`** で安定動作。 |
+| **長文読み込み（冷態入力）** | **`32K` `2.0 秒` · `131K` `7.7 秒` · `262K` `15.8 秒`** | 最大 **`17.0K tok/s`** の高速読み込み。キャッシュ再利用時は **`6–21 ms`** で即応答。 |
+| **長文記憶 &amp; 精度** | **`16K–131K` 検索 `24/24` 全正解 · `0` NaN/Inf** | すべての深さで取りこぼしゼロ、元モデルと一致する対数尤度（`short 1.2957` / `32K 0.5546`）。 |
+| **4 人×16K 同時混合負荷** | **合計 `15.52 秒` · 最大停止 `0.57 秒`** | `100%` 完了、ストリーミングの引っかかりなし。 |
+| **安定性 &amp; ハードウェア保護** | **Xid `0` · クラッシュ `0` · Swap `0 MiB`** | `2,184–2,203 MHz`、`52–59°C`、`T=0` 100% 再現、`270/270` 単体・`16/16` 本番 API テスト合格。 |
 
 ---
 
 ## クイックスタート
 
 ```bash
-# 1. 公式重みを Rank 0 のみにダウンロード（Worker は 0 GiB）
+# 1. 公式重みを Node 0 のみにダウンロード（Worker は 0 GiB）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
 # 2. ビルド・単体テスト (270/270)・SASS 監査 (271/271)
