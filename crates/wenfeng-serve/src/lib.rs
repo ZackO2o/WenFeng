@@ -45,7 +45,9 @@ use swarm_ctrl::{
 };
 use tokenizer::{BpeTokenizer, ChatMessage, Utf8StreamDecoder, IMG_SENTINEL};
 use tool_stream::{strip_leading_dsml_closing_wrappers, StreamToolParser};
-use vision::{prepare_image, ImageSource, PreparedImage, VisionConfig};
+use vision::{
+    prepare_image, prepare_image_bounded, ImageSource, PreparedImage, VisionConfig,
+};
 
 const DEFAULT_HTTP_BODY_MIB: usize = 256; // 256 MiB default (covers 1M+ prompts & 67-image multimodal payloads cleanly)
 const MAX_HTTP_LINE_BYTES: usize = 8192;
@@ -3403,6 +3405,29 @@ fn configure_tools_unless_swarm(
     Ok((has_tools, valid_names, None))
 }
 
+fn inject_no_local_tools_note(
+    messages: &mut Vec<ChatMessage>,
+    tc_mode: &ToolChoiceMode,
+    explicit_empty_tools: bool,
+) {
+    let had_prior_tools = messages
+        .iter()
+        .any(|m| m.role == "tool" || m.dsml_calls.is_some() || !m.tool_call_ids.is_empty());
+    // #135: Check explicit `Required`/`Function` FIRST so `{"tools":[],"tool_choice":"required"}`
+    // (and built-in-only follow-ups) never falsely claim `tool_choice="none"`.
+    if matches!(tc_mode, ToolChoiceMode::Required | ToolChoiceMode::Function(_)) {
+        inject_system_note(
+            messages,
+            "No locally callable tools are available for this request (hosted/built-in tools are not executed by this server). The requested tool_choice cannot be satisfied; do NOT call or simulate any tools, and explain in plain text that the requested tool is unavailable.",
+        );
+    } else if *tc_mode == ToolChoiceMode::None || had_prior_tools || explicit_empty_tools {
+        inject_system_note(
+            messages,
+            "Tool calling is disabled for this turn (tool_choice=\"none\", no tools available). Do NOT call or simulate any tools and do NOT output tool_calls JSON, XML <invoke>, or DSML tags; directly explain in plain text if a requested action requires unavailable tools.",
+        );
+    }
+}
+
 fn configure_tools_for_request(
     val: &JsonVal,
     messages: &mut Vec<ChatMessage>,
@@ -3414,20 +3439,7 @@ fn configure_tools_for_request(
         .map_or(false, |a| a.is_empty());
     let tools_arr = val.get("tools").and_then(|v| v.as_arr()).filter(|a| !a.is_empty());
     let Some(arr) = tools_arr else {
-        let had_prior_tools = messages
-            .iter()
-            .any(|m| m.role == "tool" || m.dsml_calls.is_some() || !m.tool_call_ids.is_empty());
-        if tc_mode == ToolChoiceMode::None || had_prior_tools || explicit_empty_tools {
-            inject_system_note(
-                messages,
-                "Tool calling is disabled for this turn (tool_choice=\"none\", no tools available). Do NOT call or simulate any tools and do NOT output tool_calls JSON, XML <invoke>, or DSML tags; directly explain in plain text if a requested action requires unavailable tools.",
-            );
-        } else if matches!(tc_mode, ToolChoiceMode::Required | ToolChoiceMode::Function(_)) {
-            inject_system_note(
-                messages,
-                "No locally callable tools are available for this request (hosted/built-in tools are not executed by this server). The requested tool_choice cannot be satisfied; do NOT call or simulate any tools, and explain in plain text that the requested tool is unavailable.",
-            );
-        }
+        inject_no_local_tools_note(messages, &tc_mode, explicit_empty_tools);
         return (false, Vec::new());
     };
     let valid_names = extract_tool_names(arr);
@@ -3473,20 +3485,7 @@ fn configure_tools_for_request(
         }
     }
     if flat_schemas.is_empty() {
-        let had_prior_tools = messages
-            .iter()
-            .any(|m| m.role == "tool" || m.dsml_calls.is_some() || !m.tool_call_ids.is_empty());
-        if tc_mode == ToolChoiceMode::None || had_prior_tools {
-            inject_system_note(
-                messages,
-                "Tool calling is disabled for this turn (tool_choice=\"none\", no tools available). Do NOT call or simulate any tools and do NOT output tool_calls JSON, XML <invoke>, or DSML tags; directly explain in plain text if a requested action requires unavailable tools.",
-            );
-        } else if matches!(tc_mode, ToolChoiceMode::Required | ToolChoiceMode::Function(_)) {
-            inject_system_note(
-                messages,
-                "No locally callable tools are available for this request (hosted/built-in tools are not executed by this server). The requested tool_choice cannot be satisfied; do NOT call or simulate any tools, and explain in plain text that the requested tool is unavailable.",
-            );
-        }
+        inject_no_local_tools_note(messages, &tc_mode, false);
         return (false, Vec::new());
     }
     let directive = match &tc_mode {
@@ -4159,6 +4158,24 @@ fn validate_sampling_request_ex(
             }
         }
     }
+    // #136: Fail closed with 400 when `tool_choice` forces a tool call (`required`/`any`/named)
+    // but no locally callable tools exist (`tools` absent, empty, or built-in-only).
+    // `tool_choice: "auto"` / `"none"` with hosted built-in tools stays accepted (200 OK).
+    if matches!(
+        parse_tool_choice(val),
+        ToolChoiceMode::Required | ToolChoiceMode::Function(_)
+    ) {
+        let has_callable = val
+            .get("tools")
+            .and_then(|v| v.as_arr())
+            .is_some_and(|arr| arr.iter().any(|it| tool_raw_name(it).is_some()));
+        if !has_callable {
+            return Err((
+                "tool_choice",
+                "tool_choice 'required' or a named function requires at least one locally callable tool in 'tools' (hosted/built-in tools are not executed by this server)",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -4407,18 +4424,32 @@ fn has_image_special_token(s: &str) -> bool {
     s.contains(IMG_SENTINEL)
 }
 
-/// Issue #85: Prepares multiple image sources in parallel across up to 8 scoped CPU threads
-/// (zero extra dependencies, exact original order preserved, 0-ULP bit-identical BF16 patches).
-fn prepare_images_parallel(srcs: &[ImageSource], vc: &VisionConfig) -> Result<Vec<PreparedImage>, String> {
+/// Issue #85 & #137: Prepares multiple image sources in parallel across up to 8 scoped CPU threads
+/// while enforcing the shared request-level raw byte budget (`WENFENG_MAX_IMAGE_RAW_MB`) across
+/// remote `http(s)://` downloads as well as inline data URLs.
+fn prepare_images_parallel_budget(
+    srcs: &[ImageSource],
+    vc: &VisionConfig,
+    budget: &mut ImageBudget,
+) -> Result<Vec<PreparedImage>, String> {
     if srcs.len() <= 1 {
         let mut out = Vec::with_capacity(srcs.len());
         for src in srcs {
-            out.push(prepare_image(src, vc)?);
+            if matches!(src, ImageSource::HttpUrl(_)) {
+                let (img, raw_len) = prepare_image_bounded(src, vc, budget.remaining_raw_bytes())?;
+                budget.reserve_raw_bytes(raw_len)?;
+                out.push(img);
+            } else {
+                out.push(prepare_image(src, vc)?);
+            }
         }
         return Ok(out);
     }
     let n = srcs.len();
     let n_threads = n.min(8);
+    let base_used = budget.used_raw_bytes;
+    let max_raw = budget.max_raw_bytes;
+    let remote_used = std::sync::atomic::AtomicUsize::new(0);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<std::sync::Mutex<Option<Result<PreparedImage, String>>>> =
         (0..n).map(|_| std::sync::Mutex::new(None)).collect();
@@ -4426,12 +4457,29 @@ fn prepare_images_parallel(srcs: &[ImageSource], vc: &VisionConfig) -> Result<Ve
         for _ in 0..n_threads {
             let next_ref = &next_idx;
             let res_ref = &results;
+            let remote_ref = &remote_used;
             s.spawn(move || loop {
                 let i = next_ref.fetch_add(1, Ordering::Relaxed);
                 if i >= n {
                     break;
                 }
-                let r = prepare_image(&srcs[i], vc);
+                let r = if matches!(srcs[i], ImageSource::HttpUrl(_)) {
+                    let already = base_used.saturating_add(remote_ref.load(Ordering::Acquire));
+                    let cap = max_raw.saturating_sub(already);
+                    prepare_image_bounded(&srcs[i], vc, cap).and_then(|(img, raw_len)| {
+                        let prev = remote_ref.fetch_add(raw_len, Ordering::AcqRel);
+                        let total = base_used.saturating_add(prev).saturating_add(raw_len);
+                        if total > max_raw {
+                            Err(format!(
+                                "total raw image bytes ({total}) exceed request limit ({max_raw}; set WENFENG_MAX_IMAGE_RAW_MB to raise)"
+                            ))
+                        } else {
+                            Ok(img)
+                        }
+                    })
+                } else {
+                    prepare_image(&srcs[i], vc)
+                };
                 *res_ref[i].lock().unwrap() = Some(r);
             });
         }
@@ -4443,6 +4491,10 @@ fn prepare_images_parallel(srcs: &[ImageSource], vc: &VisionConfig) -> Result<Ve
             Some(Err(e)) => return Err(e),
             None => return Err("parallel image preprocessing missing slot".into()),
         }
+    }
+    let total_remote = remote_used.into_inner();
+    if total_remote > 0 {
+        budget.reserve_raw_bytes(total_remote)?;
     }
     Ok(out)
 }
@@ -4527,6 +4579,10 @@ impl ImageBudget {
         }
         self.used_images += count;
         Ok(())
+    }
+
+    fn remaining_raw_bytes(&self) -> usize {
+        self.max_raw_bytes.saturating_sub(self.used_raw_bytes)
     }
 
     fn reserve_raw_bytes(&mut self, bytes: usize) -> Result<(), String> {
@@ -4665,7 +4721,7 @@ fn extract_multimodal_content_budget(
             out.push_str(s);
         }
     }
-    let images = prepare_images_parallel(&pending_srcs, &vc)?;
+    let images = prepare_images_parallel_budget(&pending_srcs, &vc, budget)?;
     budget.record_prepared(&images)?;
     Ok((out, images))
 }
@@ -5219,6 +5275,74 @@ enum CrossTurnLoopAction {
     Break { period: usize, cycles: usize, tools: String },
 }
 
+/// Returns true when `text` contains a concrete date/time payload (`2026-12-29`,
+/// `2026-12-29T20:40:00Z`, `20:40:00`, ...). Distinguishes harness-injected time context
+/// (`time-context: 2026-12-29 20:40:00`) from genuine user turns starting with those words (#138).
+fn has_time_payload(text: &str) -> bool {
+    let b = text.as_bytes();
+    let digit = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
+    for i in 0..b.len() {
+        // YYYY-MM-DD or YYYY/MM/DD
+        if i + 10 <= b.len()
+            && digit(i)
+            && digit(i + 1)
+            && digit(i + 2)
+            && digit(i + 3)
+            && matches!(b[i + 4], b'-' | b'/')
+            && digit(i + 5)
+            && digit(i + 6)
+            && b[i + 7] == b[i + 4]
+            && digit(i + 8)
+            && digit(i + 9)
+        {
+            return true;
+        }
+        // H:MM or HH:MM
+        if digit(i) && b.get(i + 1) == Some(&b':') && digit(i + 2) && digit(i + 3) {
+            return true;
+        }
+        if i + 5 <= b.len()
+            && digit(i)
+            && digit(i + 1)
+            && b[i + 2] == b':'
+            && digit(i + 3)
+            && digit(i + 4)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bare time-context prefixes are only treated as automated when followed by an actual timestamp.
+fn starts_with_timestamped_context(tr: &str) -> bool {
+    const PREFIXES: [&str; 8] = [
+        "time-context:",
+        "time_context:",
+        "Time context:",
+        "Current time:",
+        "current time:",
+        "Current time ",
+        "当前时间:",
+        "当前时间：",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = tr.strip_prefix(prefix) {
+            return has_time_payload(rest);
+        }
+    }
+    if let Some(rest) = tr.strip_prefix("上下文注入") {
+        let r = rest.trim_start();
+        return r.starts_with('·')
+            || r.starts_with(':')
+            || r.starts_with('：')
+            || r.starts_with('[')
+            || r.starts_with('<')
+            || has_time_payload(r);
+    }
+    false
+}
+
 fn is_automated_context_injection(m: &ChatMessage) -> bool {
     if m.role != "user" || !m.images.is_empty() {
         return false;
@@ -5236,18 +5360,10 @@ fn is_automated_context_injection(m: &ChatMessage) -> bool {
         || tr.starts_with("<time_context")
         || tr.starts_with("[time-context")
         || tr.starts_with("[time_context")
-        || tr.starts_with("time-context:")
-        || tr.starts_with("time_context:")
-        || tr.starts_with("Time context:")
+        || starts_with_timestamped_context(tr)
         || tr.starts_with("<system-reminder")
         || tr.starts_with("<environment_context")
-        || tr.starts_with("Current time:")
-        || tr.starts_with("current time:")
-        || tr.starts_with("Current time ")
-        || tr.starts_with("当前时间:")
-        || tr.starts_with("当前时间：")
         || tr.starts_with("[当前时间")
-        || tr.starts_with("上下文注入")
         || ((tr.starts_with("<context") || tr.starts_with("<injected") || tr.starts_with("<!--"))
             && (tr.contains("time-context") || tr.contains("time_context")))
 }
@@ -7074,8 +7190,14 @@ fn parse_anthropic_messages_with_budget(
                             return Err("Image/vision inputs are not supported by this deployment (vision tensors not loaded; modalities: [\"text\"]).".into());
                         }
                         img_budget.reserve_images(1)?;
-                        img_budget.reserve_raw_bytes(estimate_image_source_raw_bytes(&src))?;
-                        let prep = prepare_image(&src, &vc)?;
+                        let prep = if matches!(src, ImageSource::HttpUrl(_)) {
+                            let (p, raw_len) = prepare_image_bounded(&src, &vc, img_budget.remaining_raw_bytes())?;
+                            img_budget.reserve_raw_bytes(raw_len)?;
+                            p
+                        } else {
+                            img_budget.reserve_raw_bytes(estimate_image_source_raw_bytes(&src))?;
+                            prepare_image(&src, &vc)?
+                        };
                         img_budget.record_prepared(std::slice::from_ref(&prep))?;
                         if !content.is_empty() {
                             content.push_str("\n\n");
@@ -15215,6 +15337,26 @@ mod tests {
         let mut msgs4 = vec![ChatMessage::text("user", "search")];
         let (has_t4, _) = configure_tools_for_request(&req_empty_req, &mut msgs4);
         assert!(!has_t4 && msgs4[0].content.contains("No locally callable tools are available"));
+        // #135: `tools: []` + required/named must get the "cannot be satisfied" note, never `tool_choice="none"`.
+        let req_empty_arr_req = v(r#"{"tools":[],"tool_choice":"required"}"#);
+        let mut msgs5 = vec![ChatMessage::text("user", "search")];
+        let (has_t5, _) = configure_tools_for_request(&req_empty_arr_req, &mut msgs5);
+        assert!(!has_t5 && msgs5[0].content.contains("No locally callable tools are available") && !msgs5[0].content.contains("tool_choice=\"none\""));
+        let req_empty_arr_named = v(r#"{"tools":[],"tool_choice":{"type":"function","function":{"name":"get_weather"}}}"#);
+        let mut msgs6 = vec![ChatMessage::text("user", "weather")];
+        let (has_t6, _) = configure_tools_for_request(&req_empty_arr_named, &mut msgs6);
+        assert!(!has_t6 && msgs6[0].content.contains("No locally callable tools are available") && !msgs6[0].content.contains("tool_choice=\"none\""));
+        let req_empty_arr_auto = v(r#"{"tools":[]}"#);
+        let mut msgs7 = vec![ChatMessage::text("user", "hi")];
+        let (has_t7, _) = configure_tools_for_request(&req_empty_arr_auto, &mut msgs7);
+        assert!(!has_t7 && msgs7[0].content.contains("Tool calling is disabled for this turn"));
+        // #136: `validate_sampling_request` fails closed (400) when `tool_choice` is required/named
+        // and no locally callable tool exists (absent, empty, or built-in-only), while keeping auto/none 200.
+        assert_eq!(validate_sampling_request(&req_empty_req, false).unwrap_err().0, "tool_choice");
+        assert_eq!(validate_sampling_request(&req_empty_arr_req, false).unwrap_err().0, "tool_choice");
+        assert_eq!(validate_sampling_request(&req_empty_arr_named, false).unwrap_err().0, "tool_choice");
+        assert_eq!(validate_sampling_request(&req_bi_req, false).unwrap_err().0, "tool_choice");
+        assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search"}],"tool_choice":"auto"}"#), false).is_ok());
 
         // Malformed & unknown typed tools fail closed with 400 (#118).
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[123]}"#), false).unwrap_err().0, "tools");
@@ -15255,6 +15397,42 @@ mod tests {
         let mut human_reset = loop_msgs.clone();
         human_reset.push(ChatMessage::text("user", "Please explain how time_context and time-context work here."));
         assert_eq!(detect_cross_turn_tool_loop(&human_reset), CrossTurnLoopAction::None);
+
+        // #138: bare time-context / Current time / 当前时间 / bare 上下文注入 prefixes must NOT
+        // swallow genuine user turns unless a real date/time payload or structured separator is present.
+        for genuine in [
+            "当前时间: 为什么这个请求会报错？",
+            "当前时间：解释一下这个项目",
+            "当前时间: 等 2 分钟",
+            "time-context: please explain this project.",
+            "time_context: please explain this project.",
+            "Time context: please explain this project.",
+            "Current time: please explain this project.",
+            "current time: please explain this project.",
+            "Current time please explain this project.",
+            "上下文注入是什么原理？",
+        ] {
+            let m = ChatMessage::text("user", genuine);
+            assert!(!is_automated_context_injection(&m), "genuine user turn must not be automated: {genuine:?}");
+            let mut human = loop_msgs.clone();
+            human.push(m);
+            assert_eq!(detect_cross_turn_tool_loop(&human), CrossTurnLoopAction::None);
+        }
+        for injected in [
+            "time-context: 2026-12-29 20:40:00",
+            "time_context: 2026-12-29 20:40:00",
+            "Time context: 2026-12-29 20:40:00",
+            "Current time: 2026-12-29 20:40:00",
+            "current time: 20:40",
+            "Current time 2026-12-29T20:40:00Z",
+            "当前时间: 2026-12-29 20:40:00",
+            "当前时间：2026-12-29 20:40:00",
+            "上下文注入 · time-context 2026-12-29 20:40:00",
+            "[time-context] 2026-12-29 20:10:00",
+            "<time-context>2026-12-29 20:10:00</time-context>",
+        ] {
+            assert!(is_automated_context_injection(&ChatMessage::text("user", injected)));
+        }
 
         // #114 end-to-end: 5 distinct click coordinates do NOT trigger loop guard.
         let mut coord_msgs = vec![ChatMessage::text("user", "scan row")];
@@ -15420,6 +15598,25 @@ mod tests {
         let mut tiny_anth_budget = ImageBudget::with_limits(64, 1_000_000).with_raw_byte_limit(1024);
         assert!(
             parse_anthropic_messages_with_budget(&anth_req, true, &mut tiny_anth_budget)
+                .unwrap_err()
+                .contains("raw image bytes")
+        );
+        // #137: mixed data-URL + HttpUrl enforces request-level raw byte budget BEFORE any network fetch.
+        let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let mixed_req = parse_json(&format!(
+            r#"[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{tiny_png_b64}"}}}},{{"type":"image_url","image_url":{{"url":"https://example.com/big.png"}}}}]"#
+        )).unwrap();
+        let mut exact_budget = ImageBudget::with_limits(64, 1_000_000).with_raw_byte_limit(
+            estimate_image_source_raw_bytes(&ImageSource::DataUrl(format!("data:image/png;base64,{tiny_png_b64}")))
+        );
+        assert!(
+            extract_multimodal_content_budget(Some(&mixed_req), true, &mut exact_budget)
+                .unwrap_err()
+                .contains("raw image bytes")
+        );
+        // Fetch-path bound also enforces cap on inline RawBytes directly.
+        assert!(
+            vision::fetch_image_bytes_bounded(&ImageSource::RawBytes(vec![0u8; 2048]), 1024)
                 .unwrap_err()
                 .contains("raw image bytes")
         );

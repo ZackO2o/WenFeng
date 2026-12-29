@@ -564,7 +564,7 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
     Ok((is_https, host, port, path_owned))
 }
 
-fn decode_http_chunked_body(body: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_http_chunked_body(body: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < body.len() {
@@ -584,8 +584,10 @@ fn decode_http_chunked_body(body: &[u8]) -> Result<Vec<u8>, String> {
         if i.saturating_add(sz).saturating_add(2) > body.len() {
             return Err("truncated chunked HTTP image response".into());
         }
-        if out.len().saturating_add(sz) > MAX_IMAGE_RAW_BYTES {
-            return Err("downloaded image exceeds 25 MiB limit".into());
+        if out.len().saturating_add(sz) > max_bytes {
+            return Err(format!(
+                "downloaded raw image bytes exceed limit ({max_bytes} bytes; set WENFENG_MAX_IMAGE_RAW_MB to raise)"
+            ));
         }
         out.extend_from_slice(&body[i..i + sz]);
         i += sz + 2;
@@ -593,7 +595,12 @@ fn decode_http_chunked_body(body: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn fetch_http_direct_pinned(addr: SocketAddr, host: &str, path: &str) -> Result<Vec<u8>, String> {
+fn fetch_http_direct_pinned(
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
         .map_err(|e| format!("failed connecting to remote image host: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
@@ -611,8 +618,10 @@ fn fetch_http_direct_pinned(addr: SocketAddr, host: &str, path: &str) -> Result<
         if n == 0 {
             break;
         }
-        if raw.len().saturating_add(n) > MAX_IMAGE_RAW_BYTES + 16384 {
-            return Err("downloaded image exceeds 25 MiB limit".into());
+        if raw.len().saturating_add(n) > max_bytes.saturating_add(16384) {
+            return Err(format!(
+                "downloaded raw image bytes exceed limit ({max_bytes} bytes; set WENFENG_MAX_IMAGE_RAW_MB to raise)"
+            ));
         }
         raw.extend_from_slice(&chunk[..n]);
     }
@@ -636,23 +645,48 @@ fn fetch_http_direct_pinned(addr: SocketAddr, host: &str, path: &str) -> Result<
     });
     let raw_body = &raw[sep + 4..];
     let body = if is_chunked {
-        decode_http_chunked_body(raw_body)?
+        decode_http_chunked_body(raw_body, max_bytes)?
     } else {
         raw_body.to_vec()
     };
     if body.is_empty() {
         return Err("empty response downloading image URL".into());
     }
-    if body.len() > MAX_IMAGE_RAW_BYTES {
-        return Err("downloaded image exceeds 25 MiB limit".into());
+    if body.len() > max_bytes {
+        return Err(format!(
+            "downloaded raw image bytes ({}) exceed limit ({max_bytes} bytes; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
+            body.len()
+        ));
     }
     Ok(body)
 }
 
 pub fn fetch_image_bytes(src: &ImageSource) -> Result<Vec<u8>, String> {
+    fetch_image_bytes_bounded(src, MAX_IMAGE_RAW_BYTES)
+}
+
+pub fn fetch_image_bytes_bounded(src: &ImageSource, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let cap = max_bytes.min(MAX_IMAGE_RAW_BYTES);
     match src {
-        ImageSource::RawBytes(b) => Ok(b.clone()),
-        ImageSource::Base64(b64) => decode_base64(b64),
+        ImageSource::RawBytes(b) => {
+            if b.len() > cap {
+                return Err(format!(
+                    "total raw image bytes ({}) exceed request limit ({cap}; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
+                    b.len()
+                ));
+            }
+            Ok(b.clone())
+        }
+        ImageSource::Base64(b64) => {
+            let out = decode_base64(b64)?;
+            if out.len() > cap {
+                return Err(format!(
+                    "total raw image bytes ({}) exceed request limit ({cap}; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
+                    out.len()
+                ));
+            }
+            Ok(out)
+        }
         ImageSource::DataUrl(url) => {
             let (hdr, payload) = url
                 .split_once(',')
@@ -660,9 +694,22 @@ pub fn fetch_image_bytes(src: &ImageSource) -> Result<Vec<u8>, String> {
             if !hdr.to_ascii_lowercase().contains(";base64") {
                 return Err(format!("unsupported data URL encoding: {hdr}"));
             }
-            decode_base64(payload)
+            let out = decode_base64(payload)?;
+            if out.len() > cap {
+                return Err(format!(
+                    "total raw image bytes ({}) exceed request limit ({cap}; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
+                    out.len()
+                ));
+            }
+            Ok(out)
         }
         ImageSource::HttpUrl(url) => {
+            if cap == 0 {
+                return Err(
+                    "total raw image bytes exceed request limit (0 bytes remaining; set WENFENG_MAX_IMAGE_RAW_MB to raise)"
+                        .into(),
+                );
+            }
             let allow_remote = std::env::var("WENFENG_ALLOW_REMOTE_IMAGES")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
@@ -686,7 +733,7 @@ pub fn fetch_image_bytes(src: &ImageSource) -> Result<Vec<u8>, String> {
             }
             let pinned = addrs[0];
             if !is_https {
-                return fetch_http_direct_pinned(pinned, &host, &path);
+                return fetch_http_direct_pinned(pinned, &host, &path, cap);
             }
             // For HTTPS, pin exact validated public IP + disable redirects & non-HTTPS protocols!
             let resolve_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
@@ -695,6 +742,7 @@ pub fn fetch_image_bytes(src: &ImageSource) -> Result<Vec<u8>, String> {
                 IpAddr::V4(v4) => v4.to_string(),
             };
             let resolve_arg = format!("{resolve_host}:{port}:{resolve_ip}");
+            let max_fs_str = cap.to_string();
             let out = Command::new("curl")
                 .args([
                     "-fsS",
@@ -707,7 +755,7 @@ pub fn fetch_image_bytes(src: &ImageSource) -> Result<Vec<u8>, String> {
                     "--max-time",
                     "20",
                     "--max-filesize",
-                    "26214400",
+                    &max_fs_str,
                     url,
                 ])
                 .output()
@@ -718,8 +766,11 @@ pub fn fetch_image_bytes(src: &ImageSource) -> Result<Vec<u8>, String> {
             if out.stdout.is_empty() {
                 return Err("empty response downloading image URL".into());
             }
-            if out.stdout.len() > MAX_IMAGE_RAW_BYTES {
-                return Err("downloaded image exceeds 25 MiB limit".into());
+            if out.stdout.len() > cap {
+                return Err(format!(
+                    "downloaded raw image bytes ({}) exceed limit ({cap} bytes; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
+                    out.stdout.len()
+                ));
             }
             Ok(out.stdout)
         }
@@ -871,6 +922,17 @@ pub fn clear_prep_image_cache() {
 /// Uses a bounded 64-entry content-addressed CPU cache for inline DataUrl/Base64 images so
 /// multi-turn multimodal conversations skip redundant Base64/PNG/JPEG decoding & resizing!
 pub fn prepare_image(src: &ImageSource, vc: &VisionConfig) -> Result<PreparedImage, String> {
+    prepare_image_bounded(src, vc, MAX_IMAGE_RAW_BYTES).map(|(img, _)| img)
+}
+
+/// Prepares one image source while enforcing a per-call raw payload cap `max_raw_bytes`,
+/// returning `(PreparedImage, fetched_raw_bytes)` so request-level budgets (`WENFENG_MAX_IMAGE_RAW_MB`)
+/// account accurately for remote `http(s)://` downloads as well as inline data URLs (#137).
+pub fn prepare_image_bounded(
+    src: &ImageSource,
+    vc: &VisionConfig,
+    max_raw_bytes: usize,
+) -> Result<(PreparedImage, usize), String> {
     let cache_key = image_source_cache_key(src, vc);
     if let Some(key) = cache_key {
         if let Ok(mut guard) = prep_image_cache().lock() {
@@ -878,11 +940,12 @@ pub fn prepare_image(src: &ImageSource, vc: &VisionConfig) -> Result<PreparedIma
                 let entry = guard.remove(pos);
                 let cloned = entry.1.clone();
                 guard.push(entry);
-                return Ok(cloned);
+                return Ok((cloned, 0));
             }
         }
     }
-    let raw = fetch_image_bytes(src)?;
+    let raw = fetch_image_bytes_bounded(src, max_raw_bytes)?;
+    let raw_len = raw.len();
     let (sw, sh, rgb) = decode_rgb8(&raw)?;
     let p = vc.patch_size;
     let (n_llm_h, n_llm_w, best_h, best_w) = plan_image_grid(sw, sh, vc);
@@ -941,7 +1004,7 @@ pub fn prepare_image(src: &ImageSource, vc: &VisionConfig) -> Result<PreparedIma
             }
         }
     }
-    Ok(prepared)
+    Ok((prepared, raw_len))
 }
 
 #[cfg(test)]
