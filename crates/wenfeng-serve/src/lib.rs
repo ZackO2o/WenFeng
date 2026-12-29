@@ -5276,8 +5276,9 @@ enum CrossTurnLoopAction {
 }
 
 /// Returns true when `text` contains a concrete date/time payload (`2026-12-29`,
-/// `2026-12-29T20:40:00Z`, `20:40:00`, ...). Distinguishes harness-injected time context
-/// (`time-context: 2026-12-29 20:40:00`) from genuine user turns starting with those words (#138).
+/// `2026-12-29T20:40:00Z`, `20:40:00`, `2026年12月29日`, `20时40分`, ...). Distinguishes
+/// harness-injected time context (`time-context: 2026-12-29 20:40:00`) from genuine user
+/// turns starting with those words (#138/#143).
 fn has_time_payload(text: &str) -> bool {
     let b = text.as_bytes();
     let digit = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
@@ -5309,6 +5310,80 @@ fn has_time_payload(text: &str) -> bool {
             && digit(i + 4)
         {
             return true;
+        }
+    }
+    has_cjk_date_or_time_payload(text)
+}
+
+fn ascii_digit_run_ending_at(chars: &[char], end: usize, min: usize, max: usize) -> bool {
+    let mut n = 0usize;
+    while n < max && end > n && chars[end - 1 - n].is_ascii_digit() {
+        n += 1;
+    }
+    n >= min
+}
+
+fn ascii_digit_run_starting_at(
+    chars: &[char],
+    start: usize,
+    min: usize,
+    max: usize,
+) -> Option<usize> {
+    let mut n = 0usize;
+    while n < max && start + n < chars.len() && chars[start + n].is_ascii_digit() {
+        n += 1;
+    }
+    if n >= min {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// CJK date/time payloads used by Chinese harnesses: `2026年12月29日`, `12月29日`,
+/// `20时40分`, `20点40分`. Requires full 年/月/日 or 时/分 pairs so durations such as
+/// `等 2 分钟` (no 时) and partial phrases such as `3月发布` (no 日) stay genuine user text.
+fn has_cjk_date_or_time_payload(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    for i in 0..chars.len() {
+        match chars[i] {
+            '年' => {
+                if ascii_digit_run_ending_at(&chars, i, 2, 4) {
+                    let mut j = i + 1;
+                    if let Some(n) = ascii_digit_run_starting_at(&chars, j, 1, 2) {
+                        j += n;
+                        if chars.get(j) == Some(&'月') {
+                            j += 1;
+                            if let Some(day) = ascii_digit_run_starting_at(&chars, j, 1, 2) {
+                                if chars.get(j + day).is_some_and(|c| *c == '日' || *c == '号') {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            '月' => {
+                if ascii_digit_run_ending_at(&chars, i, 1, 2) {
+                    let j = i + 1;
+                    if let Some(day) = ascii_digit_run_starting_at(&chars, j, 1, 2) {
+                        if chars.get(j + day).is_some_and(|c| *c == '日' || *c == '号') {
+                            return true;
+                        }
+                    }
+                }
+            }
+            '时' | '点' => {
+                if ascii_digit_run_ending_at(&chars, i, 1, 2) {
+                    let j = i + 1;
+                    if let Some(min) = ascii_digit_run_starting_at(&chars, j, 1, 2) {
+                        if chars.get(j + min) == Some(&'分') {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     false
@@ -15404,6 +15479,8 @@ mod tests {
             "当前时间: 为什么这个请求会报错？",
             "当前时间：解释一下这个项目",
             "当前时间: 等 2 分钟",
+            "当前时间: 3月发布",
+            "当前时间：20时开会",
             "time-context: please explain this project.",
             "time_context: please explain this project.",
             "Time context: please explain this project.",
@@ -15427,6 +15504,13 @@ mod tests {
             "Current time 2026-12-29T20:40:00Z",
             "当前时间: 2026-12-29 20:40:00",
             "当前时间：2026-12-29 20:40:00",
+            "当前时间：2026年12月29日",
+            "当前时间: 2026年12月29日",
+            "time-context: 2026年12月29日",
+            "当前时间：12月29日",
+            "当前时间：20时40分",
+            "当前时间：20点40分",
+            "time-context: 2026年12月29日 20时40分",
             "上下文注入 · time-context 2026-12-29 20:40:00",
             "[time-context] 2026-12-29 20:10:00",
             "<time-context>2026-12-29 20:10:00</time-context>",
