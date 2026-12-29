@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/精度模式-100%25_原生无损-059669?style=flat-square" alt="100% 原生无损" />
   <img src="https://img.shields.io/badge/硬件安全-%E2%89%A4_2%2C200_MHz_锁频-14b8a6?style=flat-square" alt="安全锁频" />
   <img src="https://img.shields.io/badge/8人并发总吞吐-462_tok%2Fs-f59e0b?style=flat-square" alt="8人并发 462 tok/s" />
-  <img src="https://img.shields.io/badge/测试-274%2F274_PASS-3b82f6?style=flat-square" alt="274/274 通过" />
+  <img src="https://img.shields.io/badge/测试-275%2F275_PASS-3b82f6?style=flat-square" alt="275/275 通过" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -50,7 +50,7 @@
 | **读长代码库 / 长文档（首次冷读）** | **`32K` 仅 `2.0 秒` · `131K` 仅 `7.7 秒` · `262K` 仅 `15.8 秒`** | 冷读吞吐高达 **`17.0K tok/s`**；重复上下文命中缓存仅需 **`6–21 ms`** 即刻响应。 |
 | **长上下文准确度与记忆力** | **`16K–131K` 捞针 `24/24` 全中 · `0` 异常值** | 长文多跳检索 100% 精准命中，短文/32K 对数似然与原版完全一致（`1.2957` / `0.5546`）。 |
 | **4 人同时发 16K 长文并回复** | **总耗时 `15.52 秒` · 最大停顿 `0.57 秒`** | 4 路重负载并发 `100%` 完整输出，流式体验顺滑无长卡顿。 |
-| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` 崩溃 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,203 MHz`、温度 `52–59°C`、`T=0` 复现 100% 一致、`274/274` 单测与 `16/16` 接口回归全过。 |
+| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` 崩溃 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,203 MHz`、温度 `52–59°C`、`T=0` 复现 100% 一致、`275/275` 单测与 `16/16` 接口回归全过。 |
 
 ---
 
@@ -63,7 +63,7 @@
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 编译、跑完 274 项单元测试并做 CUDA 零溢出检查
+# 2. 编译、跑完 275 项单元测试并做 CUDA 零溢出检查
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

@@ -115,7 +115,7 @@ WENFENG_MAX_CONTEXT_TOKENS=1048576    # Effective max context length (4096..=104
 WENFENG_MAX_ULTRA_LONG_SLOTS=1        # Max concurrent >256K sessions (0 = unlimited; also tracks decode crossings past 256K)
 WENFENG_LONG_CTX_THINK_CAP=2048       # Default thinking budget cap for >256K prompts (0 disables; explicit budget / effort>90 exempt)
 WENFENG_CROSS_TURN_LOOP_GUARD=1       # Two-stage cross-turn agent tool-loop guard (pivot at 3-4 cycles, circuit-break at 5+; 0 disables)
-WENFENG_ILV_TARGET_MS=400             # SP4 prefill interleave cadence ms (auto-clamped to <=220ms for pos >256K; mixed >256K/<=256K decode isolated 1-in-3)
+WENFENG_ILV_TARGET_MS=300             # SP4 prefill interleave cadence ms (80..=1000; auto-clamped to <=220ms for pos >256K; mixed >256K/<=256K decode alternates 1-in-2)
 WENFENG_SEG_GRAPH=1                   # Multi-layer in-graph RDMA mailbox CUDA Graphs
 WENFENG_SPEC_MEM=1                    # 4-way LFU lossless SpecMem (active on T=0 & T>0)
 WENFENG_INTERACTIVE_CHUNK=4096        # Interactive SP4 slice for mixed prefill+decode
