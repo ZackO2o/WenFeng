@@ -6995,7 +6995,7 @@ fn append_responses_input_messages(
 
 fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
     let Ok(val) = parse_json(body) else {
-        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"invalid json\",\"type\":\"invalid_request_error\",\"code\":\"invalid_json\"}}");
+        return send_structured_error(stream, "400 Bad Request", "invalid_request_error", "body", "invalid_json", "invalid json");
     };
     let (resolved_model, plugin) = match resolve_model_openai(stream, state, &val) {
         Ok(x) => x,
@@ -7960,7 +7960,7 @@ fn handle_nll(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::
         })
         .is_err()
     {
-        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
+        return send_structured_error(stream, "500 Internal Server Error", "server_error", "", "engine_error", "gpu channel closed");
     }
     match reply_rx.recv_timeout(Duration::from_secs(900)) {
         Ok(Ok(r)) => {
@@ -8066,7 +8066,7 @@ fn handle_probe_hidden(stream: &mut TcpStream, state: &AppState, body: &str) -> 
         })
         .is_err()
     {
-        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
+        return send_structured_error(stream, "500 Internal Server Error", "server_error", "", "engine_error", "gpu channel closed");
     }
     match reply_rx.recv_timeout(Duration::from_secs(120)) {
         Ok(Ok(vec_f32)) => {
@@ -9683,6 +9683,23 @@ fn resolve_cache_pin_ttl_secs(val: &JsonVal) -> Result<u64, (String, String)> {
 
 /// Unified OpenAI-style structured error envelope (Issues #65, #78, #79):
 /// `{"error":{"message":...,"type":...,"param":...,"code":...}}`.
+/// Builds the unified `{"error":{"message","type","param","code"}}` body. An empty `param` is
+/// emitted as JSON `null` (matching the chat/completions envelope) rather than `""`.
+fn structured_error_body(err_type: &str, param: &str, code: &str, message: &str) -> String {
+    let param_json = if param.is_empty() {
+        "null".to_string()
+    } else {
+        format!("\"{}\"", json_escape(param))
+    };
+    format!(
+        "{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"param\":{},\"code\":\"{}\"}}}}",
+        json_escape(message),
+        json_escape(err_type),
+        param_json,
+        json_escape(code),
+    )
+}
+
 fn send_structured_error(
     stream: &mut TcpStream,
     status: &str,
@@ -9691,13 +9708,7 @@ fn send_structured_error(
     code: &str,
     message: &str,
 ) -> std::io::Result<()> {
-    let body = format!(
-        "{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"param\":\"{}\",\"code\":\"{}\"}}}}",
-        json_escape(message),
-        err_type,
-        json_escape(param),
-        json_escape(code),
-    );
+    let body = structured_error_body(err_type, param, code, message);
     send_http(stream, status, "application/json", &body)
 }
 
@@ -11379,7 +11390,7 @@ fn dispatch_http_request(
             }
         }
         ("OPTIONS", _) => send_http(write_stream, "204 No Content", "text/plain", ""),
-        _ => send_http(write_stream, "404 Not Found", "application/json", "{\"error\":\"not found\"}"),
+        _ => send_structured_error(write_stream, "404 Not Found", "invalid_request_error", "", "not_found", "not found"),
     }
 }
 
@@ -11433,14 +11444,13 @@ fn handle_connection_inner(stream: TcpStream, state: Arc<AppState>) {
             }
             HttpReadResult::BadRequest(msg) => {
                 CONN_KEEP_ALIVE.with(|c| c.set(false));
-                let body = format!("{{\"error\":\"{}\"}}", json_escape(msg));
-                let _ = send_http(&mut write_stream, "400 Bad Request", "application/json", &body);
+                let _ = send_structured_error(&mut write_stream, "400 Bad Request", "invalid_request_error", "", "invalid_request", msg);
                 return;
             }
             HttpReadResult::TooLarge => {
                 CONN_KEEP_ALIVE.with(|c| c.set(false));
-                let body = format!("{{\"error\":\"payload exceeds {} MiB limit\"}}", max_body / (1024 * 1024));
-                let _ = send_http(&mut write_stream, "413 Payload Too Large", "application/json", &body);
+                let msg = format!("payload exceeds {} MiB limit", max_body / (1024 * 1024));
+                let _ = send_structured_error(&mut write_stream, "413 Payload Too Large", "invalid_request_error", "", "payload_too_large", &msg);
                 return;
             }
             HttpReadResult::Closed => return,
@@ -11684,7 +11694,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
                     ACTIVE_HTTP_CONNS.fetch_sub(1, Ordering::AcqRel);
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let cors = cors_headers();
-                    let body = "{\"error\":\"http connection limit reached, retry shortly\"}";
+                    let body = structured_error_body("server_error", "", "service_unavailable", "http connection limit reached, retry shortly");
                     let resp = format!(
                         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{body}",
                         body.len()
@@ -13529,5 +13539,22 @@ mod tests {
             assert!(!sse_wire_is_idle(), "active stream must emit zero redundant heartbeats");
             *c.borrow_mut() = prev;
         });
+    }
+
+    #[test]
+    fn test_structured_error_body_escapes_and_null_param() {
+        let body = structured_error_body("invalid_request_error", "stop", "invalid_parameter", "bad \"stop\"\nline");
+        let j = parse_json(&body).expect("structured error body must be valid JSON");
+        let e = j.get("error").expect("error object");
+        assert_eq!(e.get("message").and_then(|v| v.as_str()), Some("bad \"stop\"\nline"));
+        assert_eq!(e.get("type").and_then(|v| v.as_str()), Some("invalid_request_error"));
+        assert_eq!(e.get("param").and_then(|v| v.as_str()), Some("stop"));
+        assert_eq!(e.get("code").and_then(|v| v.as_str()), Some("invalid_parameter"));
+
+        let body_null = structured_error_body("server_error", "", "engine_error", "gpu channel closed");
+        let j = parse_json(&body_null).expect("valid JSON");
+        let e = j.get("error").expect("error object");
+        assert!(matches!(e.get("param"), Some(JsonVal::Null)), "empty param must serialize as null: {body_null}");
+        assert_eq!(e.get("code").and_then(|v| v.as_str()), Some("engine_error"));
     }
 }
