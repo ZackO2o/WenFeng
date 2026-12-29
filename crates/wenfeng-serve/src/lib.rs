@@ -4144,6 +4144,14 @@ fn extract_multimodal_content(
         // Native Multi-Frame Video input (`video_url` / `input_video` / `{"type":"video","frames":[...]}`):
         // expands up to 16 keyframes (default 8) directly into the 32L BF16 Vision Engine pipeline!
         let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        // A malformed image block must fail closed: silently skipping it would turn an intended
+        // image request into a text-only request (HTTP 200) without telling the caller.
+        if ptype == "image_url" || ptype == "input_image" || ptype == "image" || part.get("image_url").is_some() {
+            return Err(format!(
+                "{} content block is missing a valid image source (expected image_url.url/data URI or image.source base64/url)",
+                if ptype.is_empty() { "image" } else { ptype }
+            ));
+        }
         if ptype == "video_url" || ptype == "input_video" || ptype == "video" || part.get("video_url").is_some() {
             if !allow_vision {
                 return Err("Video/vision inputs are not supported by this deployment (vision tensors not loaded).".into());
@@ -5973,6 +5981,9 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
                         content.push_str(IMG_SENTINEL);
                         images.push(prep);
                         continue;
+                    }
+                    if btype == "image" || btype == "image_url" || btype == "input_image" || blk.get("image_url").is_some() {
+                        return Err("image content block is missing a valid image source (expected 'source' base64 data/url or image_url.url)".into());
                     }
                     match btype {
                         "thinking" => {
@@ -13196,6 +13207,40 @@ mod tests {
         assert_eq!(txt.matches(IMG_SENTINEL).count(), 2);
         // When vision is disabled, video blocks fail closed with a clear error
         assert!(extract_multimodal_content(Some(&msg), false).is_err());
+    }
+
+    #[test]
+    fn test_malformed_image_blocks_fail_closed() {
+        // Missing / non-string image source must be rejected (not silently dropped as text-only).
+        for part in [
+            r#"{"type":"image_url","image_url":{}}"#,
+            r#"{"type":"image_url"}"#,
+            r#"{"type":"image_url","image_url":{"url":null}}"#,
+            r#"{"type":"image_url","image_url":{"url":123}}"#,
+            r#"{"type":"input_image"}"#,
+            r#"{"type":"image","source":{}}"#,
+            r#"{"type":"image"}"#,
+        ] {
+            let arr = parse_json(&format!("[{part}]")).unwrap();
+            let err = extract_multimodal_content(Some(&arr), true)
+                .expect_err("malformed image block must fail closed");
+            assert!(
+                err.contains("missing a valid image source"),
+                "unexpected error for {part}: {err}"
+            );
+        }
+        // Anthropic /v1/messages image block with missing source must fail closed too.
+        let msgs = parse_json(
+            r#"{"messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image"}]}]}"#,
+        )
+        .unwrap();
+        let err = parse_anthropic_messages(&msgs, true).expect_err("malformed Anthropic image must fail");
+        assert!(err.contains("missing a valid image source"), "unexpected error: {err}");
+        // Plain text content remains valid, and a malformed non-image block is still ignored as before.
+        let ok = parse_json(r#"[{"type":"text","text":"hello"},{"type":"unknown","foo":1}]"#).unwrap();
+        let (txt, imgs) = extract_multimodal_content(Some(&ok), true).unwrap();
+        assert_eq!(txt, "hello");
+        assert!(imgs.is_empty());
     }
 
     #[test]
