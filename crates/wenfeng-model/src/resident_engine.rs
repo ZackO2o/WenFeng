@@ -2499,7 +2499,9 @@ impl ResidentClusterEngine {
                     .map(|ms| ms.clamp(80, 1000).saturating_mul(1000))
                     .unwrap_or(620_000)
             });
-            select_ilv_plan_code(m, self.ilv_layer_us_ewma_16k, target_us)
+            let max_pos_sp = positions.iter().copied().max().unwrap_or(0) as usize;
+            let eff_target_us = if max_pos_sp > 262_144 { target_us.min(220_000) } else { target_us };
+            select_ilv_plan_code(m, self.ilv_layer_us_ewma_16k, eff_target_us)
         } else {
             0
         };

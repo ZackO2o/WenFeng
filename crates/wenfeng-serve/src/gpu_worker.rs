@@ -1997,7 +1997,8 @@ fn maybe_soft_pivot_reasoning_loop(
         return false;
     }
     let tt = j.lease.thinking_tokens();
-    if tt < 4096 || (tt & 255) != 0 {
+    let (min_tt, max_dup) = if j.prompt_len > 131_072 { (1536, 0.58) } else { (4096, 0.72) };
+    if tt < min_tt || (tt & 255) != 0 {
         return false;
     }
     let start = j.history.len().saturating_sub(512).max(j.prompt_len);
@@ -2011,7 +2012,7 @@ fn maybe_soft_pivot_reasoning_loop(
         }
     }
     let tail_text = String::from_utf8_lossy(&raw);
-    if wenfeng_guard::check_reasoning_trigram_loop(&tail_text, 64, 0.72) {
+    if wenfeng_guard::check_reasoning_trigram_loop(&tail_text, 64, max_dup) {
         *tok = wenfeng_guard::TOKEN_THINK_END;
         j.lease.force_exit_thinking(metrics);
         eprintln!(
@@ -2556,6 +2557,7 @@ pub fn spawn_gpu_coordinator(
         let sm_ext_min_ord: usize = 5;
         let spec_stats_on: bool = std::env::var("WENFENG_SPEC_STATS").as_deref() == Ok("1");
         let mut short_prefill_streak = 0usize;
+        let mut ultra_long_dec_tick: u32 = 0;
         let base_prefill_chunk = prefill_chunk_size();
         let interactive_chunk = interactive_prefill_chunk_size();
         let interactive_burst = interactive_decode_burst_size();
@@ -3863,8 +3865,15 @@ pub fn spawn_gpu_coordinator(
             let has_pending_prefill = active
                 .iter()
                 .any(|j| !j.ready_to_decode && !j.cancel.load(Ordering::Acquire));
+            let has_ultra_long_prefill = active.iter().any(|j| {
+                !j.ready_to_decode
+                    && !j.cancel.load(Ordering::Acquire)
+                    && j.prompt_len > crate::scheduler::ULTRA_LONG_CTX_TOKENS
+            });
             let decode_burst = if has_short_pending_prefill {
                 1
+            } else if has_ultra_long_prefill {
+                interactive_burst.max(4)
             } else if has_pending_prefill {
                 interactive_burst
             } else {
@@ -3956,7 +3965,21 @@ pub fn spawn_gpu_coordinator(
                         normal_dec.push(idx);
                     }
                 }
-                let dec_indices = normal_dec;
+                // Isolate >256K ultra-long decode slots from <=256K batches so one 1M session's
+                // 832 MB indexer scan never drags concurrent short-context users into slow batches,
+                // while keeping the ultra-long slot's own `is_same_slot` K-read amortization intact.
+                let has_short_normal = normal_dec.iter().any(|&i| active[i].history.len() <= crate::scheduler::ULTRA_LONG_CTX_TOKENS);
+                let has_ultra_normal = normal_dec.iter().any(|&i| active[i].history.len() > crate::scheduler::ULTRA_LONG_CTX_TOKENS);
+                let dec_indices = if has_short_normal && has_ultra_normal {
+                    ultra_long_dec_tick = ultra_long_dec_tick.wrapping_add(1);
+                    if ultra_long_dec_tick % 3 == 0 {
+                        normal_dec.into_iter().filter(|&i| active[i].history.len() > crate::scheduler::ULTRA_LONG_CTX_TOKENS).collect()
+                    } else {
+                        normal_dec.into_iter().filter(|&i| active[i].history.len() <= crate::scheduler::ULTRA_LONG_CTX_TOKENS).collect()
+                    }
+                } else {
+                    normal_dec
+                };
                 let mut ran_spec = false;
                 if !dec_indices.is_empty() {
                 // 100% Lossless 3-Layer D-Spark MTP Speculative Decode for BOTH T=0.0 (Argmax)

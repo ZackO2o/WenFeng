@@ -787,6 +787,8 @@ pub struct SlotLease {
     slot_cv: Arc<Condvar>,
     lora_inflight: Arc<[AtomicUsize; MAX_LORA_ADAPTERS]>,
     glp_inflight: Arc<[AtomicUsize; MAX_GLP_PROFILES]>,
+    ultra_long_inflight: Arc<AtomicUsize>,
+    is_ultra_long: bool,
     pub slot_id: usize,
     pub prefix_match: PrefixMatch,
     pub guard: RequestThinkingGuard,
@@ -961,11 +963,23 @@ impl Drop for SlotLease {
         if gid > 0 && gid < MAX_GLP_PROFILES {
             self.glp_inflight[gid].fetch_sub(1, Ordering::AcqRel);
         }
+        if self.is_ultra_long {
+            self.ultra_long_inflight.fetch_sub(1, Ordering::AcqRel);
+        }
         self.slot_cv.notify_all();
     }
 }
 
 pub const MAX_MODEL_CONTEXT: usize = 1_048_576;
+pub const ULTRA_LONG_CTX_TOKENS: usize = 262_144;
+
+pub fn effective_max_context_tokens() -> usize {
+    std::env::var("WENFENG_MAX_CONTEXT_TOKENS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|v| v.clamp(4096, MAX_MODEL_CONTEXT))
+        .unwrap_or(MAX_MODEL_CONTEXT)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcquireError {
@@ -1508,6 +1522,7 @@ pub struct BatchScheduler {
     /// RAII in-flight active slot reference counts per LoRA adapter / GLP profile slot ID (`#24`).
     lora_inflight: Arc<[AtomicUsize; MAX_LORA_ADAPTERS]>,
     glp_inflight: Arc<[AtomicUsize; MAX_GLP_PROFILES]>,
+    ultra_long_inflight: Arc<AtomicUsize>,
     pressure_state: std::sync::atomic::AtomicU8,
 }
 
@@ -1588,6 +1603,7 @@ impl BatchScheduler {
             reclaim_waker: Mutex::new(None),
             lora_inflight: Arc::new(std::array::from_fn(|_| AtomicUsize::new(0))),
             glp_inflight: Arc::new(std::array::from_fn(|_| AtomicUsize::new(0))),
+            ultra_long_inflight: Arc::new(AtomicUsize::new(0)),
             pressure_state: std::sync::atomic::AtomicU8::new(PressureLevel::Normal as u8),
         }
     }
@@ -2388,16 +2404,22 @@ impl BatchScheduler {
         image_spans: Vec<ImageSpanHash>,
     ) -> Result<SlotLease, AcquireError> {
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-        if prompt_tokens.len() > MAX_MODEL_CONTEXT {
+        let max_ctx = effective_max_context_tokens();
+        if prompt_tokens.len() > max_ctx {
             return Err(AcquireError::ContextLengthExceeded {
                 prompt_tokens: prompt_tokens.len(),
-                max_context: MAX_MODEL_CONTEXT,
+                max_context: max_ctx,
             });
         }
         if let Err(e) = self.check_host_mem_safe_for_prompt(prompt_tokens.len()) {
             self.metrics.requests_backpressured.fetch_add(1, Ordering::Relaxed);
             return Err(AcquireError::MemoryUnavailable(e));
         }
+        let is_ultra_long = prompt_tokens.len() > ULTRA_LONG_CTX_TOKENS;
+        let max_ultra_long: usize = std::env::var("WENFENG_MAX_ULTRA_LONG_SLOTS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
         let q_secs: u64 = std::env::var("WENFENG_QUEUE_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -2433,7 +2455,18 @@ impl BatchScheduler {
                         }
                     }
                 };
-                if my_turn {
+                let ultra_long_ok = !is_ultra_long
+                    || max_ultra_long == 0
+                    || self.ultra_long_inflight.load(Ordering::Acquire) < max_ultra_long;
+                if my_turn && !ultra_long_ok {
+                    // Let short requests backfill cleanly while >256K sessions serialize (prevents KV cache avalanche).
+                    if let Some(ref pg) = prio_guard {
+                        if pg.set_kv_blocked(true) {
+                            self.slot_cv.notify_all();
+                        }
+                    }
+                }
+                if my_turn && ultra_long_ok {
                     if let Some(sid) = p.alloc_slot() {
                         let res = if allow_prefix_cache {
                             p.attach_prefix_and_reserve_tagged_mm(
@@ -2448,6 +2481,9 @@ impl BatchScheduler {
                         };
                         match res {
                             Ok(pm) => {
+                                if is_ultra_long {
+                                    self.ultra_long_inflight.fetch_add(1, Ordering::AcqRel);
+                                }
                                 drop(prio_guard);
                                 self.slot_cv.notify_all();
                                 break (sid, pm);
@@ -2521,13 +2557,24 @@ impl BatchScheduler {
         if !params.loop_guard {
             eff_guard_cfg.loop_ngram = 0;
         }
-        let guard = RequestThinkingGuard::new(
+        let mut guard = RequestThinkingGuard::new(
             params.thinking,
             params.max_tokens,
             params.effort,
             params.explicit_think_budget,
             &eff_guard_cfg,
         );
+        // Bound default thinking on >256K contexts to avoid multi-minute overthinking spirals while
+        // preserving full control for explicit `thinking.budget_tokens` and `reasoning_effort="max"`.
+        if is_ultra_long && params.thinking && params.explicit_think_budget.is_none() && params.effort <= 90 {
+            let long_cap: u32 = std::env::var("WENFENG_LONG_CTX_THINK_CAP")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2048);
+            if long_cap > 0 && guard.effective_budget() > long_cap {
+                guard = RequestThinkingGuard::new(true, params.max_tokens, params.effort, Some(long_cap), &eff_guard_cfg);
+            }
+        }
         let lid = plugin.lora_id as usize;
         if lid > 0 && lid < MAX_LORA_ADAPTERS {
             self.lora_inflight[lid].fetch_add(1, Ordering::AcqRel);
@@ -2541,6 +2588,8 @@ impl BatchScheduler {
             slot_cv: Arc::clone(&self.slot_cv),
             lora_inflight: Arc::clone(&self.lora_inflight),
             glp_inflight: Arc::clone(&self.glp_inflight),
+            ultra_long_inflight: Arc::clone(&self.ultra_long_inflight),
+            is_ultra_long,
             slot_id,
             prefix_match,
             guard,
@@ -3595,5 +3644,28 @@ mod tests {
         assert_eq!(sched.update_pressure_level(90, 100, 9, 0), PressureLevel::Emergency);
         assert_eq!(sched.update_pressure_level(80, 100, 8, 0), PressureLevel::Critical);
         assert_eq!(sched.update_pressure_level(20, 100, 1, 0), PressureLevel::Normal);
+    }
+
+    #[test]
+    fn test_ultra_long_context_cap_and_thinking_guard() {
+        let sched = BatchScheduler::new(ServerConfig {
+            max_concurrency: 4,
+            max_kv_pages: 65_536,
+            ..ServerConfig::default()
+        });
+        let big_prompt = vec![42i32; ULTRA_LONG_CTX_TOKENS + 64];
+        let mut p = SamplingParams::normalized(0.0, 1.0, 0, None, 16_384, true, Some(75), None, Vec::new(), &ThinkingGuardConfig::default());
+        p.priority = RequestPriority::Interactive;
+        let lease = sched.acquire_slot(&p, &big_prompt).expect("first >256K slot must succeed");
+        assert!(lease.is_ultra_long);
+        assert_eq!(sched.ultra_long_inflight.load(Ordering::Acquire), 1);
+        assert!(lease.guard.effective_budget() <= 2048, "ultra-long default thinking must be capped <= 2048, got {}", lease.guard.effective_budget());
+        // Short request still acquires immediately alongside the ultra-long slot!
+        let short_lease = sched.acquire_slot(&p, &[1, 2, 3, 4]).expect("short slot must not be blocked by ultra-long");
+        assert!(!short_lease.is_ultra_long);
+        assert!(short_lease.guard.effective_budget() > 2048, "short prompt thinking budget must remain untouched");
+        drop(short_lease);
+        drop(lease);
+        assert_eq!(sched.ultra_long_inflight.load(Ordering::Acquire), 0);
     }
 }
