@@ -493,10 +493,52 @@ fn http_error_log_enabled() -> bool {
     std::env::var("WENFENG_HTTP_ERROR_LOG").as_deref() != Ok("0")
 }
 
+/// Redacts Authorization-style `Bearer <token>` and JWT-shaped tokens from a log preview.
+/// The generic `redact_secrets()` covers known API-key prefixes; this covers non-prefixed
+/// bearer/JWT credentials that can be echoed in `model`/`state_id` error messages (#129).
+fn redact_bearer_and_jwt(input: &str) -> String {
+    let token_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~' | b'+' | b'/' | b'=');
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
+            let mut j = i + 7;
+            while j < bytes.len() && token_byte(bytes[j]) {
+                j += 1;
+            }
+            if j - (i + 7) >= 8 {
+                out.push_str("Bearer [REDACTED]");
+                i = j;
+                continue;
+            }
+        }
+        if input[i..].starts_with("eyJ") {
+            let mut j = i;
+            let mut dots = 0usize;
+            while j < bytes.len() && token_byte(bytes[j]) {
+                if bytes[j] == b'.' {
+                    dots += 1;
+                }
+                j += 1;
+            }
+            if dots >= 2 && j - i >= 16 {
+                out.push_str("[REDACTED_JWT]");
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Redacts secrets BEFORE truncation and folds control chars to single spaces so 4xx/5xx
 /// error log previews stay single-line and never leak tokens/keys crossing the 180-char boundary.
 fn http_error_log_preview(body: &str) -> String {
-    let redacted = crate::swarm_ctrl::redact_secrets(body);
+    let redacted = redact_bearer_and_jwt(&crate::swarm_ctrl::redact_secrets(body));
     let mut out = String::with_capacity(redacted.len().min(180));
     let mut chars = 0usize;
     let mut prev_ws = false;
@@ -14884,6 +14926,15 @@ mod tests {
         let prev = http_error_log_preview(&secret_body);
         assert!(!prev.contains("sk-live-FAKE1234567890abcdef"), "secret leaked: {prev}");
         assert!(!prev.contains('\n') && !prev.contains('\r'), "control char leaked: {prev}");
+
+        // #129: Bearer/JWT-shaped credentials (not covered by known prefix redaction) are scrubbed.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.FAKEsignature1234567890";
+        let pj = http_error_log_preview(&format!("{{\"error\":{{\"message\":\"model 'Bearer {jwt}' does not exist\"}}}}"));
+        assert!(!pj.contains("eyJhbGciOiJIUzI1NiJ9") && !pj.contains("FAKEsignature"), "jwt leaked: {pj}");
+        assert!(pj.contains("Bearer [REDACTED]"), "bearer token should be redacted: {pj}");
+        let pj2 = http_error_log_preview(&format!("token={jwt}"));
+        assert!(!pj2.contains("FAKEsignature"), "standalone jwt leaked: {pj2}");
+        assert!(pj2.contains("[REDACTED_JWT]"), "standalone jwt should be redacted: {pj2}");
 
         // #120: pre-decode raw byte budget rejects oversized image payload before parallel decode.
         let big_b64 = "A".repeat(4000); // ~3000 estimated raw bytes
