@@ -3747,6 +3747,42 @@ fn validate_sampling_request_ex(
             }
         }
     }
+    // Unsupported OpenAI sampling options must fail closed (consistent with penalties above)
+    // instead of being silently accepted and ignored: `n>1` would return one choice, and a
+    // non-empty `logit_bias` would not bias anything.
+    if let Some(nv) = val.get("n") {
+        if !matches!(nv, JsonVal::Null) {
+            let Some(n) = nv.as_f64() else {
+                return Err(("n", "n must be the integer 1 (multi-choice n>1 is not supported)"));
+            };
+            if !n.is_finite() || n.fract() != 0.0 || n != 1.0 {
+                return Err(("n", "n must be the integer 1 (multi-choice n>1 is not supported)"));
+            }
+        }
+    }
+    if let Some(bv) = val.get("logit_bias") {
+        if !matches!(bv, JsonVal::Null) {
+            let Some(obj) = bv.as_obj() else {
+                return Err(("logit_bias", "logit_bias must be an object; non-empty logit_bias is unsupported in lossless mode"));
+            };
+            if !obj.is_empty() {
+                return Err(("logit_bias", "logit_bias is unsupported in lossless mode (pass an empty object or omit it)"));
+            }
+        }
+    }
+    if let Some(mp) = val.get("min_p") {
+        if !matches!(mp, JsonVal::Null) {
+            let Some(v) = mp.as_f64() else {
+                return Err(("min_p", "min_p must be a number; min_p sampling is unsupported in lossless mode (pass 0.0 or omit)"));
+            };
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(("min_p", "min_p must be a finite number in [0.0, 1.0]"));
+            }
+            if v > 0.0 {
+                return Err(("min_p", "min_p sampling is unsupported in lossless mode (pass 0.0 or omit)"));
+            }
+        }
+    }
     // For Anthropic `/v1/messages` (`require_max_tokens=true`), require explicit `max_tokens` (do not allow
     // OpenAI-only aliases to bypass it). For OpenAI endpoints, pick the first non-null alias so
     // `{"max_tokens": null, "max_output_tokens": 64}` validates against the real limit.
@@ -12563,6 +12599,39 @@ mod tests {
         assert!(validate_sampling_request(&null_alias, true).is_err());
         let only_null = parse_json(r#"{"max_tokens": null}"#).unwrap();
         assert!(validate_sampling_request(&only_null, true).is_err());
+    }
+
+    #[test]
+    fn test_unsupported_n_and_logit_bias_fail_closed() {
+        let v = |s: &str| parse_json(s).unwrap();
+        assert!(validate_sampling_request(&v(r#"{"n":1}"#), false).is_ok());
+        assert!(validate_sampling_request(&v(r#"{"n":null}"#), false).is_ok());
+        assert!(validate_sampling_request(&v(r#"{"logit_bias":{}}"#), false).is_ok());
+        assert!(validate_sampling_request(&v(r#"{"logit_bias":null}"#), false).is_ok());
+        for bad in [r#"{"n":2}"#, r#"{"n":0}"#, r#"{"n":-1}"#, r#"{"n":1.5}"#, r#"{"n":"2"}"#] {
+            assert_eq!(
+                validate_sampling_request(&v(bad), false).unwrap_err().0,
+                "n",
+                "input={bad}"
+            );
+        }
+        for bad in [r#"{"logit_bias":{"1":10}}"#, r#"{"logit_bias":[1]}"#, r#"{"logit_bias":"x"}"#] {
+            assert_eq!(
+                validate_sampling_request(&v(bad), false).unwrap_err().0,
+                "logit_bias",
+                "input={bad}"
+            );
+        }
+        assert!(validate_sampling_request(&v(r#"{"min_p":0}"#), false).is_ok());
+        assert!(validate_sampling_request(&v(r#"{"min_p":0.0}"#), false).is_ok());
+        assert!(validate_sampling_request(&v(r#"{"min_p":null}"#), false).is_ok());
+        for bad in [r#"{"min_p":0.1}"#, r#"{"min_p":-0.1}"#, r#"{"min_p":1.1}"#, r#"{"min_p":"x"}"#] {
+            assert_eq!(
+                validate_sampling_request(&v(bad), false).unwrap_err().0,
+                "min_p",
+                "input={bad}"
+            );
+        }
     }
 
     #[test]
