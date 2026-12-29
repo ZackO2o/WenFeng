@@ -166,6 +166,68 @@ thread_local! {
     static CONN_SSE_LAST_WRITE: std::cell::RefCell<Option<Instant>> = const { std::cell::RefCell::new(None) };
     static LAST_GEN_LOOP_DETECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LAST_GEN_GPU_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_GEN_LOOP_GUARD_STAGE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("none") };
+}
+
+/// Optional privacy-free persistent per-request JSONL telemetry (`WENFENG_REQ_LOG=/var/log/wenfeng/requests.jsonl`).
+/// Records ONLY numeric/metadata fields (never prompt or completion text), auto-rotates at 32 MiB
+/// (<= 64 MiB bounded disk), and costs 0 ns when unset.
+fn append_req_telemetry_jsonl(
+    slot: usize,
+    prio: &str,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    think_tokens: u32,
+    comp_tokens: u32,
+    ttft_ms: f64,
+    wall_ms: f64,
+    temp: f32,
+    has_tools: bool,
+    loop_guard_stage: &str,
+    runaway: bool,
+    aborted: bool,
+) {
+    static LOG_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(path) = LOG_PATH
+        .get_or_init(|| {
+            std::env::var("WENFENG_REQ_LOG")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+    else {
+        return;
+    };
+    let dec_ms = (wall_ms - ttft_ms).max(0.0);
+    let dec_tps = if comp_tokens > 1 && dec_ms > 0.5 {
+        ((comp_tokens - 1) as f64) / (dec_ms / 1000.0)
+    } else if comp_tokens > 0 && wall_ms > 0.5 {
+        (comp_tokens as f64) / (wall_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let line = format!(
+        "{{\"ts_ms\":{ts_ms},\"slot\":{slot},\"prio\":\"{prio}\",\"prompt\":{prompt_tokens},\"cached\":{cached_tokens},\"think\":{think_tokens},\"comp\":{comp_tokens},\"ttft_ms\":{ttft_ms:.1},\"wall_ms\":{wall_ms:.1},\"dec_tps\":{dec_tps:.1},\"temp\":{temp:.2},\"tools\":{has_tools},\"loop_guard\":\"{loop_guard_stage}\",\"runaway\":{runaway},\"aborted\":{aborted}}}\n"
+    );
+    let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
+    if std::fs::metadata(path).map(|m| m.len() >= MAX_LOG_BYTES).unwrap_or(false) {
+        let _ = std::fs::rename(path, format!("{path}.1"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
 fn next_unique_id(prefix: &str) -> String {
@@ -4905,6 +4967,7 @@ where
     let prompt_len_ev = prompt_ids.len();
     let cached_ev = lease.prefix_match.matched_tokens;
     let prio_ev = params.priority.as_str();
+    let guard_stage_ev = LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.replace("none"));
     state.events.publish(
         "slot_start",
         format!(
@@ -4912,6 +4975,28 @@ where
         ),
     );
     let t_gen = Instant::now();
+    let mut ttft_ms: f64 = 0.0;
+    let mut think_toks_ev: u32 = 0;
+    let mut in_think_ev = params.thinking;
+    let finish_telemetry = |comp: u32, ttft: f64, think_n: u32, aborted_flag: bool| {
+        let wall_ms = t_gen.elapsed().as_secs_f64() * 1e3;
+        let runaway = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
+        append_req_telemetry_jsonl(
+            slot_id_ev,
+            prio_ev,
+            prompt_len_ev,
+            cached_ev,
+            think_n,
+            comp,
+            if comp > 0 { ttft } else { wall_ms },
+            wall_ms,
+            params.temperature,
+            params.has_tools,
+            guard_stage_ev,
+            runaway,
+            aborted_flag,
+        );
+    };
     if let Some(ref gpu_tx) = state.gpu_tx {
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
@@ -5015,9 +5100,20 @@ where
                             return (comp_toks, true);
                         }
                     }
+                    if comp_toks == 0 {
+                        ttft_ms = t_gen.elapsed().as_secs_f64() * 1e3;
+                    }
+                    if in_think_ev {
+                        if tok == TOKEN_THINK_END {
+                            in_think_ev = false;
+                        } else {
+                            think_toks_ev += 1;
+                        }
+                    }
                     comp_toks += 1;
                     state.sched.metrics.tokens_generated.fetch_add(1, Ordering::Relaxed);
                     if !on_tok(tok) {
+                        finish_telemetry(comp_toks, ttft_ms, think_toks_ev, true);
                         return (comp_toks, true);
                     }
                 }
@@ -5032,22 +5128,26 @@ where
                 Ok(GpuTokenEvent::Done) | Ok(GpuTokenEvent::StateReady(_)) => break,
                 Ok(GpuTokenEvent::Error) => {
                     LAST_GEN_GPU_ERROR.with(|c| c.set(true));
+                    finish_telemetry(comp_toks, ttft_ms, think_toks_ev, true);
                     return (comp_toks, true);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     last_alive_chk = Instant::now();
                     if !check_alive() {
+                        finish_telemetry(comp_toks, ttft_ms, think_toks_ev, true);
                         return (comp_toks, true);
                     }
                     if last_keepalive.elapsed() >= SSE_KEEPALIVE_CHECK_INTERVAL {
                         last_keepalive = Instant::now();
                         if !on_idle() {
+                            finish_telemetry(comp_toks, ttft_ms, think_toks_ev, true);
                             return (comp_toks, true);
                         }
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     LAST_GEN_GPU_ERROR.with(|c| c.set(true));
+                    finish_telemetry(comp_toks, ttft_ms, think_toks_ev, true);
                     return (comp_toks, true);
                 }
             }
@@ -5060,6 +5160,7 @@ where
                 LAST_GEN_LOOP_DETECTED.with(|c| c.get())
             ),
         );
+        finish_telemetry(comp_toks, ttft_ms, think_toks_ev, false);
         (comp_toks, false)
     } else {
         for step in 0..params.max_tokens {
@@ -5841,18 +5942,21 @@ fn apply_cross_turn_tool_loop_guard(
     }
     let action = detect_cross_turn_tool_loop(messages);
     match &action {
-        CrossTurnLoopAction::None => {}
+        CrossTurnLoopAction::None => {
+            LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.set("none"));
+        }
         CrossTurnLoopAction::Pivot { period, cycles, tools } => {
+            LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.set("pivot"));
             if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "tool" || m.role == "user") {
                 last.content.push_str(&format!(
-                    "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times with identical arguments and no state change. Do NOT repeat these identical tool calls again. Diagnose why the action did not take effect (e.g. wrong coordinates, missing Enter key/focus, stale state, or unreachable target), try a materially different approach, or stop calling tools and report the blocker to the user."
+                    "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times with identical arguments and no state change. Do NOT emit the same command/arguments again. Immediately switch to a materially different approach (different tool, target, or diagnostic step) OR stop calling tools and concisely explain the blocker to the user."
                 ));
             }
-            if params.temperature < 0.45 {
-                params.temperature = 0.45;
+            if params.temperature < 0.55 {
+                params.temperature = 0.55;
             }
-            if params.top_p < 0.92 {
-                params.top_p = 0.92;
+            if params.top_p < 0.95 {
+                params.top_p = 0.95;
             }
             metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
             metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
@@ -5861,6 +5965,7 @@ fn apply_cross_turn_tool_loop_guard(
             );
         }
         CrossTurnLoopAction::Break { period, cycles, tools } => {
+            LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.set("break"));
             if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "tool" || m.role == "user") {
                 last.content.push_str(&format!(
                     "\n\n[WenFeng Loop Guard] Circuit breaker triggered: the exact same tool-call sequence ({tools}) has repeated {cycles} consecutive times without progress. Tool execution is paused for this turn. Do NOT attempt another tool call; clearly summarize what you tried, why it is stuck, and what the user should verify or adjust."
@@ -5868,11 +5973,11 @@ fn apply_cross_turn_tool_loop_guard(
             }
             *has_tools = false;
             params.has_tools = false;
-            if params.temperature < 0.45 {
-                params.temperature = 0.45;
+            if params.temperature < 0.55 {
+                params.temperature = 0.55;
             }
-            if params.top_p < 0.92 {
-                params.top_p = 0.92;
+            if params.top_p < 0.95 {
+                params.top_p = 0.95;
             }
             metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
             metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);

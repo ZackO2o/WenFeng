@@ -118,6 +118,7 @@ WENFENG_MAX_ULTRA_LONG_SLOTS=1        # Max concurrent >256K sessions (0 = unlim
 WENFENG_LONG_CTX_THINK_CAP=2048       # Default thinking budget cap for >256K prompts (0 disables; explicit budget / effort>90 exempt)
 WENFENG_CROSS_TURN_LOOP_GUARD=1       # Two-stage cross-turn agent loop guard (p=1..8, shuffled/post-Break relapse; bare "继续"/continue after tool/aborted turn preserves guard, substantive user text or human image captions reset; 0 disables)
 WENFENG_SHUTDOWN_DRAIN_SECS=45        # Graceful SIGTERM/SIGINT drain timeout for in-flight HTTP requests (clamped 5..=300; matched by systemd TimeoutStopSec=330; idle keep-alive exits immediately)
+WENFENG_REQ_LOG=/var/log/wenfeng/requests.jsonl # Optional privacy-free per-request JSONL telemetry (unset = OFF; auto-rotates at 32 MiB)
 WENFENG_ILV_TARGET_MS=300             # SP4 prefill interleave cadence ms (clamped 80..=1000; auto-clamped <=220ms for pos >256K; mixed >256K/<=256K decode alternates 1-in-2)
 WENFENG_SEG_GRAPH=1                   # Multi-layer in-graph RDMA mailbox CUDA Graphs
 WENFENG_SPEC_MEM=1                    # 4-way LFU lossless SpecMem (active on T=0 & T>0)
