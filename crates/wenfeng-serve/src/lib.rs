@@ -6195,45 +6195,52 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         || text.contains("等待超时")
         || text.contains("已超时")
         || text.contains("超时退出");
-    let timeout_head = {
-        let mut head = first_line;
+    // A timeout message can follow a line of ordinary stdout/stderr (`Connecting...\nCommand
+    // timed out after 300s`). Check the first/last non-empty lines for a line that *starts* with
+    // a timeout marker (same header/footer treatment as exit codes); doc prose such as
+    // `# Timeout Policy\nRequests timeout after 30 seconds...` still doesn't match.
+    let timeout_markers = [
+        "command timed out",
+        "timed out",
+        "timeout",
+        "command timeout",
+        "execution timeout",
+        "request timed out",
+        "the request timed out",
+        "connection timed out",
+        "operation timed out",
+        "tool timed out",
+        "deadline exceeded",
+        "etimedout",
+        "命令超时",
+        "执行超时",
+        "请求超时",
+        "连接超时",
+        "等待超时",
+        "已超时",
+        "超时退出",
+    ];
+    let timeout_head = non_empty.iter().enumerate().any(|(idx, line)| {
+        if !(idx < 3 || idx + 3 >= non_empty.len()) {
+            return false;
+        }
+        let mut head = *line;
         for prefix in ["[error]", "error:", "error -", "tool error:", "tool error -", "exception:", "fatal:"] {
             if let Some(rest) = head.strip_prefix(prefix) {
                 head = rest.trim_start();
                 break;
             }
         }
-        [
-            "command timed out",
-            "timed out",
-            "timeout",
-            "command timeout",
-            "execution timeout",
-            "request timed out",
-            "the request timed out",
-            "connection timed out",
-            "operation timed out",
-            "tool timed out",
-            "deadline exceeded",
-            "etimedout",
-            "命令超时",
-            "执行超时",
-            "请求超时",
-            "连接超时",
-            "等待超时",
-            "已超时",
-            "超时退出",
-        ]
-        .iter()
-        .any(|m| head.starts_with(m))
-    };
+        timeout_markers.iter().any(|m| head.starts_with(m))
+    });
     let timed_out = timeout_marker && (timeout_head || exit_nonzero);
 
-    const FAILURE_WORDS: [&str; 39] = [
+    const FAILURE_WORDS: &[&str] = &[
         "failed", "failure", "error", "denied", "refused", "not found", "cannot", "unable",
         "invalid", "corrupt", "missing", "unsupported", "traceback", "panic", "fatal",
         "exception", "wrong", "broken", "killed", "oom", "bad", "abort", "aborted", "crash",
-        "segfault", "unreachable", "unavailable", "timed out", "timeout", "失败",
+        "segfault", "unreachable", "unavailable", "reset", "econnreset", "econnrefused",
+        "hang up", "hangup", "timed out", "timeout", "失败",
         "错误", "拒绝", "无法", "找不到", "不存在", "异常", "崩溃", "无效", "超时",
     ];
     let head_err = first_line.starts_with("[error]")
@@ -6243,7 +6250,11 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         || (text.len() <= 512
             && (first_line.contains("command failed")
                 || first_line.contains("connection refused")
-                || first_line.contains("permission denied")));
+                || first_line.contains("permission denied")
+                || first_line.contains("connection reset")
+                || first_line.contains("econnreset")
+                || first_line.contains("econnrefused")
+                || first_line.contains("hang up")));
     let failed = timed_out || exit_nonzero || head_err;
     (false, failed, timed_out)
 }
@@ -17068,6 +17079,34 @@ mod tests {
         assert_eq!(classify_tool_feedback("Command timed out after 300s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Exit code: 124\nCommand timed out after 300s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Error: file not found"), (false, true, false));
+        // Timeout after leading stdout/stderr lines and common network-reset errors must be
+        // recognized; doc prose with the same words stays neutral.
+        assert_eq!(classify_tool_feedback("Connecting to host...\nCommand timed out after 300s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Error: connection reset\nCommand timed out after 300s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Error: connection reset"), (false, true, false));
+        assert_eq!(classify_tool_feedback("Error: ECONNRESET"), (false, true, false));
+        assert_eq!(classify_tool_feedback("Error: connection reset by peer"), (false, true, false));
+        assert_eq!(classify_tool_feedback("# Timeout Policy\nRequests timeout after 30 seconds by default.\nRetries: 2."), (false, false, false));
+        let mut timeout_header_msgs = vec![ChatMessage::text("user", "Deploy the service.")];
+        for k in 1..=5 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"terminal\"><｜DSML｜ parameter name=\"command\" string=\"true\">deploy step {k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            timeout_header_msgs.push(a);
+            timeout_header_msgs.push(ChatMessage::text("tool", "Connecting to host...\nCommand timed out after 300s"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&timeout_header_msgs), CrossTurnLoopAction::Break { period: 1, cycles: 5, .. }));
+        let mut reset_msgs = vec![ChatMessage::text("user", "Deploy the service.")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"terminal\"><｜DSML｜ parameter name=\"command\" string=\"true\">deploy step {k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            reset_msgs.push(a);
+            reset_msgs.push(ChatMessage::text("tool", "Error: connection reset"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&reset_msgs), CrossTurnLoopAction::Pivot { cycles: 6, .. }));
         let mut doc_msgs = vec![ChatMessage::text("user", "Read docs")];
         for k in 1..=6 {
             let mut a = ChatMessage::text("assistant", "");
