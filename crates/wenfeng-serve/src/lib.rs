@@ -6539,13 +6539,21 @@ fn has_numeric_progress_marker(text: &str) -> bool {
     false
 }
 
-/// Zero-allocation detector for paging intent in a raw DSML tool call (`page`/`pages`/`offset`/
-/// `cursor`/`batch`/`chunk`/`paging` as a word boundary). Keeps the #186 numeric-pagination
-/// exemption scoped to real paging calls so p=2 GUI loops echoing `x/y`, `%`, or `progress`
-/// markers are still caught (#193).
+/// Zero-allocation detector for paging intent in a raw DSML tool call. Recognizes paging-style
+/// parameter words (`page`/`pages`/`pageno`/`pagenum`/`pagesize`/`perpage`/`pagetoken`/
+/// `nextpagetoken`/`offset`/`cursor`/`batch`/`chunk`/`paging`), plus common parameter names
+/// (`start`/`limit`/`skip`/`after`/`before`/`next`/`since`/`until`) and single-letter `p` only
+/// in parameter context (`?p=`, `"p":`, `name="p"`, …), so command prose like `click text=Start`
+/// or `skip intro` does not count as paging intent. Keeps the #186 numeric-pagination exemption
+/// scoped to real paging calls so p=2 GUI loops echoing `x/y`, `%`, or `progress` markers are
+/// still caught (#193/#200).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const KWS: [&[u8]; 7] = [
-        b"page", b"pages", b"offset", b"cursor", b"batch", b"chunk", b"paging",
+    const KWS: [&[u8]; 13] = [
+        b"page", b"pages", b"pageno", b"pagenum", b"pagesize", b"perpage", b"pagetoken",
+        b"nextpagetoken", b"offset", b"cursor", b"batch", b"chunk", b"paging",
+    ];
+    const PARAM_KWS: [&[u8]; 9] = [
+        b"start", b"limit", b"skip", b"after", b"before", b"next", b"since", b"until", b"p",
     ];
     let bytes = dsml.as_bytes();
     for kw in KWS {
@@ -6559,6 +6567,26 @@ fn has_paging_call_context(dsml: &str) -> bool {
                 && bytes[pos..pos + klen].eq_ignore_ascii_case(kw)
             {
                 return true;
+            }
+        }
+    }
+    for kw in PARAM_KWS {
+        let klen = kw.len();
+        if bytes.len() < klen {
+            continue;
+        }
+        for pos in 0..=bytes.len() - klen {
+            if (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric())
+                && (pos + klen == bytes.len() || !bytes[pos + klen].is_ascii_alphanumeric())
+                && bytes[pos..pos + klen].eq_ignore_ascii_case(kw)
+            {
+                let prev = pos.checked_sub(1).map(|i| bytes[i]);
+                let next = bytes.get(pos + klen).copied();
+                let param_like = matches!(prev, Some(b'?' | b'&' | b'"' | b'\''))
+                    || matches!(next, Some(b'=' | b':' | b'"' | b'\''));
+                if param_like {
+                    return true;
+                }
             }
         }
     }
@@ -17708,6 +17736,24 @@ mod tests {
         assert!(has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"page\" string=\"false\">2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
         assert!(!has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
         assert!(!has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"open_webpage\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://example.com</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+        // #200: additional common paging parameters (start/limit/after/skip/?p) qualify, while
+        // command prose containing those words (`start`, `skip`, `after 1s`) does not.
+        for paging_call in [
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"start\" string=\"false\">10</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"limit\" string=\"false\">10</｜DSML｜ parameter><｜DSML｜ parameter name=\"after\" string=\"true\">tok-1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"skip\" string=\"false\">20</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?p=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?start=10&limit=10&since=2026-12-01&until=2026-12-31</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"pageSize\" string=\"false\">10</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"pageToken\" string=\"true\">tok-1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"nextPageToken\" string=\"true\">tok-2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"perPage\" string=\"false\">25</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+        ] {
+            assert!(has_paging_call_context(paging_call), "paging call must qualify: {paging_call}");
+        }
+        assert!(!has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416 after 1s</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+        assert!(!has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">click text=Start; skip intro; limit fps</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+        assert!(!has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">read_image /tmp/start.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
         for out in ["clicked {x}/{y}", "progress: {step}/10", "CPU {pct}%", "item {step}", "page {step}"] {
             let mut gui_marker = vec![ChatMessage::text("user", "submit RDP password")];
             for step in 1..=6usize {
@@ -17752,6 +17798,37 @@ mod tests {
                     } else {
                         assert!(matches!(action, CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }), "paging without marker must Break: {out}");
                     }
+                }
+            }
+        }
+        // #200: p=2 pagination using start/limit+after/skip/?p params must stay None (the numeric
+        // page output is progress), while GUI coordinate loops still Break (above).
+        for (args, label) in [
+            ("<｜DSML｜ parameter name=\"start\" string=\"false\">{page_x}</｜DSML｜ parameter>", "start"),
+            ("<｜DSML｜ parameter name=\"limit\" string=\"false\">10</｜DSML｜ parameter><｜DSML｜ parameter name=\"after\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "limit+after"),
+            ("<｜DSML｜ parameter name=\"skip\" string=\"false\">{skip}</｜DSML｜ parameter>", "skip"),
+            ("<｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?p={page}</｜DSML｜ parameter>", "url?p"),
+        ] {
+            let mut paging = vec![ChatMessage::text("user", "Process the pages.")];
+            for page in 1..=6usize {
+                let page_x = page * 10;
+                let skip = page * 10;
+                let params = args
+                    .replace("{page}", &page.to_string())
+                    .replace("{page_x}", &page_x.to_string())
+                    .replace("{skip}", &skip.to_string());
+                let mut a1 = ChatMessage::text("assistant", "");
+                a1.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\">{params}</｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                paging.push(a1);
+                paging.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+                let mut a2 = ChatMessage::text("assistant", "");
+                a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+                paging.push(a2);
+                paging.push(ChatMessage::text("tool", "Image loaded"));
+                if page == 6 {
+                    assert_eq!(detect_cross_turn_tool_loop(&paging), CrossTurnLoopAction::None, "paging progress must stay None ({label})");
                 }
             }
         }
