@@ -6227,10 +6227,38 @@ const TIMEOUT_HEAD_MARKERS: [&str; 18] = [
     "超时退出",
 ];
 
+/// True when the first sentence of a timeout-like header reads as documentation/policy prose
+/// (`Timed out after 30s is the default…`, `Timed out: requests are retried twice.`,
+/// `Timed out (30s default)…`). Only the first sentence is inspected so
+/// `Connection timed out. The host is down.` stays an event (#195/#199).
+fn timeout_head_is_prose(head: &str) -> bool {
+    let mut end = head.len();
+    let mut chars = head.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        let sentence_end = match ch {
+            '。' | '！' | '？' => true,
+            '.' | '!' | '?' => chars.peek().is_none() || chars.peek().is_some_and(|(_, n)| n.is_whitespace()),
+            _ => false,
+        };
+        if sentence_end {
+            end = i;
+            break;
+        }
+    }
+    let sentence = &head[..end];
+    const DOC_CUES: [&str; 21] = [
+        " is ", " are ", " was ", " were ", "default", "policy", "retried", "retries",
+        "retry twice", "configured", "settings", "expected", "默认", "策略", "配置", "设置",
+        "预期", "超时时间", "重试两次", "重试策略", "重试次数",
+    ];
+    DOC_CUES.iter().any(|cue| sentence.contains(cue))
+}
+
 /// Zero-allocation matcher for a real timeout **event** at the start of a lowercased header/footer
 /// line. Requires end-of-line, punctuation, a digit (`timed out 30s`), or an event adjunct
-/// (`after`/`waiting`/`while`/...), so doc prose like `Timed out requests are retried twice.` or
-/// `Deadline exceeded errors are retried.` stays neutral (#195).
+/// (`after`/`waiting`/`while`/...), then rejects doc/policy prose via `timeout_head_is_prose`, so
+/// `Timed out requests are retried twice.`, `Timed out after 30s is the default…`, and
+/// `Deadline exceeded errors are retried.` stay neutral (#195/#199).
 fn timeout_head_matches(head: &str) -> bool {
     const EVENT_ADJUNCTS: [&str; 32] = [
         "after", "while", "waiting", "for", "on", "at", "during", "when", "because", "with",
@@ -6242,19 +6270,19 @@ fn timeout_head_matches(head: &str) -> bool {
     for marker in TIMEOUT_HEAD_MARKERS {
         if let Some(rest) = head.strip_prefix(marker) {
             if !marker.is_ascii() {
-                return true;
+                return !timeout_head_is_prose(head);
             }
             let rest = rest.trim_start();
             let Some(&b0) = rest.as_bytes().first() else {
                 return true;
             };
-            if matches!(b0, b'.' | b',' | b'!' | b';' | b':' | b'(' | b'-' | b'[')
+            let event_shape = matches!(b0, b'.' | b',' | b'!' | b';' | b':' | b'(' | b'-' | b'[')
                 || b0.is_ascii_digit()
-            {
-                return true;
-            }
-            let word_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
-            return EVENT_ADJUNCTS.contains(&&rest[..word_len]);
+                || {
+                    let word_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+                    EVENT_ADJUNCTS.contains(&&rest[..word_len])
+                };
+            return event_shape && !timeout_head_is_prose(head);
         }
     }
     false
@@ -6333,7 +6361,8 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         "i/o timeout",
         "etimedout",
     ];
-    let first_line_timeout_event = FIRST_LINE_TIMEOUT_EVENTS.iter().any(|m| first_line.contains(m));
+    let first_line_timeout_event = FIRST_LINE_TIMEOUT_EVENTS.iter().any(|m| first_line.contains(m))
+        && !timeout_head_is_prose(first_line);
     let timed_out = timeout_marker && (timeout_head || first_line_timeout_event || exit_nonzero);
 
     const FAILURE_WORDS: &[&str] = &[
@@ -17474,10 +17503,33 @@ mod tests {
         assert_eq!(classify_tool_feedback("Timed out after 30s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Timed out 30s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Deadline exceeded"), (false, true, true));
+        assert_eq!(classify_tool_feedback("命令超时"), (false, true, true));
+        assert_eq!(classify_tool_feedback("命令超时，正在重试"), (false, true, true));
         assert_eq!(classify_tool_feedback("[error] connection reset"), (false, true, false));
         assert_eq!(classify_tool_feedback("Config snapshot 1\n[error] connection reset\nStatus: OK"), (false, true, false));
         assert_eq!(classify_tool_feedback("Config snapshot 1\n[error]\nStatus: OK"), (false, true, false));
         assert_eq!(classify_tool_feedback("[error]"), (false, true, false));
+        // #199: doc prose using event adjuncts, colons, digits or parentheses stays neutral;
+        // real event forms (including a second sentence after the event) remain timed_out.
+        for doc in [
+            "Config snapshot 1\nTimed out after 30s is the default for requests.\nStatus: OK",
+            "Config snapshot 1\nTimed out: requests are retried twice.\nStatus: OK",
+            "Config snapshot 1\nTimed out 30s is the default for requests.\nStatus: OK",
+            "Config snapshot 1\nTimed out (30s default) for requests.\nStatus: OK",
+            "Config snapshot 1\nDeadline exceeded: retry twice.\nStatus: OK",
+            "Config snapshot 1\nDeadline exceeded after 30s is the default.\nStatus: OK",
+            "Connection timed out is the default for requests.",
+            "Timed out requests are retried twice.",
+            "Config snapshot 1\n命令超时：默认 30 秒\nStatus: OK",
+            "Config snapshot 1\n请求超时：默认 30 秒\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(doc), (false, false, false), "doc prose must stay neutral: {doc}");
+        }
+        assert_eq!(classify_tool_feedback("Timed out: retrying"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Connection timed out. The host is down."), (false, true, true));
+        assert_eq!(classify_tool_feedback("Timed out after 30s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Timed out 30s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Deadline exceeded"), (false, true, true));
         let mut doc_msgs = vec![ChatMessage::text("user", "Read docs")];
         for k in 1..=6 {
             let mut a = ChatMessage::text("assistant", "");
@@ -17490,6 +17542,10 @@ mod tests {
             "Config snapshot\nTimed out requests are retried twice.\nStatus: OK",
             "Config snapshot\nDeadline exceeded errors are retried.\nStatus: OK",
             "Config snapshot\n[error] example only\nStatus: OK",
+            "Config snapshot\nTimed out after 30s is the default for requests.\nStatus: OK",
+            "Config snapshot\nTimed out: requests are retried twice.\nStatus: OK",
+            "Config snapshot\nDeadline exceeded: retry twice.\nStatus: OK",
+            "Config snapshot\n命令超时：默认 30 秒\nStatus: OK",
         ] {
             let mut dmsgs = vec![ChatMessage::text("user", "Read docs")];
             for k in 1..=6 {
