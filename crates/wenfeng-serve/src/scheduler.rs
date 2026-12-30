@@ -780,6 +780,16 @@ pub fn probe_gpu_telemetry_once() -> GpuTelemetry {
     out
 }
 
+/// Pure parser for the `WENFENG_PREFIX_CACHE` diagnostic toggle: only the literal `"0"` disables.
+fn prefix_cache_env_allows(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+/// True when the process-level diagnostic toggle allows Radix KV prefix-cache reuse.
+fn prefix_cache_env_enabled() -> bool {
+    prefix_cache_env_allows(std::env::var("WENFENG_PREFIX_CACHE").ok().as_deref())
+}
+
 /// RAII Owned Slot Lease (`'static + Send`): guarantees O(1) KV page & slot release AFTER
 /// GPU kernels finish, AND wakes queued waiters even on panic or abrupt TCP disconnect!
 pub struct SlotLease {
@@ -789,6 +799,10 @@ pub struct SlotLease {
     glp_inflight: Arc<[AtomicUsize; MAX_GLP_PROFILES]>,
     ultra_long_inflight: Arc<AtomicUsize>,
     is_ultra_long: bool,
+    /// False when the request was acquired uncached (`allow_prefix_cache=false` or
+    /// `WENFENG_PREFIX_CACHE=0`): all prefix commit/reattach/fork-snapshot operations are skipped
+    /// for this lease, so gpu_worker's in-flight passes cannot re-attach a cached prefix (#194).
+    prefix_cache_allowed: bool,
     pub slot_id: usize,
     pub prefix_match: PrefixMatch,
     pub guard: RequestThinkingGuard,
@@ -808,6 +822,9 @@ impl SlotLease {
     }
 
     pub fn commit_computed_prefix(&self, prompt_tokens: &[i32], computed_tokens: usize) -> (Option<i32>, bool) {
+        if !self.prefix_cache_allowed {
+            return (None, false);
+        }
         let mut p = self.pool.lock().unwrap();
         p.commit_computed_prefix_tagged_mm(
             self.slot_id,
@@ -821,6 +838,9 @@ impl SlotLease {
     }
 
     pub fn commit_computed_prefix_ex(&self, prompt_tokens: &[i32], computed_tokens: usize, save_snap: bool) -> (Option<i32>, bool) {
+        if !self.prefix_cache_allowed {
+            return (None, false);
+        }
         let mut p = self.pool.lock().unwrap();
         p.commit_computed_prefix_tagged_mm(
             self.slot_id,
@@ -834,6 +854,9 @@ impl SlotLease {
     }
 
     pub fn commit_short_prefix(&self, prompt_tokens: &[i32]) -> Option<(i32, [(i32, i32); 5], usize)> {
+        if !self.prefix_cache_allowed {
+            return None;
+        }
         let mut p = self.pool.lock().unwrap();
         p.commit_short_prefix_tagged_mm(
             self.slot_id,
@@ -851,6 +874,9 @@ impl SlotLease {
     }
 
     pub fn commit_tail_prefix(&self, computed_prefix: &[i32]) -> Option<(i32, [(i32, i32); 5], usize)> {
+        if !self.prefix_cache_allowed {
+            return None;
+        }
         let mut p = self.pool.lock().unwrap();
         p.commit_tail_prefix_tagged_mm(
             self.slot_id,
@@ -862,6 +888,9 @@ impl SlotLease {
     }
 
     pub fn commit_exact_replay(&self, prompt_tokens: &[i32]) -> Option<(i32, [(i32, i32); 5], usize)> {
+        if !self.prefix_cache_allowed {
+            return None;
+        }
         let mut p = self.pool.lock().unwrap();
         p.commit_exact_replay_tagged_mm(
             self.slot_id,
@@ -873,6 +902,9 @@ impl SlotLease {
     }
 
     pub fn reattach_prefix_if_better(&mut self, prompt_tokens: &[i32], allow_bridge: bool) -> Result<Option<PrefixMatch>, &'static str> {
+        if !self.prefix_cache_allowed {
+            return Ok(None);
+        }
         let mut p = self.pool.lock().unwrap();
         let res = p.reattach_prefix_if_better_tagged_mm(
             self.slot_id,
@@ -890,6 +922,9 @@ impl SlotLease {
     }
 
     pub fn attach_fork_swa_snap(&self, fork_tokens: usize) -> Option<i32> {
+        if !self.prefix_cache_allowed {
+            return None;
+        }
         let mut p = self.pool.lock().unwrap();
         p.attach_fork_swa_snap_tagged(self.slot_id, fork_tokens, self.plugin.swa_tag)
     }
@@ -2526,8 +2561,7 @@ impl BatchScheduler {
                     if let Some(sid) = p.alloc_slot() {
                         // Diagnostic toggle (`WENFENG_PREFIX_CACHE=0`, default ON): disables
                         // prefix/KV reuse per request while keeping Vision DP & all other paths active (#85).
-                        let use_prefix_cache = allow_prefix_cache
-                            && std::env::var("WENFENG_PREFIX_CACHE").as_deref() != Ok("0");
+                        let use_prefix_cache = allow_prefix_cache && prefix_cache_env_enabled();
                         let res = if use_prefix_cache {
                             p.attach_prefix_and_reserve_tagged_mm(
                                 sid,
@@ -2650,6 +2684,7 @@ impl BatchScheduler {
             glp_inflight: Arc::clone(&self.glp_inflight),
             ultra_long_inflight: Arc::clone(&self.ultra_long_inflight),
             is_ultra_long,
+            prefix_cache_allowed: allow_prefix_cache && prefix_cache_env_enabled(),
             slot_id,
             prefix_match,
             guard,
@@ -2835,10 +2870,27 @@ mod tests {
         assert_eq!(up_a2.unwrap().matched_tokens, 384);
         assert_eq!(lease_a2.prefix_match.swa_snap_id, snap_a);
         assert!(lease_b.reattach_prefix_if_better(&prompt, false).unwrap().is_none());
-
+        // Release the three slots before acquiring the disabled-prefix leases (max_concurrency=4).
         drop(lease_a);
         drop(lease_a2);
         drop(lease_b);
+        // #194: the WENFENG_PREFIX_CACHE=0 path (`allow_prefix_cache=false`) must disable commit,
+        // in-flight reattach and fork-snapshot reuse for the whole lease lifetime.
+        let off_a = sched.acquire_slot_ex(&params, &prompt, false).unwrap();
+        assert_eq!(off_a.prefix_match.matched_tokens, 0);
+        let (snap_off, swapped_off) = off_a.commit_computed_prefix(&prompt, 384);
+        assert!(snap_off.is_none() && !swapped_off, "disabled lease must not publish prefix cache");
+        let mut off_b = sched.acquire_slot_ex(&params, &prompt, false).unwrap();
+        assert_eq!(off_b.prefix_match.matched_tokens, 0);
+        assert!(off_b.reattach_prefix_if_better(&prompt, false).unwrap().is_none(), "disabled lease must not reattach in-flight");
+        assert!(off_a.commit_short_prefix(&prompt).is_none());
+        assert!(off_a.commit_tail_prefix(&prompt[..384]).is_none());
+        assert!(off_a.attach_fork_swa_snap(128).is_none());
+        assert!(!prefix_cache_env_allows(Some("0")));
+        assert!(prefix_cache_env_allows(None));
+        assert!(prefix_cache_env_allows(Some("1")));
+        drop(off_a);
+        drop(off_b);
     }
 
     #[test]
