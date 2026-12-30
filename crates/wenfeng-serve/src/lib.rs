@@ -169,9 +169,32 @@ thread_local! {
     static LAST_GEN_LOOP_GUARD_STAGE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("none") };
 }
 
+fn req_log_path() -> Option<&'static str> {
+    static LOG_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LOG_PATH
+        .get_or_init(|| {
+            std::env::var("WENFENG_REQ_LOG")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+}
+
+/// Compact privacy-free 8-hex FNV-1a fingerprint for normalized tool-call signatures.
+fn fnv1a_hash8(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", (h ^ (h >> 32)) as u32)
+}
+
 /// Optional privacy-free persistent per-request JSONL telemetry (`WENFENG_REQ_LOG=/var/log/wenfeng/requests.jsonl`).
-/// Records ONLY numeric/metadata fields (never prompt or completion text), auto-rotates at 32 MiB
+/// Records ONLY numeric/metadata fields (never prompt, command args, or completion text), auto-rotates at 32 MiB
 /// (<= 64 MiB bounded disk), and costs 0 ns when unset.
+#[allow(clippy::too_many_arguments)]
 fn append_req_telemetry_jsonl(
     slot: usize,
     prio: &str,
@@ -186,18 +209,14 @@ fn append_req_telemetry_jsonl(
     loop_guard_stage: &str,
     runaway: bool,
     aborted: bool,
+    fin: &str,
+    out_chars: usize,
+    tc_n: usize,
+    tc_names: &str,
+    tc_hash: &str,
 ) {
-    static LOG_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Some(path) = LOG_PATH
-        .get_or_init(|| {
-            std::env::var("WENFENG_REQ_LOG")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .as_deref()
-    else {
+    let Some(path) = req_log_path() else {
         return;
     };
     let dec_ms = (wall_ms - ttft_ms).max(0.0);
@@ -212,8 +231,9 @@ fn append_req_telemetry_jsonl(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    let tc_names_esc = json_escape(tc_names);
     let line = format!(
-        "{{\"ts_ms\":{ts_ms},\"slot\":{slot},\"prio\":\"{prio}\",\"prompt\":{prompt_tokens},\"cached\":{cached_tokens},\"think\":{think_tokens},\"comp\":{comp_tokens},\"ttft_ms\":{ttft_ms:.1},\"wall_ms\":{wall_ms:.1},\"dec_tps\":{dec_tps:.1},\"temp\":{temp:.2},\"tools\":{has_tools},\"loop_guard\":\"{loop_guard_stage}\",\"runaway\":{runaway},\"aborted\":{aborted}}}\n"
+        "{{\"ts_ms\":{ts_ms},\"slot\":{slot},\"prio\":\"{prio}\",\"prompt\":{prompt_tokens},\"cached\":{cached_tokens},\"think\":{think_tokens},\"comp\":{comp_tokens},\"ttft_ms\":{ttft_ms:.1},\"wall_ms\":{wall_ms:.1},\"dec_tps\":{dec_tps:.1},\"temp\":{temp:.2},\"tools\":{has_tools},\"loop_guard\":\"{loop_guard_stage}\",\"runaway\":{runaway},\"aborted\":{aborted},\"fin\":\"{fin}\",\"out_chars\":{out_chars},\"tc_n\":{tc_n},\"tc_names\":\"{tc_names_esc}\",\"tc_hash\":\"{tc_hash}\"}}\n"
     );
     let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = std::path::Path::new(path).parent() {
@@ -4974,13 +4994,71 @@ where
             "{{\"slot\":{slot_id_ev},\"prompt_tokens\":{prompt_len_ev},\"cached_tokens\":{cached_ev},\"priority\":\"{prio_ev}\"}}"
         ),
     );
+    let log_enabled = req_log_path().is_some();
     let t_gen = Instant::now();
     let mut ttft_ms: f64 = 0.0;
     let mut think_toks_ev: u32 = 0;
     let mut in_think_ev = params.thinking;
-    let finish_telemetry = |comp: u32, ttft: f64, think_n: u32, aborted_flag: bool| {
+    let mut ans_toks_ev: Vec<i32> = Vec::new();
+    let finish_telemetry = |comp: u32, ttft: f64, think_n: u32, ans_toks: &[i32], aborted_flag: bool| {
+        if !log_enabled {
+            return;
+        }
         let wall_ms = t_gen.elapsed().as_secs_f64() * 1e3;
         let runaway = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
+        let (out_chars, tc_n, tc_names, tc_hash) = if ans_toks.is_empty() {
+            (0usize, 0usize, String::new(), String::new())
+        } else {
+            let ans_text = state.tok.decode(ans_toks);
+            if params.has_tools {
+                if let Some(parsed) = parse_model_tool_calls(&ans_text, &[]) {
+                    if !parsed.calls.is_empty() {
+                        let mut uniq_names: Vec<&str> = Vec::new();
+                        for c in &parsed.calls {
+                            if !c.name.is_empty() && !uniq_names.contains(&c.name.as_str()) {
+                                uniq_names.push(c.name.as_str());
+                            }
+                        }
+                        let mut names = uniq_names.join(",");
+                        if names.len() > 96 {
+                            let mut cut = 96;
+                            while cut > 0 && !names.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            names.truncate(cut);
+                        }
+                        let sig = normalize_loop_sig(&format_dsml_parsed_calls(&parsed.calls));
+                        let hash = fnv1a_hash8(&sig);
+                        let visible = parsed
+                            .residual_content
+                            .as_deref()
+                            .map(|s| strip_dsml_tool_blocks_preserve_ws(s).trim().chars().count())
+                            .unwrap_or(0);
+                        (visible, parsed.calls.len(), names, hash)
+                    } else {
+                        let visible = strip_dsml_tool_blocks_preserve_ws(&ans_text).trim().chars().count();
+                        (visible, 0, String::new(), String::new())
+                    }
+                } else {
+                    let visible = strip_dsml_tool_blocks_preserve_ws(&ans_text).trim().chars().count();
+                    (visible, 0, String::new(), String::new())
+                }
+            } else {
+                let visible = strip_dsml_tool_blocks_preserve_ws(&ans_text).trim().chars().count();
+                (visible, 0, String::new(), String::new())
+            }
+        };
+        let fin = if aborted_flag {
+            "aborted"
+        } else if runaway {
+            "runaway"
+        } else if tc_n > 0 {
+            "tool_calls"
+        } else if comp >= params.max_tokens {
+            "length"
+        } else {
+            "stop"
+        };
         append_req_telemetry_jsonl(
             slot_id_ev,
             prio_ev,
@@ -4995,6 +5073,11 @@ where
             guard_stage_ev,
             runaway,
             aborted_flag,
+            fin,
+            out_chars,
+            tc_n,
+            &tc_names,
+            &tc_hash,
         );
     };
     if let Some(ref gpu_tx) = state.gpu_tx {
@@ -5088,6 +5171,7 @@ where
                     if last_alive_chk.elapsed() >= Duration::from_millis(250) {
                         last_alive_chk = Instant::now();
                         if !check_alive() {
+                            finish_telemetry(comp_toks, ttft_ms, think_toks_ev, &ans_toks_ev, true);
                             return (comp_toks, true);
                         }
                     }
@@ -5097,6 +5181,7 @@ where
                     if last_keepalive.elapsed() >= SSE_KEEPALIVE_CHECK_INTERVAL {
                         last_keepalive = Instant::now();
                         if !on_idle() {
+                            finish_telemetry(comp_toks, ttft_ms, think_toks_ev, &ans_toks_ev, true);
                             return (comp_toks, true);
                         }
                     }
@@ -5109,11 +5194,13 @@ where
                         } else {
                             think_toks_ev += 1;
                         }
+                    } else if log_enabled && tok != TOKEN_EOS {
+                        ans_toks_ev.push(tok);
                     }
                     comp_toks += 1;
                     state.sched.metrics.tokens_generated.fetch_add(1, Ordering::Relaxed);
                     if !on_tok(tok) {
-                        finish_telemetry(comp_toks, ttft_ms, think_toks_ev, true);
+                        finish_telemetry(comp_toks, ttft_ms, think_toks_ev, &ans_toks_ev, true);
                         return (comp_toks, true);
                     }
                 }
@@ -5128,26 +5215,26 @@ where
                 Ok(GpuTokenEvent::Done) | Ok(GpuTokenEvent::StateReady(_)) => break,
                 Ok(GpuTokenEvent::Error) => {
                     LAST_GEN_GPU_ERROR.with(|c| c.set(true));
-                    finish_telemetry(comp_toks, ttft_ms, think_toks_ev, true);
+                    finish_telemetry(comp_toks, ttft_ms, think_toks_ev, &ans_toks_ev, true);
                     return (comp_toks, true);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     last_alive_chk = Instant::now();
                     if !check_alive() {
-                        finish_telemetry(comp_toks, ttft_ms, think_toks_ev, true);
+                        finish_telemetry(comp_toks, ttft_ms, think_toks_ev, &ans_toks_ev, true);
                         return (comp_toks, true);
                     }
                     if last_keepalive.elapsed() >= SSE_KEEPALIVE_CHECK_INTERVAL {
                         last_keepalive = Instant::now();
                         if !on_idle() {
-                            finish_telemetry(comp_toks, ttft_ms, think_toks_ev, true);
+                            finish_telemetry(comp_toks, ttft_ms, think_toks_ev, &ans_toks_ev, true);
                             return (comp_toks, true);
                         }
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     LAST_GEN_GPU_ERROR.with(|c| c.set(true));
-                    finish_telemetry(comp_toks, ttft_ms, think_toks_ev, true);
+                    finish_telemetry(comp_toks, ttft_ms, think_toks_ev, &ans_toks_ev, true);
                     return (comp_toks, true);
                 }
             }
@@ -5160,7 +5247,7 @@ where
                 LAST_GEN_LOOP_DETECTED.with(|c| c.get())
             ),
         );
-        finish_telemetry(comp_toks, ttft_ms, think_toks_ev, false);
+        finish_telemetry(comp_toks, ttft_ms, think_toks_ev, &ans_toks_ev, false);
         (comp_toks, false)
     } else {
         for step in 0..params.max_tokens {
@@ -5481,7 +5568,8 @@ fn has_time_payload(text: &str) -> bool {
     false
 }
 
-/// Bare time-context prefixes are only treated as automated when followed by an actual timestamp.
+/// Bare time-context prefixes (including Markdown heading / newline / bracketed context wrappers)
+/// are only treated as automated when followed by an actual timestamp (#138/#143).
 fn starts_with_timestamped_context(tr: &str) -> bool {
     const PREFIXES: [&str; 8] = [
         "time-context:",
@@ -5498,6 +5586,17 @@ fn starts_with_timestamped_context(tr: &str) -> bool {
             return has_time_payload(rest);
         }
     }
+    let stripped_md = tr
+        .trim_start_matches(|c: char| matches!(c, '#' | '*' | '-' | ' ' | '\t'))
+        .trim_start();
+    for tag in ["time-context", "time_context", "Time context"] {
+        if let Some(rest) = stripped_md.strip_prefix(tag) {
+            let sep = rest.chars().next();
+            if matches!(sep, Some(':' | '：' | '\n' | '\r' | ' ' | '\t' | '·' | '-' | ']' | '>')) {
+                return has_time_payload(rest);
+            }
+        }
+    }
     if let Some(rest) = tr.strip_prefix("上下文注入") {
         let r = rest.trim_start();
         return r.starts_with('·')
@@ -5506,6 +5605,11 @@ fn starts_with_timestamped_context(tr: &str) -> bool {
             || r.starts_with('[')
             || r.starts_with('<')
             || has_time_payload(r);
+    }
+    if let Some(rest) = tr.strip_prefix("[上下文注入]") {
+        return rest.contains("time-context")
+            || rest.contains("time_context")
+            || has_time_payload(rest);
     }
     false
 }
@@ -5531,7 +5635,11 @@ fn is_automated_context_injection(m: &ChatMessage) -> bool {
         || tr.starts_with("<system-reminder")
         || tr.starts_with("<environment_context")
         || tr.starts_with("[当前时间")
-        || ((tr.starts_with("<context") || tr.starts_with("<injected") || tr.starts_with("<!--"))
+        || ((tr.starts_with("<context")
+            || tr.starts_with("<injected")
+            || tr.starts_with("[context")
+            || tr.starts_with("[Context")
+            || tr.starts_with("<!--"))
             && (tr.contains("time-context") || tr.contains("time_context")))
 }
 
@@ -5652,6 +5760,23 @@ fn summarize_dsml_tool_names(dsml_slices: &[&str]) -> String {
     }
 }
 
+/// Extracts image basenames (e.g. `rdp62061-click-arrow.png`) from text so `is_tool_image_followup`
+/// can recognize arbitrary client wrapper phrasing (`File: ...`, `已读取图片 ...`, bare path) when
+/// it matches the exact filename just requested by the preceding tool call/output.
+fn has_matching_tool_image_filename(user_text: &str, tool_text: &str, asst_dsml: Option<&str>) -> bool {
+    const EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"];
+    for tok in user_text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '：' | '（' | '）')) {
+        let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+        let low = base.to_ascii_lowercase();
+        if base.len() >= 5 && EXTS.iter().any(|e| low.ends_with(e)) {
+            if tool_text.contains(base) || asst_dsml.is_some_and(|d| d.contains(base)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Recognizes synthetic `role: "user"` image follow-ups injected right after a `role: "tool"`
 /// response (the standard OpenAI Chat Completions workaround for `read_image`/screenshot tools)
 /// without misclassifying genuine human image uploads or short human image captions (#147).
@@ -5660,30 +5785,33 @@ fn is_tool_image_followup(messages: &[ChatMessage], idx: usize) -> bool {
     if m.role != "user" || m.images.is_empty() {
         return false;
     }
-    let mut prev_is_tool = false;
-    for prev in messages[..idx].iter().rev() {
+    let mut prev_tool_idx: Option<usize> = None;
+    for (pidx, prev) in messages[..idx].iter().enumerate().rev() {
         if matches!(prev.role.as_str(), "system" | "developer") || is_automated_context_injection(prev) {
             continue;
         }
-        prev_is_tool = prev.role == "tool";
+        if prev.role == "tool" {
+            prev_tool_idx = Some(pidx);
+        }
         break;
     }
-    if !prev_is_tool {
+    let Some(tidx) = prev_tool_idx else {
         return false;
-    }
+    };
     let clean = m.content.replace(IMG_SENTINEL, "");
     let tr = clean.trim();
     if tr.is_empty()
         || tr.starts_with("<tool_result")
         || tr.starts_with("<tool_response")
         || tr.starts_with("读取图片")
+        || tr.starts_with("已读取图片")
         || tr.starts_with("图片:")
         || tr.starts_with("图片：")
     {
         return true;
     }
     let low = tr.to_ascii_lowercase();
-    low.starts_with("[image")
+    if low.starts_with("[image")
         || low.starts_with("[screenshot")
         || low.starts_with("[tool")
         || matches!(low.as_str(), "image" | "screenshot")
@@ -5694,6 +5822,20 @@ fn is_tool_image_followup(messages: &[ChatMessage], idx: usize) -> bool {
         || low.starts_with("here is the image")
         || low.starts_with("screenshot:")
         || low.starts_with("tool image")
+    {
+        return true;
+    }
+    if tr.len() <= 256 && !tr.contains('?') && !tr.contains('？') {
+        let prev_asst_dsml = messages[..tidx]
+            .iter()
+            .rev()
+            .find(|p| p.role == "assistant")
+            .and_then(|a| a.dsml_calls.as_deref());
+        if has_matching_tool_image_filename(tr, &messages[tidx].content, prev_asst_dsml) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Intentional loop-guard contract (#147): recognizes pure zero-instruction continuation /
@@ -5776,9 +5918,97 @@ fn is_resume_or_interrupt_nudge(m: &ChatMessage) -> bool {
             || tr.contains("断开"))
 }
 
+/// Classifies a tool result into `(succeeded_zero_exit, failed, timed_out)` so
+/// `CrossTurnLoopGuard` can break single-tool blind-retry timeout/error stagnation even when the
+/// model varies shell flags each turn, while resetting immediately on any normal `exit code 0` turn.
+fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
+    let low = text.to_ascii_lowercase();
+    let timed_out = low.contains("timed out")
+        || low.contains("command timeout")
+        || low.contains("execution timeout")
+        || low.contains("timeout after")
+        || low.contains("timeout exceeded")
+        || low.contains("exceeded timeout")
+        || low.contains("deadline exceeded")
+        || low.contains("etimedout")
+        || text.contains("命令超时")
+        || text.contains("执行超时")
+        || text.contains("请求超时")
+        || text.contains("连接超时")
+        || text.contains("等待超时")
+        || text.contains("已超时")
+        || text.contains("超时退出");
+
+    let mut exit_zero = false;
+    let mut exit_nonzero = false;
+    for marker in [
+        "exit code",
+        "exit status",
+        "exited with code",
+        "returncode",
+        "return code",
+        "退出码",
+    ] {
+        let mut from = 0usize;
+        while let Some(rel) = low[from..].find(marker) {
+            let after = from + rel + marker.len();
+            from = after;
+            let rest = low[after..].trim_start_matches(|c: char| matches!(c, ' ' | '\t' | ':' | '：' | '=' | '"'));
+            let bytes = rest.as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            let (neg, dig_start) = if bytes[0] == b'-' { (true, 1usize) } else { (false, 0usize) };
+            let dig_len = bytes[dig_start..].iter().take_while(|b| b.is_ascii_digit()).count();
+            if dig_len == 0 {
+                continue;
+            }
+            let num_str = &rest[dig_start..dig_start + dig_len];
+            if !neg && num_str.bytes().all(|b| b == b'0') {
+                exit_zero = true;
+            } else {
+                exit_nonzero = true;
+            }
+        }
+    }
+    let tr_low = low.trim_start();
+    let explicit_err = tr_low.starts_with("[error]")
+        || tr_low.starts_with("error:")
+        || low.contains("command failed")
+        || low.contains("connection refused")
+        || low.contains("permission denied");
+    let failed = timed_out || exit_nonzero || (explicit_err && !exit_zero);
+    (exit_zero && !timed_out && !exit_nonzero, failed, timed_out)
+}
+
+/// Returns the single invoked tool name when a DSML block invokes exactly one unique tool.
+fn single_dsml_tool_name(dsml: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    let mut pos = 0usize;
+    while let Some((ts, _)) = find_next_dsml_tag(dsml, pos, false) {
+        let Some(t) = dsml_tag_at(dsml, ts) else { break };
+        pos = t.header_end;
+        if !t.is_close && is_invoke_alias(&t.word) {
+            if let Some(nm) = extract_xml_attr(&t.header, "name")
+                .or_else(|| extract_xml_attr(&t.header, "function"))
+            {
+                if nm.is_empty() {
+                    continue;
+                }
+                match &found {
+                    None => found = Some(nm),
+                    Some(prev) if prev == &nm => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Detects cross-turn cyclic agent stagnation (both repeating tool calls with exact or
-/// digit-normalized arguments AND repeating identical assistant replies across consecutive HTTP
-/// turns where single-turn guards cannot see).
+/// digit-normalized arguments, single-tool consecutive timeout/error stagnation, AND repeating
+/// identical assistant replies across consecutive HTTP turns where single-turn guards cannot see).
 fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction {
     // Only trigger when the conversation is awaiting the model after tool/automated/resume feedback
     // (never immediately after a fresh substantive human `user` turn).
@@ -5806,24 +6036,47 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         return CrossTurnLoopAction::None;
     }
 
-    let mut rev_sigs: Vec<(String, &str)> = Vec::with_capacity(32); // (normalized_sig, raw_dsml_for_names)
+    // (normalized_sig, raw_dsml_for_names, timed_out, failed)
+    let mut rev_sigs: Vec<(String, &str, bool, bool)> = Vec::with_capacity(32);
     let mut skipped_short_asst = 0usize;
+    let mut pending_ok = false;
+    let mut pending_fail = false;
+    let mut pending_to = false;
     for idx in (0..messages.len()).rev() {
         let m = &messages[idx];
         match m.role.as_str() {
-            "tool" | "system" | "developer" => continue,
+            "system" | "developer" => continue,
+            "tool" => {
+                let (ok, fail, to) = classify_tool_feedback(&m.content);
+                pending_ok |= ok;
+                pending_fail |= fail;
+                pending_to |= to;
+                continue;
+            }
             "user"
                 if is_automated_context_injection(m)
                     || is_tool_image_followup(messages, idx)
                     || is_resume_or_interrupt_nudge(m) =>
             {
+                let tr = m.content.trim();
+                if tr.starts_with("<tool_result") || tr.starts_with("<tool_response") {
+                    let (ok, fail, to) = classify_tool_feedback(tr);
+                    pending_ok |= ok;
+                    pending_fail |= fail;
+                    pending_to |= to;
+                }
                 continue;
             }
             "assistant" => {
+                let turn_to = pending_to;
+                let turn_fail = pending_to || (pending_fail && !pending_ok);
+                pending_ok = false;
+                pending_fail = false;
+                pending_to = false;
                 if let Some(dsml) = m.dsml_calls.as_deref() {
                     let trimmed = dsml.trim();
                     if !trimmed.is_empty() {
-                        rev_sigs.push((normalize_loop_sig(trimmed), trimmed));
+                        rev_sigs.push((normalize_loop_sig(trimmed), trimmed, turn_to, turn_fail));
                         if rev_sigs.len() >= 32 {
                             break;
                         }
@@ -5832,7 +6085,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 }
                 let c_trim = m.content.trim();
                 if c_trim.len() >= 48 {
-                    rev_sigs.push((format!("TXT:{}", normalize_loop_sig(c_trim)), ""));
+                    rev_sigs.push((format!("TXT:{}", normalize_loop_sig(c_trim)), "", false, false));
                     if rev_sigs.len() >= 32 {
                         break;
                     }
@@ -5848,7 +6101,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             _ => break,
         }
     }
-    if rev_sigs.len() < 4 {
+    if rev_sigs.len() < 3 {
         return CrossTurnLoopAction::None;
     }
     rev_sigs.reverse();
@@ -5856,29 +6109,30 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
 
     // 1. Exact periodic cycle detection for periods p = 1..=8 (catches p=2 `cmd <-> read_image`
     //    and p=4+ `A->B->C->D` greedy limit cycles under CSA2/SWA-128 long contexts).
+    //    For p >= 3, step-based `Break` triggers at `2*p + 2` matched calls (only 2 ignored Pivot
+    //    steps instead of waiting a full 3rd cycle of 4..8 wasted calls!).
     for p in 1..=8usize {
-        let (min_cycles, break_cycles) = if p == 1 {
-            (4usize, 5usize)
+        let (min_matched, break_matched) = if p == 1 {
+            (3usize, 4usize) // Pivot @ 4 calls, Break @ 5 calls
         } else if p == 2 {
-            (3usize, 4usize)
+            (4usize, 6usize) // Pivot @ 6 calls (3 cyc), Break @ 8 calls (4 cyc)
         } else {
-            // For p=3..=8, 2 exact back-to-back cycles (6..16 identical calls) is already a clear
-            // limit cycle -> Pivot immediately; 3 cycles (9..24 calls) -> hard Break!
-            (2usize, 3usize)
+            (p, (p + 2).min(2 * p)) // Pivot @ 2*p calls (2 cyc), Break @ 2*p+2 calls
         };
-        if n < p * min_cycles {
+        if n < p + min_matched {
             continue;
         }
-        let mut cycles = 1usize;
-        while n >= p * (cycles + 1)
-            && (0..p).all(|k| rev_sigs[n - p * (cycles + 1) + k].0 == rev_sigs[n - p * cycles + k].0)
+        let mut matched = 0usize;
+        while n > p + matched
+            && rev_sigs[n - 1 - matched].0 == rev_sigs[n - 1 - p - matched].0
         {
-            cycles += 1;
+            matched += 1;
         }
-        if cycles >= min_cycles {
-            let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|(_, r)| *r).collect();
+        if matched >= min_matched {
+            let cycles = matched / p + 1;
+            let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|(_, r, _, _)| *r).collect();
             let tools = summarize_dsml_tool_names(&raw_tail);
-            return if cycles >= break_cycles {
+            return if matched >= break_matched {
                 CrossTurnLoopAction::Break { period: p, cycles, tools }
             } else {
                 CrossTurnLoopAction::Pivot { period: p, cycles, tools }
@@ -5890,8 +6144,8 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
     //    identical tool calls in varying order (or immediately relapsing after a prior `Break`
     //    plain-text turn + `"继续"`), while keeping distinct numeric iteration 100% false-positive free.
     if !rev_sigs[n - 1].0.starts_with("TXT:") {
-        let tool_sigs: Vec<&(String, &str)> =
-            rev_sigs.iter().filter(|(s, _)| !s.starts_with("TXT:")).collect();
+        let tool_sigs: Vec<&(String, &str, bool, bool)> =
+            rev_sigs.iter().filter(|(s, _, _, _)| !s.starts_with("TXT:")).collect();
         let tn = tool_sigs.len();
         for (win, is_break) in [(12usize, true), (10usize, false)] {
             if tn < win {
@@ -5899,7 +6153,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             }
             let slice = &tool_sigs[tn - win..tn];
             let mut uniq: Vec<(&str, usize)> = Vec::new();
-            for (sig, _) in slice {
+            for (sig, _, _, _) in slice {
                 if let Some(entry) = uniq.iter_mut().find(|(s, _)| *s == sig.as_str()) {
                     entry.1 += 1;
                 } else {
@@ -5908,16 +6162,72 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             }
             let tail4_all_repeated = slice[win - 4..]
                 .iter()
-                .all(|(sig, _)| uniq.iter().any(|(u, cnt)| *u == sig.as_str() && *cnt >= 2));
+                .all(|(sig, _, _, _)| uniq.iter().any(|(u, cnt)| *u == sig.as_str() && *cnt >= 2));
             if uniq.len() <= 4 && tail4_all_repeated {
                 let p = uniq.len().max(1);
                 let cycles = win / p;
-                let raw_tail: Vec<&str> = slice.iter().map(|(_, r)| *r).collect();
+                let raw_tail: Vec<&str> = slice.iter().map(|(_, r, _, _)| *r).collect();
                 let tools = summarize_dsml_tool_names(&raw_tail);
                 return if is_break {
                     CrossTurnLoopAction::Break { period: p, cycles, tools }
                 } else {
                     CrossTurnLoopAction::Pivot { period: p, cycles, tools }
+                };
+            }
+        }
+
+        // 3. Single-tool consecutive timeout / failure stagnation detector: catches agents burning
+        //    hours rephrasing commands against the same blocking timeout or failing tool even when
+        //    arguments vary every turn. Any intervening success (`exit code 0`) resets immediately.
+        if let Some(last_tool) = single_dsml_tool_name(rev_sigs[n - 1].1) {
+            let mut consec_to = 0usize;
+            for (sig, raw, to, _) in rev_sigs.iter().rev() {
+                if !sig.starts_with("TXT:")
+                    && *to
+                    && single_dsml_tool_name(raw).as_deref() == Some(last_tool.as_str())
+                {
+                    consec_to += 1;
+                } else {
+                    break;
+                }
+            }
+            if consec_to >= 5 {
+                return CrossTurnLoopAction::Break {
+                    period: 1,
+                    cycles: consec_to,
+                    tools: format!("{last_tool} (consecutive timeouts)"),
+                };
+            }
+            if consec_to >= 3 {
+                return CrossTurnLoopAction::Pivot {
+                    period: 1,
+                    cycles: consec_to,
+                    tools: format!("{last_tool} (consecutive timeouts)"),
+                };
+            }
+            let mut consec_fail = 0usize;
+            for (sig, raw, to, fail) in rev_sigs.iter().rev() {
+                if !sig.starts_with("TXT:")
+                    && (*to || *fail)
+                    && single_dsml_tool_name(raw).as_deref() == Some(last_tool.as_str())
+                {
+                    consec_fail += 1;
+                } else {
+                    break;
+                }
+            }
+            if consec_fail >= 8 {
+                return CrossTurnLoopAction::Break {
+                    period: 1,
+                    cycles: consec_fail,
+                    tools: format!("{last_tool} (consecutive errors)"),
+                };
+            }
+            if consec_fail >= 6 {
+                return CrossTurnLoopAction::Pivot {
+                    period: 1,
+                    cycles: consec_fail,
+                    tools: format!("{last_tool} (consecutive errors)"),
                 };
             }
         }
@@ -5948,9 +6258,16 @@ fn apply_cross_turn_tool_loop_guard(
         CrossTurnLoopAction::Pivot { period, cycles, tools } => {
             LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.set("pivot"));
             if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "tool" || m.role == "user") {
-                last.content.push_str(&format!(
-                    "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times with identical arguments and no state change. Do NOT emit the same command/arguments again. Immediately switch to a materially different approach (different tool, target, or diagnostic step) OR stop calling tools and concisely explain the blocker to the user."
-                ));
+                let notice = if tools.contains("(consecutive ") {
+                    format!(
+                        "\n\n[WenFeng Loop Guard] Notice: {cycles} consecutive `{tools}` calls have failed or timed out without progress. Do NOT run another long-timeout or blind retry command. Switch to a quick non-blocking diagnostic, reduce scope/timeout, OR stop calling tools and concisely explain the blocker to the user."
+                    )
+                } else {
+                    format!(
+                        "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times with identical arguments and no state change. Do NOT emit the same command/arguments again. Immediately switch to a materially different approach (different tool, target, or diagnostic step) OR stop calling tools and concisely explain the blocker to the user."
+                    )
+                };
+                last.content.push_str(&notice);
             }
             if params.temperature < 0.55 {
                 params.temperature = 0.55;
@@ -5967,9 +6284,16 @@ fn apply_cross_turn_tool_loop_guard(
         CrossTurnLoopAction::Break { period, cycles, tools } => {
             LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.set("break"));
             if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "tool" || m.role == "user") {
-                last.content.push_str(&format!(
-                    "\n\n[WenFeng Loop Guard] Circuit breaker triggered: the exact same tool-call sequence ({tools}) has repeated {cycles} consecutive times without progress. Tool execution is paused for this turn. Do NOT attempt another tool call; clearly summarize what you tried, why it is stuck, and what the user should verify or adjust."
-                ));
+                let notice = if tools.contains("(consecutive ") {
+                    format!(
+                        "\n\n[WenFeng Loop Guard] Circuit breaker triggered: {cycles} consecutive `{tools}` calls failed or timed out without progress. Tool execution is paused for this turn. Do NOT attempt another tool call; clearly summarize what failed, the root blocker, and what the user should verify or adjust."
+                    )
+                } else {
+                    format!(
+                        "\n\n[WenFeng Loop Guard] Circuit breaker triggered: the exact same tool-call sequence ({tools}) has repeated {cycles} consecutive times without progress. Tool execution is paused for this turn. Do NOT attempt another tool call; clearly summarize what you tried, why it is stuck, and what the user should verify or adjust."
+                    )
+                };
+                last.content.push_str(&notice);
             }
             *has_tools = false;
             params.has_tools = false;
@@ -15810,6 +16134,93 @@ mod tests {
         after_break_txt.push(ChatMessage::text("assistant", "I am stuck on the RDP screen after 4 identical attempts; please verify credentials."));
         after_break_txt.push(ChatMessage::text("user", "继续"));
         assert_eq!(detect_cross_turn_tool_loop(&after_break_txt), CrossTurnLoopAction::None);
+
+        // New hardening regressions:
+        // 1) Variant time-context wrappers (`## time-context\n...`, `time-context\n...`, `[context: time-context]`)
+        //    must be recognized when timestamped, while bare non-timestamped headings still reset.
+        for injected_var in [
+            "## time-context\n2026-12-30 08:30:00",
+            "time-context\n2026-12-30 08:30",
+            "[context: time-context] 2026-12-30 08:30:00",
+            "[上下文注入] time-context 2026-12-30 08:30:00",
+        ] {
+            assert!(is_automated_context_injection(&ChatMessage::text("user", injected_var)), "must match: {injected_var}");
+        }
+        assert!(!is_automated_context_injection(&ChatMessage::text("user", "## time-context\nExplain how this works")));
+
+        // 2) Client-wrapped read_image user follow-ups sharing the exact preceding filename (`File: ...rdp62061-click-arrow.png`)
+        //    must NOT blind period-2 loop detection, while human questions mentioning the filename still reset!
+        let mut rdp_wrapped = vec![ChatMessage::text("user", "Log into RDP")];
+        for _ in 0..4 {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">click_arrow</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            rdp_wrapped.push(a1);
+            rdp_wrapped.push(ChatMessage::text("tool", "ok"));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\rdp62061-click-arrow.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            rdp_wrapped.push(a2);
+            rdp_wrapped.push(ChatMessage::text("tool", "loaded HyattToken\\runtime\\rdp62061-click-arrow.png"));
+            rdp_wrapped.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} File: HyattToken\\runtime\\rdp62061-click-arrow.png"), sample_imgs.clone()));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&rdp_wrapped), CrossTurnLoopAction::Break { period: 2, cycles: 4, .. }));
+        let mut rdp_q = rdp_wrapped.clone();
+        rdp_q.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} Why is rdp62061-click-arrow.png blank?"), sample_imgs.clone()));
+        assert_eq!(detect_cross_turn_tool_loop(&rdp_q), CrossTurnLoopAction::None);
+
+        // 3) Period-4 faster Break at 2*p+2 = 10 calls (after 2 ignored Pivot steps, not 12!).
+        let mut p4_fast = vec![ChatMessage::text("user", "verify browser UI")];
+        for step in 0..10usize {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">{}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+                cmds4[step % 4]
+            ));
+            p4_fast.push(a);
+            p4_fast.push(ChatMessage::text("tool", "not found"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&p4_fast), CrossTurnLoopAction::Break { period: 4, .. }));
+
+        // 4) Single-tool consecutive timeout & failure stagnation (varied commands hitting repeated timeouts/errors),
+        //    resetting cleanly when any turn succeeds with exit code 0!
+        let mut to_msgs = vec![ChatMessage::text("user", "deploy app")];
+        for k in 1..=5 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"terminal\"><｜DSML｜ parameter name=\"command\" string=\"true\">curl -s http://host/step_{k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            to_msgs.push(a);
+            to_msgs.push(ChatMessage::text("tool", "Command timed out after 300s"));
+            if k == 2 {
+                assert_eq!(detect_cross_turn_tool_loop(&to_msgs), CrossTurnLoopAction::None);
+            } else if k == 3 {
+                assert!(matches!(detect_cross_turn_tool_loop(&to_msgs), CrossTurnLoopAction::Pivot { cycles: 3, .. }));
+            } else if k == 5 {
+                assert!(matches!(detect_cross_turn_tool_loop(&to_msgs), CrossTurnLoopAction::Break { cycles: 5, .. }));
+            }
+        }
+        // One exit-code-0 turn resets the timeout streak immediately!
+        let mut ok_turn = ChatMessage::text("assistant", "");
+        ok_turn.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"terminal\"><｜DSML｜ parameter name=\"command\" string=\"true\">echo ok</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+        to_msgs.push(ok_turn);
+        to_msgs.push(ChatMessage::text("tool", "Exit code: 0\nok"));
+        assert_eq!(detect_cross_turn_tool_loop(&to_msgs), CrossTurnLoopAction::None);
+
+        let mut fail_msgs = vec![ChatMessage::text("user", "build app")];
+        for k in 1..=8 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"terminal\"><｜DSML｜ parameter name=\"command\" string=\"true\">make target_{k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            fail_msgs.push(a);
+            fail_msgs.push(ChatMessage::text("tool", "Exit code: 1\nbuild error"));
+            if k == 5 {
+                assert_eq!(detect_cross_turn_tool_loop(&fail_msgs), CrossTurnLoopAction::None);
+            } else if k == 6 {
+                assert!(matches!(detect_cross_turn_tool_loop(&fail_msgs), CrossTurnLoopAction::Pivot { cycles: 6, .. }));
+            } else if k == 8 {
+                assert!(matches!(detect_cross_turn_tool_loop(&fail_msgs), CrossTurnLoopAction::Break { cycles: 8, .. }));
+            }
+        }
 
         // #120 & #126: pre-decode raw byte budget rejects oversized payload on BOTH chat and Anthropic image paths.
         let big_b64 = "A".repeat(4000); // ~3000 estimated raw bytes
