@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.23.1</h1>
+<h1 align="center">WenFeng v1.23.2</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.23.1-10b981?style=flat-square" alt="Release v1.23.1" />
+  <img src="https://img.shields.io/badge/release-v1.23.2-10b981?style=flat-square" alt="Release v1.23.2" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
@@ -29,7 +29,7 @@
 
 ## 작동 방식 한눈에 보기
 
-![WenFeng v1.23.1 — 작동 방식](assets/wenfeng_overview.jpg)
+![WenFeng v1.23.2 — 작동 방식](assets/wenfeng_overview.jpg)
 
 - **공식 가중치 바로 실행**: 무개조 **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (비전 및 189 GiB 조건부 메모리 포함)를 공식 Hugging Face `*.safetensors` 에서 직접 로드합니다. 변환 불필요, Python 코어 없음, 외부 Rust 크레이트 0개, **Worker 3노드 로컬 디스크 `0 GiB`**.
 - **100% 네이티브 무손실 &amp; 안전한 클럭 보호**: 기본 `--mode lossless` 로 정확도 저하 없이 동작하며, 4대 GPU를 **`<= 2,200 MHz`** 로 고정해 저온(`52–59°C`)으로 안정 구동합니다.
@@ -39,7 +39,7 @@
 
 ## 실측 속도 및 안정성
 
-![WenFeng v1.23.1 — 실측 속도 한눈에 보기](assets/wenfeng_performance.jpg)
+![WenFeng v1.23.2 — 실측 속도 한눈에 보기](assets/wenfeng_performance.jpg)
 
 **4&times; NVIDIA DGX Spark (GB10)** · **`<= 2,200 MHz` 고정** · 외부 트래픽을 차단한 로컬 환경(`127.0.0.1:8199`, `--mode lossless`) 실측 결과:
 

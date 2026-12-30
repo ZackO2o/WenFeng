@@ -4839,9 +4839,10 @@ fn extract_multimodal_content_budget(
                     let est = estimate_image_source_raw_bytes(&vsrc).saturating_sub(2);
                     let cap = budget.remaining_raw_bytes().min(vision::MAX_VIDEO_RAW_BYTES);
                     if est > cap {
-                        return Err(format!(
-                            "total raw image bytes ({}) exceed request limit ({cap}; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
-                            budget.used_raw_bytes.saturating_add(est)
+                        return Err(vision::media_raw_limit_message(
+                            budget.used_raw_bytes.saturating_add(est),
+                            cap,
+                            vision::MAX_VIDEO_RAW_BYTES,
                         ));
                     }
                 }
@@ -4973,6 +4974,7 @@ fn run_generation_with_idle<F, I, A>(
     params: &SamplingParams,
     sys_prefix_split_pos: usize,
     loop_test: bool,
+    valid_tool_names: &[String],
     on_tok: F,
     on_idle: I,
     check_alive: A,
@@ -4991,12 +4993,56 @@ where
         sys_prefix_split_pos,
         loop_test,
         true,
+        valid_tool_names,
         on_tok,
         on_idle,
         check_alive,
     )
 }
 
+/// Summarizes raw model output for `WENFENG_REQ_LOG` as `(out_chars, tc_n, tc_names, tc_hash)`.
+/// Filters DSML tool calls against `valid_tool_names` so unoffered/hallucinated DSML names are
+/// never logged or counted as tool calls when the response path strips them (#163).
+fn telemetry_tool_summary(
+    ans_text: &str,
+    has_tools: bool,
+    valid_tool_names: &[String],
+) -> (usize, usize, String, String) {
+    let visible_chars = || strip_dsml_tool_blocks_preserve_ws(ans_text).trim().chars().count();
+    if !has_tools {
+        return (visible_chars(), 0, String::new(), String::new());
+    }
+    let Some(parsed) = parse_model_tool_calls(ans_text, valid_tool_names) else {
+        return (visible_chars(), 0, String::new(), String::new());
+    };
+    if parsed.calls.is_empty() {
+        return (visible_chars(), 0, String::new(), String::new());
+    }
+    let mut uniq_names: Vec<&str> = Vec::new();
+    for c in &parsed.calls {
+        if !c.name.is_empty() && !uniq_names.contains(&c.name.as_str()) {
+            uniq_names.push(c.name.as_str());
+        }
+    }
+    let mut names = uniq_names.join(",");
+    if names.len() > 96 {
+        let mut cut = 96;
+        while cut > 0 && !names.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        names.truncate(cut);
+    }
+    let sig = normalize_loop_sig(&format_dsml_parsed_calls(&parsed.calls));
+    let hash = fnv1a_hash8(&sig);
+    let visible = parsed
+        .residual_content
+        .as_deref()
+        .map(|s| strip_dsml_tool_blocks_preserve_ws(s).trim().chars().count())
+        .unwrap_or(0);
+    (visible, parsed.calls.len(), names, hash)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_generation_with_idle_paced<F, I, A>(
     state: &AppState,
     mut lease: SlotLease,
@@ -5006,6 +5052,7 @@ fn run_generation_with_idle_paced<F, I, A>(
     sys_prefix_split_pos: usize,
     loop_test: bool,
     pace_sse: bool,
+    valid_tool_names: &[String],
     mut on_tok: F,
     mut on_idle: I,
     mut check_alive: A,
@@ -5045,43 +5092,7 @@ where
             (0usize, 0usize, String::new(), String::new())
         } else {
             let ans_text = state.tok.decode(ans_toks);
-            if params.has_tools {
-                if let Some(parsed) = parse_model_tool_calls(&ans_text, &[]) {
-                    if !parsed.calls.is_empty() {
-                        let mut uniq_names: Vec<&str> = Vec::new();
-                        for c in &parsed.calls {
-                            if !c.name.is_empty() && !uniq_names.contains(&c.name.as_str()) {
-                                uniq_names.push(c.name.as_str());
-                            }
-                        }
-                        let mut names = uniq_names.join(",");
-                        if names.len() > 96 {
-                            let mut cut = 96;
-                            while cut > 0 && !names.is_char_boundary(cut) {
-                                cut -= 1;
-                            }
-                            names.truncate(cut);
-                        }
-                        let sig = normalize_loop_sig(&format_dsml_parsed_calls(&parsed.calls));
-                        let hash = fnv1a_hash8(&sig);
-                        let visible = parsed
-                            .residual_content
-                            .as_deref()
-                            .map(|s| strip_dsml_tool_blocks_preserve_ws(s).trim().chars().count())
-                            .unwrap_or(0);
-                        (visible, parsed.calls.len(), names, hash)
-                    } else {
-                        let visible = strip_dsml_tool_blocks_preserve_ws(&ans_text).trim().chars().count();
-                        (visible, 0, String::new(), String::new())
-                    }
-                } else {
-                    let visible = strip_dsml_tool_blocks_preserve_ws(&ans_text).trim().chars().count();
-                    (visible, 0, String::new(), String::new())
-                }
-            } else {
-                let visible = strip_dsml_tool_blocks_preserve_ws(&ans_text).trim().chars().count();
-                (visible, 0, String::new(), String::new())
-            }
+            telemetry_tool_summary(&ans_text, params.has_tools, valid_tool_names)
         };
         let fin = if aborted_flag {
             "aborted"
@@ -5335,6 +5346,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_generation<F>(
     stream: &TcpStream,
     state: &AppState,
@@ -5344,6 +5356,7 @@ fn run_generation<F>(
     params: &SamplingParams,
     sys_prefix_split_pos: usize,
     loop_test: bool,
+    valid_tool_names: &[String],
     on_tok: F,
 ) -> (u32, bool)
 where
@@ -5358,6 +5371,7 @@ where
         sys_prefix_split_pos,
         loop_test,
         false,
+        valid_tool_names,
         on_tok,
         || peer_socket_alive(stream),
         || peer_socket_alive(stream),
@@ -5812,56 +5826,100 @@ fn summarize_dsml_tool_names(dsml_slices: &[&str]) -> String {
     }
 }
 
-/// Matches wrapper-shaped `read_image` user follow-ups ONLY when the entire caption is either a
-/// bare image path/filename or an explicit short wrapper prefix (`File:`, `Path:`, `文件:`, `路径:`,
-/// etc.) + the exact image filename requested by the preceding tool call/output (#159).
-/// Genuine human statements mentioning a filename (`"rdp62061-click-arrow.png is blank."`,
-/// `"Please inspect rdp62061-click-arrow.png"`) return `false` so they still reset the loop guard.
-fn has_matching_tool_image_filename(user_text: &str, tool_text: &str, asst_dsml: Option<&str>) -> bool {
+/// Unified, lightweight classifier for synthetic `role: "user"` image follow-ups injected right
+/// after `role: "tool"` (#147/#159/#160/#161). Matches ONLY empty captions, `<tool_result>`/`<tool_response>`,
+/// bracketed machine tags (`[image]`/`[screenshot ...]`/`[tool ...]`), or a pure wrapper/path whose
+/// entire remainder is empty, a short ack, a single path/URL token, or a case-insensitive filename
+/// (with optional spaces) present in the preceding tool output/DSML. Any human prose/question resets!
+fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>) -> bool {
     const EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"];
-    const ASCII_WRAPPERS: [&str; 12] = [
-        "file:",
-        "path:",
-        "image file:",
-        "image path:",
+    const SIMPLE_ACKS: [&str; 6] = ["ok", "loaded", "done", "success", "ready", "saved"];
+    const ASCII_WRAPPERS: [&str; 19] = [
+        "image loaded",
+        "image from",
+        "attached image",
+        "here is the image",
         "screenshot file:",
         "screenshot path:",
+        "screenshot:",
+        "tool image",
+        "tool result:",
+        "image file:",
+        "image path:",
+        "image:",
+        "file:",
+        "path:",
         "attachment:",
         "attached file:",
         "read image:",
         "loaded image:",
         "loaded:",
-        "tool result:",
     ];
-    const CJK_WRAPPERS: [&str; 10] = [
+    const CJK_WRAPPERS: [&str; 14] = [
+        "读取图片",
+        "已读取图片",
+        "图片文件:",
+        "图片文件：",
+        "图片:",
+        "图片：",
         "文件:",
         "文件：",
         "路径:",
         "路径：",
-        "图片文件:",
-        "图片文件：",
         "附件:",
         "附件：",
         "已加载:",
         "已加载：",
     ];
-    let mut s = user_text
-        .trim()
+    if tr.is_empty() || tr.starts_with("<tool_result") || tr.starts_with("<tool_response") {
+        return true;
+    }
+    let low = tr.to_ascii_lowercase();
+    if matches!(low.as_str(), "image" | "screenshot")
+        || low.starts_with("[image")
+        || low.starts_with("[screenshot")
+        || low.starts_with("[tool")
+    {
+        return true;
+    }
+    if tr.len() > 256 || tr.contains('?') || tr.contains('？') {
+        return false;
+    }
+    let mut s = tr
         .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '<' | '>' | '"' | '\'' | '`'))
         .trim();
-    let low = s.to_ascii_lowercase();
-    let mut stripped = false;
+    let s_low = s.to_ascii_lowercase();
+    let mut had_wrapper = false;
     for pfx in ASCII_WRAPPERS {
-        if low.starts_with(pfx) {
-            s = s[pfx.len()..].trim();
-            stripped = true;
+        if s_low.starts_with(pfx) {
+            s = &s[pfx.len()..];
+            had_wrapper = true;
             break;
         }
     }
-    if !stripped {
+    if !had_wrapper {
         for pfx in CJK_WRAPPERS {
             if let Some(rest) = s.strip_prefix(pfx) {
-                s = rest.trim();
+                s = rest;
+                had_wrapper = true;
+                break;
+            }
+        }
+    }
+    if had_wrapper {
+        s = s
+            .trim()
+            .trim_start_matches(|c: char| matches!(c, ':' | '：' | ',' | '，' | ';' | '；' | '-' | '—' | '·'))
+            .trim()
+            .trim_end_matches(|c: char| matches!(c, ']' | ')' | '}' | '.' | '。' | '!' | '！'))
+            .trim();
+        if s.is_empty() {
+            return true;
+        }
+        let s_low2 = s.to_ascii_lowercase();
+        for prep in ["from ", "at "] {
+            if s_low2.starts_with(prep) {
+                s = s[prep.len()..].trim();
                 break;
             }
         }
@@ -5869,19 +5927,37 @@ fn has_matching_tool_image_filename(user_text: &str, tool_text: &str, asst_dsml:
     let path_tok = s
         .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | ']' | '(' | ')' | '<' | '>' | '·'))
         .trim();
-    if path_tok.is_empty() || path_tok.chars().any(char::is_whitespace) {
-        return false;
+    if path_tok.is_empty() {
+        return had_wrapper;
     }
+    let tok_low = path_tok.to_ascii_lowercase();
+    if had_wrapper {
+        if SIMPLE_ACKS.contains(&tok_low.as_str()) {
+            return true;
+        }
+        if !path_tok.chars().any(char::is_whitespace)
+            && (path_tok.contains('/')
+                || path_tok.contains('\\')
+                || path_tok.contains('.')
+                || tok_low.starts_with("http"))
+        {
+            return true;
+        }
+    }
+    // Whole-caption case-insensitive basename correlation (supports spaced filenames like macOS screenshots).
     let base = path_tok.rsplit(['/', '\\']).next().unwrap_or(path_tok);
     let base_low = base.to_ascii_lowercase();
-    base.len() >= 5
-        && EXTS.iter().any(|e| base_low.ends_with(e))
-        && (tool_text.contains(base) || asst_dsml.is_some_and(|d| d.contains(base)))
+    if base.len() < 5 || !EXTS.iter().any(|e| base_low.ends_with(e)) {
+        return false;
+    }
+    let tool_low = tool_text.to_ascii_lowercase();
+    let dsml_low = asst_dsml.map(str::to_ascii_lowercase);
+    tool_low.contains(&base_low) || dsml_low.as_deref().is_some_and(|d| d.contains(&base_low))
 }
 
 /// Recognizes synthetic `role: "user"` image follow-ups injected right after a `role: "tool"`
 /// response (the standard OpenAI Chat Completions workaround for `read_image`/screenshot tools)
-/// without misclassifying genuine human image uploads or short human image captions (#147).
+/// without misclassifying genuine human image uploads or short human image captions (#147/#159/#160/#161).
 fn is_tool_image_followup(messages: &[ChatMessage], idx: usize) -> bool {
     let m = &messages[idx];
     if m.role != "user" || m.images.is_empty() {
@@ -5901,43 +5977,12 @@ fn is_tool_image_followup(messages: &[ChatMessage], idx: usize) -> bool {
         return false;
     };
     let clean = m.content.replace(IMG_SENTINEL, "");
-    let tr = clean.trim();
-    if tr.is_empty()
-        || tr.starts_with("<tool_result")
-        || tr.starts_with("<tool_response")
-        || tr.starts_with("读取图片")
-        || tr.starts_with("已读取图片")
-        || tr.starts_with("图片:")
-        || tr.starts_with("图片：")
-    {
-        return true;
-    }
-    let low = tr.to_ascii_lowercase();
-    if low.starts_with("[image")
-        || low.starts_with("[screenshot")
-        || low.starts_with("[tool")
-        || matches!(low.as_str(), "image" | "screenshot")
-        || low.starts_with("image:")
-        || low.starts_with("image loaded")
-        || low.starts_with("image from")
-        || low.starts_with("attached image")
-        || low.starts_with("here is the image")
-        || low.starts_with("screenshot:")
-        || low.starts_with("tool image")
-    {
-        return true;
-    }
-    if tr.len() <= 256 && !tr.contains('?') && !tr.contains('？') {
-        let prev_asst_dsml = messages[..tidx]
-            .iter()
-            .rev()
-            .find(|p| p.role == "assistant")
-            .and_then(|a| a.dsml_calls.as_deref());
-        if has_matching_tool_image_filename(tr, &messages[tidx].content, prev_asst_dsml) {
-            return true;
-        }
-    }
-    false
+    let prev_asst_dsml = messages[..tidx]
+        .iter()
+        .rev()
+        .find(|p| p.role == "assistant")
+        .and_then(|a| a.dsml_calls.as_deref());
+    is_synthetic_image_caption(clean.trim(), &messages[tidx].content, prev_asst_dsml)
 }
 
 /// Intentional loop-guard contract (#147): recognizes pure zero-instruction continuation /
@@ -6023,24 +6068,10 @@ fn is_resume_or_interrupt_nudge(m: &ChatMessage) -> bool {
 /// Classifies a tool result into `(succeeded_zero_exit, failed, timed_out)` so
 /// `CrossTurnLoopGuard` can break single-tool blind-retry timeout/error stagnation even when the
 /// model varies shell flags each turn, while resetting immediately on any normal `exit code 0` turn.
+/// Explicit `Exit code: 0` is authoritative success, and doc/source prose merely mentioning
+/// `"timeout after 30s"` or `"Error: documentation example"` is never misclassified as failure (#162).
 fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
     let low = text.to_ascii_lowercase();
-    let timed_out = low.contains("timed out")
-        || low.contains("command timeout")
-        || low.contains("execution timeout")
-        || low.contains("timeout after")
-        || low.contains("timeout exceeded")
-        || low.contains("exceeded timeout")
-        || low.contains("deadline exceeded")
-        || low.contains("etimedout")
-        || text.contains("命令超时")
-        || text.contains("执行超时")
-        || text.contains("请求超时")
-        || text.contains("连接超时")
-        || text.contains("等待超时")
-        || text.contains("已超时")
-        || text.contains("超时退出");
-
     let mut exit_zero = false;
     let mut exit_nonzero = false;
     for marker in [
@@ -6073,14 +6104,77 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
             }
         }
     }
+    if exit_zero && !exit_nonzero {
+        return (true, false, false);
+    }
     let tr_low = low.trim_start();
-    let explicit_err = tr_low.starts_with("[error]")
-        || tr_low.starts_with("error:")
-        || low.contains("command failed")
-        || low.contains("connection refused")
-        || low.contains("permission denied");
-    let failed = timed_out || exit_nonzero || (explicit_err && !exit_zero);
-    (exit_zero && !timed_out && !exit_nonzero, failed, timed_out)
+    let first_line = tr_low.lines().next().unwrap_or("");
+    let timeout_marker = low.contains("timed out")
+        || low.contains("command timeout")
+        || low.contains("execution timeout")
+        || low.contains("timeout after")
+        || low.contains("timeout exceeded")
+        || low.contains("exceeded timeout")
+        || low.contains("deadline exceeded")
+        || low.contains("etimedout")
+        || text.contains("命令超时")
+        || text.contains("执行超时")
+        || text.contains("请求超时")
+        || text.contains("连接超时")
+        || text.contains("等待超时")
+        || text.contains("已超时")
+        || text.contains("超时退出");
+    let timeout_head = {
+        let mut head = first_line;
+        for prefix in ["[error]", "error:", "error -", "tool error:", "tool error -", "exception:", "fatal:"] {
+            if let Some(rest) = head.strip_prefix(prefix) {
+                head = rest.trim_start();
+                break;
+            }
+        }
+        [
+            "command timed out",
+            "timed out",
+            "timeout",
+            "command timeout",
+            "execution timeout",
+            "request timed out",
+            "the request timed out",
+            "connection timed out",
+            "operation timed out",
+            "tool timed out",
+            "deadline exceeded",
+            "etimedout",
+            "命令超时",
+            "执行超时",
+            "请求超时",
+            "连接超时",
+            "等待超时",
+            "已超时",
+            "超时退出",
+        ]
+        .iter()
+        .any(|m| head.starts_with(m))
+    };
+    let timed_out = timeout_marker && (timeout_head || exit_nonzero);
+
+    const FAILURE_WORDS: [&str; 39] = [
+        "failed", "failure", "error", "denied", "refused", "not found", "cannot", "unable",
+        "invalid", "corrupt", "missing", "unsupported", "traceback", "panic", "fatal",
+        "exception", "wrong", "broken", "killed", "oom", "bad", "abort", "aborted", "crash",
+        "segfault", "unreachable", "unavailable", "timed out", "timeout", "失败",
+        "错误", "拒绝", "无法", "找不到", "不存在", "异常", "崩溃", "无效", "超时",
+    ];
+    let head_err = first_line.starts_with("[error]")
+        || first_line
+            .strip_prefix("error:")
+            .is_some_and(|rest| FAILURE_WORDS.iter().any(|w| rest.trim_start().contains(w)))
+        || (text.len() <= 512
+            && (first_line.contains("command failed")
+                || first_line.contains("connection refused")
+                || first_line.contains("permission denied")));
+    let failed = timed_out || exit_nonzero || head_err;
+    (false, failed, timed_out)
 }
 
 /// Returns the single invoked tool name when a DSML block invokes exactly one unique tool.
@@ -6899,6 +6993,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             &params,
             sys_prefix_split_pos,
             loop_test,
+            &valid_tool_names,
             |tok| {
                 if tok == TOKEN_THINK_END {
                     if !in_think {
@@ -7140,6 +7235,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             &params,
             sys_prefix_split_pos,
             loop_test,
+            &valid_tool_names,
             |tok| {
                 let gen_idx = if need_post_lp {
                     let idx = gen_tokens_for_lp.len();
@@ -7625,6 +7721,7 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
             &params,
             0,
             false,
+            &[],
             |tok| {
                 if tok == TOKEN_THINK_END { return true; }
                 let raw_b = state.tok.decode_token_bytes_slice(tok);
@@ -7718,7 +7815,7 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
         let mut stop_flt = StopFilter::new(&params.stop);
         let mut hit_stop = false;
         let mut text = String::new();
-        let (comp_toks, aborted) = run_generation(stream, state, lease, prompt_ids, Vec::new(), &params, 0, false, |tok| {
+        let (comp_toks, aborted) = run_generation(stream, state, lease, prompt_ids, Vec::new(), &params, 0, false, &[], |tok| {
             if tok == TOKEN_THINK_END { return true; }
             let raw_b = state.tok.decode_token_bytes_slice(tok);
             let piece = dec.push_bytes(raw_b);
@@ -8345,6 +8442,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             &params,
             sys_prefix_split_pos,
             false,
+            &valid_tool_names,
             |tok| {
                 if tok == TOKEN_THINK_END {
                     if !in_think {
@@ -8634,6 +8732,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             &params,
             sys_prefix_split_pos,
             false,
+            &valid_tool_names,
             |tok| {
                 if tok == TOKEN_THINK_END {
                     if in_think {
@@ -9469,6 +9568,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             &params,
             sys_prefix_split_pos,
             false,
+            &valid_tool_names,
             |tok| {
                 if tok == TOKEN_THINK_END {
                     if !in_think {
@@ -9886,6 +9986,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         &params,
         sys_prefix_split_pos,
         false,
+        &valid_tool_names,
         |tok| {
             if tok == TOKEN_THINK_END {
                 if in_think {
@@ -12503,6 +12604,7 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                         sys_split,
                         false,
                         false,
+                        &[],
                         |tok| {
                             if want_audit {
                                 gen_toks.push(tok);
@@ -12871,6 +12973,7 @@ where
                         &wt.params,
                         sys_split,
                         false,
+                        &[],
                         |tok| {
                             if tok == TOKEN_THINK_END || tok == tokenizer::TOK_THINK_START {
                                 return true;
@@ -13057,6 +13160,7 @@ fn handle_chat_completions_swarm_slash(
             &synth_params,
             sys_split,
             false,
+            &[],
             |tok| {
                 if tok == TOKEN_THINK_END || tok == tokenizer::TOK_THINK_START {
                     return true;
@@ -13153,6 +13257,7 @@ fn handle_chat_completions_swarm_slash(
         &synth_params,
         sys_split,
         false,
+        &[],
         |tok| {
             if tok == TOKEN_THINK_END || tok == tokenizer::TOK_THINK_START {
                 return true;
@@ -16573,5 +16678,74 @@ mod tests {
         let arr2 = parsed2.get("content").and_then(|v| v.as_arr()).unwrap();
         assert_eq!(arr2.len(), 1);
         assert_eq!(arr2[0].get("token").and_then(|v| v.as_str()), Some("Hello"));
+    }
+
+    #[test]
+    fn test_issues_160_to_163_image_captions_doc_prose_and_telemetry_filter() {
+        let tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let (_, sample_imgs) = extract_multimodal_content_budget(
+            Some(&parse_json(&format!(r#"[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{tiny_png}"}}}}]"#)).unwrap()),
+            true,
+            &mut ImageBudget::new(),
+        ).unwrap();
+        let make_loop = |tool_path: &str, caption: &str| -> Vec<ChatMessage> {
+            let mut msgs = vec![ChatMessage::text("user", "Log into RDP")];
+            for _ in 0..4 {
+                let mut a1 = ChatMessage::text("assistant", "");
+                a1.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">click_arrow</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+                msgs.push(a1);
+                msgs.push(ChatMessage::text("tool", "ok"));
+                let mut a2 = ChatMessage::text("assistant", "");
+                a2.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">{tool_path}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+                msgs.push(a2);
+                msgs.push(ChatMessage::text("tool", format!("loaded {tool_path}")));
+                msgs.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} {caption}"), sample_imgs.clone()));
+            }
+            msgs
+        };
+        // #160: spaced & case-variant filenames stay synthetic.
+        assert!(matches!(detect_cross_turn_tool_loop(&make_loop("C:\\Users\\me\\Screenshot 2026-12-30 at 14.35.12.png", "File: C:\\Users\\me\\Screenshot 2026-12-30 at 14.35.12.png")), CrossTurnLoopAction::Break { period: 2, .. }));
+        assert!(matches!(detect_cross_turn_tool_loop(&make_loop("C:\\Users\\me\\Screenshot 2026-12-30 at 14.35.12.png", "C:\\Users\\me\\Screenshot 2026-12-30 at 14.35.12.png")), CrossTurnLoopAction::Break { period: 2, .. }));
+        assert!(matches!(detect_cross_turn_tool_loop(&make_loop("HyattToken\\runtime\\RDP62061-Click-Arrow.PNG", "File: HyattToken\\runtime\\rdp62061-click-arrow.png")), CrossTurnLoopAction::Break { period: 2, .. }));
+        // #161: human captions starting with wrapper phrases reset, while pure wrappers stay synthetic.
+        for human in [
+            "attached image is blank. What should I do?",
+            "image loaded from the path looks wrong, why?",
+            "screenshot: nothing changed, why?",
+            "已读取图片，但它是空白的，为什么？",
+            "图片：这是报错截图，请分析一下",
+            "Screenshot 2026-12-30 at 14.35.12.png is blank.",
+        ] {
+            assert_eq!(detect_cross_turn_tool_loop(&make_loop("C:\\Users\\me\\Screenshot 2026-12-30 at 14.35.12.png", human)), CrossTurnLoopAction::None, "must reset: {human}");
+        }
+        for wrapper in ["attached image", "[image]", "image loaded", "screenshot: /tmp/rdp.png", "已读取图片", "图片: rdp.png"] {
+            assert!(matches!(detect_cross_turn_tool_loop(&make_loop("rdp.png", wrapper)), CrossTurnLoopAction::Break { period: 2, .. }), "must stay synthetic: {wrapper}");
+        }
+        // #162: doc/source prose containing timeout/error words must not trip stagnation.
+        assert_eq!(classify_tool_feedback("Exit code: 0\n# Timeout Policy\nRequests timeout after 30 seconds by default."), (true, false, false));
+        assert_eq!(classify_tool_feedback("# Timeout Policy\nRequests timeout after 30 seconds by default."), (false, false, false));
+        assert_eq!(classify_tool_feedback("Error: documentation example\nThis section explains connection refused."), (false, false, false));
+        assert_eq!(classify_tool_feedback("Command timed out after 300s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Exit code: 124\nCommand timed out after 300s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Error: file not found"), (false, true, false));
+        let mut doc_msgs = vec![ChatMessage::text("user", "Read docs")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            doc_msgs.push(a);
+            doc_msgs.push(ChatMessage::text("tool", "Exit code: 0\nRequests timeout after 30 seconds. Error: example."));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&doc_msgs), CrossTurnLoopAction::None);
+        // #163: telemetry only counts/logs offered tool names.
+        let offered = vec!["get_weather".to_string()];
+        let unoffered = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"SECRET_USER_TOKEN_123\"><｜DSML｜ parameter name=\"p\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
+        let (_out, tc_n, names, hash) = telemetry_tool_summary(unoffered, true, &offered);
+        assert_eq!(tc_n, 0);
+        assert!(names.is_empty() && hash.is_empty());
+        let offered_ans = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"get_weather\"><｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
+        let (out3, tc_n3, names3, hash3) = telemetry_tool_summary(offered_ans, true, &offered);
+        assert_eq!(tc_n3, 1);
+        assert_eq!(names3, "get_weather");
+        assert!(!hash3.is_empty() && out3 > 0);
     }
 }
