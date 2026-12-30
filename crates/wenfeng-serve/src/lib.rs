@@ -6227,10 +6227,37 @@ const TIMEOUT_HEAD_MARKERS: [&str; 18] = [
     "超时退出",
 ];
 
+/// Zero-allocation check whether the first sentence of a lowercased timeout-like header reads as
+/// documentation/policy prose (`Timed out after 30s is the default…`, `Timed out: requests are
+/// retried twice.`, `命令超时：默认 30 秒`). Inspects only the first sentence so multi-sentence
+/// events like `Connection timed out. The host is down.` stay matched (#195/#199).
+fn timeout_head_is_prose(head: &str) -> bool {
+    let mut end = head.len();
+    let mut chars = head.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        let sentence_end = match ch {
+            '。' | '！' | '？' => true,
+            '.' | '!' | '?' => chars.peek().is_none_or(|(_, n)| n.is_whitespace()),
+            _ => false,
+        };
+        if sentence_end {
+            end = i;
+            break;
+        }
+    }
+    let sentence = &head[..end];
+    const DOC_CUES: [&str; 25] = [
+        " is ", " are ", " was ", " were ", " should ", " must ", "default", "policy", "retried",
+        "retries", "retry ", "configured", "config", "setting", "expected", "默认", "策略",
+        "配置", "设置", "预期", "超时时间", "重试两次", "重试策略", "重试次数", "说明",
+    ];
+    DOC_CUES.iter().any(|cue| sentence.contains(cue))
+}
+
 /// Zero-allocation matcher for a real timeout **event** at the start of a lowercased header/footer
 /// line. Requires end-of-line, punctuation, a digit (`timed out 30s`), or an event adjunct
-/// (`after`/`waiting`/`while`/...), so doc prose like `Timed out requests are retried twice.` or
-/// `Deadline exceeded errors are retried.` stays neutral (#195).
+/// (`after`/`waiting`/`while`/...), and rejects doc/policy prose via `timeout_head_is_prose`
+/// (#195/#199).
 fn timeout_head_matches(head: &str) -> bool {
     const EVENT_ADJUNCTS: [&str; 32] = [
         "after", "while", "waiting", "for", "on", "at", "during", "when", "because", "with",
@@ -6242,19 +6269,19 @@ fn timeout_head_matches(head: &str) -> bool {
     for marker in TIMEOUT_HEAD_MARKERS {
         if let Some(rest) = head.strip_prefix(marker) {
             if !marker.is_ascii() {
-                return true;
+                return !timeout_head_is_prose(head);
             }
             let rest = rest.trim_start();
             let Some(&b0) = rest.as_bytes().first() else {
                 return true;
             };
-            if matches!(b0, b'.' | b',' | b'!' | b';' | b':' | b'(' | b'-' | b'[')
+            let event_shape = matches!(b0, b'.' | b',' | b'!' | b';' | b':' | b'(' | b'-' | b'[')
                 || b0.is_ascii_digit()
-            {
-                return true;
-            }
-            let word_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
-            return EVENT_ADJUNCTS.contains(&&rest[..word_len]);
+                || {
+                    let word_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+                    EVENT_ADJUNCTS.contains(&&rest[..word_len])
+                };
+            return event_shape && !timeout_head_is_prose(head);
         }
     }
     false
@@ -6333,7 +6360,8 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         "i/o timeout",
         "etimedout",
     ];
-    let first_line_timeout_event = FIRST_LINE_TIMEOUT_EVENTS.iter().any(|m| first_line.contains(m));
+    let first_line_timeout_event = FIRST_LINE_TIMEOUT_EVENTS.iter().any(|m| first_line.contains(m))
+        && !timeout_head_is_prose(first_line);
     let timed_out = timeout_marker && (timeout_head || first_line_timeout_event || exit_nonzero);
 
     const FAILURE_WORDS: &[&str] = &[
@@ -6539,13 +6567,19 @@ fn has_numeric_progress_marker(text: &str) -> bool {
     false
 }
 
-/// Zero-allocation detector for paging intent in a raw DSML tool call (`page`/`pages`/`offset`/
-/// `cursor`/`batch`/`chunk`/`paging` as a word boundary). Keeps the #186 numeric-pagination
-/// exemption scoped to real paging calls so p=2 GUI loops echoing `x/y`, `%`, or `progress`
-/// markers are still caught (#193).
+/// Zero-allocation detector for paging intent in a raw DSML tool call. Recognizes unambiguous
+/// paging words (`page`/`pages`/`pageno`/`pagenum`/`offset`/`cursor`/`batch`/`chunk`/`paging`)
+/// on word boundaries, plus common pagination parameter names (`start`/`limit`/`skip`/`after`/
+/// `before`/`next`/`since`/`until`/`p`) strictly in parameter-key position (DSML `name="..."`,
+/// URL query `?k=`/`&k=`, JSON key `"k":`, or `--k=` flag for `len >= 4`) so command prose and
+/// quoted GUI labels like `Click-Arrow -Title "Start"` never qualify (#193/#200).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const KWS: [&[u8]; 7] = [
-        b"page", b"pages", b"offset", b"cursor", b"batch", b"chunk", b"paging",
+    const KWS: [&[u8]; 9] = [
+        b"page", b"pages", b"pageno", b"pagenum", b"offset", b"cursor", b"batch", b"chunk",
+        b"paging",
+    ];
+    const PARAM_KWS: [&[u8]; 9] = [
+        b"start", b"limit", b"skip", b"after", b"before", b"next", b"since", b"until", b"p",
     ];
     let bytes = dsml.as_bytes();
     for kw in KWS {
@@ -6559,6 +6593,36 @@ fn has_paging_call_context(dsml: &str) -> bool {
                 && bytes[pos..pos + klen].eq_ignore_ascii_case(kw)
             {
                 return true;
+            }
+        }
+    }
+    for kw in PARAM_KWS {
+        let klen = kw.len();
+        if bytes.len() < klen {
+            continue;
+        }
+        for pos in 0..=bytes.len() - klen {
+            if (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric())
+                && (pos + klen == bytes.len() || !bytes[pos + klen].is_ascii_alphanumeric())
+                && bytes[pos..pos + klen].eq_ignore_ascii_case(kw)
+            {
+                let prev = pos.checked_sub(1).map(|i| bytes[i]);
+                let next = bytes.get(pos + klen).copied();
+                let is_query_key = matches!(prev, Some(b'?' | b'&')) && next == Some(b'=');
+                let is_long_flag = klen >= 4 && prev == Some(b'-') && next == Some(b'=');
+                let is_dsml_attr = matches!(prev, Some(b'"' | b'\''))
+                    && next == prev
+                    && pos >= 6
+                    && bytes[pos - 6..pos - 1].eq_ignore_ascii_case(b"name=");
+                let is_json_key = matches!(prev, Some(b'"' | b'\''))
+                    && next == prev
+                    && bytes[pos + klen + 1..]
+                        .iter()
+                        .find(|b| !b.is_ascii_whitespace())
+                        == Some(&b':');
+                if is_query_key || is_long_flag || is_dsml_attr || is_json_key {
+                    return true;
+                }
             }
         }
     }
@@ -17474,10 +17538,28 @@ mod tests {
         assert_eq!(classify_tool_feedback("Timed out after 30s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Timed out 30s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Deadline exceeded"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Timed out: retrying"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Connection timed out. The host is down."), (false, true, true));
+        assert_eq!(classify_tool_feedback("命令超时"), (false, true, true));
+        assert_eq!(classify_tool_feedback("命令超时，正在重试"), (false, true, true));
         assert_eq!(classify_tool_feedback("[error] connection reset"), (false, true, false));
         assert_eq!(classify_tool_feedback("Config snapshot 1\n[error] connection reset\nStatus: OK"), (false, true, false));
         assert_eq!(classify_tool_feedback("Config snapshot 1\n[error]\nStatus: OK"), (false, true, false));
         assert_eq!(classify_tool_feedback("[error]"), (false, true, false));
+        // #199: doc prose with adjunct/colon/digit/parenthesis/CJK forms stays neutral.
+        for doc in [
+            "Config snapshot 1\nTimed out after 30s is the default for requests.\nStatus: OK",
+            "Config snapshot 1\nTimed out: requests are retried twice.\nStatus: OK",
+            "Config snapshot 1\nTimed out 30s is the default for requests.\nStatus: OK",
+            "Config snapshot 1\nTimed out (30s default) for requests.\nStatus: OK",
+            "Config snapshot 1\nDeadline exceeded: retry twice.\nStatus: OK",
+            "Config snapshot 1\nDeadline exceeded after 30s is the default.\nStatus: OK",
+            "Connection timed out is the default for requests.",
+            "Config snapshot 1\n命令超时：默认 30 秒\nStatus: OK",
+            "Config snapshot 1\n请求超时：默认 30 秒\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(doc), (false, false, false), "doc prose must stay neutral: {doc}");
+        }
         let mut doc_msgs = vec![ChatMessage::text("user", "Read docs")];
         for k in 1..=6 {
             let mut a = ChatMessage::text("assistant", "");
@@ -17490,6 +17572,10 @@ mod tests {
             "Config snapshot\nTimed out requests are retried twice.\nStatus: OK",
             "Config snapshot\nDeadline exceeded errors are retried.\nStatus: OK",
             "Config snapshot\n[error] example only\nStatus: OK",
+            "Config snapshot\nTimed out after 30s is the default for requests.\nStatus: OK",
+            "Config snapshot\nTimed out: requests are retried twice.\nStatus: OK",
+            "Config snapshot\nDeadline exceeded: retry twice.\nStatus: OK",
+            "Config snapshot\n命令超时：默认 30 秒\nStatus: OK",
         ] {
             let mut dmsgs = vec![ChatMessage::text("user", "Read docs")];
             for k in 1..=6 {
@@ -17708,6 +17794,25 @@ mod tests {
         assert!(has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"page\" string=\"false\">2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
         assert!(!has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
         assert!(!has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"open_webpage\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://example.com</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+        // #200: common paging parameter keys qualify while command prose & quoted GUI labels do not!
+        for paging_call in [
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"start\" string=\"false\">10</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"limit\" string=\"false\">10</｜DSML｜ parameter><｜DSML｜ parameter name=\"after\" string=\"true\">tok-1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"skip\" string=\"false\">20</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?p=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?start=10&limit=10&since=2026-12-01&until=2026-12-31</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\" string=\"true\">{\"after\": \"tok-2\"}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+        ] {
+            assert!(has_paging_call_context(paging_call), "paging call must qualify: {paging_call}");
+        }
+        for non_paging in [
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416 after 1s</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">click text=Start; skip intro; limit fps</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -Title \"Start\" -Btn 'Next'</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">read_image /tmp/start.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+        ] {
+            assert!(!has_paging_call_context(non_paging), "GUI/command text must NOT qualify: {non_paging}");
+        }
         for out in ["clicked {x}/{y}", "progress: {step}/10", "CPU {pct}%", "item {step}", "page {step}"] {
             let mut gui_marker = vec![ChatMessage::text("user", "submit RDP password")];
             for step in 1..=6usize {
@@ -17752,6 +17857,30 @@ mod tests {
                     } else {
                         assert!(matches!(action, CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }), "paging without marker must Break: {out}");
                     }
+                }
+            }
+        }
+        for (args, label) in [
+            ("<｜DSML｜ parameter name=\"start\" string=\"false\">{page_x}</｜DSML｜ parameter>", "start"),
+            ("<｜DSML｜ parameter name=\"limit\" string=\"false\">10</｜DSML｜ parameter><｜DSML｜ parameter name=\"after\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "limit+after"),
+            ("<｜DSML｜ parameter name=\"skip\" string=\"false\">{page_x}</｜DSML｜ parameter>", "skip"),
+            ("<｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?p={page}</｜DSML｜ parameter>", "url?p"),
+        ] {
+            let mut paging = vec![ChatMessage::text("user", "Process the pages.")];
+            for page in 1..=6usize {
+                let params = args
+                    .replace("{page}", &page.to_string())
+                    .replace("{page_x}", &(page * 10).to_string());
+                let mut a1 = ChatMessage::text("assistant", "");
+                a1.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\">{params}</｜DSML｜ invoke></｜DSML｜ calls>"));
+                paging.push(a1);
+                paging.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+                let mut a2 = ChatMessage::text("assistant", "");
+                a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+                paging.push(a2);
+                paging.push(ChatMessage::text("tool", "Image loaded"));
+                if page == 6 {
+                    assert_eq!(detect_cross_turn_tool_loop(&paging), CrossTurnLoopAction::None, "paging progress must stay None ({label})");
                 }
             }
         }

@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.23.5</h1>
+<h1 align="center">WenFeng v1.23.6</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.23.5-10b981?style=flat-square" alt="Release v1.23.5" />
+  <img src="https://img.shields.io/badge/release-v1.23.6-10b981?style=flat-square" alt="Release v1.23.6" />
   <img src="https://img.shields.io/badge/精度模式-100%25_原生无损-059669?style=flat-square" alt="100% 原生无损" />
   <img src="https://img.shields.io/badge/硬件安全-%E2%89%A4_2%2C200_MHz_锁频-14b8a6?style=flat-square" alt="安全锁频" />
   <img src="https://img.shields.io/badge/8人并发总吞吐-462_tok%2Fs-f59e0b?style=flat-square" alt="8人并发 462 tok/s" />
@@ -29,7 +29,7 @@
 
 ## 工作原理一目了然
 
-![WenFeng v1.23.5 — 架构与工作原理](assets/wenfeng_overview.jpg)
+![WenFeng v1.23.6 — 架构与工作原理](assets/wenfeng_overview.jpg)
 
 - **下载官方模型直接跑**：直读未改动的 **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** 官方 Hugging Face `*.safetensors`（含 32 层视觉塔与 189 GiB 条件记忆表）。无需离线转格式、内核不依赖 Python、零外部 Rust 第三方包，且 **3 台 Worker 节点只需 `0 GiB` 本地硬盘**。
 - **默认 100% 原生无损 + 硬件安全锁频**：默认 `--mode lossless`（不做降精度量化或剪枝），四机锁定 **`<= 2,200 MHz`**，满载温度仅 **`52–59°C`**，长期运行稳健不炸卡。
@@ -39,7 +39,7 @@
 
 ## 真实使用速度与稳定性
 
-![WenFeng v1.23.5 — 真实使用速度与稳定性一览](assets/wenfeng_performance.jpg)
+![WenFeng v1.23.6 — 真实使用速度与稳定性一览](assets/wenfeng_performance.jpg)
 
 以下数据在 **4 台 NVIDIA DGX Spark (GB10)**、安全锁频 **`<= 2,200 MHz`**、本地零外部干扰环境（`127.0.0.1:8199`，默认 `--mode lossless`）下实测所得：
 
