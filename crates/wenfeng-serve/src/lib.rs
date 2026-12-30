@@ -6229,8 +6229,11 @@ const TIMEOUT_HEAD_MARKERS: [&str; 18] = [
 
 /// Zero-allocation check whether the first sentence of a lowercased timeout-like header reads as
 /// documentation/policy prose (`Timed out after 30s is the default…`, `Timed out: requests are
-/// retried twice.`, `命令超时：默认 30 秒`). Inspects only the first sentence so multi-sentence
-/// events like `Connection timed out. The host is down.` stay matched (#195/#199).
+/// retried twice.`, `Deadline exceeded: retry twice.`, `命令超时：默认 30 秒`). Inspects only the
+/// first sentence so multi-sentence events like `Connection timed out. The host is down.` stay
+/// matched (#195/#199/#203). Cues are policy phrases rather than common event words: bare
+/// `retry `/`config`/`setting`/`must`/`should` wrongly neutralized real events such as
+/// `Timed out: retry later`, `Timed out: config reload failed`, `Timed out: setting up connection`.
 fn timeout_head_is_prose(head: &str) -> bool {
     let mut end = head.len();
     let mut chars = head.char_indices().peekable();
@@ -6247,9 +6250,10 @@ fn timeout_head_is_prose(head: &str) -> bool {
     }
     let sentence = &head[..end];
     const DOC_CUES: [&str; 25] = [
-        " is ", " are ", " was ", " were ", " should ", " must ", "default", "policy", "retried",
-        "retries", "retry ", "configured", "config", "setting", "expected", "默认", "策略",
-        "配置", "设置", "预期", "超时时间", "重试两次", "重试策略", "重试次数", "说明",
+        " is ", " are ", " was ", " were ", " should be ", " must be ", "default", "policy",
+        "retried", "retries", "retry twice", "configured", "configuration", "settings", "expected",
+        "默认", "策略", "配置", "设置", "预期", "超时时间", "重试两次", "重试策略", "重试次数",
+        "说明",
     ];
     DOC_CUES.iter().any(|cue| sentence.contains(cue))
 }
@@ -17586,6 +17590,26 @@ mod tests {
             }
             assert_eq!(detect_cross_turn_tool_loop(&dmsgs), CrossTurnLoopAction::None, "doc prose must stay neutral: {doc_body}");
         }
+        // #203: event messages containing common words (`retry later`, `config reload failed`,
+        // `setting up connection`, `must`/`should retry`) must remain real timeouts.
+        for event in [
+            "Config snapshot 1\nTimed out: retry later\nStatus: OK",
+            "Config snapshot 1\nDeadline exceeded: retry after 5s\nStatus: OK",
+            "Config snapshot 1\nTimed out: config reload failed\nStatus: OK",
+            "Config snapshot 1\nTimed out: setting up connection\nStatus: OK",
+            "Config snapshot 1\nTimed out: must retry after reconnect\nStatus: OK",
+            "Config snapshot 1\nTimed out: should retry\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(event), (false, true, true), "real timeout event must stay timed_out: {event}");
+        }
+        let mut retry_later_msgs = vec![ChatMessage::text("user", "Run the check")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            retry_later_msgs.push(a);
+            retry_later_msgs.push(ChatMessage::text("tool", "Config snapshot 1\nTimed out: retry later\nStatus: OK"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&retry_later_msgs), CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }));
         // #163: telemetry only counts/logs offered tool names.
         let offered = vec!["get_weather".to_string()];
         let unoffered = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"SECRET_USER_TOKEN_123\"><｜DSML｜ parameter name=\"p\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
