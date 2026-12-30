@@ -6248,9 +6248,9 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
     (false, failed, timed_out)
 }
 
-/// Folds ALL ASCII digit runs into `#` and normalizes whitespace. Used ONLY by the conservative
-/// `>= 12`-turn unchanged-state counter-polling guard (Section 4 of `detect_cross_turn_tool_loop`),
-/// never weakening `#114` short numeric iteration in Sections 1-2.
+/// Folds ALL ASCII digit runs and standalone `>=8`-char mixed hex IDs/UUIDs into `#` and
+/// normalizes whitespace. Used ONLY by the conservative skeleton-cycle guard (Section 4 of
+/// `detect_cross_turn_tool_loop`), never weakening `#114` short numeric iteration in Sections 1-2.
 fn normalize_all_digits_sig(s: &str) -> String {
     let trimmed = s.trim();
     let bytes = trimmed.as_bytes();
@@ -6259,6 +6259,31 @@ fn normalize_all_digits_sig(s: &str) -> String {
     let mut in_ws = false;
     while i < bytes.len() && out.len() < 2048 {
         let b = bytes[i];
+        // Fold standalone >=8-char mixed hex tokens (UUID segments, random temp IDs/hashes like `a3f9c2d1`)
+        // without touching normal English/code identifiers (which lack digits or contain non-hex letters).
+        if b.is_ascii_hexdigit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let mut j = i;
+            let mut has_dig = false;
+            let mut has_hex_alpha = false;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                if bytes[j].is_ascii_digit() {
+                    has_dig = true;
+                } else {
+                    has_hex_alpha = true;
+                }
+                j += 1;
+            }
+            if j - i >= 8
+                && has_dig
+                && has_hex_alpha
+                && (j == bytes.len() || !bytes[j].is_ascii_alphanumeric())
+            {
+                out.push('#');
+                i = j;
+                in_ws = false;
+                continue;
+            }
+        }
         if b.is_ascii_digit() {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
@@ -6645,89 +6670,113 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     tools: format!("{last_tool} (consecutive errors)"),
                 };
             }
+        }
 
-            // 4. Conservative counter-incrementing unchanged-state polling breaker: catches
-            //    unbounded polling loops running a substantial (>=160B) identical script with only
-            //    a 1-3 digit step counter incrementing while receiving identical unchanged tool
-            //    output for 12+ consecutive turns. Any state change in tool output resets to 0,
-            //    and short numeric iteration (#114) stays 100% untouched.
-            let last_raw = rev_sigs[n - 1].1;
-            let last_out = &rev_sigs[n - 1].5;
-            if last_raw.len() >= 160 && !last_out.is_empty() {
-                let target_skel = normalize_all_digits_sig(last_raw);
-                let mut consec_poll = 0usize;
-                for t in rev_sigs.iter().rev() {
-                    if !t.0.starts_with("TXT:")
-                        && t.1.len() >= 160
-                        && &t.5 == last_out
-                        && normalize_all_digits_sig(t.1) == target_skel
+        // 4. Unified digit/hex-folded periodic cycle detector (`p = 1..=8`, evaluated strictly at
+        //    the fundamental skeleton period): catches BOTH `p=1` counter-incrementing polling
+        //    loops, `p=2` GUI coordinate-drift (`click(x±Δ, y±Δ) <-> read(same.png)`) / wait-poll
+        //    pairs, AND `p=3..=8` multi-step script cycles (`A(i) -> B(i) -> C(i)`) where only
+        //    step counters/numbers/hex IDs drift while tool outputs stay stagnant or failing.
+        //    Leaves `#114` short numeric iteration (`fetch(page=i) -> save(page_i.json)`) and
+        //    real iterative coding (`edit_file <-> cargo test`) 100% untouched.
+        for p in 1..=8usize {
+            let min_cyc = if p == 1 {
+                8usize
+            } else if p == 2 {
+                4usize
+            } else {
+                3usize
+            };
+            if n < p * min_cyc {
+                continue;
+            }
+            if rev_sigs[n - p..n].iter().any(|t| t.0.starts_with("TXT:")) {
+                continue;
+            }
+            let skels: Vec<String> = rev_sigs[n - p..n]
+                .iter()
+                .map(|t| normalize_all_digits_sig(t.1))
+                .collect();
+            if p >= 2
+                && (1..p).any(|d| p % d == 0 && (0..p - d).all(|i| skels[i] == skels[i + d]))
+            {
+                continue;
+            }
+            // Substantial script threshold (`>=260B` incl. ~160B DSML wrapper => >=100B real script
+            // payload) cleanly separates short #114 numeric calls (`fetch(page=1)` ~164B) from real
+            // multi-clause polling/retry scripts (`300B..2500B`).
+            let all_substantial = rev_sigs[n - p..n].iter().all(|t| t.1.len() >= 260);
+            if p == 1 && !all_substantial {
+                continue;
+            }
+            let mut leg_exact = vec![true; p];
+            let mut all_same_out_exact = rev_sigs[n - p..n].iter().all(|t| !t.5.is_empty());
+            let mut all_same_out_skel = rev_sigs[n - p..n].iter().all(|t| !t.6.is_empty());
+            let mut any_fail = rev_sigs[n - p..n].iter().any(|t| t.3 || t.4);
+            let mut cyc = 1usize;
+            while n >= (cyc + 1) * p {
+                let ia = n - (cyc + 1) * p;
+                let mut skel_ok = true;
+                for j in 0..p {
+                    let cur = &rev_sigs[ia + j];
+                    if cur.0.starts_with("TXT:")
+                        || (p == 1 && cur.1.len() < 260)
+                        || normalize_all_digits_sig(cur.1) != skels[j]
                     {
-                        consec_poll += 1;
-                    } else {
+                        skel_ok = false;
                         break;
                     }
                 }
-                if consec_poll >= 15 {
-                    return CrossTurnLoopAction::Break {
-                        period: 1,
-                        cycles: consec_poll,
-                        tools: format!("{last_tool} (unchanged polling)"),
-                    };
-                }
-                if consec_poll >= 12 {
-                    return CrossTurnLoopAction::Pivot {
-                        period: 1,
-                        cycles: consec_poll,
-                        tools: format!("{last_tool} (unchanged polling)"),
-                    };
-                }
-            }
-        }
-        // 4b. Period-2 digit-drifting cycle detector (e.g. `click(x±Δ, y±Δ) <-> read(same.png)`):
-        //     catches agents tweaking only coordinates/sleep numbers in one leg while re-reading
-        //     the exact same screenshot/target on the partner leg (or receiving identical unchanged
-        //     tool outputs on both legs) for 5+ consecutive cycles, while leaving #114 numeric
-        //     iteration (`fetch(page=i) -> save(out_i)`) and `edit_file <-> cargo test` untouched.
-        if n >= 10 && !rev_sigs[n - 2].0.starts_with("TXT:") && rev_sigs[n - 2].0 != rev_sigs[n - 1].0 {
-            let skel_a = normalize_all_digits_sig(rev_sigs[n - 2].1);
-            let skel_b = normalize_all_digits_sig(rev_sigs[n - 1].1);
-            let exact_a = &rev_sigs[n - 2].0;
-            let exact_b = &rev_sigs[n - 1].0;
-            let out_a = &rev_sigs[n - 2].5;
-            let out_b = &rev_sigs[n - 1].5;
-            let mut cyc = if skel_a != skel_b { 1usize } else { 0usize };
-            let mut all_exact_a = true;
-            let mut all_exact_b = true;
-            let mut all_same_out = !out_a.is_empty() && !out_b.is_empty();
-            while cyc > 0 && n >= (cyc + 1) * 2 {
-                let ia = n - (cyc + 1) * 2;
-                let ib = ia + 1;
-                if rev_sigs[ia].0.starts_with("TXT:")
-                    || rev_sigs[ib].0.starts_with("TXT:")
-                    || normalize_all_digits_sig(rev_sigs[ia].1) != skel_a
-                    || normalize_all_digits_sig(rev_sigs[ib].1) != skel_b
-                {
+                if !skel_ok {
                     break;
                 }
-                all_exact_a &= &rev_sigs[ia].0 == exact_a;
-                all_exact_b &= &rev_sigs[ib].0 == exact_b;
-                all_same_out &= &rev_sigs[ia].5 == out_a && &rev_sigs[ib].5 == out_b;
-                if !(all_exact_a || all_exact_b || all_same_out) {
+                let mut next_leg_exact = leg_exact.clone();
+                let mut next_same_exact = all_same_out_exact;
+                let mut next_same_skel = all_same_out_skel;
+                let mut next_fail = any_fail;
+                for j in 0..p {
+                    let cur = &rev_sigs[ia + j];
+                    let tail = &rev_sigs[n - p + j];
+                    next_leg_exact[j] &= cur.0 == tail.0;
+                    next_same_exact &= cur.5 == tail.5;
+                    next_same_skel &= cur.6 == tail.6;
+                    next_fail |= cur.3 || cur.4;
+                }
+                let stagnant = if p == 1 {
+                    next_same_exact || next_same_skel || next_fail
+                } else {
+                    next_leg_exact.iter().any(|&e| e)
+                        || next_same_exact
+                        || (all_substantial && (next_same_skel || next_fail))
+                };
+                if !stagnant {
                     break;
                 }
+                leg_exact = next_leg_exact;
+                all_same_out_exact = next_same_exact;
+                all_same_out_skel = next_same_skel;
+                any_fail = next_fail;
                 cyc += 1;
             }
-            if cyc >= 5 {
-                let tools = summarize_dsml_tool_names(&[rev_sigs[n - 2].1, rev_sigs[n - 1].1]);
-                return if cyc >= 6 {
+            let (pivot_cyc, break_cyc) = if p == 1 {
+                (8usize, 12usize) // Substantial >=160B unchanged/digit-echo polling: Pivot @ 8, Break @ 12
+            } else if p == 2 {
+                (4usize, 6usize) // Period-2 drift/wait-poll: Pivot @ 4 cyc (8 turns), Break @ 6 cyc (12 turns)
+            } else {
+                (3usize, 5usize) // Period-3..8 script drift (e.g. 555->794->628): Pivot @ 3 cyc, Break @ 5 cyc
+            };
+            if cyc >= pivot_cyc {
+                let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|t| t.1).collect();
+                let tools = summarize_dsml_tool_names(&raw_tail);
+                return if cyc >= break_cyc {
                     CrossTurnLoopAction::Break {
-                        period: 2,
+                        period: p,
                         cycles: cyc,
                         tools: format!("{tools} (unchanged polling)"),
                     }
                 } else {
                     CrossTurnLoopAction::Pivot {
-                        period: 2,
+                        period: p,
                         cycles: cyc,
                         tools: format!("{tools} (unchanged polling)"),
                     }
@@ -6780,7 +6829,15 @@ fn apply_cross_turn_tool_loop_guard(
             // by activating a bounded micro-thinking turn (<=320 tok) while keeping `*has_tools = true`
             // so the model diagnoses the failure and immediately emits a DIFFERENT tool call without
             // interrupting the autonomous task!
+            // Clear historical `reasoning_content` (already omitted by preceding `thinking=false`
+            // turns in the hot KV cache) so flipping `params.thinking = true` ONLY changes the final
+            // generation token `</think>` -> `<think>` (100% KV prefix hit, 0 re-prefill on 2nd+ Pivot!).
             if !params.thinking && params.max_tokens >= 128 && !params.json_strict {
+                for m in messages.iter_mut() {
+                    if m.role == "assistant" {
+                        m.reasoning_content = None;
+                    }
+                }
                 params.thinking = true;
                 params.explicit_think_budget = Some((params.max_tokens / 3).clamp(48, 320));
             } else if params.thinking && params.explicit_think_budget.is_none() {
@@ -17140,23 +17197,23 @@ mod tests {
         }
         assert!(matches!(detect_cross_turn_tool_loop(&rel_msgs), CrossTurnLoopAction::Break { .. }), "12-turn 1-outlier relapse must Break");
 
-        // 3) Unbounded counter-incrementing unchanged-state polling (Pivot @ 12, Break @ 15),
+        // 3) Unbounded counter-incrementing unchanged-state polling (Pivot @ 8, Break @ 12),
         //    resetting immediately on ANY state change and never firing on short numeric iteration!
         let mut poll_msgs = vec![ChatMessage::text("user", "monitor order")];
         let body_pad = "Invoke-RestMethod -Uri https://api.example.com/order/status -Headers @{Accept='application/json'} | ConvertTo-Json -Compress";
-        for step in 1..=15 {
+        for step in 1..=12 {
             let mut a = ChatMessage::text("assistant", "");
             a.dsml_calls = Some(format!(
                 "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Write-Host 'step={step}'; {body_pad}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
             ));
             poll_msgs.push(a);
             poll_msgs.push(ChatMessage::text("tool", r#"before: {"no":"20261230181403426105","status":"已关闭","proc":"MAKE_ANOTHER_PURCHASE"}"#));
-            if step == 11 {
+            if step == 7 {
                 assert_eq!(detect_cross_turn_tool_loop(&poll_msgs), CrossTurnLoopAction::None);
+            } else if step == 8 {
+                assert!(matches!(detect_cross_turn_tool_loop(&poll_msgs), CrossTurnLoopAction::Pivot { period: 1, cycles: 8, .. }));
             } else if step == 12 {
-                assert!(matches!(detect_cross_turn_tool_loop(&poll_msgs), CrossTurnLoopAction::Pivot { cycles: 12, .. }));
-            } else if step == 15 {
-                assert!(matches!(detect_cross_turn_tool_loop(&poll_msgs), CrossTurnLoopAction::Break { cycles: 15, .. }));
+                assert!(matches!(detect_cross_turn_tool_loop(&poll_msgs), CrossTurnLoopAction::Break { period: 1, cycles: 12, .. }));
             }
         }
         // Any real state transition in tool output immediately resets the polling streak!
@@ -17220,10 +17277,10 @@ mod tests {
             gui_loop.push(a2);
             gui_loop.push(ChatMessage::text("tool", "Image loaded"));
             gui_loop.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} Here is the image from the tool output."), sample_imgs.clone()));
-            if step == 4 {
+            if step == 3 {
                 assert_eq!(detect_cross_turn_tool_loop(&gui_loop), CrossTurnLoopAction::None);
-            } else if step == 5 {
-                assert!(matches!(detect_cross_turn_tool_loop(&gui_loop), CrossTurnLoopAction::Pivot { period: 2, cycles: 5, .. }));
+            } else if step == 4 {
+                assert!(matches!(detect_cross_turn_tool_loop(&gui_loop), CrossTurnLoopAction::Pivot { period: 2, cycles: 4, .. }));
             } else if step == 6 {
                 assert!(matches!(detect_cross_turn_tool_loop(&gui_loop), CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }));
             }
@@ -17309,5 +17366,52 @@ mod tests {
         //       that mention `"exit code 1"` in their body must classify as succeeded, NOT failed!
         let log_read = "Reading /var/log/app.log\nline 1\nline 2\nline 3\n2026-12-30 previous child exited with code 1\nline 5\nline 6\nline 7\nExit code: 0";
         assert_eq!(classify_tool_feedback(log_read), (true, false, false));
+
+        // 7) Regression for 2026-12-30 52-min `555->794->628` Period-3 digit/hex-drifting cycle
+        //    AND 2nd micro-thinking Pivot zero-KV-cache-invalidation!
+        let mut p3_drift = vec![ChatMessage::text("user", "verify remote service")];
+        let pad_a = "Invoke-Command -ComputerName win55 -ScriptBlock { Get-Process python -ErrorAction SilentlyContinue | Select-Object Id,Name,CPU; Get-NetTCPConnection -LocalPort 8080 }";
+        let pad_b = "Invoke-Command -ComputerName win55 -ScriptBlock { Get-Content C:\\HyattToken\\runtime\\service.log -Tail 40; Test-Path C:\\HyattToken\\.venv\\Scripts\\python.exe }";
+        let pad_c = "Invoke-Command -ComputerName win55 -ScriptBlock { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8080/health -TimeoutSec 5 | Select-Object StatusCode }";
+        for cyc in 1..=5usize {
+            let hex_id = format!("{:08x}", 0xa1b2_c300u32 + cyc as u32);
+            for (leg, (pad, tag)) in [(pad_a, "check_proc"), (pad_b, "check_log"), (pad_c, "check_http")].iter().enumerate() {
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Write-Host '{tag} round={cyc} id={hex_id}'; {pad}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                p3_drift.push(a);
+                // Even when tool output echoes the incrementing counter `round={cyc}` and hex id,
+                // substantial scripts (`>=160B`) with identical digit/hex-folded outputs are caught!
+                p3_drift.push(ChatMessage::text("tool", format!("Exit code: 0\n{tag} round={cyc} id={hex_id}: status=WAITING")));
+                if leg == 2 {
+                    if cyc == 2 {
+                        assert_eq!(detect_cross_turn_tool_loop(&p3_drift), CrossTurnLoopAction::None);
+                    } else if cyc == 3 || cyc == 4 {
+                        assert!(matches!(detect_cross_turn_tool_loop(&p3_drift), CrossTurnLoopAction::Pivot { period: 3, cycles: c, .. } if c == cyc));
+                    } else if cyc == 5 {
+                        assert!(matches!(detect_cross_turn_tool_loop(&p3_drift), CrossTurnLoopAction::Break { period: 3, cycles: 5, .. }));
+                    }
+                }
+            }
+        }
+        // 2nd Micro-Thinking Pivot on a `thinking=false` session must strip prior historical
+        // `reasoning_content` so the hot KV prefix remains 100% aligned (0 tokens invalidated)!
+        let mut mt2_msgs = p3_drift[..p3_drift.len() - 12].to_vec(); // 3 full p=3 cycles -> Pivot!
+        mt2_msgs[1].reasoning_content = Some("old micro-think from 23K tokens earlier".into());
+        let mut mt2_params = SamplingParams::normalized(
+            0.0, 0.9, 0, None, 4096, false, None, None, Vec::new(), &wenfeng_guard::ThinkingGuardConfig::default(),
+        );
+        mt2_params.has_tools = true;
+        let mut mt2_tools = true;
+        let mt2_act = apply_cross_turn_tool_loop_guard(
+            &mut mt2_msgs,
+            &mut mt2_tools,
+            &mut mt2_params,
+            &crate::scheduler::ServerMetrics::default(),
+        );
+        assert!(matches!(mt2_act, CrossTurnLoopAction::Pivot { period: 3, cycles: 3, .. }));
+        assert!(mt2_params.thinking && mt2_tools && mt2_params.has_tools);
+        assert!(mt2_msgs[1].reasoning_content.is_none(), "2nd micro-think Pivot must clear prior reasoning_content to preserve 100% KV cache hit");
     }
 }
