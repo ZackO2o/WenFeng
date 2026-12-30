@@ -5849,7 +5849,25 @@ fn summarize_dsml_tool_names(dsml_slices: &[&str]) -> String {
 /// (with optional spaces) present in the preceding tool output/DSML. Any human prose/question resets!
 fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>) -> bool {
     const EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"];
-    const SIMPLE_ACKS: [&str; 6] = ["ok", "loaded", "done", "success", "ready", "saved"];
+    const SIMPLE_ACKS: [&str; 17] = [
+        "ok",
+        "loaded",
+        "done",
+        "success",
+        "ready",
+        "saved",
+        "tool",
+        "the tool",
+        "tool output",
+        "the tool output",
+        "tool result",
+        "the tool result",
+        "tool call",
+        "the tool call",
+        "read_image",
+        "read_file",
+        "read",
+    ];
     const ASCII_WRAPPERS: [&str; 19] = [
         "image loaded",
         "image from",
@@ -6193,6 +6211,47 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
     (false, failed, timed_out)
 }
 
+/// Folds ALL ASCII digit runs into `#` and normalizes whitespace. Used ONLY by the conservative
+/// `>= 12`-turn unchanged-state counter-polling guard (Section 4 of `detect_cross_turn_tool_loop`),
+/// never weakening `#114` short numeric iteration in Sections 1-2.
+fn normalize_all_digits_sig(s: &str) -> String {
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len().min(2048));
+    let mut i = 0usize;
+    let mut in_ws = false;
+    while i < bytes.len() && out.len() < 2048 {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push('#');
+            in_ws = false;
+        } else if b.is_ascii_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+            i += 1;
+        } else if let Some(ch) = trimmed[i..].chars().next() {
+            if ch.is_whitespace() {
+                if !in_ws {
+                    out.push(' ');
+                    in_ws = true;
+                }
+            } else {
+                out.push(ch);
+                in_ws = false;
+            }
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Returns the single invoked tool name when a DSML block invokes exactly one unique tool.
 fn single_dsml_tool_name(dsml: &str) -> Option<String> {
     let mut found: Option<String> = None;
@@ -6248,12 +6307,13 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         return CrossTurnLoopAction::None;
     }
 
-    // (normalized_sig, raw_dsml_for_names, timed_out, failed)
-    let mut rev_sigs: Vec<(String, &str, bool, bool)> = Vec::with_capacity(32);
+    // (normalized_sig, raw_dsml_for_names, timed_out, failed, tool_out_sig)
+    let mut rev_sigs: Vec<(String, &str, bool, bool, String)> = Vec::with_capacity(32);
     let mut skipped_short_asst = 0usize;
     let mut pending_ok = false;
     let mut pending_fail = false;
     let mut pending_to = false;
+    let mut pending_out_sig = String::new();
     for idx in (0..messages.len()).rev() {
         let m = &messages[idx];
         match m.role.as_str() {
@@ -6263,6 +6323,9 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 pending_ok |= ok;
                 pending_fail |= fail;
                 pending_to |= to;
+                if pending_out_sig.is_empty() && !m.content.trim().is_empty() {
+                    pending_out_sig = fnv1a_hash8(&normalize_loop_sig(&m.content));
+                }
                 continue;
             }
             "user"
@@ -6276,19 +6339,23 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     pending_ok |= ok;
                     pending_fail |= fail;
                     pending_to |= to;
+                    if pending_out_sig.is_empty() {
+                        pending_out_sig = fnv1a_hash8(&normalize_loop_sig(tr));
+                    }
                 }
                 continue;
             }
             "assistant" => {
                 let turn_to = pending_to;
                 let turn_fail = pending_to || (pending_fail && !pending_ok);
+                let turn_out_sig = std::mem::take(&mut pending_out_sig);
                 pending_ok = false;
                 pending_fail = false;
                 pending_to = false;
                 if let Some(dsml) = m.dsml_calls.as_deref() {
                     let trimmed = dsml.trim();
                     if !trimmed.is_empty() {
-                        rev_sigs.push((normalize_loop_sig(trimmed), trimmed, turn_to, turn_fail));
+                        rev_sigs.push((normalize_loop_sig(trimmed), trimmed, turn_to, turn_fail, turn_out_sig));
                         if rev_sigs.len() >= 32 {
                             break;
                         }
@@ -6297,7 +6364,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 }
                 let c_trim = m.content.trim();
                 if c_trim.len() >= 48 {
-                    rev_sigs.push((format!("TXT:{}", normalize_loop_sig(c_trim)), "", false, false));
+                    rev_sigs.push((format!("TXT:{}", normalize_loop_sig(c_trim)), "", false, false, String::new()));
                     if rev_sigs.len() >= 32 {
                         break;
                     }
@@ -6321,15 +6388,15 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
 
     // 1. Exact periodic cycle detection for periods p = 1..=8 (catches p=2 `cmd <-> read_image`
     //    and p=4+ `A->B->C->D` greedy limit cycles under CSA2/SWA-128 long contexts).
-    //    For p >= 3, step-based `Break` triggers at `2*p + 2` matched calls (only 2 ignored Pivot
-    //    steps instead of waiting a full 3rd cycle of 4..8 wasted calls!).
+    //    All periods get exactly 1 Pivot turn before Break (`break_matched = min_matched + 1`) so
+    //    an ignored Pivot can never emit a slightly tweaked 2nd-Pivot call that resets the cycle.
     for p in 1..=8usize {
         let (min_matched, break_matched) = if p == 1 {
             (3usize, 4usize) // Pivot @ 4 calls, Break @ 5 calls
         } else if p == 2 {
-            (4usize, 6usize) // Pivot @ 6 calls (3 cyc), Break @ 8 calls (4 cyc)
+            (4usize, 5usize) // Pivot @ 6 calls (3 cyc), Break @ 7 calls (1 ignored Pivot)
         } else {
-            (p, (p + 2).min(2 * p)) // Pivot @ 2*p calls (2 cyc), Break @ 2*p+2 calls
+            (p, p + 1) // Pivot @ 2*p calls (2 cyc), Break @ 2*p+1 calls (1 ignored Pivot)
         };
         if n < p + min_matched {
             continue;
@@ -6342,7 +6409,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         }
         if matched >= min_matched {
             let cycles = matched / p + 1;
-            let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|(_, r, _, _)| *r).collect();
+            let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|(_, r, _, _, _)| *r).collect();
             let tools = summarize_dsml_tool_names(&raw_tail);
             return if matched >= break_matched {
                 CrossTurnLoopAction::Break { period: p, cycles, tools }
@@ -6356,8 +6423,8 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
     //    identical tool calls in varying order (or immediately relapsing after a prior `Break`
     //    plain-text turn + `"继续"`), while keeping distinct numeric iteration 100% false-positive free.
     if !rev_sigs[n - 1].0.starts_with("TXT:") {
-        let tool_sigs: Vec<&(String, &str, bool, bool)> =
-            rev_sigs.iter().filter(|(s, _, _, _)| !s.starts_with("TXT:")).collect();
+        let tool_sigs: Vec<&(String, &str, bool, bool, String)> =
+            rev_sigs.iter().filter(|(s, _, _, _, _)| !s.starts_with("TXT:")).collect();
         let tn = tool_sigs.len();
         for (win, is_break) in [(12usize, true), (10usize, false)] {
             if tn < win {
@@ -6365,7 +6432,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             }
             let slice = &tool_sigs[tn - win..tn];
             let mut uniq: Vec<(&str, usize)> = Vec::new();
-            for (sig, _, _, _) in slice {
+            for (sig, _, _, _, _) in slice {
                 if let Some(entry) = uniq.iter_mut().find(|(s, _)| *s == sig.as_str()) {
                     entry.1 += 1;
                 } else {
@@ -6374,15 +6441,23 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             }
             uniq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
             let top4_hits: usize = uniq.iter().take(4).map(|(_, c)| *c).sum();
-            let tail4_all_repeated = slice[win - 4..]
+            let last_repeated = uniq
                 .iter()
-                .all(|(sig, _, _, _)| uniq.iter().any(|(u, cnt)| *u == sig.as_str() && *cnt >= 2));
+                .any(|(u, cnt)| *u == slice[win - 1].0.as_str() && *cnt >= 2);
+            let tail4_repeated_cnt = slice[win - 4..]
+                .iter()
+                .filter(|(sig, _, _, _, _)| {
+                    uniq.iter().any(|(u, cnt)| *u == sig.as_str() && *cnt >= 2)
+                })
+                .count();
             // Allow at most 1 single outlier call inside a 10/12-turn window (e.g. a one-off
             // Pivot-tweaked command before immediately relapsing back into the exact same <=4 cycle).
-            if top4_hits >= win - 1 && tail4_all_repeated {
+            // Require the latest call to be a repeat and >=3 of the last 4 calls to be repeats so
+            // genuinely novel commands never fire while 1 tweaked outlier never grants 3 free turns.
+            if top4_hits >= win - 1 && last_repeated && tail4_repeated_cnt >= 3 {
                 let p = uniq.len().min(4).max(1);
                 let cycles = win / p;
-                let raw_tail: Vec<&str> = slice.iter().map(|(_, r, _, _)| *r).collect();
+                let raw_tail: Vec<&str> = slice.iter().map(|(_, r, _, _, _)| *r).collect();
                 let tools = summarize_dsml_tool_names(&raw_tail);
                 return if is_break {
                     CrossTurnLoopAction::Break { period: p, cycles, tools }
@@ -6397,7 +6472,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         //    arguments vary every turn. Any intervening success (`exit code 0`) resets immediately.
         if let Some(last_tool) = single_dsml_tool_name(rev_sigs[n - 1].1) {
             let mut consec_to = 0usize;
-            for (sig, raw, to, _) in rev_sigs.iter().rev() {
+            for (sig, raw, to, _, _) in rev_sigs.iter().rev() {
                 if !sig.starts_with("TXT:")
                     && *to
                     && single_dsml_tool_name(raw).as_deref() == Some(last_tool.as_str())
@@ -6422,7 +6497,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 };
             }
             let mut consec_fail = 0usize;
-            for (sig, raw, to, fail) in rev_sigs.iter().rev() {
+            for (sig, raw, to, fail, _) in rev_sigs.iter().rev() {
                 if !sig.starts_with("TXT:")
                     && (*to || *fail)
                     && single_dsml_tool_name(raw).as_deref() == Some(last_tool.as_str())
@@ -6444,6 +6519,94 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     period: 1,
                     cycles: consec_fail,
                     tools: format!("{last_tool} (consecutive errors)"),
+                };
+            }
+
+            // 4. Conservative counter-incrementing unchanged-state polling breaker: catches
+            //    unbounded polling loops running a substantial (>=160B) identical script with only
+            //    a 1-3 digit step counter incrementing while receiving identical unchanged tool
+            //    output for 12+ consecutive turns. Any state change in tool output resets to 0,
+            //    and short numeric iteration (#114) stays 100% untouched.
+            let last_raw = rev_sigs[n - 1].1;
+            let last_out = &rev_sigs[n - 1].4;
+            if last_raw.len() >= 160 && !last_out.is_empty() {
+                let target_skel = normalize_all_digits_sig(last_raw);
+                let mut consec_poll = 0usize;
+                for (sig, raw, _, _, out_sig) in rev_sigs.iter().rev() {
+                    if !sig.starts_with("TXT:")
+                        && raw.len() >= 160
+                        && out_sig == last_out
+                        && normalize_all_digits_sig(raw) == target_skel
+                    {
+                        consec_poll += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if consec_poll >= 15 {
+                    return CrossTurnLoopAction::Break {
+                        period: 1,
+                        cycles: consec_poll,
+                        tools: format!("{last_tool} (unchanged polling)"),
+                    };
+                }
+                if consec_poll >= 12 {
+                    return CrossTurnLoopAction::Pivot {
+                        period: 1,
+                        cycles: consec_poll,
+                        tools: format!("{last_tool} (unchanged polling)"),
+                    };
+                }
+            }
+        }
+        // 4b. Period-2 digit-drifting cycle detector (e.g. `click(x±Δ, y±Δ) <-> read(same.png)`):
+        //     catches agents tweaking only coordinates/sleep numbers in one leg while re-reading
+        //     the exact same screenshot/target on the partner leg (or receiving identical unchanged
+        //     tool outputs on both legs) for 5+ consecutive cycles, while leaving #114 numeric
+        //     iteration (`fetch(page=i) -> save(out_i)`) and `edit_file <-> cargo test` untouched.
+        if n >= 10 && !rev_sigs[n - 2].0.starts_with("TXT:") && rev_sigs[n - 2].0 != rev_sigs[n - 1].0 {
+            let skel_a = normalize_all_digits_sig(rev_sigs[n - 2].1);
+            let skel_b = normalize_all_digits_sig(rev_sigs[n - 1].1);
+            let exact_a = &rev_sigs[n - 2].0;
+            let exact_b = &rev_sigs[n - 1].0;
+            let out_a = &rev_sigs[n - 2].4;
+            let out_b = &rev_sigs[n - 1].4;
+            let mut cyc = if skel_a != skel_b { 1usize } else { 0usize };
+            let mut all_exact_a = true;
+            let mut all_exact_b = true;
+            let mut all_same_out = !out_a.is_empty() && !out_b.is_empty();
+            while cyc > 0 && n >= (cyc + 1) * 2 {
+                let ia = n - (cyc + 1) * 2;
+                let ib = ia + 1;
+                if rev_sigs[ia].0.starts_with("TXT:")
+                    || rev_sigs[ib].0.starts_with("TXT:")
+                    || normalize_all_digits_sig(rev_sigs[ia].1) != skel_a
+                    || normalize_all_digits_sig(rev_sigs[ib].1) != skel_b
+                {
+                    break;
+                }
+                all_exact_a &= &rev_sigs[ia].0 == exact_a;
+                all_exact_b &= &rev_sigs[ib].0 == exact_b;
+                all_same_out &= &rev_sigs[ia].4 == out_a && &rev_sigs[ib].4 == out_b;
+                if !(all_exact_a || all_exact_b || all_same_out) {
+                    break;
+                }
+                cyc += 1;
+            }
+            if cyc >= 5 {
+                let tools = summarize_dsml_tool_names(&[rev_sigs[n - 2].1, rev_sigs[n - 1].1]);
+                return if cyc >= 6 {
+                    CrossTurnLoopAction::Break {
+                        period: 2,
+                        cycles: cyc,
+                        tools: format!("{tools} (unchanged polling)"),
+                    }
+                } else {
+                    CrossTurnLoopAction::Pivot {
+                        period: 2,
+                        cycles: cyc,
+                        tools: format!("{tools} (unchanged polling)"),
+                    }
                 };
             }
         }
@@ -6478,6 +6641,10 @@ fn apply_cross_turn_tool_loop_guard(
                     format!(
                         "\n\n[WenFeng Loop Guard] Notice: {cycles} consecutive `{tools}` calls have failed or timed out without progress. Do NOT run another long-timeout or blind retry command. Keep reasoning concise, switch to a quick non-blocking diagnostic or reduce scope/timeout, OR stop calling tools and concisely explain the blocker to the user."
                     )
+                } else if tools.contains("(unchanged polling)") {
+                    format!(
+                        "\n\n[WenFeng Loop Guard] Notice: You have polled `{tools}` {cycles} consecutive times with only a step counter changing and identical unchanged state. Stop unbounded polling unless strictly required, verify whether the exit condition was already reached, or concisely report the current state to the user."
+                    )
                 } else {
                     format!(
                         "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times with identical arguments and no state change. Do NOT emit the same command/arguments again and do NOT re-read already-loaded files/skills. Keep reasoning concise, immediately switch to a materially different approach (different tool, target, or diagnostic step), OR stop calling tools and concisely explain the blocker to the user."
@@ -6507,6 +6674,10 @@ fn apply_cross_turn_tool_loop_guard(
                 let notice = if tools.contains("(consecutive ") {
                     format!(
                         "\n\n[WenFeng Loop Guard] Circuit breaker triggered: {cycles} consecutive `{tools}` calls failed or timed out without progress. Tool execution is paused for this turn. Do NOT attempt another tool call; clearly summarize what failed, the root blocker, and what the user should verify or adjust."
+                    )
+                } else if tools.contains("(unchanged polling)") {
+                    format!(
+                        "\n\n[WenFeng Loop Guard] Circuit breaker triggered: `{tools}` polled {cycles} consecutive times with identical unchanged output and no state transition. Tool execution is paused for this turn; summarize the current status and ask the user whether to continue waiting or stop."
                     )
                 } else {
                     format!(
@@ -16819,5 +16990,100 @@ mod tests {
             }
         }
         assert!(matches!(detect_cross_turn_tool_loop(&rel_msgs), CrossTurnLoopAction::Break { .. }), "12-turn 1-outlier relapse must Break");
+
+        // 3) Unbounded counter-incrementing unchanged-state polling (Pivot @ 12, Break @ 15),
+        //    resetting immediately on ANY state change and never firing on short numeric iteration!
+        let mut poll_msgs = vec![ChatMessage::text("user", "monitor order")];
+        let body_pad = "Invoke-RestMethod -Uri https://api.example.com/order/status -Headers @{Accept='application/json'} | ConvertTo-Json -Compress";
+        for step in 1..=15 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Write-Host 'step={step}'; {body_pad}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            poll_msgs.push(a);
+            poll_msgs.push(ChatMessage::text("tool", r#"before: {"no":"20261230181403426105","status":"已关闭","proc":"MAKE_ANOTHER_PURCHASE"}"#));
+            if step == 11 {
+                assert_eq!(detect_cross_turn_tool_loop(&poll_msgs), CrossTurnLoopAction::None);
+            } else if step == 12 {
+                assert!(matches!(detect_cross_turn_tool_loop(&poll_msgs), CrossTurnLoopAction::Pivot { cycles: 12, .. }));
+            } else if step == 15 {
+                assert!(matches!(detect_cross_turn_tool_loop(&poll_msgs), CrossTurnLoopAction::Break { cycles: 15, .. }));
+            }
+        }
+        // Any real state transition in tool output immediately resets the polling streak!
+        let mut poll_changed = poll_msgs.clone();
+        let mut a16 = ChatMessage::text("assistant", "");
+        a16.dsml_calls = Some(format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Write-Host 'step=16'; {body_pad}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+        ));
+        poll_changed.push(a16);
+        poll_changed.push(ChatMessage::text("tool", r#"before: {"no":"20261230181403426105","status":"PAID","proc":"DONE"}"#));
+        assert_eq!(detect_cross_turn_tool_loop(&poll_changed), CrossTurnLoopAction::None);
+
+        // 4) Period-4 immediate Break after 1 ignored Pivot (9 calls) AND immediate outlier-relapse
+        //    recovery when Pivot tweaks B -> B' inside the tail-4 window (A,B,C,D,A,B,C,D,A,B',C,D):
+        let mut p4_9 = vec![ChatMessage::text("user", "check browser")];
+        let p4_cmds = ["c1", "c2", "c3", "c4", "c1", "c2", "c3", "c4", "c1"];
+        for cmd in p4_cmds {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">{cmd}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            p4_9.push(a);
+            p4_9.push(ChatMessage::text("tool", "none"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&p4_9), CrossTurnLoopAction::Break { period: 4, .. }));
+        // If turn 10 emits B' (novel), guard yields None; the VERY NEXT relapse (C) Pivots immediately, and D Breaks!
+        let mut p4_rel = p4_9.clone();
+        for (k, cmd) in ["c2_tweaked", "c3", "c4"].iter().enumerate() {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">{cmd}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            p4_rel.push(a);
+            p4_rel.push(ChatMessage::text("tool", "none"));
+            if k == 0 {
+                assert_eq!(detect_cross_turn_tool_loop(&p4_rel), CrossTurnLoopAction::None);
+            } else if k == 1 {
+                assert!(matches!(detect_cross_turn_tool_loop(&p4_rel), CrossTurnLoopAction::Pivot { .. }));
+            } else {
+                assert!(matches!(detect_cross_turn_tool_loop(&p4_rel), CrossTurnLoopAction::Break { .. }));
+            }
+        }
+
+        // 5) Period-2 digit-drifting GUI click <-> identical-screenshot loop (e.g. `Click(x±Δ, y±Δ)`
+        //    alternating with `read_image(rdp62061-click-arrow.png)` + `"Here is the image from the tool output."`),
+        //    while legitimate `#114` numeric pair iteration (`fetch(page=k) -> save(out_k.json)`) stays None!
+        let mut gui_loop = vec![ChatMessage::text("user", "submit RDP password")];
+        for step in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Click-Arrow -X {} -Y {}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+                640 + step * 2,
+                415 + step
+            ));
+            gui_loop.push(a1);
+            gui_loop.push(ChatMessage::text("tool", format!("clicked {},{}", 640 + step * 2, 415 + step)));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\rdp62061-click-arrow.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            gui_loop.push(a2);
+            gui_loop.push(ChatMessage::text("tool", "Image loaded"));
+            gui_loop.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} Here is the image from the tool output."), sample_imgs.clone()));
+            if step == 4 {
+                assert_eq!(detect_cross_turn_tool_loop(&gui_loop), CrossTurnLoopAction::None);
+            } else if step == 5 {
+                assert!(matches!(detect_cross_turn_tool_loop(&gui_loop), CrossTurnLoopAction::Pivot { period: 2, cycles: 5, .. }));
+            } else if step == 6 {
+                assert!(matches!(detect_cross_turn_tool_loop(&gui_loop), CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }));
+            }
+        }
+        let mut legit_pair = vec![ChatMessage::text("user", "export 6 pages")];
+        for page in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"page\" string=\"false\">{page}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            legit_pair.push(a1);
+            legit_pair.push(ChatMessage::text("tool", format!("items for page {page}")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"save\"><｜DSML｜ parameter name=\"file\" string=\"true\">page_{page}.json</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            legit_pair.push(a2);
+            legit_pair.push(ChatMessage::text("tool", format!("saved page_{page}.json")));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&legit_pair), CrossTurnLoopAction::None);
     }
 }

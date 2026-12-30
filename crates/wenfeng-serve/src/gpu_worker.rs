@@ -1546,6 +1546,18 @@ pub(crate) fn should_run_vmm_reclaim_now(
     host_avail_mib.is_some_and(|avail| avail < emergency_floor_mib)
 }
 
+/// Only evict hot unpinned prefix-cache tail blocks during routine 45s idle VMM trim when host
+/// RAM is actually below the low-memory threshold (`WENFENG_VMM_IDLE_EVICT_MIB`, default 4096 MiB).
+/// When RAM is healthy, `reclaim_memory_head(max_allocated_page(), false)` still unmaps genuinely
+/// free tail VMM slabs with ZERO hot prefix cache destruction for sessions with >45s tool gaps!
+#[inline]
+pub(crate) fn should_evict_prefix_on_idle_trim(
+    host_avail_mib: Option<u64>,
+    idle_evict_floor_mib: u64,
+) -> bool {
+    host_avail_mib.is_some_and(|avail| avail < idle_evict_floor_mib)
+}
+
 /// Computes the exact common token prefix length between two prompt slices.
 #[inline]
 pub(crate) fn common_token_prefix_len(a: &[i32], b: &[i32]) -> usize {
@@ -2589,6 +2601,11 @@ pub fn spawn_gpu_coordinator(
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(768)
             .clamp(128, 4096);
+        let vmm_idle_evict_mib: u64 = std::env::var("WENFENG_VMM_IDLE_EVICT_MIB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(4096)
+            .clamp(512, 32768);
         let burst_hold_ms: u64 = std::env::var("WENFENG_BURST_HOLD_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -2729,15 +2746,20 @@ pub fn spawn_gpu_coordinator(
                             exit_if_fatal_cluster_err("idle_keepalive", &e);
                         }
                         if !idle_reclaimed {
+                            let avail_raw = crate::scheduler::BatchScheduler::host_mem_mib().0;
+                            let avail_opt = if avail_raw > 0 { Some(avail_raw) } else { None };
+                            let evict_hot_tail = should_evict_prefix_on_idle_trim(avail_opt, vmm_idle_evict_mib);
                             let mlp = kv_pool.lock().ok().and_then(|mut p| {
-                                let _ = p.evict_high_tail_unpinned(64);
+                                if evict_hot_tail {
+                                    let _ = p.evict_high_tail_unpinned(64);
+                                }
                                 p.max_allocated_page()
                             });
                             wd_hb_ms.store(now_epoch_ms(), Ordering::Release);
                             wd_busy.store(true, Ordering::Release);
                             if let Ok(freed) = engine.reclaim_memory_head(mlp, false) {
                                 if freed > 0 {
-                                    eprintln!("[WenFeng VMM] Idle trim reclaimed {freed} MiB physical UMA slabs (max_live_page={mlp:?})");
+                                    eprintln!("[WenFeng VMM] Idle trim reclaimed {freed} MiB physical UMA slabs (evict_hot_tail={evict_hot_tail}, avail_mib={avail_opt:?}, max_live_page={mlp:?})");
                                 }
                             }
                             wd_busy.store(false, Ordering::Release);
@@ -7239,5 +7261,17 @@ mod fatal_tests {
         // 6. Reject natural prose
         let s6 = "First we evaluated 10 options. Then we evaluated 20 options. Finally we evaluated 30 options.";
         assert!(predict_repeating_record_continuation(s6, 64).is_none());
+    }
+
+    #[test]
+    fn test_idle_trim_evict_preserves_hot_prefix_cache_when_ram_healthy() {
+        use super::should_evict_prefix_on_idle_trim;
+        // Healthy host RAM (e.g. 26 GiB free on DGX Spark) must NEVER evict hot session prefix tails.
+        assert!(!should_evict_prefix_on_idle_trim(Some(26081), 4096));
+        assert!(!should_evict_prefix_on_idle_trim(Some(4096), 4096));
+        assert!(!should_evict_prefix_on_idle_trim(None, 4096));
+        // Only evict hot tail blocks during idle trim when host RAM actually drops below the floor.
+        assert!(should_evict_prefix_on_idle_trim(Some(3500), 4096));
+        assert!(should_evict_prefix_on_idle_trim(Some(512), 4096));
     }
 }
