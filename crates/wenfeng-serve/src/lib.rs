@@ -5743,9 +5743,25 @@ fn loop_digit_run_is_volatile(bytes: &[u8], start: usize, end: usize) -> bool {
         return true;
     }
     // Date component (`YYYY-MM-DD` / `YYYY/MM/DD` — requires a digit neighbor across `-` or `/`).
+    // #184: A 4-digit run is a year only when the neighboring month/day component is 1-2 digits,
+    // so 4-digit progress counters (`1000/2000`) and ranges (`1000-2000`) stay distinct!
     let date_left = matches!(prev, Some(b'-' | b'/')) && start >= 2 && bytes[start - 2].is_ascii_digit();
     let date_right = matches!(next, Some(b'-' | b'/')) && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit();
-    if (date_left || date_right) && (len == 4 || (len == 2 && (date_left && date_right || prev == Some(b'-') || prev == Some(b'/')))) {
+    let left_run = if date_left {
+        bytes[..start - 1].iter().rev().take_while(|b| b.is_ascii_digit()).count()
+    } else {
+        0
+    };
+    let right_run = if date_right {
+        bytes[end + 1..].iter().take_while(|b| b.is_ascii_digit()).count()
+    } else {
+        0
+    };
+    let year_ok = len == 4 && ((date_left && left_run <= 2) || (date_right && right_run <= 2));
+    let short_date_ok = len == 2
+        && (date_left || date_right)
+        && (date_left && date_right || prev == Some(b'-') || prev == Some(b'/'));
+    if year_ok || short_date_ok {
         return true;
     }
     // Compact timestamps / temp IDs inside filenames (`shot_20261229_203011.png`, `rdp-123456-click.png`).
@@ -5914,12 +5930,22 @@ fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>
         return false;
     }
     let low = tr.to_ascii_lowercase();
-    if matches!(low.as_str(), "image" | "screenshot")
-        || low.starts_with("[image")
-        || low.starts_with("[screenshot")
-        || low.starts_with("[tool")
-    {
+    if matches!(low.as_str(), "image" | "screenshot") {
         return true;
+    }
+    // #185: Bracketed wrappers (`[image]`, `[screenshot: /tmp/rdp.png]`, `[tool]`) are synthetic
+    // only when the bracket is the whole caption or a path/simple ack follows `]`. Bracketed human
+    // statements (`[image] this looks blank.`, `[tool] the output looks wrong.`) reset the guard!
+    let mut bracket_after: Option<&str> = None;
+    if low.starts_with("[image") || low.starts_with("[screenshot") || low.starts_with("[tool") {
+        let Some(close) = tr.find(']') else {
+            return true;
+        };
+        let after = tr[close + 1..].trim();
+        if after.is_empty() {
+            return true;
+        }
+        bracket_after = Some(after);
     }
     if tr.len() > 256 {
         return false;
@@ -5927,21 +5953,28 @@ fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>
     let mut s = tr
         .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '<' | '>' | '"' | '\'' | '`'))
         .trim();
-    let s_low = s.to_ascii_lowercase();
     let mut had_wrapper = false;
-    for pfx in ASCII_WRAPPERS {
-        if s_low.starts_with(pfx) {
-            s = &s[pfx.len()..];
-            had_wrapper = true;
-            break;
-        }
-    }
-    if !had_wrapper {
-        for pfx in CJK_WRAPPERS {
-            if let Some(rest) = s.strip_prefix(pfx) {
-                s = rest;
+    if let Some(after) = bracket_after {
+        s = after
+            .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '<' | '>' | '"' | '\'' | '`'))
+            .trim();
+        had_wrapper = true;
+    } else {
+        let s_low = s.to_ascii_lowercase();
+        for pfx in ASCII_WRAPPERS {
+            if s_low.starts_with(pfx) {
+                s = &s[pfx.len()..];
                 had_wrapper = true;
                 break;
+            }
+        }
+        if !had_wrapper {
+            for pfx in CJK_WRAPPERS {
+                if let Some(rest) = s.strip_prefix(pfx) {
+                    s = rest;
+                    had_wrapper = true;
+                    break;
+                }
             }
         }
     }
@@ -6193,6 +6226,7 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         || low.contains("exceeded timeout")
         || low.contains("deadline exceeded")
         || low.contains("etimedout")
+        || low.contains("i/o timeout")
         || text.contains("命令超时")
         || text.contains("执行超时")
         || text.contains("请求超时")
@@ -6200,13 +6234,12 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         || text.contains("等待超时")
         || text.contains("已超时")
         || text.contains("超时退出");
-    // #170: Check the first 3 / last 3 non-empty lines for a line starting with a timeout marker
-    // (same header/footer rule as exit codes) so timeouts after leading stdout (`Connecting...\nCommand
-    // timed out after 300s`) are caught while doc prose stays neutral.
-    const TIMEOUT_MARKERS: [&str; 19] = [
+    // #170/#182/#183: Check first 3 / last 3 non-empty lines for timeout markers (without bare
+    // `"timeout"` so doc prose like `Timeout after 30s is the default...` stays neutral unless
+    // error-prefixed) plus common prefixed network timeouts (`ssh:`, `curl:`, `dial tcp`, `ETIMEDOUT`).
+    const TIMEOUT_MARKERS: [&str; 18] = [
         "command timed out",
         "timed out",
-        "timeout",
         "command timeout",
         "execution timeout",
         "request timed out",
@@ -6229,43 +6262,93 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
             return false;
         }
         let mut head = *line;
+        let mut err_pfx = false;
         for prefix in ["[error]", "error:", "error -", "tool error:", "tool error -", "exception:", "fatal:"] {
             if let Some(rest) = head.strip_prefix(prefix) {
                 head = rest.trim_start();
+                err_pfx = true;
                 break;
             }
         }
-        TIMEOUT_MARKERS.iter().any(|m| head.starts_with(m))
+        TIMEOUT_MARKERS.iter().any(|m| head.starts_with(m)) || (err_pfx && head.starts_with("timeout"))
     });
-    let timed_out = timeout_marker && (timeout_head || exit_nonzero);
+    let first_line_timeout_event = first_line.contains("connection timed out")
+        || first_line.contains("operation timed out")
+        || first_line.contains("i/o timeout")
+        || first_line.contains("etimedout");
+    let timed_out = timeout_marker && (timeout_head || first_line_timeout_event || exit_nonzero);
 
     const FAILURE_WORDS: &[&str] = &[
         "failed", "failure", "error", "denied", "refused", "not found", "cannot", "unable",
         "invalid", "corrupt", "missing", "unsupported", "traceback", "panic", "fatal",
         "exception", "wrong", "broken", "killed", "oom", "bad", "abort", "aborted", "crash",
         "segfault", "unreachable", "unavailable", "reset", "econnreset", "econnrefused",
-        "hang up", "hangup", "timed out", "timeout", "失败",
+        "hang up", "hangup", "timed out", "timeout", "etimedout", "enotfound", "eai_again",
+        "econnaborted", "ehostunreach", "enetunreach", "epipe", "broken pipe", "i/o timeout",
+        "no route to host", "失败",
         "错误", "拒绝", "无法", "找不到", "不存在", "异常", "崩溃", "无效", "超时",
     ];
-    let head_err = first_line.starts_with("[error]")
-        || first_line
-            .strip_prefix("error:")
-            .is_some_and(|rest| FAILURE_WORDS.iter().any(|w| rest.trim_start().contains(w)))
-        || (text.len() <= 512
-            && (first_line.contains("command failed")
-                || first_line.contains("connection refused")
-                || first_line.contains("permission denied")
-                || first_line.contains("connection reset")
-                || first_line.contains("econnreset")
-                || first_line.contains("econnrefused")
-                || first_line.contains("hang up")));
+    let prefixed_error = non_empty.iter().enumerate().any(|(idx, line)| {
+        if !(idx < 3 || idx + 3 >= non_empty.len()) {
+            return false;
+        }
+        if line.starts_with("[error]") {
+            return true;
+        }
+        for prefix in ["error:", "error -", "tool error:", "tool error -", "exception:", "fatal:"] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                let r = rest.trim_start();
+                return FAILURE_WORDS.iter().any(|w| r.contains(w));
+            }
+        }
+        false
+    });
+    let first_line_net_err = first_line.contains("command failed")
+        || first_line.contains("connection refused")
+        || first_line.contains("permission denied")
+        || first_line.contains("connection reset")
+        || first_line.contains("econnreset")
+        || first_line.contains("econnrefused")
+        || first_line.contains("connection timed out")
+        || first_line.contains("operation timed out")
+        || first_line.contains("i/o timeout")
+        || first_line.contains("etimedout")
+        || first_line.contains("enotfound")
+        || first_line.contains("eai_again")
+        || first_line.contains("econnaborted")
+        || first_line.contains("broken pipe")
+        || first_line.contains("hang up");
+    let head_err = prefixed_error || (text.len() <= 512 && first_line_net_err);
     let failed = timed_out || exit_nonzero || head_err;
     (false, failed, timed_out)
 }
 
-/// Folds ALL ASCII digit runs and standalone `>=8`-char mixed hex IDs/UUIDs into `#` and
-/// normalizes whitespace. Used ONLY by the conservative skeleton-cycle guard (Section 4 of
-/// `detect_cross_turn_tool_loop`), never weakening `#114` short numeric iteration in Sections 1-2.
+/// Returns the byte length of a standalone canonical `8-4-4-4-12` hex UUID starting at `start` (#181).
+fn uuid_token_len(bytes: &[u8], start: usize) -> Option<usize> {
+    const GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
+    let mut p = start;
+    for (gi, &g) in GROUPS.iter().enumerate() {
+        if gi > 0 {
+            if bytes.get(p) != Some(&b'-') {
+                return None;
+            }
+            p += 1;
+        }
+        let seg = bytes.get(p..p + g)?;
+        if !seg.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        p += g;
+    }
+    if bytes.get(p).is_some_and(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(p - start)
+}
+
+/// Folds ALL ASCII digit runs, standalone canonical `8-4-4-4-12` UUIDs, and standalone `>=8`-char
+/// mixed hex IDs into `#` and normalizes whitespace. Used ONLY by the conservative skeleton-cycle
+/// guard (Section 4 of `detect_cross_turn_tool_loop`), never weakening `#114` short numeric iteration.
 fn normalize_all_digits_sig(s: &str) -> String {
     let trimmed = s.trim();
     let bytes = trimmed.as_bytes();
@@ -6274,6 +6357,15 @@ fn normalize_all_digits_sig(s: &str) -> String {
     let mut in_ws = false;
     while i < bytes.len() && out.len() < 2048 {
         let b = bytes[i];
+        // Fold canonical UUIDs (`8-4-4-4-12`) as one `#` token before the generic >=8-char hex rule (#181).
+        if b.is_ascii_hexdigit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            if let Some(len) = uuid_token_len(bytes, i) {
+                out.push('#');
+                i += len;
+                in_ws = false;
+                continue;
+            }
+        }
         // Fold standalone >=8-char mixed hex tokens (UUID segments, random temp IDs/hashes like `a3f9c2d1`)
         // without touching normal English/code identifiers (which lack digits or contain non-hex letters).
         if b.is_ascii_hexdigit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
@@ -6767,10 +6859,12 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     next_same_skel_lenient &= cur.6.is_empty() || tail.6.is_empty() || cur.6 == tail.6;
                     next_fail |= cur.3 || cur.4;
                 }
-                // #172: Progressing text output on ANY leg (e.g. unique page content from `fetch(page=k)`
-                // paired with a constant `read_image(logo.png)`) means this is NOT unchanged polling!
+                // #172/#180: Progressing output on ANY leg means this is NOT unchanged polling.
+                // For `p == 1`, require exact-stagnant or failing output (`next_same_exact || next_fail`)
+                // so long scripts with exit-0 numeric progress (`progress: 1/10..10/10`) are never
+                // folded into unchanged polling and fall through to Section 1's (13, 17) runway.
                 let stagnant = if p == 1 {
-                    next_same_exact || next_same_skel || next_fail
+                    next_same_exact || next_fail
                 } else {
                     (next_same_skel_lenient || next_fail)
                         && (next_leg_exact.iter().any(|&e| e)
@@ -17144,18 +17238,31 @@ mod tests {
             "[image] this looks blank, why?",
             "[screenshot] nothing changed, why?",
             "[tool] the output looks wrong, why?",
+            "[image] this looks blank.",
+            "[screenshot] the screen is still red.",
+            "[tool] the output looks wrong.",
         ] {
             assert_eq!(detect_cross_turn_tool_loop(&make_loop("C:\\Users\\me\\Screenshot 2026-12-30 at 14.35.12.png", human)), CrossTurnLoopAction::None, "must reset: {human}");
         }
-        for wrapper in ["attached image", "[image]", "[screenshot: /tmp/rdp.png]", "image loaded", "screenshot: /tmp/rdp.png", "已读取图片", "图片: rdp.png"] {
+        for wrapper in ["attached image", "[image]", "[screenshot: /tmp/rdp.png]", "[image] rdp.png", "[image]: rdp.png", "image loaded", "screenshot: /tmp/rdp.png", "已读取图片", "图片: rdp.png"] {
             assert!(matches!(detect_cross_turn_tool_loop(&make_loop("rdp.png", wrapper)), CrossTurnLoopAction::Break { period: 2, .. }), "must stay synthetic: {wrapper}");
         }
-        // #162 & #170: doc/source prose stays neutral, while timeouts after leading output and
-        // common network-reset errors (`connection reset`, `ECONNRESET`) are recognized.
+        // #162, #170, #182, #183: doc/source prose stays neutral (including bare `Timeout ...`),
+        // while prefixed network errors, timeouts after leading output, and error-prefixed lines match.
         assert_eq!(classify_tool_feedback("Connecting to host...\nCommand timed out after 300s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Error: connection reset\nCommand timed out after 300s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Error: connection reset"), (false, true, false));
         assert_eq!(classify_tool_feedback("Error: ECONNRESET"), (false, true, false));
+        assert_eq!(classify_tool_feedback("ssh: connect to host 10.0.0.1 port 22: Connection timed out"), (false, true, true));
+        assert_eq!(classify_tool_feedback("curl: (28) Operation timed out after 30001 milliseconds"), (false, true, true));
+        assert_eq!(classify_tool_feedback("dial tcp 10.0.0.1:443: i/o timeout"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Error: connect ETIMEDOUT 10.0.0.1:443"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Error: getaddrinfo ENOTFOUND host.example"), (false, true, false));
+        assert_eq!(classify_tool_feedback("Connecting to host...\nError: connection reset"), (false, true, false));
+        assert_eq!(classify_tool_feedback("Error: Timeout after 30s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Config snapshot 1\nTimeout after 30s is the default for requests.\nStatus: OK"), (false, false, false));
+        assert_eq!(classify_tool_feedback("Timeout after 30s is the default for requests."), (false, false, false));
+        assert_eq!(classify_tool_feedback("Error: documentation example\nThis section explains connection refused."), (false, false, false));
         assert_eq!(classify_tool_feedback("# Timeout Policy\nRequests timeout after 30 seconds by default.\nRetries: 2."), (false, false, false));
         let mut to_hdr_msgs = vec![ChatMessage::text("user", "Deploy service")];
         for k in 1..=5 {
@@ -17448,6 +17555,39 @@ mod tests {
             numeric_progress.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {k}/10")));
         }
         assert_eq!(detect_cross_turn_tool_loop(&numeric_progress), CrossTurnLoopAction::None);
+        // #180 & #184: long scripts (>=260B DSML) with exit-0 numeric progress (incl. 4-digit
+        // `1000/2000`) stay None at 8/12 calls; static args hit Section 1 at 14/18; real dates still fold!
+        assert_ne!(normalize_loop_sig("progress: 1000/2000"), normalize_loop_sig("progress: 1001/2000"));
+        assert_eq!(normalize_loop_sig("2026/12/30"), "#/#/#");
+        assert_eq!(normalize_loop_sig("2026-12-30"), "#-#-#");
+        assert_eq!(normalize_loop_sig("range: 1000-2000"), "range: 1000-2000");
+        let mut long_static_num = vec![ChatMessage::text("user", "watch build")];
+        for k in 1..=18 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">{body_pad}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            long_static_num.push(a);
+            long_static_num.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {}/2000", 1000 + k)));
+            match k {
+                8 | 12 | 13 => assert_eq!(detect_cross_turn_tool_loop(&long_static_num), CrossTurnLoopAction::None),
+                14 => assert!(matches!(detect_cross_turn_tool_loop(&long_static_num), CrossTurnLoopAction::Pivot { period: 1, cycles: 14, .. })),
+                18 => assert!(matches!(detect_cross_turn_tool_loop(&long_static_num), CrossTurnLoopAction::Break { period: 1, cycles: 18, .. })),
+                _ => {}
+            }
+        }
+        let mut long_changing_num = vec![ChatMessage::text("user", "watch build")];
+        for k in 1..=18 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Write-Host 'progress={k}/20'; {body_pad}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            long_changing_num.push(a);
+            long_changing_num.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {k}/20")));
+            if matches!(k, 8 | 12 | 14 | 18) {
+                assert_eq!(detect_cross_turn_tool_loop(&long_changing_num), CrossTurnLoopAction::None);
+            }
+        }
 
         //    d) `classify_tool_feedback`: a succeeded (`Exit code: 0`) command reading error logs
         //       that mention `"exit code 1"` in their body must classify as succeeded, NOT failed!
@@ -17478,6 +17618,42 @@ mod tests {
                         assert!(matches!(detect_cross_turn_tool_loop(&p3_drift), CrossTurnLoopAction::Pivot { period: 3, cycles: c, .. } if c == cyc));
                     } else if cyc == 5 {
                         assert!(matches!(detect_cross_turn_tool_loop(&p3_drift), CrossTurnLoopAction::Break { period: 3, cycles: 5, .. }));
+                    }
+                }
+            }
+        }
+        // #181: canonical 8-4-4-4-12 UUIDs fold cleanly to `#` in skeleton signatures so real-UUID
+        // p3 drift Pivots at 3 cycles and Breaks at 5.
+        assert_eq!(
+            normalize_all_digits_sig("id a1b2c3d4-e5f0-4a7b-8c9d-0123456789ab ok"),
+            normalize_all_digits_sig("id b2c3d4e5-f6a1-4b8c-9d0e-123456789abc ok")
+        );
+        let mut p3_uuid = vec![ChatMessage::text("user", "verify remote service")];
+        for (cyc, uuid) in [
+            "a1b2c3d4-e5f0-4a7b-8c9d-0123456789ab",
+            "b2c3d4e5-f6a1-4b8c-9d0e-123456789abc",
+            "c3d4e5f6-a7b2-4c9d-0e1f-23456789abcd",
+            "d4e5f6a7-b8c3-4d0e-1f2a-3456789abcde",
+            "e5f6a7b8-c9d4-4e1f-2a3b-456789abcdef",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let cyc = cyc + 1;
+            for (leg, (pad, tag)) in [(pad_a, "check_proc"), (pad_b, "check_log"), (pad_c, "check_http")].iter().enumerate() {
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Write-Host '{tag} round={cyc} id={uuid}'; {pad}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                p3_uuid.push(a);
+                p3_uuid.push(ChatMessage::text("tool", format!("Exit code: 0\n{tag} round={cyc} id={uuid}: status=WAITING")));
+                if leg == 2 {
+                    if cyc == 2 {
+                        assert_eq!(detect_cross_turn_tool_loop(&p3_uuid), CrossTurnLoopAction::None);
+                    } else if cyc == 3 {
+                        assert!(matches!(detect_cross_turn_tool_loop(&p3_uuid), CrossTurnLoopAction::Pivot { period: 3, cycles: 3, .. }));
+                    } else if cyc == 5 {
+                        assert!(matches!(detect_cross_turn_tool_loop(&p3_uuid), CrossTurnLoopAction::Break { period: 3, cycles: 5, .. }));
                     }
                 }
             }
