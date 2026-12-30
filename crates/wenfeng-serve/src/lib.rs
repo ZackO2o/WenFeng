@@ -4973,6 +4973,7 @@ fn run_generation_with_idle<F, I, A>(
     params: &SamplingParams,
     sys_prefix_split_pos: usize,
     loop_test: bool,
+    valid_tool_names: &[String],
     on_tok: F,
     on_idle: I,
     check_alive: A,
@@ -4991,10 +4992,54 @@ where
         sys_prefix_split_pos,
         loop_test,
         true,
+        valid_tool_names,
         on_tok,
         on_idle,
         check_alive,
     )
+}
+
+/// Summarizes raw model output for `WENFENG_REQ_LOG` as
+/// `(out_chars, tc_n, tc_names, tc_hash)`. Uses the request's offered tool names so
+/// unoffered DSML-like model text is not counted or named as a tool call when the response
+/// path would filter it out (#163).
+fn telemetry_tool_summary(
+    ans_text: &str,
+    has_tools: bool,
+    valid_tool_names: &[String],
+) -> (usize, usize, String, String) {
+    let visible_chars = || strip_dsml_tool_blocks_preserve_ws(ans_text).trim().chars().count();
+    if !has_tools {
+        return (visible_chars(), 0, String::new(), String::new());
+    }
+    let Some(parsed) = parse_model_tool_calls(ans_text, valid_tool_names) else {
+        return (visible_chars(), 0, String::new(), String::new());
+    };
+    if parsed.calls.is_empty() {
+        return (visible_chars(), 0, String::new(), String::new());
+    }
+    let mut uniq_names: Vec<&str> = Vec::new();
+    for c in &parsed.calls {
+        if !c.name.is_empty() && !uniq_names.contains(&c.name.as_str()) {
+            uniq_names.push(c.name.as_str());
+        }
+    }
+    let mut names = uniq_names.join(",");
+    if names.len() > 96 {
+        let mut cut = 96;
+        while cut > 0 && !names.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        names.truncate(cut);
+    }
+    let sig = normalize_loop_sig(&format_dsml_parsed_calls(&parsed.calls));
+    let hash = fnv1a_hash8(&sig);
+    let visible = parsed
+        .residual_content
+        .as_deref()
+        .map(|s| strip_dsml_tool_blocks_preserve_ws(s).trim().chars().count())
+        .unwrap_or(0);
+    (visible, parsed.calls.len(), names, hash)
 }
 
 fn run_generation_with_idle_paced<F, I, A>(
@@ -5006,6 +5051,7 @@ fn run_generation_with_idle_paced<F, I, A>(
     sys_prefix_split_pos: usize,
     loop_test: bool,
     pace_sse: bool,
+    valid_tool_names: &[String],
     mut on_tok: F,
     mut on_idle: I,
     mut check_alive: A,
@@ -5045,43 +5091,7 @@ where
             (0usize, 0usize, String::new(), String::new())
         } else {
             let ans_text = state.tok.decode(ans_toks);
-            if params.has_tools {
-                if let Some(parsed) = parse_model_tool_calls(&ans_text, &[]) {
-                    if !parsed.calls.is_empty() {
-                        let mut uniq_names: Vec<&str> = Vec::new();
-                        for c in &parsed.calls {
-                            if !c.name.is_empty() && !uniq_names.contains(&c.name.as_str()) {
-                                uniq_names.push(c.name.as_str());
-                            }
-                        }
-                        let mut names = uniq_names.join(",");
-                        if names.len() > 96 {
-                            let mut cut = 96;
-                            while cut > 0 && !names.is_char_boundary(cut) {
-                                cut -= 1;
-                            }
-                            names.truncate(cut);
-                        }
-                        let sig = normalize_loop_sig(&format_dsml_parsed_calls(&parsed.calls));
-                        let hash = fnv1a_hash8(&sig);
-                        let visible = parsed
-                            .residual_content
-                            .as_deref()
-                            .map(|s| strip_dsml_tool_blocks_preserve_ws(s).trim().chars().count())
-                            .unwrap_or(0);
-                        (visible, parsed.calls.len(), names, hash)
-                    } else {
-                        let visible = strip_dsml_tool_blocks_preserve_ws(&ans_text).trim().chars().count();
-                        (visible, 0, String::new(), String::new())
-                    }
-                } else {
-                    let visible = strip_dsml_tool_blocks_preserve_ws(&ans_text).trim().chars().count();
-                    (visible, 0, String::new(), String::new())
-                }
-            } else {
-                let visible = strip_dsml_tool_blocks_preserve_ws(&ans_text).trim().chars().count();
-                (visible, 0, String::new(), String::new())
-            }
+            telemetry_tool_summary(&ans_text, params.has_tools, valid_tool_names)
         };
         let fin = if aborted_flag {
             "aborted"
@@ -5344,6 +5354,7 @@ fn run_generation<F>(
     params: &SamplingParams,
     sys_prefix_split_pos: usize,
     loop_test: bool,
+    valid_tool_names: &[String],
     on_tok: F,
 ) -> (u32, bool)
 where
@@ -5358,6 +5369,7 @@ where
         sys_prefix_split_pos,
         loop_test,
         false,
+        valid_tool_names,
         on_tok,
         || peer_socket_alive(stream),
         || peer_socket_alive(stream),
@@ -6899,6 +6911,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             &params,
             sys_prefix_split_pos,
             loop_test,
+            &valid_tool_names,
             |tok| {
                 if tok == TOKEN_THINK_END {
                     if !in_think {
@@ -7140,6 +7153,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             &params,
             sys_prefix_split_pos,
             loop_test,
+            &valid_tool_names,
             |tok| {
                 let gen_idx = if need_post_lp {
                     let idx = gen_tokens_for_lp.len();
@@ -7625,6 +7639,7 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
             &params,
             0,
             false,
+            &[],
             |tok| {
                 if tok == TOKEN_THINK_END { return true; }
                 let raw_b = state.tok.decode_token_bytes_slice(tok);
@@ -7718,7 +7733,7 @@ fn handle_completions(stream: &mut TcpStream, state: &AppState, body: &str) -> s
         let mut stop_flt = StopFilter::new(&params.stop);
         let mut hit_stop = false;
         let mut text = String::new();
-        let (comp_toks, aborted) = run_generation(stream, state, lease, prompt_ids, Vec::new(), &params, 0, false, |tok| {
+        let (comp_toks, aborted) = run_generation(stream, state, lease, prompt_ids, Vec::new(), &params, 0, false, &[], |tok| {
             if tok == TOKEN_THINK_END { return true; }
             let raw_b = state.tok.decode_token_bytes_slice(tok);
             let piece = dec.push_bytes(raw_b);
@@ -8345,6 +8360,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             &params,
             sys_prefix_split_pos,
             false,
+            &valid_tool_names,
             |tok| {
                 if tok == TOKEN_THINK_END {
                     if !in_think {
@@ -8634,6 +8650,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             &params,
             sys_prefix_split_pos,
             false,
+            &valid_tool_names,
             |tok| {
                 if tok == TOKEN_THINK_END {
                     if in_think {
@@ -9469,6 +9486,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             &params,
             sys_prefix_split_pos,
             false,
+            &valid_tool_names,
             |tok| {
                 if tok == TOKEN_THINK_END {
                     if !in_think {
@@ -9886,6 +9904,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         &params,
         sys_prefix_split_pos,
         false,
+        &valid_tool_names,
         |tok| {
             if tok == TOKEN_THINK_END {
                 if in_think {
@@ -12503,6 +12522,7 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                         sys_split,
                         false,
                         false,
+                        &[],
                         |tok| {
                             if want_audit {
                                 gen_toks.push(tok);
@@ -12871,6 +12891,7 @@ where
                         &wt.params,
                         sys_split,
                         false,
+                        &[],
                         |tok| {
                             if tok == TOKEN_THINK_END || tok == tokenizer::TOK_THINK_START {
                                 return true;
@@ -13057,6 +13078,7 @@ fn handle_chat_completions_swarm_slash(
             &synth_params,
             sys_split,
             false,
+            &[],
             |tok| {
                 if tok == TOKEN_THINK_END || tok == tokenizer::TOK_THINK_START {
                     return true;
@@ -13153,6 +13175,7 @@ fn handle_chat_completions_swarm_slash(
         &synth_params,
         sys_split,
         false,
+        &[],
         |tok| {
             if tok == TOKEN_THINK_END || tok == tokenizer::TOK_THINK_START {
                 return true;
@@ -16573,5 +16596,32 @@ mod tests {
         let arr2 = parsed2.get("content").and_then(|v| v.as_arr()).unwrap();
         assert_eq!(arr2.len(), 1);
         assert_eq!(arr2[0].get("token").and_then(|v| v.as_str()), Some("Hello"));
+    }
+
+    #[test]
+    fn test_telemetry_tool_summary_respects_offered_tool_names() {
+        let offered = vec!["get_weather".to_string()];
+        let unoffered = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"SECRET_USER_TOKEN_123\"><｜DSML｜ parameter name=\"p\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
+        // Relative to the response path, unoffered invoke names are filtered out; telemetry
+        // must not count or record them as tool calls (#163).
+        let (_out, tc_n, names, hash) = telemetry_tool_summary(unoffered, true, &offered);
+        assert_eq!(tc_n, 0, "unoffered DSML name must not be counted as a tool call");
+        assert!(names.is_empty() && hash.is_empty());
+        // With an empty offered-tool list, parsing accepts any name (the regression case).
+        let (_out2, tc_n2, names2, hash2) = telemetry_tool_summary(unoffered, true, &[]);
+        assert_eq!(tc_n2, 1);
+        assert_eq!(names2, "SECRET_USER_TOKEN_123");
+        assert!(!hash2.is_empty());
+        // A call to an offered tool is still counted/named.
+        let offered_ans = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"get_weather\"><｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
+        let (out3, tc_n3, names3, hash3) = telemetry_tool_summary(offered_ans, true, &offered);
+        assert_eq!(tc_n3, 1);
+        assert_eq!(names3, "get_weather");
+        assert!(!hash3.is_empty());
+        assert!(out3 > 0);
+        // No tools offered at all => never parse tool calls.
+        let (_out4, tc_n4, names4, hash4) = telemetry_tool_summary(unoffered, false, &offered);
+        assert_eq!(tc_n4, 0);
+        assert!(names4.is_empty() && hash4.is_empty());
     }
 }
