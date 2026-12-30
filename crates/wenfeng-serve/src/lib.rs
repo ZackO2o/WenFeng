@@ -191,9 +191,31 @@ fn fnv1a_hash8(s: &str) -> String {
     format!("{:08x}", (h ^ (h >> 32)) as u32)
 }
 
-/// Optional privacy-free persistent per-request JSONL telemetry (`WENFENG_REQ_LOG=/var/log/wenfeng/requests.jsonl`).
-/// Records ONLY numeric/metadata fields (never prompt, command args, or completion text), auto-rotates at 32 MiB
-/// (<= 64 MiB bounded disk), and costs 0 ns when unset.
+/// Writes one JSONL telemetry record to `path` with bounded rotation at `max_log_bytes`.
+/// Returns an `io::Error` if the parent directory cannot be created or the file cannot be opened/written (#152).
+fn append_req_telemetry_jsonl_to_path(
+    path: &str,
+    max_log_bytes: u64,
+    line: &str,
+) -> std::io::Result<()> {
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if std::fs::metadata(path).map(|m| m.len() >= max_log_bytes).unwrap_or(false) {
+        let _ = std::fs::rename(path, format!("{path}.1"));
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    f.write_all(line.as_bytes())
+}
+
+/// Optional privacy-free persistent per-request JSONL telemetry (`WENFENG_REQ_LOG=/tmp/wenfeng/requests.jsonl`
+/// or a user-writable `/var/log/wenfeng/requests.jsonl`). Records ONLY numeric/metadata fields (never prompt,
+/// command args, or completion text), auto-rotates at 32 MiB (<= 64 MiB bounded disk), warns once on stderr
+/// if the configured path is unwritable (#152), and costs 0 ns when unset.
 #[allow(clippy::too_many_arguments)]
 fn append_req_telemetry_jsonl(
     slot: usize,
@@ -215,7 +237,7 @@ fn append_req_telemetry_jsonl(
     tc_names: &str,
     tc_hash: &str,
 ) {
-    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static WARN_ONCE: std::sync::Once = std::sync::Once::new();
     let Some(path) = req_log_path() else {
         return;
     };
@@ -235,18 +257,13 @@ fn append_req_telemetry_jsonl(
     let line = format!(
         "{{\"ts_ms\":{ts_ms},\"slot\":{slot},\"prio\":\"{prio}\",\"prompt\":{prompt_tokens},\"cached\":{cached_tokens},\"think\":{think_tokens},\"comp\":{comp_tokens},\"ttft_ms\":{ttft_ms:.1},\"wall_ms\":{wall_ms:.1},\"dec_tps\":{dec_tps:.1},\"temp\":{temp:.2},\"tools\":{has_tools},\"loop_guard\":\"{loop_guard_stage}\",\"runaway\":{runaway},\"aborted\":{aborted},\"fin\":\"{fin}\",\"out_chars\":{out_chars},\"tc_n\":{tc_n},\"tc_names\":\"{tc_names_esc}\",\"tc_hash\":\"{tc_hash}\"}}\n"
     );
-    let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-    }
     const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
-    if std::fs::metadata(path).map(|m| m.len() >= MAX_LOG_BYTES).unwrap_or(false) {
-        let _ = std::fs::rename(path, format!("{path}.1"));
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(line.as_bytes());
+    if let Err(err) = append_req_telemetry_jsonl_to_path(path, MAX_LOG_BYTES, &line) {
+        WARN_ONCE.call_once(|| {
+            eprintln!(
+                "[WenFeng Telemetry] WARNING: cannot write WENFENG_REQ_LOG='{path}': {err} (ensure parent directory exists and is writable by the service user)"
+            );
+        });
     }
 }
 
@@ -5140,6 +5157,8 @@ where
             loop_guard: params.loop_guard,
         };
         if gpu_tx.send(GpuCommand::Infer(job)).is_err() {
+            LAST_GEN_GPU_ERROR.with(|c| c.set(true));
+            finish_telemetry(0, 0.0, 0, &[], true);
             return (0, true);
         }
         let pace_ms: u64 = std::env::var("WENFENG_SSE_PACE_MS")
@@ -5270,6 +5289,7 @@ where
     } else {
         for step in 0..params.max_tokens {
             if lease.reserve(prompt_ids.len() + step as usize + 1).is_err() {
+                finish_telemetry(comp_toks, ttft_ms, think_toks_ev, &ans_toks_ev, true);
                 return (comp_toks, true);
             }
             let mut tok = BatchScheduler::dry_verify_step_token(step, params.thinking, loop_test);
@@ -5280,9 +5300,22 @@ where
                 }
                 break;
             }
+            if comp_toks == 0 {
+                ttft_ms = t_gen.elapsed().as_secs_f64() * 1e3;
+            }
+            if in_think_ev {
+                if tok == TOKEN_THINK_END {
+                    in_think_ev = false;
+                } else {
+                    think_toks_ev += 1;
+                }
+            } else if log_enabled && tok != TOKEN_EOS {
+                ans_toks_ev.push(tok);
+            }
             comp_toks += 1;
             state.sched.metrics.tokens_generated.fetch_add(1, Ordering::Relaxed);
             if !on_tok(tok) {
+                finish_telemetry(comp_toks, ttft_ms, think_toks_ev, &ans_toks_ev, true);
                 return (comp_toks, true);
             }
             if loop_test {
@@ -5297,6 +5330,7 @@ where
                 LAST_GEN_LOOP_DETECTED.with(|c| c.get())
             ),
         );
+        finish_telemetry(comp_toks, ttft_ms, think_toks_ev, &ans_toks_ev, false);
         (comp_toks, false)
     }
 }
@@ -5778,21 +5812,71 @@ fn summarize_dsml_tool_names(dsml_slices: &[&str]) -> String {
     }
 }
 
-/// Extracts image basenames (e.g. `rdp62061-click-arrow.png`) from text so `is_tool_image_followup`
-/// can recognize arbitrary client wrapper phrasing (`File: ...`, `已读取图片 ...`, bare path) when
-/// it matches the exact filename just requested by the preceding tool call/output.
+/// Matches wrapper-shaped `read_image` user follow-ups ONLY when the entire caption is either a
+/// bare image path/filename or an explicit short wrapper prefix (`File:`, `Path:`, `文件:`, `路径:`,
+/// etc.) + the exact image filename requested by the preceding tool call/output (#159).
+/// Genuine human statements mentioning a filename (`"rdp62061-click-arrow.png is blank."`,
+/// `"Please inspect rdp62061-click-arrow.png"`) return `false` so they still reset the loop guard.
 fn has_matching_tool_image_filename(user_text: &str, tool_text: &str, asst_dsml: Option<&str>) -> bool {
     const EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"];
-    for tok in user_text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '：' | '（' | '）')) {
-        let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
-        let low = base.to_ascii_lowercase();
-        if base.len() >= 5 && EXTS.iter().any(|e| low.ends_with(e)) {
-            if tool_text.contains(base) || asst_dsml.is_some_and(|d| d.contains(base)) {
-                return true;
+    const ASCII_WRAPPERS: [&str; 12] = [
+        "file:",
+        "path:",
+        "image file:",
+        "image path:",
+        "screenshot file:",
+        "screenshot path:",
+        "attachment:",
+        "attached file:",
+        "read image:",
+        "loaded image:",
+        "loaded:",
+        "tool result:",
+    ];
+    const CJK_WRAPPERS: [&str; 10] = [
+        "文件:",
+        "文件：",
+        "路径:",
+        "路径：",
+        "图片文件:",
+        "图片文件：",
+        "附件:",
+        "附件：",
+        "已加载:",
+        "已加载：",
+    ];
+    let mut s = user_text
+        .trim()
+        .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '<' | '>' | '"' | '\'' | '`'))
+        .trim();
+    let low = s.to_ascii_lowercase();
+    let mut stripped = false;
+    for pfx in ASCII_WRAPPERS {
+        if low.starts_with(pfx) {
+            s = s[pfx.len()..].trim();
+            stripped = true;
+            break;
+        }
+    }
+    if !stripped {
+        for pfx in CJK_WRAPPERS {
+            if let Some(rest) = s.strip_prefix(pfx) {
+                s = rest.trim();
+                break;
             }
         }
     }
-    false
+    let path_tok = s
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | ']' | '(' | ')' | '<' | '>' | '·'))
+        .trim();
+    if path_tok.is_empty() || path_tok.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let base = path_tok.rsplit(['/', '\\']).next().unwrap_or(path_tok);
+    let base_low = base.to_ascii_lowercase();
+    base.len() >= 5
+        && EXTS.iter().any(|e| base_low.ends_with(e))
+        && (tool_text.contains(base) || asst_dsml.is_some_and(|d| d.contains(base)))
 }
 
 /// Recognizes synthetic `role: "user"` image follow-ups injected right after a `role: "tool"`
@@ -16210,9 +16294,38 @@ mod tests {
             rdp_wrapped.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} File: HyattToken\\runtime\\rdp62061-click-arrow.png"), sample_imgs.clone()));
         }
         assert!(matches!(detect_cross_turn_tool_loop(&rdp_wrapped), CrossTurnLoopAction::Break { period: 2, cycles: 4, .. }));
-        let mut rdp_q = rdp_wrapped.clone();
-        rdp_q.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} Why is rdp62061-click-arrow.png blank?"), sample_imgs.clone()));
-        assert_eq!(detect_cross_turn_tool_loop(&rdp_q), CrossTurnLoopAction::None);
+        // Bare matching path also stays synthetic, while genuine human statements without `?` MUST reset (#159)!
+        let mut rdp_bare = rdp_wrapped.clone();
+        rdp_bare.pop();
+        rdp_bare.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} HyattToken\\runtime\\rdp62061-click-arrow.png"), sample_imgs.clone()));
+        assert!(matches!(detect_cross_turn_tool_loop(&rdp_bare), CrossTurnLoopAction::Break { period: 2, cycles: 4, .. }));
+        for human_img_stmt in [
+            "Why is rdp62061-click-arrow.png blank?",
+            "rdp62061-click-arrow.png is blank.",
+            "Please inspect rdp62061-click-arrow.png",
+        ] {
+            let mut rdp_q = rdp_wrapped.clone();
+            rdp_q.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} {human_img_stmt}"), sample_imgs.clone()));
+            assert_eq!(detect_cross_turn_tool_loop(&rdp_q), CrossTurnLoopAction::None, "human statement must reset: {human_img_stmt}");
+        }
+
+        // #151 & #152: WENFENG_REQ_LOG writes JSONL cleanly, auto-rotates at max_log_bytes, and surfaces I/O errors.
+        let tmp_dir = std::env::temp_dir().join(format!("wenfeng_telemetry_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let log_file = tmp_dir.join("requests.jsonl");
+        let log_str = log_file.to_string_lossy().to_string();
+        append_req_telemetry_jsonl_to_path(&log_str, 64, "{\"ok\":1,\"fin\":\"stop\"}\n").unwrap();
+        assert!(std::fs::read_to_string(&log_file).unwrap().contains("\"fin\":\"stop\""));
+        append_req_telemetry_jsonl_to_path(&log_str, 64, "{\"ok\":2,\"fin\":\"tool_calls\",\"tc_hash\":\"deadbeef\"}\n").unwrap();
+        // Exceeding 64-byte rotation cap rolls previous log to `.1` before writing next record.
+        append_req_telemetry_jsonl_to_path(&log_str, 64, "{\"ok\":3,\"fin\":\"aborted\"}\n").unwrap();
+        let rotated = format!("{log_str}.1");
+        assert!(std::path::Path::new(&rotated).exists(), "rotation must create .1 archive");
+        assert!(std::fs::read_to_string(&log_file).unwrap().contains("\"ok\":3"));
+        // Unwritable path (parent is an existing regular file) returns explicit Err instead of silent drop (#152).
+        let blocked = format!("{log_str}/nested.jsonl");
+        assert!(append_req_telemetry_jsonl_to_path(&blocked, 64, "{\"ok\":4}\n").is_err());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
 
         // 3) Period-4 faster Break at 2*p+2 = 10 calls (after 2 ignored Pivot steps, not 12!).
         let mut p4_fast = vec![ChatMessage::text("user", "verify browser UI")];
