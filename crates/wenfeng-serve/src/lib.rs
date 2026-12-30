@@ -6203,10 +6203,9 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
     // #170: Check the first 3 / last 3 non-empty lines for a line starting with a timeout marker
     // (same header/footer rule as exit codes) so timeouts after leading stdout (`Connecting...\nCommand
     // timed out after 300s`) are caught while doc prose stays neutral.
-    const TIMEOUT_MARKERS: [&str; 19] = [
+    const TIMEOUT_MARKERS: [&str; 18] = [
         "command timed out",
         "timed out",
-        "timeout",
         "command timeout",
         "execution timeout",
         "request timed out",
@@ -6224,18 +6223,23 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         "已超时",
         "超时退出",
     ];
+    // Bare `Timeout ...` is intentionally NOT a header marker: `Timeout after 30s is the default
+    // for requests.` is doc/help prose, not a timeout event (#183). An explicit error prefix keeps
+    // `Error: Timeout after 30s` classified as a timeout.
     let timeout_head = non_empty.iter().enumerate().any(|(idx, line)| {
         if !(idx < 3 || idx + 3 >= non_empty.len()) {
             return false;
         }
         let mut head = *line;
+        let mut prefixed_error = false;
         for prefix in ["[error]", "error:", "error -", "tool error:", "tool error -", "exception:", "fatal:"] {
             if let Some(rest) = head.strip_prefix(prefix) {
                 head = rest.trim_start();
+                prefixed_error = true;
                 break;
             }
         }
-        TIMEOUT_MARKERS.iter().any(|m| head.starts_with(m))
+        TIMEOUT_MARKERS.iter().any(|m| head.starts_with(m)) || (prefixed_error && head.starts_with("timeout"))
     });
     let timed_out = timeout_marker && (timeout_head || exit_nonzero);
 
@@ -17179,6 +17183,11 @@ mod tests {
         assert_eq!(classify_tool_feedback("Command timed out after 300s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Exit code: 124\nCommand timed out after 300s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Error: file not found"), (false, true, false));
+        // #183: bare `Timeout ...` doc/help prose is not a timeout event; an explicit error prefix
+        // keeps `Error: Timeout after 30s` classified as a timeout.
+        assert_eq!(classify_tool_feedback("Config snapshot 1\nTimeout after 30s is the default for requests.\nStatus: OK"), (false, false, false));
+        assert_eq!(classify_tool_feedback("Timeout after 30s is the default for requests."), (false, false, false));
+        assert_eq!(classify_tool_feedback("Error: Timeout after 30s"), (false, true, true));
         let mut doc_msgs = vec![ChatMessage::text("user", "Read docs")];
         for k in 1..=6 {
             let mut a = ChatMessage::text("assistant", "");
@@ -17187,6 +17196,14 @@ mod tests {
             doc_msgs.push(ChatMessage::text("tool", "Exit code: 0\nRequests timeout after 30 seconds. Error: example."));
         }
         assert_eq!(detect_cross_turn_tool_loop(&doc_msgs), CrossTurnLoopAction::None);
+        let mut doc_timeout_after = vec![ChatMessage::text("user", "Read docs")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">config-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            doc_timeout_after.push(a);
+            doc_timeout_after.push(ChatMessage::text("tool", "Config snapshot\nTimeout after 30s is the default for requests.\nStatus: OK"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&doc_timeout_after), CrossTurnLoopAction::None);
         // #163: telemetry only counts/logs offered tool names.
         let offered = vec!["get_weather".to_string()];
         let unoffered = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"SECRET_USER_TOKEN_123\"><｜DSML｜ parameter name=\"p\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
