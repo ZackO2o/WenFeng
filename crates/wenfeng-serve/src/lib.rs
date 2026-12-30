@@ -6206,6 +6206,54 @@ fn scan_exit_code_slice(low: &str) -> (bool, bool) {
     (exit_zero, exit_nonzero)
 }
 
+/// Recognizes a timeout **event** at the start of a header/footer line. The line must be the
+/// marker itself (possibly followed by punctuation) or continue with an event adjunct such as
+/// `after`/`waiting`/`while`; doc noun phrases like `Timed out requests are retried twice.` or
+/// `Deadline exceeded errors are retried.` stay neutral (#195).
+fn timeout_head_matches(head: &str) -> bool {
+    const TIMEOUT_MARKERS: [&str; 18] = [
+        "command timed out",
+        "timed out",
+        "command timeout",
+        "execution timeout",
+        "request timed out",
+        "the request timed out",
+        "connection timed out",
+        "operation timed out",
+        "tool timed out",
+        "deadline exceeded",
+        "etimedout",
+        "命令超时",
+        "执行超时",
+        "请求超时",
+        "连接超时",
+        "等待超时",
+        "已超时",
+        "超时退出",
+    ];
+    const EVENT_ADJUNCTS: [&str; 32] = [
+        "after", "while", "waiting", "for", "on", "at", "during", "when", "because", "with",
+        "before", "trying", "connecting", "due", "receiving", "reading", "writing", "resolving",
+        "getting", "fetching", "sending", "opening", "loading", "starting", "running",
+        "processing", "contacting", "reaching", "establishing", "acquiring", "downloading",
+        "uploading",
+    ];
+    for marker in TIMEOUT_MARKERS {
+        if let Some(rest) = head.strip_prefix(marker) {
+            if !marker.is_ascii() {
+                return true;
+            }
+            let rest = rest.trim_start();
+            if rest.is_empty() || rest.chars().next().is_some_and(|c| matches!(c, '.' | ',' | '!' | ';' | ':')) {
+                return true;
+            }
+            let word: String = rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+            return EVENT_ADJUNCTS.contains(&word.to_ascii_lowercase().as_str());
+        }
+    }
+    false
+}
+
 /// Classifies a tool result into `(succeeded_zero_exit, failed, timed_out)` so
 /// `CrossTurnLoopGuard` can break single-tool blind-retry timeout/error stagnation even when the
 /// model varies shell flags each turn, while resetting immediately on any normal `exit code 0` turn.
@@ -6291,8 +6339,7 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
                 break;
             }
         }
-        TIMEOUT_HEAD_MARKERS.iter().any(|m| head.starts_with(m))
-            || (err_pfx && head.starts_with("timeout"))
+        timeout_head_matches(head) || (err_pfx && head.starts_with("timeout"))
     });
     const FIRST_LINE_TIMEOUT_EVENTS: [&str; 4] = [
         "connection timed out",
@@ -6317,8 +6364,14 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         if !(idx < 3 || idx + 3 >= non_empty.len()) {
             return false;
         }
-        if line.starts_with("[error]") {
-            return true;
+        if let Some(rest) = line.strip_prefix("[error]") {
+            // Legacy first-line `[error]` is always an error; later head/tail lines need an empty
+            // remainder or a failure word so doc examples like `[error] example only` stay neutral.
+            if idx == 0 {
+                return true;
+            }
+            let r = rest.trim_start();
+            return r.is_empty() || FAILURE_WORDS.iter().any(|w| r.contains(w));
         }
         for prefix in ["error:", "error -", "tool error:", "tool error -", "exception:", "fatal:"] {
             if let Some(rest) = line.strip_prefix(prefix) {
@@ -17393,6 +17446,15 @@ mod tests {
         assert_eq!(classify_tool_feedback("Command timed out after 300s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Exit code: 124\nCommand timed out after 300s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Error: file not found"), (false, true, false));
+        // #195: event-word doc prose and `[error] example` lines stay neutral, while real timeout
+        // events and `[error]` failures still match.
+        assert_eq!(classify_tool_feedback("Config snapshot 1\nTimed out requests are retried twice.\nStatus: OK"), (false, false, false));
+        assert_eq!(classify_tool_feedback("Config snapshot 1\nDeadline exceeded errors are retried.\nStatus: OK"), (false, false, false));
+        assert_eq!(classify_tool_feedback("Config snapshot 1\n[error] example only\nStatus: OK"), (false, false, false));
+        assert_eq!(classify_tool_feedback("Timed out after 30s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Deadline exceeded"), (false, true, true));
+        assert_eq!(classify_tool_feedback("[error] connection reset"), (false, true, false));
+        assert_eq!(classify_tool_feedback("[error]"), (false, true, false));
         let mut doc_msgs = vec![ChatMessage::text("user", "Read docs")];
         for k in 1..=6 {
             let mut a = ChatMessage::text("assistant", "");
@@ -17401,6 +17463,22 @@ mod tests {
             doc_msgs.push(ChatMessage::text("tool", "Exit code: 0\nRequests timeout after 30 seconds. Error: example."));
         }
         assert_eq!(detect_cross_turn_tool_loop(&doc_msgs), CrossTurnLoopAction::None);
+        let mut doc_event_prose = vec![ChatMessage::text("user", "Read docs")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            doc_event_prose.push(a);
+            doc_event_prose.push(ChatMessage::text("tool", "Config snapshot\nTimed out requests are retried twice.\nStatus: OK"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&doc_event_prose), CrossTurnLoopAction::None);
+        let mut doc_bracket_example = vec![ChatMessage::text("user", "Read docs")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            doc_bracket_example.push(a);
+            doc_bracket_example.push(ChatMessage::text("tool", "Config snapshot\n[error] example only\nStatus: OK"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&doc_bracket_example), CrossTurnLoopAction::None);
         // #163: telemetry only counts/logs offered tool names.
         let offered = vec!["get_weather".to_string()];
         let unoffered = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"SECRET_USER_TOKEN_123\"><｜DSML｜ parameter name=\"p\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
