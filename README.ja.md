@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
-  <img src="https://img.shields.io/badge/Tests-284%2F284_PASS-3b82f6?style=flat-square" alt="284/284 Tests" />
+  <img src="https://img.shields.io/badge/Tests-286%2F286_PASS-3b82f6?style=flat-square" alt="286/286 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -51,7 +51,7 @@
 | **長文読み込み（冷態入力）** | **`32K` `2.0 秒` · `131K` `7.7 秒` · `262K` `15.8 秒`** | 最大 **`17.0K tok/s`** の高速読み込み。キャッシュ再利用時は **`6–21 ms`** で即応答。 |
 | **長文記憶 &amp; 精度** | **`16K–131K` 検索 `24/24` 全正解 · `0` NaN/Inf** | すべての深さで取りこぼしゼロ、元モデルと一致する対数尤度（`short 1.2957` / `32K 0.5546`）。 |
 | **4 人×16K 同時混合負荷** | **合計 `15.52 秒` · 最大停止 `0.57 秒`** | `100%` 完了、ストリーミングの引っかかりなし。 |
-| **安定性 &amp; ハードウェア保護** | **Xid `0` · クラッシュ `0` · Swap `0 MiB`** | `2,184–2,203 MHz`、`52–59°C`、`T=0` 100% 再現、**`284/284`** 単体・**`271/271`** ゼロスピル CUDA 監査合格。 |
+| **安定性 &amp; ハードウェア保護** | **Xid `0` · クラッシュ `0` · Swap `0 MiB`** | `2,184–2,203 MHz`、`52–59°C`、`T=0` 100% 再現、**`286/286`** 単体・**`271/271`** ゼロスピル CUDA 監査合格。 |
 
 ---
 
@@ -63,7 +63,7 @@
 # 1. 公式重みを Node 0 のみにダウンロード（Worker は 0 GiB）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. ビルド・単体テスト (284/284)・SASS 監査 (271/271)
+# 2. ビルド・単体テスト (286/286)・SASS 監査 (271/271)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
