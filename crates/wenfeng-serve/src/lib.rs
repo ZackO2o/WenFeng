@@ -6695,10 +6695,13 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             let exact_b = &rev_sigs[n - 1].0;
             let out_a = &rev_sigs[n - 2].5;
             let out_b = &rev_sigs[n - 1].5;
+            let out_skel_a = &rev_sigs[n - 2].6;
+            let out_skel_b = &rev_sigs[n - 1].6;
             let mut cyc = if skel_a != skel_b { 1usize } else { 0usize };
             let mut all_exact_a = true;
             let mut all_exact_b = true;
             let mut all_same_out = !out_a.is_empty() && !out_b.is_empty();
+            let mut all_same_out_skel = true;
             while cyc > 0 && n >= (cyc + 1) * 2 {
                 let ia = n - (cyc + 1) * 2;
                 let ib = ia + 1;
@@ -6712,7 +6715,15 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 all_exact_a &= &rev_sigs[ia].0 == exact_a;
                 all_exact_b &= &rev_sigs[ib].0 == exact_b;
                 all_same_out &= &rev_sigs[ia].5 == out_a && &rev_sigs[ib].5 == out_b;
-                if !(all_exact_a || all_exact_b || all_same_out) {
+                // Progressing output on either leg (e.g. unique page content from `fetch(page=k)`)
+                // means this is not unchanged polling even if the partner call is constant.
+                all_same_out_skel &= (rev_sigs[ia].6.is_empty()
+                    || out_skel_a.is_empty()
+                    || &rev_sigs[ia].6 == out_skel_a)
+                    && (rev_sigs[ib].6.is_empty()
+                        || out_skel_b.is_empty()
+                        || &rev_sigs[ib].6 == out_skel_b);
+                if !all_same_out_skel || !(all_exact_a || all_exact_b || all_same_out) {
                     break;
                 }
                 cyc += 1;
@@ -17240,6 +17251,35 @@ mod tests {
             legit_pair.push(ChatMessage::text("tool", format!("saved page_{page}.json")));
         }
         assert_eq!(detect_cross_turn_tool_loop(&legit_pair), CrossTurnLoopAction::None);
+        // Progressing pagination paired with a constant read must NOT be treated as unchanged
+        // polling: page outputs carry unique text, even though the read_image call is identical.
+        let mut static_pair = vec![ChatMessage::text("user", "Process the pages.")];
+        let page_topics = [
+            "invoice totals and tax lines",
+            "shipping address validation",
+            "payment retry audit",
+            "customer notes and refunds",
+            "warehouse stock reservation",
+            "fraud review checklist",
+        ];
+        for (idx, topic) in page_topics.iter().enumerate() {
+            let page = idx + 1;
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"page\" string=\"false\">{page}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            static_pair.push(a1);
+            static_pair.push(ChatMessage::text("tool", format!("Page {page} content: {topic} (unique paragraph {page}).")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            static_pair.push(a2);
+            static_pair.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(
+            detect_cross_turn_tool_loop(&static_pair),
+            CrossTurnLoopAction::None,
+            "progressing page outputs + constant read must not be unchanged polling"
+        );
 
         // 6) Regression for 2026-12-30 #1321 / #1347 / #1360 long-task false breaks:
         //    a) Linear multi-stage long task (AAA -> BBB -> CCC -> DDD) has zero cyclic interleaving -> None!
