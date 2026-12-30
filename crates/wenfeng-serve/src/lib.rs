@@ -6099,13 +6099,9 @@ fn is_resume_or_interrupt_nudge(m: &ChatMessage) -> bool {
             || tr.contains("断开"))
 }
 
-/// Classifies a tool result into `(succeeded_zero_exit, failed, timed_out)` so
-/// `CrossTurnLoopGuard` can break single-tool blind-retry timeout/error stagnation even when the
-/// model varies shell flags each turn, while resetting immediately on any normal `exit code 0` turn.
-/// Explicit `Exit code: 0` is authoritative success, and doc/source prose merely mentioning
-/// `"timeout after 30s"` or `"Error: documentation example"` is never misclassified as failure (#162).
-fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
-    let low = text.to_ascii_lowercase();
+/// Parses exit-code markers (`exit code`, `exit status`, `exited with code`, `returncode`,
+/// `return code`, `退出码`) inside a short line/header/footer slice.
+fn scan_exit_code_slice(low: &str) -> (bool, bool) {
     let mut exit_zero = false;
     let mut exit_nonzero = false;
     for marker in [
@@ -6136,6 +6132,47 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
             } else {
                 exit_nonzero = true;
             }
+        }
+    }
+    (exit_zero, exit_nonzero)
+}
+
+/// Classifies a tool result into `(succeeded_zero_exit, failed, timed_out)` so
+/// `CrossTurnLoopGuard` can break single-tool blind-retry timeout/error stagnation even when the
+/// model varies shell flags each turn, while resetting immediately on any normal `exit code 0` turn.
+/// Parses exit codes from structured header/footer lines (first 3 / last 3 non-empty lines) so a
+/// succeeded (`Exit code: 0`) command inspecting error logs mentioning `"exit code 1"` is never
+/// misclassified as failed, and doc prose mentioning timeout/error stays neutral (#162).
+fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
+    let low = text.to_ascii_lowercase();
+    let non_empty: Vec<&str> = low.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut exit_zero = false;
+    let mut exit_nonzero = false;
+    if let Some(&last_line) = non_empty.last() {
+        let (lz, lnz) = scan_exit_code_slice(last_line);
+        if lz && !lnz {
+            return (true, false, false);
+        }
+    }
+    if let Some(&first_line_ne) = non_empty.first() {
+        let (fz, fnz) = scan_exit_code_slice(first_line_ne);
+        if fz && !fnz && non_empty.len() > 1 {
+            // Check that no trailing footer line overrides the header with a non-zero exit code.
+            let tail_nz = non_empty
+                .iter()
+                .rev()
+                .take(3)
+                .any(|l| scan_exit_code_slice(l).1);
+            if !tail_nz {
+                return (true, false, false);
+            }
+        }
+    }
+    for (idx, line) in non_empty.iter().enumerate() {
+        if idx < 3 || idx + 3 >= non_empty.len() {
+            let (z, nz) = scan_exit_code_slice(line);
+            exit_zero |= z;
+            exit_nonzero |= nz;
         }
     }
     if exit_zero && !exit_nonzero {
@@ -6307,13 +6344,14 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         return CrossTurnLoopAction::None;
     }
 
-    // (normalized_sig, raw_dsml_for_names, timed_out, failed, tool_out_sig)
-    let mut rev_sigs: Vec<(String, &str, bool, bool, String)> = Vec::with_capacity(32);
+    // (normalized_sig, raw_dsml_for_names, succeeded_zero, timed_out, failed, out_sig, out_skel_sig)
+    let mut rev_sigs: Vec<(String, &str, bool, bool, bool, String, String)> = Vec::with_capacity(32);
     let mut skipped_short_asst = 0usize;
     let mut pending_ok = false;
     let mut pending_fail = false;
     let mut pending_to = false;
     let mut pending_out_sig = String::new();
+    let mut pending_out_skel = String::new();
     for idx in (0..messages.len()).rev() {
         let m = &messages[idx];
         match m.role.as_str() {
@@ -6325,6 +6363,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 pending_to |= to;
                 if pending_out_sig.is_empty() && !m.content.trim().is_empty() {
                     pending_out_sig = fnv1a_hash8(&normalize_loop_sig(&m.content));
+                    pending_out_skel = fnv1a_hash8(&normalize_all_digits_sig(&m.content));
                 }
                 continue;
             }
@@ -6341,6 +6380,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     pending_to |= to;
                     if pending_out_sig.is_empty() {
                         pending_out_sig = fnv1a_hash8(&normalize_loop_sig(tr));
+                        pending_out_skel = fnv1a_hash8(&normalize_all_digits_sig(tr));
                     }
                 }
                 continue;
@@ -6348,14 +6388,24 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             "assistant" => {
                 let turn_to = pending_to;
                 let turn_fail = pending_to || (pending_fail && !pending_ok);
+                let turn_ok = pending_ok && !turn_fail;
                 let turn_out_sig = std::mem::take(&mut pending_out_sig);
+                let turn_out_skel = std::mem::take(&mut pending_out_skel);
                 pending_ok = false;
                 pending_fail = false;
                 pending_to = false;
                 if let Some(dsml) = m.dsml_calls.as_deref() {
                     let trimmed = dsml.trim();
                     if !trimmed.is_empty() {
-                        rev_sigs.push((normalize_loop_sig(trimmed), trimmed, turn_to, turn_fail, turn_out_sig));
+                        rev_sigs.push((
+                            normalize_loop_sig(trimmed),
+                            trimmed,
+                            turn_ok,
+                            turn_to,
+                            turn_fail,
+                            turn_out_sig,
+                            turn_out_skel,
+                        ));
                         if rev_sigs.len() >= 32 {
                             break;
                         }
@@ -6364,7 +6414,15 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 }
                 let c_trim = m.content.trim();
                 if c_trim.len() >= 48 {
-                    rev_sigs.push((format!("TXT:{}", normalize_loop_sig(c_trim)), "", false, false, String::new()));
+                    rev_sigs.push((
+                        format!("TXT:{}", normalize_loop_sig(c_trim)),
+                        "",
+                        false,
+                        false,
+                        false,
+                        String::new(),
+                        String::new(),
+                    ));
                     if rev_sigs.len() >= 32 {
                         break;
                     }
@@ -6384,21 +6442,43 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         return CrossTurnLoopAction::None;
     }
     rev_sigs.reverse();
+    // If a prior plain-text assistant turn (e.g. a previous Break summary) was followed by a user
+    // resume nudge (`"继续"`), only keep pre-TXT history when post-TXT calls actually relapse into
+    // a pre-TXT signature. Moving on to genuinely NEW commands after resuming starts cleanly!
+    if let Some(last_txt) = rev_sigs.iter().rposition(|s| s.0.starts_with("TXT:")) {
+        let pre = &rev_sigs[..last_txt];
+        let post = &rev_sigs[last_txt + 1..];
+        if !post.is_empty() {
+            let relapsed = post
+                .iter()
+                .any(|p| !p.0.starts_with("TXT:") && pre.iter().any(|q| q.0 == p.0));
+            if !relapsed {
+                rev_sigs.drain(..=last_txt);
+            }
+        }
+    }
     let n = rev_sigs.len();
+    if n < 3 {
+        return CrossTurnLoopAction::None;
+    }
 
     // 1. Exact periodic cycle detection for periods p = 1..=8 (catches p=2 `cmd <-> read_image`
     //    and p=4+ `A->B->C->D` greedy limit cycles under CSA2/SWA-128 long contexts).
-    //    All periods get exactly 1 Pivot turn before Break (`break_matched = min_matched + 1`) so
-    //    an ignored Pivot can never emit a slightly tweaked 2nd-Pivot call that resets the cycle.
+    //    Progress-aware: succeeded (`exit code 0`) long-task calls with actively changing text
+    //    output or steady polling get generous runway, while failing/unchanged loops receive 2
+    //    Micro-Thinking Pivot turns before hard Break so autonomous tasks self-heal without stopping.
     for p in 1..=8usize {
-        let (min_matched, break_matched) = if p == 1 {
-            (3usize, 4usize) // Pivot @ 4 calls, Break @ 5 calls
-        } else if p == 2 {
-            (4usize, 5usize) // Pivot @ 6 calls (3 cyc), Break @ 7 calls (1 ignored Pivot)
-        } else {
-            (p, p + 1) // Pivot @ 2*p calls (2 cyc), Break @ 2*p+1 calls (1 ignored Pivot)
-        };
-        if n < p + min_matched {
+        if n <= p {
+            continue;
+        }
+        // Only evaluate each repeating sequence at its fundamental (primitive) period so a p=1
+        // or p=2 long-task progression deferred for exit-0 progress can never be hijacked by p=3..8.
+        if p >= 2
+            && (1..p).any(|d| {
+                p % d == 0
+                    && (0..p - d).all(|i| rev_sigs[n - p + i].0 == rev_sigs[n - p + i + d].0)
+            })
+        {
             continue;
         }
         let mut matched = 0usize;
@@ -6407,9 +6487,37 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         {
             matched += 1;
         }
+        if matched < p.min(3) {
+            continue;
+        }
+        let tail_start = n - 1 - matched;
+        let tail_all_ok = rev_sigs[tail_start..n].iter().all(|t| t.2);
+        let tail_any_fail = rev_sigs[tail_start..n].iter().any(|t| t.3 || t.4);
+        let all_same_out_skel = (0..matched).all(|k| {
+            let a = &rev_sigs[n - 1 - k].6;
+            let b = &rev_sigs[n - 1 - p - k].6;
+            a.is_empty() || b.is_empty() || a == b
+        });
+        let (min_matched, break_matched) = if p == 1 {
+            if tail_all_ok && !tail_any_fail && !all_same_out_skel {
+                (13usize, 17usize) // Explicit exit-0 with changing text output: Pivot @ 14, Break @ 18
+            } else if tail_all_ok && !tail_any_fail {
+                (5usize, 8usize) // Explicit exit-0 steady polling: Pivot @ 6, Break @ 9
+            } else {
+                (3usize, 5usize) // Failing/unchanged repeat: Micro-Think Pivot @ 4 & 5, Break @ 6
+            }
+        } else if p == 2 {
+            if tail_all_ok && !tail_any_fail && !all_same_out_skel {
+                (8usize, 12usize) // Explicit exit-0 changing text: Pivot @ 5 cyc, Break @ 7 cyc
+            } else {
+                (4usize, 6usize) // Micro-Think Pivot @ 3 cyc (6,7 calls), Break @ 4 cyc (8 calls)
+            }
+        } else {
+            (p, p + 2) // Micro-Think Pivot @ 2*p & 2*p+1 calls, Break @ 2*p+2 calls
+        };
         if matched >= min_matched {
             let cycles = matched / p + 1;
-            let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|(_, r, _, _, _)| *r).collect();
+            let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|t| t.1).collect();
             let tools = summarize_dsml_tool_names(&raw_tail);
             return if matched >= break_matched {
                 CrossTurnLoopAction::Break { period: p, cycles, tools }
@@ -6421,10 +6529,12 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
 
     // 2. Shuffled-cycle / post-Break relapse detector: catches stuck agents cycling through <=4
     //    identical tool calls in varying order (or immediately relapsing after a prior `Break`
-    //    plain-text turn + `"继续"`), while keeping distinct numeric iteration 100% false-positive free.
+    //    plain-text turn + `"继续"`), while requiring genuine non-contiguous interleaving
+    //    (`A ... B ... A`) so linear multi-stage long tasks (`AAA BBB CCC DDD` or `... C D D`)
+    //    and distinct numeric iteration stay 100% false-positive free.
     if !rev_sigs[n - 1].0.starts_with("TXT:") {
-        let tool_sigs: Vec<&(String, &str, bool, bool, String)> =
-            rev_sigs.iter().filter(|(s, _, _, _, _)| !s.starts_with("TXT:")).collect();
+        let tool_sigs: Vec<&(String, &str, bool, bool, bool, String, String)> =
+            rev_sigs.iter().filter(|t| !t.0.starts_with("TXT:")).collect();
         let tn = tool_sigs.len();
         for (win, is_break) in [(12usize, true), (10usize, false)] {
             if tn < win {
@@ -6432,32 +6542,46 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             }
             let slice = &tool_sigs[tn - win..tn];
             let mut uniq: Vec<(&str, usize)> = Vec::new();
-            for (sig, _, _, _, _) in slice {
-                if let Some(entry) = uniq.iter_mut().find(|(s, _)| *s == sig.as_str()) {
+            for t in slice {
+                if let Some(entry) = uniq.iter_mut().find(|(s, _)| *s == t.0.as_str()) {
                     entry.1 += 1;
                 } else {
-                    uniq.push((sig.as_str(), 1));
+                    uniq.push((t.0.as_str(), 1));
                 }
             }
             uniq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
             let top4_hits: usize = uniq.iter().take(4).map(|(_, c)| *c).sum();
-            let last_repeated = uniq
+            let last_sig = slice[win - 1].0.as_str();
+            let last_cnt = uniq
                 .iter()
-                .any(|(u, cnt)| *u == slice[win - 1].0.as_str() && *cnt >= 2);
+                .find(|(u, _)| *u == last_sig)
+                .map(|(_, c)| *c)
+                .unwrap_or(0);
+            let tail_run_start = (0..win)
+                .rev()
+                .take_while(|&i| slice[i].0.as_str() == last_sig)
+                .last()
+                .unwrap_or(win - 1);
+            let last_interleaved_recur = slice[..tail_run_start]
+                .iter()
+                .any(|t| t.0.as_str() == last_sig);
+            let min_last_cnt = if is_break { 3usize } else { 2usize };
             let tail4_repeated_cnt = slice[win - 4..]
                 .iter()
-                .filter(|(sig, _, _, _, _)| {
-                    uniq.iter().any(|(u, cnt)| *u == sig.as_str() && *cnt >= 2)
-                })
+                .filter(|t| uniq.iter().any(|(u, cnt)| *u == t.0.as_str() && *cnt >= 2))
                 .count();
             // Allow at most 1 single outlier call inside a 10/12-turn window (e.g. a one-off
             // Pivot-tweaked command before immediately relapsing back into the exact same <=4 cycle).
-            // Require the latest call to be a repeat and >=3 of the last 4 calls to be repeats so
-            // genuinely novel commands never fire while 1 tweaked outlier never grants 3 free turns.
-            if top4_hits >= win - 1 && last_repeated && tail4_repeated_cnt >= 3 {
+            // Require true cyclic recurrence (`last_interleaved_recur`), sufficient occurrences of
+            // the latest call, and >=3 of the last 4 calls repeated so sequential stages never trip.
+            if top4_hits >= win - 1
+                && last_interleaved_recur
+                && last_cnt >= min_last_cnt
+                && tail4_repeated_cnt >= 3
+            {
                 let p = uniq.len().min(4).max(1);
                 let cycles = win / p;
-                let raw_tail: Vec<&str> = slice.iter().map(|(_, r, _, _, _)| *r).collect();
+                let raw_tail: Vec<&str> = slice.iter().map(|t| t.1).collect();
                 let tools = summarize_dsml_tool_names(&raw_tail);
                 return if is_break {
                     CrossTurnLoopAction::Break { period: p, cycles, tools }
@@ -6472,10 +6596,10 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         //    arguments vary every turn. Any intervening success (`exit code 0`) resets immediately.
         if let Some(last_tool) = single_dsml_tool_name(rev_sigs[n - 1].1) {
             let mut consec_to = 0usize;
-            for (sig, raw, to, _, _) in rev_sigs.iter().rev() {
-                if !sig.starts_with("TXT:")
-                    && *to
-                    && single_dsml_tool_name(raw).as_deref() == Some(last_tool.as_str())
+            for t in rev_sigs.iter().rev() {
+                if !t.0.starts_with("TXT:")
+                    && t.3
+                    && single_dsml_tool_name(t.1).as_deref() == Some(last_tool.as_str())
                 {
                     consec_to += 1;
                 } else {
@@ -6497,10 +6621,10 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 };
             }
             let mut consec_fail = 0usize;
-            for (sig, raw, to, fail, _) in rev_sigs.iter().rev() {
-                if !sig.starts_with("TXT:")
-                    && (*to || *fail)
-                    && single_dsml_tool_name(raw).as_deref() == Some(last_tool.as_str())
+            for t in rev_sigs.iter().rev() {
+                if !t.0.starts_with("TXT:")
+                    && (t.3 || t.4)
+                    && single_dsml_tool_name(t.1).as_deref() == Some(last_tool.as_str())
                 {
                     consec_fail += 1;
                 } else {
@@ -6528,15 +6652,15 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             //    output for 12+ consecutive turns. Any state change in tool output resets to 0,
             //    and short numeric iteration (#114) stays 100% untouched.
             let last_raw = rev_sigs[n - 1].1;
-            let last_out = &rev_sigs[n - 1].4;
+            let last_out = &rev_sigs[n - 1].5;
             if last_raw.len() >= 160 && !last_out.is_empty() {
                 let target_skel = normalize_all_digits_sig(last_raw);
                 let mut consec_poll = 0usize;
-                for (sig, raw, _, _, out_sig) in rev_sigs.iter().rev() {
-                    if !sig.starts_with("TXT:")
-                        && raw.len() >= 160
-                        && out_sig == last_out
-                        && normalize_all_digits_sig(raw) == target_skel
+                for t in rev_sigs.iter().rev() {
+                    if !t.0.starts_with("TXT:")
+                        && t.1.len() >= 160
+                        && &t.5 == last_out
+                        && normalize_all_digits_sig(t.1) == target_skel
                     {
                         consec_poll += 1;
                     } else {
@@ -6569,8 +6693,8 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             let skel_b = normalize_all_digits_sig(rev_sigs[n - 1].1);
             let exact_a = &rev_sigs[n - 2].0;
             let exact_b = &rev_sigs[n - 1].0;
-            let out_a = &rev_sigs[n - 2].4;
-            let out_b = &rev_sigs[n - 1].4;
+            let out_a = &rev_sigs[n - 2].5;
+            let out_b = &rev_sigs[n - 1].5;
             let mut cyc = if skel_a != skel_b { 1usize } else { 0usize };
             let mut all_exact_a = true;
             let mut all_exact_b = true;
@@ -6587,7 +6711,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 }
                 all_exact_a &= &rev_sigs[ia].0 == exact_a;
                 all_exact_b &= &rev_sigs[ib].0 == exact_b;
-                all_same_out &= &rev_sigs[ia].4 == out_a && &rev_sigs[ib].4 == out_b;
+                all_same_out &= &rev_sigs[ia].5 == out_a && &rev_sigs[ib].5 == out_b;
                 if !(all_exact_a || all_exact_b || all_same_out) {
                     break;
                 }
@@ -6639,33 +6763,44 @@ fn apply_cross_turn_tool_loop_guard(
             if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "tool" || m.role == "user") {
                 let notice = if tools.contains("(consecutive ") {
                     format!(
-                        "\n\n[WenFeng Loop Guard] Notice: {cycles} consecutive `{tools}` calls have failed or timed out without progress. Do NOT run another long-timeout or blind retry command. Keep reasoning concise, switch to a quick non-blocking diagnostic or reduce scope/timeout, OR stop calling tools and concisely explain the blocker to the user."
+                        "\n\n[WenFeng Loop Guard] Notice: {cycles} consecutive `{tools}` calls have failed or timed out without progress. Do NOT stop or abandon the task while remaining steps can still be progressed. Briefly diagnose why the previous command failed, then IMMEDIATELY invoke a materially DIFFERENT command, tool, or workaround to continue executing the task."
                     )
                 } else if tools.contains("(unchanged polling)") {
                     format!(
-                        "\n\n[WenFeng Loop Guard] Notice: You have polled `{tools}` {cycles} consecutive times with only a step counter changing and identical unchanged state. Stop unbounded polling unless strictly required, verify whether the exit condition was already reached, or concisely report the current state to the user."
+                        "\n\n[WenFeng Loop Guard] Notice: You have polled `{tools}` {cycles} consecutive times with only a step counter changing and identical unchanged state. Do NOT repeat the same poll blindly; verify whether the condition is already satisfied or switch to a materially DIFFERENT diagnostic/recovery command to continue finishing the task."
                     )
                 } else {
                     format!(
-                        "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times with identical arguments and no state change. Do NOT emit the same command/arguments again and do NOT re-read already-loaded files/skills. Keep reasoning concise, immediately switch to a materially different approach (different tool, target, or diagnostic step), OR stop calling tools and concisely explain the blocker to the user."
+                        "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times without resolving the issue. Do NOT emit the same command/arguments again, and do NOT stop the task while pending steps remain. Briefly diagnose what went wrong and IMMEDIATELY invoke a materially DIFFERENT command, tool, or workaround to continue executing the task."
                     )
                 };
                 last.content.push_str(&notice);
             }
-            if params.temperature < 0.55 {
-                params.temperature = 0.55;
+            // Shatter non-thinking induction-head copy locks (`<|Assistant|></think><|DSML|...>`)
+            // by activating a bounded micro-thinking turn (<=320 tok) while keeping `*has_tools = true`
+            // so the model diagnoses the failure and immediately emits a DIFFERENT tool call without
+            // interrupting the autonomous task!
+            if !params.thinking && params.max_tokens >= 128 && !params.json_strict {
+                params.thinking = true;
+                params.explicit_think_budget = Some((params.max_tokens / 3).clamp(48, 320));
+            } else if params.thinking && params.explicit_think_budget.is_none() {
+                params.explicit_think_budget = Some((params.max_tokens / 2).clamp(128, 512));
+            }
+            if params.temperature < 0.75 {
+                params.temperature = 0.75;
             }
             if params.top_p < 0.95 {
                 params.top_p = 0.95;
             }
-            // #155: top_k=1 forces exact greedy argmax, making the 0.55/0.95 diversification a no-op.
+            // #155: top_k=1 forces exact greedy argmax, making temperature/top_p diversification a no-op.
             if params.top_k == 1 {
                 params.top_k = 0;
             }
             metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
             metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
             eprintln!(
-                "[WenFeng CrossTurnLoopGuard] stage=pivot period={period} cycles={cycles} tools={tools}"
+                "[WenFeng CrossTurnLoopGuard] stage=pivot period={period} cycles={cycles} tools={tools} micro_think={}",
+                params.thinking
             );
         }
         CrossTurnLoopAction::Break { period, cycles, tools } => {
@@ -16341,7 +16476,7 @@ mod tests {
 
         // #115: genuine user mentioning time_context / time-context resets loop guard.
         let mut loop_msgs = vec![ChatMessage::text("user", "start")];
-        for k in 1..=5 {
+        for k in 1..=6 {
             let mut a = ChatMessage::text("assistant", "");
             a.dsml_calls = Some(format!(
                 "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">snap rdp6206{k}.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
@@ -16699,8 +16834,22 @@ mod tests {
         let p2_action = apply_cross_turn_tool_loop_guard(&mut p2_msgs, &mut p2_has_tools, &mut p2_params, &p2_metrics);
         assert!(matches!(p2_action, CrossTurnLoopAction::Pivot { period: 2, cycles: 3, .. }));
         assert_eq!(p2_params.top_k, 0, "Pivot must release exact-greedy top_k=1");
-        assert_eq!(p2_params.temperature, 0.55);
+        assert_eq!(p2_params.temperature, 0.75);
         assert_eq!(p2_params.top_p, 0.95);
+        assert!(!p2_params.thinking, "tiny max_tokens=32 skips micro-thinking");
+        // Production max_tokens>=128 activates bounded micro-thinking while keeping tools enabled!
+        let mut p2_mt_msgs = p2_msgs.clone();
+        let mut p2_mt_params = SamplingParams::normalized(
+            0.0, 0.9, 1, None, 4096, false, None, None, Vec::new(), &wenfeng_guard::ThinkingGuardConfig::default(),
+        );
+        p2_mt_params.has_tools = true;
+        let mut p2_mt_tools = true;
+        let p2_mt_act = apply_cross_turn_tool_loop_guard(&mut p2_mt_msgs, &mut p2_mt_tools, &mut p2_mt_params, &p2_metrics);
+        assert!(matches!(p2_mt_act, CrossTurnLoopAction::Pivot { period: 2, cycles: 3, .. }));
+        assert!(p2_mt_tools && p2_mt_params.has_tools, "Pivot must keep tools enabled for autonomous continuation");
+        assert!(p2_mt_params.thinking, "Pivot must activate micro-thinking to break non-thinking copy-head locks");
+        assert_eq!(p2_mt_params.explicit_think_budget, Some(320));
+        assert_eq!(p2_mt_params.temperature, 0.75);
         // Break also releases top_k=1 consistently.
         let mut brk_msgs = rdp_msgs.clone();
         let mut brk_params = SamplingParams::normalized(
@@ -16944,7 +17093,7 @@ mod tests {
         //    `Repeated tool call detected:\n- tool: pwsh\n- consecutive_calls: 5...`) AND
         //    >2 KB `<system-reminder>` blocks must NEVER reset WenFeng's CrossTurnLoopGuard!
         let mut harness_loop = vec![ChatMessage::text("user", "verify api")];
-        for k in 1..=5 {
+        for k in 1..=6 {
             if k == 2 {
                 harness_loop.push(ChatMessage::text(
                     "user",
@@ -16967,11 +17116,11 @@ mod tests {
             a.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">check_status</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
             harness_loop.push(a);
             harness_loop.push(ChatMessage::text("tool", "same output"));
-            if k == 4 {
-                assert!(matches!(detect_cross_turn_tool_loop(&harness_loop), CrossTurnLoopAction::Pivot { period: 1, cycles: 4, .. }));
+            if k == 4 || k == 5 {
+                assert!(matches!(detect_cross_turn_tool_loop(&harness_loop), CrossTurnLoopAction::Pivot { period: 1, cycles: c, .. } if c == k));
             }
         }
-        assert!(matches!(detect_cross_turn_tool_loop(&harness_loop), CrossTurnLoopAction::Break { period: 1, cycles: 5, .. }));
+        assert!(matches!(detect_cross_turn_tool_loop(&harness_loop), CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }));
         // Genuine human question starting with the same words still resets!
         let mut human_q = harness_loop.clone();
         human_q.push(ChatMessage::text("user", "Repeated tool call detected: why did this happen?"));
@@ -17020,8 +17169,8 @@ mod tests {
         poll_changed.push(ChatMessage::text("tool", r#"before: {"no":"20261230181403426105","status":"PAID","proc":"DONE"}"#));
         assert_eq!(detect_cross_turn_tool_loop(&poll_changed), CrossTurnLoopAction::None);
 
-        // 4) Period-4 immediate Break after 1 ignored Pivot (9 calls) AND immediate outlier-relapse
-        //    recovery when Pivot tweaks B -> B' inside the tail-4 window (A,B,C,D,A,B,C,D,A,B',C,D):
+        // 4) Period-4 gets 2 Micro-Thinking Pivot turns (8, 9 calls) before Break at 10 calls,
+        //    AND outlier-relapse recovery still catches A,B,C,D,A,B,C,D,A,B',C,D!
         let mut p4_9 = vec![ChatMessage::text("user", "check browser")];
         let p4_cmds = ["c1", "c2", "c3", "c4", "c1", "c2", "c3", "c4", "c1"];
         for cmd in p4_cmds {
@@ -17030,7 +17179,13 @@ mod tests {
             p4_9.push(a);
             p4_9.push(ChatMessage::text("tool", "none"));
         }
-        assert!(matches!(detect_cross_turn_tool_loop(&p4_9), CrossTurnLoopAction::Break { period: 4, .. }));
+        assert!(matches!(detect_cross_turn_tool_loop(&p4_9), CrossTurnLoopAction::Pivot { period: 4, .. }));
+        let mut p4_10 = p4_9.clone();
+        let mut a10 = ChatMessage::text("assistant", "");
+        a10.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">c2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+        p4_10.push(a10);
+        p4_10.push(ChatMessage::text("tool", "none"));
+        assert!(matches!(detect_cross_turn_tool_loop(&p4_10), CrossTurnLoopAction::Break { period: 4, .. }));
         // If turn 10 emits B' (novel), guard yields None; the VERY NEXT relapse (C) Pivots immediately, and D Breaks!
         let mut p4_rel = p4_9.clone();
         for (k, cmd) in ["c2_tweaked", "c3", "c4"].iter().enumerate() {
@@ -17085,5 +17240,74 @@ mod tests {
             legit_pair.push(ChatMessage::text("tool", format!("saved page_{page}.json")));
         }
         assert_eq!(detect_cross_turn_tool_loop(&legit_pair), CrossTurnLoopAction::None);
+
+        // 6) Regression for 2026-12-30 #1321 / #1347 / #1360 long-task false breaks:
+        //    a) Linear multi-stage long task (AAA -> BBB -> CCC -> DDD) has zero cyclic interleaving -> None!
+        let mut linear_task = vec![ChatMessage::text("user", "deploy full stack")];
+        for stage in ["stage_a", "stage_b", "stage_c", "stage_d"] {
+            for _ in 0..3 {
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">{stage}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+                linear_task.push(a);
+                linear_task.push(ChatMessage::text("tool", "Exit code: 0\nok"));
+            }
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&linear_task), CrossTurnLoopAction::None);
+
+        //    b) Post-Break resume (`"继续"`) with brand-new command (`10738043` x2, #1347) must NOT
+        //       inherit pre-Break stale tool history and trigger Break!
+        let mut resumed_new = vec![ChatMessage::text("user", "setup win55")];
+        for (i, cmd) in ["old_a", "old_a", "old_a", "old_a", "old_b", "old_b", "old_a", "old_a", "old_c", "old_d", "old_d"].iter().enumerate() {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">{cmd}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            resumed_new.push(a);
+            resumed_new.push(ChatMessage::text("tool", if i < 9 { "Exit code: 0\nok" } else { "Exit code: 1\nerr" }));
+        }
+        // Even BEFORE Break (#1321): switching to `old_d` x2 must NOT trigger Section 2 Break!
+        assert_eq!(detect_cross_turn_tool_loop(&resumed_new), CrossTurnLoopAction::None);
+        // After a plain-text Break summary + user `"继续"` + brand-new command x2 (#1347) -> None!
+        resumed_new.push(ChatMessage::text("assistant", "Previous step stalled; switching to global pip installation next."));
+        resumed_new.push(ChatMessage::text("user", "继续"));
+        for _ in 0..2 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">new_pip_install</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            resumed_new.push(a);
+            resumed_new.push(ChatMessage::text("tool", "Exit code: 0\ninstalling..."));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&resumed_new), CrossTurnLoopAction::None);
+        // True post-Break relapse into `old_a` right after `"继续"` is STILL caught!
+        let mut resumed_relapse = vec![ChatMessage::text("user", "setup win55")];
+        for _ in 0..5 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">old_a</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            resumed_relapse.push(a);
+            resumed_relapse.push(ChatMessage::text("tool", "Exit code: 1\nerr"));
+        }
+        resumed_relapse.push(ChatMessage::text("assistant", "Previous step stalled after 5 identical failed attempts; please advise."));
+        resumed_relapse.push(ChatMessage::text("user", "继续"));
+        for _ in 0..4 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">old_a</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            resumed_relapse.push(a);
+            resumed_relapse.push(ChatMessage::text("tool", "Exit code: 1\nerr"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&resumed_relapse), CrossTurnLoopAction::Pivot { period: 1, .. }));
+
+        //    c) Exit-code-0 long-task command with actively changing text output (growing logs)
+        //       must NEVER break at 5 calls; steady exit-0 polling gets 6/9 runway!
+        let mut growing_log = vec![ChatMessage::text("user", "watch build")];
+        let stages = ["compiling core", "compiling net", "compiling serve", "compiling cli", "linking bin", "running unit tests", "packaging"];
+        for st in stages {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">tail_build_log</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            growing_log.push(a);
+            growing_log.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {st}")));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&growing_log), CrossTurnLoopAction::None);
+
+        //    d) `classify_tool_feedback`: a succeeded (`Exit code: 0`) command reading error logs
+        //       that mention `"exit code 1"` in their body must classify as succeeded, NOT failed!
+        let log_read = "Reading /var/log/app.log\nline 1\nline 2\nline 3\n2026-12-30 previous child exited with code 1\nline 5\nline 6\nline 7\nExit code: 0";
+        assert_eq!(classify_tool_feedback(log_read), (true, false, false));
     }
 }
