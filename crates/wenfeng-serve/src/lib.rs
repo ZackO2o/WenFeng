@@ -5817,6 +5817,11 @@ fn summarize_dsml_tool_names(dsml_slices: &[&str]) -> String {
 /// etc.) + the exact image filename requested by the preceding tool call/output (#159).
 /// Genuine human statements mentioning a filename (`"rdp62061-click-arrow.png is blank."`,
 /// `"Please inspect rdp62061-click-arrow.png"`) return `false` so they still reset the loop guard.
+///
+/// Matching is whitespace- and case-tolerant so real client paths such as
+/// `File: C:\Users\me\Screenshot 2026-12-30 at 14.35.12.png` and Windows/macOS case
+/// differences still correlate; prose still fails because the *whole* remaining caption must
+/// match a filename actually present in the preceding tool output/DSML.
 fn has_matching_tool_image_filename(user_text: &str, tool_text: &str, asst_dsml: Option<&str>) -> bool {
     const EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"];
     const ASCII_WRAPPERS: [&str; 12] = [
@@ -5869,14 +5874,19 @@ fn has_matching_tool_image_filename(user_text: &str, tool_text: &str, asst_dsml:
     let path_tok = s
         .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | ']' | '(' | ')' | '<' | '>' | '·'))
         .trim();
-    if path_tok.is_empty() || path_tok.chars().any(char::is_whitespace) {
+    if path_tok.is_empty() {
         return false;
     }
     let base = path_tok.rsplit(['/', '\\']).next().unwrap_or(path_tok);
     let base_low = base.to_ascii_lowercase();
-    base.len() >= 5
-        && EXTS.iter().any(|e| base_low.ends_with(e))
-        && (tool_text.contains(base) || asst_dsml.is_some_and(|d| d.contains(base)))
+    if base.len() < 5 || !EXTS.iter().any(|e| base_low.ends_with(e)) {
+        return false;
+    }
+    // Compare case-insensitively: Windows/macOS paths are case-preserving but case-insensitive,
+    // and clients sometimes normalise screenshot filenames to lower case.
+    let tool_low = tool_text.to_ascii_lowercase();
+    let dsml_low = asst_dsml.map(str::to_ascii_lowercase);
+    tool_low.contains(&base_low) || dsml_low.as_deref().is_some_and(|d| d.contains(&base_low))
 }
 
 /// Recognizes synthetic `role: "user"` image follow-ups injected right after a `role: "tool"`
@@ -16307,6 +16317,53 @@ mod tests {
             let mut rdp_q = rdp_wrapped.clone();
             rdp_q.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} {human_img_stmt}"), sample_imgs.clone()));
             assert_eq!(detect_cross_turn_tool_loop(&rdp_q), CrossTurnLoopAction::None, "human statement must reset: {human_img_stmt}");
+        }
+
+        // #159 follow-up: real client paths may contain spaces (macOS screenshots) or differ in
+        // case from the tool output; the tightened whole-caption match must stay whitespace- and
+        // case-tolerant while genuine human statements about those files still reset.
+        let wrapped_loop = |tool_path: &str, caption: &str| -> Vec<ChatMessage> {
+            let mut m = vec![ChatMessage::text("user", "Log into RDP")];
+            for _ in 0..4 {
+                let mut a1 = ChatMessage::text("assistant", "");
+                a1.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">click_arrow</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+                m.push(a1);
+                m.push(ChatMessage::text("tool", "ok"));
+                let mut a2 = ChatMessage::text("assistant", "");
+                a2.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">{tool_path}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                m.push(a2);
+                m.push(ChatMessage::text("tool", format!("loaded {tool_path}")));
+                m.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} {caption}"), sample_imgs.clone()));
+            }
+            m
+        };
+        let spaced_path = "C:\\Users\\me\\Screenshot 2026-12-30 at 14.35.12.png";
+        for (tool_path, caption) in [
+            (spaced_path, format!("File: {spaced_path}")),
+            (spaced_path, spaced_path.to_string()),
+            ("my screen.png", "File: my screen.png".to_string()),
+            ("HyattToken\\runtime\\RDP62061-Click-Arrow.PNG", "File: HyattToken\\runtime\\rdp62061-click-arrow.png".to_string()),
+            ("HyattToken\\runtime\\RDP62061-Click-Arrow.PNG", "rdp62061-click-arrow.png".to_string()),
+        ] {
+            let m = wrapped_loop(tool_path, &caption);
+            assert!(
+                matches!(detect_cross_turn_tool_loop(&m), CrossTurnLoopAction::Break { period: 2, cycles: 4, .. }),
+                "wrapper/bare caption with spaces or case differences must still correlate: {caption}"
+            );
+        }
+        for human_spaced in [
+            "Why is Screenshot 2026-12-30 at 14.35.12.png blank?",
+            "Screenshot 2026-12-30 at 14.35.12.png is blank.",
+            "Please inspect Screenshot 2026-12-30 at 14.35.12.png",
+        ] {
+            let m = wrapped_loop(spaced_path, human_spaced);
+            assert_eq!(
+                detect_cross_turn_tool_loop(&m),
+                CrossTurnLoopAction::None,
+                "human statement about a spaced filename must reset: {human_spaced}"
+            );
         }
 
         // #151 & #152: WENFENG_REQ_LOG writes JSONL cleanly, auto-rotates at max_log_bytes, and surfaces I/O errors.
