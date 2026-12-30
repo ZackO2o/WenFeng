@@ -6263,7 +6263,32 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
     (false, failed, timed_out)
 }
 
-/// Folds ALL ASCII digit runs and standalone `>=8`-char mixed hex IDs/UUIDs into `#` and
+/// Returns the byte length of a canonical `8-4-4-4-12` hex UUID starting at `start`, when the
+/// token is standalone (not followed by another alphanumeric byte).
+fn uuid_token_len(bytes: &[u8], start: usize) -> Option<usize> {
+    const GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
+    let mut p = start;
+    for (gi, &g) in GROUPS.iter().enumerate() {
+        if gi > 0 {
+            if bytes.get(p) != Some(&b'-') {
+                return None;
+            }
+            p += 1;
+        }
+        let seg = bytes.get(p..p + g)?;
+        if !seg.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        p += g;
+    }
+    if bytes.get(p).is_some_and(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(p - start)
+}
+
+/// Folds ALL ASCII digit runs and standalone `>=8`-char mixed hex IDs/UUIDs (including canonical
+/// `8-4-4-4-12` UUIDs, whose 4-char groups are shorter than the generic hex run rule) into `#` and
 /// normalizes whitespace. Used ONLY by the conservative skeleton-cycle guard (Section 4 of
 /// `detect_cross_turn_tool_loop`), never weakening `#114` short numeric iteration in Sections 1-2.
 fn normalize_all_digits_sig(s: &str) -> String {
@@ -6274,6 +6299,17 @@ fn normalize_all_digits_sig(s: &str) -> String {
     let mut in_ws = false;
     while i < bytes.len() && out.len() < 2048 {
         let b = bytes[i];
+        // Fold canonical UUIDs as one token before the generic hex-run rule: their 4-char groups
+        // are shorter than 8 bytes and real v4 UUIDs vary their hex letters between cycles, so
+        // otherwise the skeleton differs every turn and Section 4 never matches (#181).
+        if b.is_ascii_hexdigit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            if let Some(len) = uuid_token_len(bytes, i) {
+                out.push('#');
+                i += len;
+                in_ws = false;
+                continue;
+            }
+        }
         // Fold standalone >=8-char mixed hex tokens (UUID segments, random temp IDs/hashes like `a3f9c2d1`)
         // without touching normal English/code identifiers (which lack digits or contain non-hex letters).
         if b.is_ascii_hexdigit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
@@ -17478,6 +17514,41 @@ mod tests {
                         assert!(matches!(detect_cross_turn_tool_loop(&p3_drift), CrossTurnLoopAction::Pivot { period: 3, cycles: c, .. } if c == cyc));
                     } else if cyc == 5 {
                         assert!(matches!(detect_cross_turn_tool_loop(&p3_drift), CrossTurnLoopAction::Break { period: 3, cycles: 5, .. }));
+                    }
+                }
+            }
+        }
+        // #181: canonical 8-4-4-4-12 UUIDs (whose 4-char hex groups are shorter than the generic
+        // >=8-char hex run rule and vary in letters between cycles) must still fold to the same
+        // skeleton, so real-UUID p3 drift Pivots at 3 cycles and Breaks at 5.
+        assert_eq!(
+            normalize_all_digits_sig("id a1b2c3d4-e5f0-4a7b-8c9d-0123456789ab ok"),
+            normalize_all_digits_sig("id b2c3d4e5-f6a1-4b8c-9d0e-123456789abc ok")
+        );
+        let mut p3_uuid = vec![ChatMessage::text("user", "verify remote service")];
+        let uuids = [
+            "a1b2c3d4-e5f0-4a7b-8c9d-0123456789ab",
+            "b2c3d4e5-f6a1-4b8c-9d0e-123456789abc",
+            "c3d4e5f6-a7b2-4c9d-0e1f-23456789abcd",
+            "d4e5f6a7-b8c3-4d0e-1f2a-3456789abcde",
+            "e5f6a7b8-c9d4-4e1f-2a3b-456789abcdef",
+        ];
+        for (cyc, uuid) in uuids.iter().enumerate() {
+            let cyc = cyc + 1;
+            for (leg, (pad, tag)) in [(pad_a, "check_proc"), (pad_b, "check_log"), (pad_c, "check_http")].iter().enumerate() {
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Write-Host '{tag} round={cyc} id={uuid}'; {pad}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                p3_uuid.push(a);
+                p3_uuid.push(ChatMessage::text("tool", format!("Exit code: 0\n{tag} round={cyc} id={uuid}: status=WAITING")));
+                if leg == 2 {
+                    if cyc == 2 {
+                        assert_eq!(detect_cross_turn_tool_loop(&p3_uuid), CrossTurnLoopAction::None);
+                    } else if cyc == 3 {
+                        assert!(matches!(detect_cross_turn_tool_loop(&p3_uuid), CrossTurnLoopAction::Pivot { period: 3, cycles: 3, .. }), "real UUID p3 drift must Pivot at 3 cycles");
+                    } else if cyc == 5 {
+                        assert!(matches!(detect_cross_turn_tool_loop(&p3_uuid), CrossTurnLoopAction::Break { period: 3, cycles: 5, .. }), "real UUID p3 drift must Break at 5 cycles");
                     }
                 }
             }
