@@ -6229,8 +6229,10 @@ const TIMEOUT_HEAD_MARKERS: [&str; 18] = [
 
 /// Zero-allocation check whether the first sentence of a lowercased timeout-like header reads as
 /// documentation/policy prose (`Timed out after 30s is the default…`, `Timed out: requests are
-/// retried twice.`, `命令超时：默认 30 秒`). Inspects only the first sentence so multi-sentence
-/// events like `Connection timed out. The host is down.` stay matched (#195/#199).
+/// retried twice.`, `Deadline exceeded: retry twice.`, `命令超时：默认 30 秒`). Inspects only the
+/// first sentence so multi-sentence events like `Connection timed out. The host is down.` stay
+/// matched, and uses policy phrases rather than bare event words (`retry later`, `config reload
+/// failed`, `setting up connection` remain real timeouts) (#195/#199/#203).
 fn timeout_head_is_prose(head: &str) -> bool {
     let mut end = head.len();
     let mut chars = head.char_indices().peekable();
@@ -6247,9 +6249,10 @@ fn timeout_head_is_prose(head: &str) -> bool {
     }
     let sentence = &head[..end];
     const DOC_CUES: [&str; 25] = [
-        " is ", " are ", " was ", " were ", " should ", " must ", "default", "policy", "retried",
-        "retries", "retry ", "configured", "config", "setting", "expected", "默认", "策略",
-        "配置", "设置", "预期", "超时时间", "重试两次", "重试策略", "重试次数", "说明",
+        " is ", " are ", " was ", " were ", " should be ", " must be ", "default", "policy",
+        "retried", "retries", "retry twice", "configured", "configuration", "settings", "expected",
+        "默认", "策略", "配置", "设置", "预期", "超时时间", "重试两次", "重试策略", "重试次数",
+        "说明",
     ];
     DOC_CUES.iter().any(|cue| sentence.contains(cue))
 }
@@ -6568,14 +6571,16 @@ fn has_numeric_progress_marker(text: &str) -> bool {
 }
 
 /// Zero-allocation detector for paging intent in a raw DSML tool call. Recognizes unambiguous
-/// paging words (`page`/`pages`/`pageno`/`pagenum`/`offset`/`cursor`/`batch`/`chunk`/`paging`)
-/// on word boundaries, plus common pagination parameter names (`start`/`limit`/`skip`/`after`/
-/// `before`/`next`/`since`/`until`/`p`) strictly in parameter-key position (DSML `name="..."`,
-/// URL query `?k=`/`&k=`, JSON key `"k":`, or `--k=` flag for `len >= 4`) so command prose and
-/// quoted GUI labels like `Click-Arrow -Title "Start"` never qualify (#193/#200).
+/// paging words (`page`/`pages`/`pageno`/`pagenum`/`pageIndex`/`pageNumber`/`pageSize`/`perPage`/
+/// `pageToken`/`nextPageToken`/`offset`/`cursor`/`batch`/`chunk`/`paging`) on word boundaries,
+/// plus common pagination parameter names (`start`/`limit`/`skip`/`after`/`before`/`next`/`since`/
+/// `until`/`p`) strictly in parameter-key position (DSML `name="..."`, URL query `?k=`/`&k=`,
+/// JSON key `"k":`, or `--k=` flag for `len >= 4`) so command prose and quoted GUI labels like
+/// `Click-Arrow -Title "Start"` never qualify (#193/#200/#204).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const KWS: [&[u8]; 9] = [
-        b"page", b"pages", b"pageno", b"pagenum", b"offset", b"cursor", b"batch", b"chunk",
+    const KWS: [&[u8]; 15] = [
+        b"page", b"pages", b"pageno", b"pagenum", b"pageindex", b"pagenumber", b"pagesize",
+        b"perpage", b"pagetoken", b"nextpagetoken", b"offset", b"cursor", b"batch", b"chunk",
         b"paging",
     ];
     const PARAM_KWS: [&[u8]; 9] = [
@@ -7050,8 +7055,12 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             };
             let mut leg_exact = vec![true; p];
             let mut all_same_out_exact = rev_sigs[n - p..n].iter().all(|t| !t.5.is_empty());
+            let mut all_same_out_skel = rev_sigs[n - p..n].iter().all(|t| !t.6.is_empty());
             let mut all_same_out_skel_lenient = true;
+            let mut all_have_prog = rev_sigs[n - p..n].iter().all(|t| t.7);
             let mut any_fail = rev_sigs[n - p..n].iter().any(|t| t.3 || t.4);
+            let mut exact_fail_cyc = 1usize;
+            let mut exact_fail_open = true;
             let mut cyc = 1usize;
             while n >= (cyc + 1) * p {
                 let ia = n - (cyc + 1) * p;
@@ -7070,15 +7079,25 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     break;
                 }
                 let mut next_same_exact = all_same_out_exact;
+                let mut next_same_skel = all_same_out_skel;
                 let mut next_fail = any_fail;
                 let stagnant = if p == 1 {
                     let cur = &rev_sigs[ia];
                     let tail = &rev_sigs[n - 1];
                     next_same_exact &= cur.5 == tail.5;
+                    next_same_skel &= cur.6 == tail.6;
+                    all_have_prog &= cur.7;
                     next_fail |= cur.3 || cur.4;
-                    // #180: For `p == 1`, require exact-stagnant or failing output so long scripts
-                    // with exit-0 numeric progress (`progress: 1/10..10/10`) stay on Section 1's runway.
-                    next_same_exact || next_fail
+                    if exact_fail_open && (next_same_exact || next_fail) {
+                        exact_fail_cyc = cyc + 1;
+                    } else {
+                        exact_fail_open = false;
+                    }
+                    // #180 + live p=1 digit-echoing loop: exact-stagnant/failing keeps (8, 12);
+                    // exit-0 skeleton-identical polling without progress markers gets (14, 18);
+                    // exit-0 scripts with explicit numeric progress (`progress: k/20`) stay None
+                    // through 23 turns and cap at (24, 30) so runaway 100-turn loops cannot bloat 1M!
+                    next_same_exact || next_fail || next_same_skel
                 } else {
                     let mut next_leg_exact = leg_exact.clone();
                     let mut next_same_skel_lenient = all_same_out_skel_lenient;
@@ -7121,29 +7140,36 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     break;
                 }
                 all_same_out_exact = next_same_exact;
+                all_same_out_skel = next_same_skel;
                 any_fail = next_fail;
                 cyc += 1;
             }
-            let (pivot_cyc, break_cyc) = if p == 1 {
-                (8usize, 12usize) // Substantial >=260B unchanged/failing polling: Pivot @ 8, Break @ 12
+            let (eff_cyc, pivot_cyc, break_cyc) = if p == 1 {
+                if exact_fail_cyc >= 8 {
+                    (exact_fail_cyc, 8usize, 12usize) // Unchanged/failing >=260B polling: Pivot @ 8, Break @ 12
+                } else if all_have_prog {
+                    (cyc, 24usize, 30usize) // Exit-0 numeric-progress >=260B script: cap @ 24/30 (#180 safe!)
+                } else {
+                    (cyc, 14usize, 18usize) // Exit-0 digit-echoing >=260B polling: Pivot @ 14, Break @ 18
+                }
             } else if p == 2 {
-                (4usize, 6usize) // Period-2 drift/wait-poll: Pivot @ 4 cyc (8 turns), Break @ 6 cyc (12 turns)
+                (cyc, 4usize, 6usize) // Period-2 drift/wait-poll: Pivot @ 4 cyc (8 turns), Break @ 6 cyc (12 turns)
             } else {
-                (3usize, 5usize) // Period-3..8 script drift (e.g. 555->794->628): Pivot @ 3 cyc, Break @ 5 cyc
+                (cyc, 3usize, 5usize) // Period-3..8 script drift (e.g. 555->794->628): Pivot @ 3 cyc, Break @ 5 cyc
             };
-            if cyc >= pivot_cyc {
+            if eff_cyc >= pivot_cyc {
                 let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|t| t.1).collect();
                 let tools = summarize_dsml_tool_names(&raw_tail);
-                return if cyc >= break_cyc {
+                return if eff_cyc >= break_cyc {
                     CrossTurnLoopAction::Break {
                         period: p,
-                        cycles: cyc,
+                        cycles: eff_cyc,
                         tools: format!("{tools} (unchanged polling)"),
                     }
                 } else {
                     CrossTurnLoopAction::Pivot {
                         period: p,
-                        cycles: cyc,
+                        cycles: eff_cyc,
                         tools: format!("{tools} (unchanged polling)"),
                     }
                 };
@@ -17586,6 +17612,26 @@ mod tests {
             }
             assert_eq!(detect_cross_turn_tool_loop(&dmsgs), CrossTurnLoopAction::None, "doc prose must stay neutral: {doc_body}");
         }
+        // #203: real timeout events containing common words (`retry later`, `config reload failed`,
+        // `setting up connection`, `must`/`should retry`) must stay timed_out.
+        for event in [
+            "Config snapshot 1\nTimed out: retry later\nStatus: OK",
+            "Config snapshot 1\nDeadline exceeded: retry after 5s\nStatus: OK",
+            "Config snapshot 1\nTimed out: config reload failed\nStatus: OK",
+            "Config snapshot 1\nTimed out: setting up connection\nStatus: OK",
+            "Config snapshot 1\nTimed out: must retry after reconnect\nStatus: OK",
+            "Config snapshot 1\nTimed out: should retry\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(event), (false, true, true), "real timeout event must stay timed_out: {event}");
+        }
+        let mut retry_later_msgs = vec![ChatMessage::text("user", "Run the check")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            retry_later_msgs.push(a);
+            retry_later_msgs.push(ChatMessage::text("tool", "Config snapshot 1\nTimed out: retry later\nStatus: OK"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&retry_later_msgs), CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }));
         // #163: telemetry only counts/logs offered tool names.
         let offered = vec!["get_weather".to_string()];
         let unoffered = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"SECRET_USER_TOKEN_123\"><｜DSML｜ parameter name=\"p\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
@@ -17667,6 +17713,24 @@ mod tests {
                 assert!(matches!(detect_cross_turn_tool_loop(&poll_msgs), CrossTurnLoopAction::Pivot { period: 1, cycles: 8, .. }));
             } else if step == 12 {
                 assert!(matches!(detect_cross_turn_tool_loop(&poll_msgs), CrossTurnLoopAction::Break { period: 1, cycles: 12, .. }));
+            }
+        }
+        // Live p=1 >=260B counter-drifting script echoing its own counter with Exit code 0:
+        // stays None through 13 turns (preserving #180's 10-turn progress runway), Pivots @ 14, Breaks @ 18!
+        let mut echo_poll = vec![ChatMessage::text("user", "monitor remote runner")];
+        for step in 1..=18usize {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Write-Host 'round={step}'; {body_pad}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            echo_poll.push(a);
+            echo_poll.push(ChatMessage::text("tool", format!("Exit code: 0\nround={step} elapsed={step}s status=WAITING")));
+            if step == 10 || step == 13 {
+                assert_eq!(detect_cross_turn_tool_loop(&echo_poll), CrossTurnLoopAction::None);
+            } else if step == 14 {
+                assert!(matches!(detect_cross_turn_tool_loop(&echo_poll), CrossTurnLoopAction::Pivot { period: 1, cycles: 14, .. }));
+            } else if step == 18 {
+                assert!(matches!(detect_cross_turn_tool_loop(&echo_poll), CrossTurnLoopAction::Break { period: 1, cycles: 18, .. }));
             }
         }
         // Any real state transition in tool output immediately resets the polling streak!
@@ -17802,6 +17866,10 @@ mod tests {
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?p=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?start=10&limit=10&since=2026-12-01&until=2026-12-31</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\" string=\"true\">{\"after\": \"tok-2\"}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"pageSize\" string=\"false\">10</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"pageToken\" string=\"true\">tok-1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"nextPageToken\" string=\"true\">tok-2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"perPage\" string=\"false\">25</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
         ] {
             assert!(has_paging_call_context(paging_call), "paging call must qualify: {paging_call}");
         }
@@ -17865,6 +17933,10 @@ mod tests {
             ("<｜DSML｜ parameter name=\"limit\" string=\"false\">10</｜DSML｜ parameter><｜DSML｜ parameter name=\"after\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "limit+after"),
             ("<｜DSML｜ parameter name=\"skip\" string=\"false\">{page_x}</｜DSML｜ parameter>", "skip"),
             ("<｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?p={page}</｜DSML｜ parameter>", "url?p"),
+            ("<｜DSML｜ parameter name=\"pageSize\" string=\"false\">{page_x}</｜DSML｜ parameter>", "pageSize"),
+            ("<｜DSML｜ parameter name=\"pageToken\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "pageToken"),
+            ("<｜DSML｜ parameter name=\"nextPageToken\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "nextPageToken"),
+            ("<｜DSML｜ parameter name=\"perPage\" string=\"false\">{page_x}</｜DSML｜ parameter>", "perPage"),
         ] {
             let mut paging = vec![ChatMessage::text("user", "Process the pages.")];
             for page in 1..=6usize {
