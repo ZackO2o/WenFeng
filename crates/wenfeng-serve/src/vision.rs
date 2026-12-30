@@ -791,64 +791,109 @@ pub fn decode_rgb8(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     crate::img_decode::decode_image_rgb8(bytes)
 }
 
+#[inline]
+fn bicubic_weight(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1.0 {
+        (1.5 * ax - 2.5) * ax * ax + 1.0
+    } else if ax < 2.0 {
+        ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Precomputes normalized 1D filter taps matching PIL `Image.Resampling.BICUBIC`
+/// (Catmull-Rom `a = -0.5` with support widened by `max(1.0, scale)` on downscale for
+/// sharp anti-aliased fine-print OCR preservation without box-filter over-blur).
+fn build_bicubic_taps(src_len: usize, dst_len: usize) -> (Vec<(usize, usize)>, Vec<f32>) {
+    let scale = (src_len as f32) / (dst_len as f32);
+    let filter_scale = scale.max(1.0);
+    let inv_fs = 1.0 / filter_scale;
+    let support = 2.0 * filter_scale;
+    let mut ranges = Vec::with_capacity(dst_len);
+    let mut weights = Vec::with_capacity(dst_len * ((2.0 * support).ceil() as usize + 2));
+    for d in 0..dst_len {
+        let center = (d as f32 + 0.5) * scale - 0.5;
+        let left = (center - support).floor().max(0.0) as usize;
+        let right = (center + support).ceil().min((src_len - 1) as f32) as usize;
+        let w_start = weights.len();
+        let mut w_sum = 0.0f32;
+        for s in left..=right {
+            let w = bicubic_weight((s as f32 - center) * inv_fs);
+            weights.push(w);
+            w_sum += w;
+        }
+        if w_sum.abs() > 1e-12 {
+            let inv = 1.0 / w_sum;
+            for w in &mut weights[w_start..] {
+                *w *= inv;
+            }
+        } else if !weights[w_start..].is_empty() {
+            weights[w_start] = 1.0;
+        }
+        ranges.push((left, weights.len() - w_start));
+    }
+    (ranges, weights)
+}
+
 fn resize_rgb8(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
     if sw == dw && sh == dh {
         return src.to_vec();
     }
-    let mut dst = vec![0u8; dw * dh * 3];
-    let scale_x = (sw as f32) / (dw as f32);
-    let scale_y = (sh as f32) / (dh as f32);
-    let box_x = scale_x > 1.5;
-    let box_y = scale_y > 1.5;
-    for y in 0..dh {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return vec![0u8; dw * dh * 3];
+    }
+    // Pass 1: Horizontal (sw, sh) -> (dw, sh) in f32
+    let (x_ranges, x_weights) = build_bicubic_taps(sw, dw);
+    let mut tmp = vec![0.0f32; dw * sh * 3];
+    for y in 0..sh {
+        let src_row = y * sw * 3;
+        let tmp_row = y * dw * 3;
+        let mut w_off = 0usize;
         for x in 0..dw {
-            if box_x || box_y {
-                let x0 = ((x as f32) * scale_x).floor() as usize;
-                let x1 = ((((x + 1) as f32) * scale_x).ceil() as usize).min(sw).max(x0 + 1);
-                let y0 = ((y as f32) * scale_y).floor() as usize;
-                let y1 = ((((y + 1) as f32) * scale_y).ceil() as usize).min(sh).max(y0 + 1);
-                let mut acc = [0u32; 3];
-                let mut cnt = 0u32;
-                for sy in y0..y1 {
-                    for sx in x0..x1 {
-                        let off = (sy * sw + sx) * 3;
-                        acc[0] += src[off] as u32;
-                        acc[1] += src[off + 1] as u32;
-                        acc[2] += src[off + 2] as u32;
-                        cnt += 1;
-                    }
-                }
-                let d = (y * dw + x) * 3;
-                dst[d] = ((acc[0] + cnt / 2) / cnt) as u8;
-                dst[d + 1] = ((acc[1] + cnt / 2) / cnt) as u8;
-                dst[d + 2] = ((acc[2] + cnt / 2) / cnt) as u8;
-            } else {
-                let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
-                let fy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
-                let x0 = fx.floor() as usize;
-                let y0 = fy.floor() as usize;
-                let x1 = (x0 + 1).min(sw - 1);
-                let y1 = (y0 + 1).min(sh - 1);
-                let wx = fx - (x0 as f32);
-                let wy = fy - (y0 as f32);
-                let w00 = (1.0 - wx) * (1.0 - wy);
-                let w10 = wx * (1.0 - wy);
-                let w01 = (1.0 - wx) * wy;
-                let w11 = wx * wy;
-                let p00 = (y0 * sw + x0) * 3;
-                let p10 = (y0 * sw + x1) * 3;
-                let p01 = (y1 * sw + x0) * 3;
-                let p11 = (y1 * sw + x1) * 3;
-                let d = (y * dw + x) * 3;
-                for c in 0..3 {
-                    let v = w00 * (src[p00 + c] as f32)
-                        + w10 * (src[p10 + c] as f32)
-                        + w01 * (src[p01 + c] as f32)
-                        + w11 * (src[p11 + c] as f32);
-                    dst[d + c] = v.round().clamp(0.0, 255.0) as u8;
-                }
+            let (left, count) = x_ranges[x];
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            for k in 0..count {
+                let w = x_weights[w_off + k];
+                let off = src_row + (left + k) * 3;
+                r += w * (src[off] as f32);
+                g += w * (src[off + 1] as f32);
+                b += w * (src[off + 2] as f32);
             }
+            w_off += count;
+            let d = tmp_row + x * 3;
+            tmp[d] = r;
+            tmp[d + 1] = g;
+            tmp[d + 2] = b;
         }
+    }
+    // Pass 2: Vertical (dw, sh) -> (dw, dh) -> u8
+    let (y_ranges, y_weights) = build_bicubic_taps(sh, dh);
+    let mut dst = vec![0u8; dw * dh * 3];
+    let mut w_off = 0usize;
+    for y in 0..dh {
+        let (top, count) = y_ranges[y];
+        let dst_row = y * dw * 3;
+        for x in 0..dw {
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            for k in 0..count {
+                let w = y_weights[w_off + k];
+                let off = ((top + k) * dw + x) * 3;
+                r += w * tmp[off];
+                g += w * tmp[off + 1];
+                b += w * tmp[off + 2];
+            }
+            let d = dst_row + x * 3;
+            dst[d] = r.round().clamp(0.0, 255.0) as u8;
+            dst[d + 1] = g.round().clamp(0.0, 255.0) as u8;
+            dst[d + 2] = b.round().clamp(0.0, 255.0) as u8;
+        }
+        w_off += count;
     }
     dst
 }
@@ -1243,5 +1288,50 @@ mod tests {
                 .contains("raw image bytes")
         );
         let _ = srv.join();
+    }
+
+    #[test]
+    fn test_resize_rgb8_bicubic_preserves_fine_print_strokes() {
+        // 1. Uniform canvas stays exact (weights normalized to 1.0)
+        let solid = vec![180u8; 64 * 48 * 3];
+        let solid_out = resize_rgb8(&solid, 64, 48, 42, 31);
+        assert_eq!(solid_out.len(), 42 * 31 * 3);
+        assert!(solid_out.iter().all(|&v| v == 180));
+
+        // 2. High-contrast 2px black strokes on white background at 1.51x downscale (216-dpi document regime)
+        // must remain sharply resolved (distinct dark troughs & bright peaks, never blurred flat).
+        let (sw, sh) = (151usize, 151usize);
+        let (dw, dh) = (100usize, 100usize);
+        let mut img = vec![255u8; sw * sh * 3];
+        for y in 20..130 {
+            for &col in &[30usize, 31, 40, 41, 50, 51] {
+                let off = (y * sw + col) * 3;
+                img[off] = 0;
+                img[off + 1] = 0;
+                img[off + 2] = 0;
+            }
+        }
+        let out = resize_rgb8(&img, sw, sh, dw, dh);
+        let mid_y = 50usize;
+        let row_luma: Vec<u8> = (15..42).map(|x| out[(mid_y * dw + x) * 3]).collect();
+        let min_luma = *row_luma.iter().min().unwrap();
+        let max_luma = *row_luma.iter().max().unwrap();
+        assert!(min_luma < 80, "2px dark strokes must stay dark at 1.51x downscale, got min={min_luma}");
+        assert!(max_luma > 240, "white gaps between strokes must stay crisp, got max={max_luma}");
+
+        // 3. 1.25x downscale (previously unprefiltered bilinear) preserves 1px black stroke cleanly.
+        let mut thin = vec![255u8; 125 * 40 * 3];
+        for y in 0..40 {
+            let off = (y * 125 + 62) * 3;
+            thin[off] = 0;
+            thin[off + 1] = 0;
+            thin[off + 2] = 0;
+        }
+        let thin_out = resize_rgb8(&thin, 125, 40, 100, 32);
+        let thin_min = (45..55).map(|x| thin_out[(16 * 100 + x) * 3]).min().unwrap();
+        assert!(thin_min < 160, "1px stroke straddling pixels at 1.25x must retain strong contrast, got min={thin_min}");
+        let thin_centered = resize_rgb8(&thin, 125, 40, 101, 32);
+        let thin_cmin = (45..56).map(|x| thin_centered[(16 * 101 + x) * 3]).min().unwrap();
+        assert!(thin_cmin < 80, "center-aligned 1px stroke at 1.24x must stay dark, got min={thin_cmin}");
     }
 }

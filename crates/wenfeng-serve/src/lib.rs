@@ -5596,17 +5596,8 @@ fn has_time_payload(text: &str) -> bool {
         {
             return true;
         }
-        // H:MM or HH:MM
+        // H:MM (also matches HH:MM at i+1)
         if digit(i) && b.get(i + 1) == Some(&b':') && digit(i + 2) && digit(i + 3) {
-            return true;
-        }
-        if i + 5 <= b.len()
-            && digit(i)
-            && digit(i + 1)
-            && b[i + 2] == b':'
-            && digit(i + 3)
-            && digit(i + 4)
-        {
             return true;
         }
     }
@@ -5637,10 +5628,7 @@ fn has_time_payload(text: &str) -> bool {
 /// Bare time-context prefixes (including Markdown heading / newline / bracketed context wrappers)
 /// are only treated as automated when followed by an actual timestamp (#138/#143).
 fn starts_with_timestamped_context(tr: &str) -> bool {
-    const PREFIXES: [&str; 8] = [
-        "time-context:",
-        "time_context:",
-        "Time context:",
+    const PREFIXES: [&str; 5] = [
         "Current time:",
         "current time:",
         "Current time ",
@@ -5758,9 +5746,24 @@ fn loop_digit_run_is_volatile(bytes: &[u8], start: usize, end: usize) -> bool {
         0
     };
     let year_ok = len == 4 && ((date_left && left_run <= 2) || (date_right && right_run <= 2));
+    // Require a 4-digit year neighbor or a 3-part date chain (`YYYY-MM-DD`, `12-30-26`) so
+    // 2-part ranges/ratios (`rows 1-10..1-12`, `batch 1/10..1/12`, `pages 10-20`) stay distinct!
+    let prev_date_chain = date_left
+        && left_run <= 2
+        && start >= left_run + 3
+        && matches!(bytes[start - left_run - 2], b'-' | b'/')
+        && bytes[start - left_run - 3].is_ascii_digit();
+    let next_date_chain = date_right
+        && right_run <= 2
+        && end + right_run + 2 < bytes.len()
+        && matches!(bytes[end + right_run + 1], b'-' | b'/')
+        && bytes[end + right_run + 2].is_ascii_digit();
     let short_date_ok = len == 2
-        && (date_left || date_right)
-        && (date_left && date_right || prev == Some(b'-') || prev == Some(b'/'));
+        && ((date_left && date_right)
+            || (date_left && left_run == 4)
+            || (date_right && right_run == 4)
+            || prev_date_chain
+            || next_date_chain);
     if year_ok || short_date_ok {
         return true;
     }
@@ -5926,7 +5929,7 @@ fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>
     }
     // Any question mark means a human question (consistent with every other wrapper below):
     // captions such as `[image] this looks blank, why?` must reset the guard (#173).
-    if tr.contains('?') || tr.contains('？') {
+    if tr.contains('?') || tr.contains('？') || tr.len() > 256 {
         return false;
     }
     let low = tr.to_ascii_lowercase();
@@ -5934,32 +5937,59 @@ fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>
         return true;
     }
     // #185: Bracketed wrappers (`[image]`, `[screenshot: /tmp/rdp.png]`, `[tool]`) are synthetic
-    // only when the bracket is the whole caption or a path/simple ack follows `]`. Bracketed human
-    // statements (`[image] this looks blank.`, `[tool] the output looks wrong.`) reset the guard!
+    // only when properly closed, the bracket interior itself holds no human prose, and anything
+    // after `]` is empty, a path, or a simple ack. Unclosed `[image...` or prose inside/after `]`
+    // (`[image: this table is wrong, re-read row 5]`, `[image] this looks blank.`) resets the guard!
     let mut bracket_after: Option<&str> = None;
-    if low.starts_with("[image") || low.starts_with("[screenshot") || low.starts_with("[tool") {
-        let Some(close) = tr.find(']') else {
-            return true;
-        };
-        let after = tr[close + 1..].trim();
-        if after.is_empty() {
-            return true;
+    for tag in ["[image", "[screenshot", "[tool"] {
+        if low.starts_with(tag) {
+            let Some(close) = tr.find(']') else {
+                return false;
+            };
+            let inner = tr[tag.len()..close]
+                .trim()
+                .trim_start_matches(|c: char| matches!(c, ':' | '：' | '-' | '—' | '·' | '#'))
+                .trim();
+            if !inner.is_empty() {
+                let inner_low = inner.to_ascii_lowercase();
+                let inner_ok = inner.bytes().all(|b| b.is_ascii_digit())
+                    || SIMPLE_ACKS.contains(&inner_low.as_str())
+                    || (!inner.chars().any(char::is_whitespace)
+                        && (inner.contains('/')
+                            || inner.contains('\\')
+                            || inner.contains('.')
+                            || inner_low.starts_with("http")));
+                if !inner_ok {
+                    // Allow spaced image filename inside `[image: Screen Shot.png]` only if it matches tool output.
+                    let base = inner.rsplit(['/', '\\']).next().unwrap_or(inner);
+                    let base_low = base.to_ascii_lowercase();
+                    let matches_tool = base.len() >= 5
+                        && EXTS.iter().any(|e| base_low.ends_with(e))
+                        && (tool_text.to_ascii_lowercase().contains(&base_low)
+                            || asst_dsml.is_some_and(|d| d.to_ascii_lowercase().contains(&base_low)));
+                    if !matches_tool {
+                        return false;
+                    }
+                }
+            }
+            let after = tr[close + 1..].trim();
+            if after.is_empty() {
+                return true;
+            }
+            bracket_after = Some(after);
+            break;
         }
-        bracket_after = Some(after);
     }
-    if tr.len() > 256 {
-        return false;
-    }
-    let mut s = tr
-        .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '<' | '>' | '"' | '\'' | '`'))
-        .trim();
     let mut had_wrapper = false;
-    if let Some(after) = bracket_after {
-        s = after
+    let mut s = if let Some(after) = bracket_after {
+        had_wrapper = true;
+        after
+            .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '<' | '>' | '"' | '\'' | '`'))
+            .trim()
+    } else {
+        let mut s = tr
             .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '<' | '>' | '"' | '\'' | '`'))
             .trim();
-        had_wrapper = true;
-    } else {
         let s_low = s.to_ascii_lowercase();
         for pfx in ASCII_WRAPPERS {
             if s_low.starts_with(pfx) {
@@ -5977,7 +6007,8 @@ fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>
                 }
             }
         }
-    }
+        s
+    };
     if had_wrapper {
         s = s
             .trim()
@@ -6189,7 +6220,10 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
     if let Some(&last_line) = non_empty.last() {
         let (lz, lnz) = scan_exit_code_slice(last_line);
         if lz && !lnz {
-            return (true, false, false);
+            let head_nz = non_empty.iter().take(3).any(|l| scan_exit_code_slice(l).1);
+            if !head_nz {
+                return (true, false, false);
+            }
         }
     }
     if let Some(&first_line_ne) = non_empty.first() {
@@ -6216,28 +6250,11 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
     if exit_zero && !exit_nonzero {
         return (true, false, false);
     }
-    let tr_low = low.trim_start();
-    let first_line = tr_low.lines().next().unwrap_or("");
-    let timeout_marker = low.contains("timed out")
-        || low.contains("command timeout")
-        || low.contains("execution timeout")
-        || low.contains("timeout after")
-        || low.contains("timeout exceeded")
-        || low.contains("exceeded timeout")
-        || low.contains("deadline exceeded")
-        || low.contains("etimedout")
-        || low.contains("i/o timeout")
-        || text.contains("命令超时")
-        || text.contains("执行超时")
-        || text.contains("请求超时")
-        || text.contains("连接超时")
-        || text.contains("等待超时")
-        || text.contains("已超时")
-        || text.contains("超时退出");
-    // #170/#182/#183: Check first 3 / last 3 non-empty lines for timeout markers (without bare
-    // `"timeout"` so doc prose like `Timeout after 30s is the default...` stays neutral unless
-    // error-prefixed) plus common prefixed network timeouts (`ssh:`, `curl:`, `dial tcp`, `ETIMEDOUT`).
-    const TIMEOUT_MARKERS: [&str; 18] = [
+    let first_line = non_empty.first().copied().unwrap_or("");
+    // #170/#182/#183: Unified timeout markers (without bare `"timeout"` so doc prose like
+    // `Timeout after 30s is the default...` stays neutral unless error-prefixed) plus common
+    // prefixed network timeouts (`ssh:`, `curl:`, `dial tcp`, `ETIMEDOUT`).
+    const TIMEOUT_HEAD_MARKERS: [&str; 18] = [
         "command timed out",
         "timed out",
         "command timeout",
@@ -6257,6 +6274,10 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         "已超时",
         "超时退出",
     ];
+    let timeout_marker = TIMEOUT_HEAD_MARKERS.iter().any(|m| low.contains(m))
+        || ["timeout after", "timeout exceeded", "exceeded timeout", "i/o timeout"]
+            .iter()
+            .any(|m| low.contains(m));
     let timeout_head = non_empty.iter().enumerate().any(|(idx, line)| {
         if !(idx < 3 || idx + 3 >= non_empty.len()) {
             return false;
@@ -6270,12 +6291,16 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
                 break;
             }
         }
-        TIMEOUT_MARKERS.iter().any(|m| head.starts_with(m)) || (err_pfx && head.starts_with("timeout"))
+        TIMEOUT_HEAD_MARKERS.iter().any(|m| head.starts_with(m))
+            || (err_pfx && head.starts_with("timeout"))
     });
-    let first_line_timeout_event = first_line.contains("connection timed out")
-        || first_line.contains("operation timed out")
-        || first_line.contains("i/o timeout")
-        || first_line.contains("etimedout");
+    const FIRST_LINE_TIMEOUT_EVENTS: [&str; 4] = [
+        "connection timed out",
+        "operation timed out",
+        "i/o timeout",
+        "etimedout",
+    ];
+    let first_line_timeout_event = FIRST_LINE_TIMEOUT_EVENTS.iter().any(|m| first_line.contains(m));
     let timed_out = timeout_marker && (timeout_head || first_line_timeout_event || exit_nonzero);
 
     const FAILURE_WORDS: &[&str] = &[
@@ -6303,21 +6328,21 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         }
         false
     });
-    let first_line_net_err = first_line.contains("command failed")
-        || first_line.contains("connection refused")
-        || first_line.contains("permission denied")
-        || first_line.contains("connection reset")
-        || first_line.contains("econnreset")
-        || first_line.contains("econnrefused")
-        || first_line.contains("connection timed out")
-        || first_line.contains("operation timed out")
-        || first_line.contains("i/o timeout")
-        || first_line.contains("etimedout")
-        || first_line.contains("enotfound")
-        || first_line.contains("eai_again")
-        || first_line.contains("econnaborted")
-        || first_line.contains("broken pipe")
-        || first_line.contains("hang up");
+    const FIRST_LINE_NET_ERRS: [&str; 11] = [
+        "command failed",
+        "connection refused",
+        "permission denied",
+        "connection reset",
+        "econnreset",
+        "econnrefused",
+        "enotfound",
+        "eai_again",
+        "econnaborted",
+        "broken pipe",
+        "hang up",
+    ];
+    let first_line_net_err =
+        first_line_timeout_event || FIRST_LINE_NET_ERRS.iter().any(|m| first_line.contains(m));
     let head_err = prefixed_error || (text.len() <= 512 && first_line_net_err);
     let failed = timed_out || exit_nonzero || head_err;
     (false, failed, timed_out)
@@ -6539,20 +6564,33 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
     let mut pending_out_sig = String::new();
     let mut pending_out_skel = String::new();
     let mut pending_out_prog = false;
+    let record_tool_out = |text: &str, ok: bool, fail: bool, to: bool,
+                               p_ok: &mut bool, p_fail: &mut bool, p_to: &mut bool,
+                               p_sig: &mut String, p_skel: &mut String, p_prog: &mut bool| {
+        *p_ok |= ok;
+        *p_fail |= fail;
+        *p_to |= to;
+        if !text.trim().is_empty() {
+            if !p_sig.is_empty() {
+                p_sig.push('|');
+                p_skel.push('|');
+            }
+            p_sig.push_str(&fnv1a_hash8(&normalize_loop_sig(text)));
+            p_skel.push_str(&fnv1a_hash8(&normalize_all_digits_sig(text)));
+            *p_prog |= !fail && !to && has_numeric_progress_marker(text);
+        }
+    };
     for idx in (0..messages.len()).rev() {
         let m = &messages[idx];
         match m.role.as_str() {
             "system" | "developer" => continue,
             "tool" => {
                 let (ok, fail, to) = classify_tool_feedback(&m.content);
-                pending_ok |= ok;
-                pending_fail |= fail;
-                pending_to |= to;
-                if pending_out_sig.is_empty() && !m.content.trim().is_empty() {
-                    pending_out_sig = fnv1a_hash8(&normalize_loop_sig(&m.content));
-                    pending_out_skel = fnv1a_hash8(&normalize_all_digits_sig(&m.content));
-                    pending_out_prog = !fail && !to && has_numeric_progress_marker(&m.content);
-                }
+                record_tool_out(
+                    &m.content, ok, fail, to,
+                    &mut pending_ok, &mut pending_fail, &mut pending_to,
+                    &mut pending_out_sig, &mut pending_out_skel, &mut pending_out_prog,
+                );
                 continue;
             }
             "user"
@@ -6563,20 +6601,17 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 let tr = m.content.trim();
                 if tr.starts_with("<tool_result") || tr.starts_with("<tool_response") {
                     let (ok, fail, to) = classify_tool_feedback(tr);
-                    pending_ok |= ok;
-                    pending_fail |= fail;
-                    pending_to |= to;
-                    if pending_out_sig.is_empty() {
-                        pending_out_sig = fnv1a_hash8(&normalize_loop_sig(tr));
-                        pending_out_skel = fnv1a_hash8(&normalize_all_digits_sig(tr));
-                        pending_out_prog = !fail && !to && has_numeric_progress_marker(tr);
-                    }
+                    record_tool_out(
+                        tr, ok, fail, to,
+                        &mut pending_ok, &mut pending_fail, &mut pending_to,
+                        &mut pending_out_sig, &mut pending_out_skel, &mut pending_out_prog,
+                    );
                 }
                 continue;
             }
             "assistant" => {
                 let turn_to = pending_to;
-                let turn_fail = pending_to || (pending_fail && !pending_ok);
+                let turn_fail = pending_to || pending_fail;
                 let turn_ok = pending_ok && !turn_fail;
                 let turn_out_sig = std::mem::take(&mut pending_out_sig);
                 let turn_out_skel = std::mem::take(&mut pending_out_skel);
@@ -6683,23 +6718,18 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         if matched < p.min(3) {
             continue;
         }
-        let tail_start = n - 1 - matched;
+        let tail_start = n - p - matched;
         let tail_all_ok = rev_sigs[tail_start..n].iter().all(|t| t.2);
         let tail_any_fail = rev_sigs[tail_start..n].iter().any(|t| t.3 || t.4);
-        let all_same_out_skel = (0..matched).all(|k| {
-            let a = &rev_sigs[n - 1 - k].6;
-            let b = &rev_sigs[n - 1 - p - k].6;
-            a.is_empty() || b.is_empty() || a == b
-        });
-        // #171: Numeric-only progress (`progress: 1/10`..`9/10`) folds to the same `out_skel` but
-        // has distinct `out_sig` (which preserves short numbers while folding timestamps/IDs).
+        // #171: Numeric-only progress (`progress: 1/10`..`9/10`) has distinct `out_sig` (which
+        // preserves short numbers while folding timestamps/IDs), strictly refining `out_skel`.
         let all_same_out_sig = (0..matched).all(|k| {
             let a = &rev_sigs[n - 1 - k].5;
             let b = &rev_sigs[n - 1 - p - k].5;
             a.is_empty() || b.is_empty() || a == b
         });
         let (min_matched, break_matched) = if p == 1 {
-            if tail_all_ok && !tail_any_fail && (!all_same_out_sig || !all_same_out_skel) {
+            if tail_all_ok && !tail_any_fail && !all_same_out_sig {
                 (13usize, 17usize) // Explicit exit-0 with changing output: Pivot @ 14, Break @ 18
             } else if tail_all_ok && !tail_any_fail {
                 (5usize, 8usize) // Explicit exit-0 steady polling: Pivot @ 6, Break @ 9
@@ -6707,7 +6737,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 (3usize, 5usize) // Failing/unchanged repeat: Micro-Think Pivot @ 4 & 5, Break @ 6
             }
         } else if p == 2 {
-            if tail_all_ok && !tail_any_fail && (!all_same_out_sig || !all_same_out_skel) {
+            if tail_all_ok && !tail_any_fail && !all_same_out_sig {
                 (8usize, 12usize) // Explicit exit-0 changing output: Pivot @ 5 cyc, Break @ 7 cyc
             } else {
                 (4usize, 6usize) // Micro-Think Pivot @ 3 cyc (6,7 calls), Break @ 4 cyc (8 calls)
@@ -6886,7 +6916,6 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             }
             let mut leg_exact = vec![true; p];
             let mut all_same_out_exact = rev_sigs[n - p..n].iter().all(|t| !t.5.is_empty());
-            let mut all_same_out_skel = rev_sigs[n - p..n].iter().all(|t| !t.6.is_empty());
             let mut all_same_out_skel_lenient = true;
             let mut any_fail = rev_sigs[n - p..n].iter().any(|t| t.3 || t.4);
             let mut cyc = 1usize;
@@ -6906,59 +6935,61 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 if !skel_ok {
                     break;
                 }
-                let mut next_leg_exact = leg_exact.clone();
                 let mut next_same_exact = all_same_out_exact;
-                let mut next_same_skel = all_same_out_skel;
-                let mut next_same_skel_lenient = all_same_out_skel_lenient;
                 let mut next_fail = any_fail;
-                let mut drifting_numeric_progress = false;
-                for j in 0..p {
-                    let cur = &rev_sigs[ia + j];
-                    let tail = &rev_sigs[n - p + j];
-                    next_leg_exact[j] &= cur.0 == tail.0;
-                    next_same_exact &= cur.5 == tail.5;
-                    next_same_skel &= cur.6 == tail.6;
-                    next_same_skel_lenient &= cur.6.is_empty() || tail.6.is_empty() || cur.6 == tail.6;
-                    next_fail |= cur.3 || cur.4;
-                    // #186: A non-substantial drifting leg whose exact output changes across cycles
-                    // AND carries explicit pagination/progress markers (`Page 1: 1 item` -> `Page 2: 1 item`,
-                    // `1/10` -> `2/10`) is advancing through pages, NOT unchanged GUI polling!
-                    if !all_substantial
-                        && !next_leg_exact[j]
-                        && !cur.5.is_empty()
-                        && !tail.5.is_empty()
-                        && cur.5 != tail.5
-                        && cur.7
-                        && tail.7
-                    {
-                        drifting_numeric_progress = true;
-                    }
-                }
-                // #172/#180/#186: Progressing output on ANY leg means this is NOT unchanged polling.
-                // For `p == 1`, require exact-stagnant or failing output (`next_same_exact || next_fail`)
-                // so long scripts with exit-0 numeric progress (`progress: 1/10..10/10`) are never
-                // folded into unchanged polling and fall through to Section 1's (13, 17) runway.
                 let stagnant = if p == 1 {
+                    let cur = &rev_sigs[ia];
+                    let tail = &rev_sigs[n - 1];
+                    next_same_exact &= cur.5 == tail.5;
+                    next_fail |= cur.3 || cur.4;
+                    // #180: For `p == 1`, require exact-stagnant or failing output so long scripts
+                    // with exit-0 numeric progress (`progress: 1/10..10/10`) stay on Section 1's runway.
                     next_same_exact || next_fail
                 } else {
-                    !(drifting_numeric_progress && !next_fail)
+                    let mut next_leg_exact = leg_exact.clone();
+                    let mut next_same_skel_lenient = all_same_out_skel_lenient;
+                    let mut drifting_numeric_progress = false;
+                    for j in 0..p {
+                        let cur = &rev_sigs[ia + j];
+                        let tail = &rev_sigs[n - p + j];
+                        next_leg_exact[j] &= cur.0 == tail.0;
+                        next_same_exact &= cur.5 == tail.5;
+                        next_same_skel_lenient &= cur.6.is_empty() || tail.6.is_empty() || cur.6 == tail.6;
+                        next_fail |= cur.3 || cur.4;
+                        // #186: A non-substantial drifting leg whose exact output changes across cycles
+                        // AND carries explicit pagination/progress markers (`Page 1: 1 item` -> `Page 2: 1 item`,
+                        // `1/10` -> `2/10`) is advancing through pages, NOT unchanged GUI polling!
+                        if !all_substantial
+                            && !next_leg_exact[j]
+                            && !cur.5.is_empty()
+                            && !tail.5.is_empty()
+                            && cur.5 != tail.5
+                            && cur.7
+                            && tail.7
+                        {
+                            drifting_numeric_progress = true;
+                        }
+                    }
+                    let ok = !(drifting_numeric_progress && !next_fail)
                         && (next_same_skel_lenient || next_fail)
                         && (next_leg_exact.iter().any(|&e| e)
                             || next_same_exact
-                            || (all_substantial && (next_same_skel || next_fail)))
+                            || all_substantial);
+                    if ok {
+                        leg_exact = next_leg_exact;
+                        all_same_out_skel_lenient = next_same_skel_lenient;
+                    }
+                    ok
                 };
                 if !stagnant {
                     break;
                 }
-                leg_exact = next_leg_exact;
                 all_same_out_exact = next_same_exact;
-                all_same_out_skel = next_same_skel;
-                all_same_out_skel_lenient = next_same_skel_lenient;
                 any_fail = next_fail;
                 cyc += 1;
             }
             let (pivot_cyc, break_cyc) = if p == 1 {
-                (8usize, 12usize) // Substantial >=160B unchanged/digit-echo polling: Pivot @ 8, Break @ 12
+                (8usize, 12usize) // Substantial >=260B unchanged/failing polling: Pivot @ 8, Break @ 12
             } else if p == 2 {
                 (4usize, 6usize) // Period-2 drift/wait-poll: Pivot @ 4 cyc (8 turns), Break @ 6 cyc (12 turns)
             } else {
@@ -7039,7 +7070,7 @@ fn apply_cross_turn_tool_loop_guard(
                 }
                 params.thinking = true;
                 params.explicit_think_budget = Some((params.max_tokens / 3).clamp(48, 320));
-            } else if params.thinking && params.explicit_think_budget.is_none() {
+            } else if params.thinking && params.explicit_think_budget.is_none() && params.max_tokens >= 128 {
                 params.explicit_think_budget = Some((params.max_tokens / 2).clamp(128, 512));
             }
             if params.temperature < 0.75 {
@@ -17767,5 +17798,65 @@ mod tests {
         assert!(matches!(mt2_act, CrossTurnLoopAction::Pivot { period: 3, cycles: 3, .. }));
         assert!(mt2_params.thinking && mt2_tools && mt2_params.has_tools);
         assert!(mt2_msgs[1].reasoning_content.is_none(), "2nd micro-think Pivot must clear prior reasoning_content to preserve 100% KV cache hit");
+    }
+
+    #[test]
+    fn test_cross_turn_loop_guard_p1_edge_cases() {
+        // 1. 2-part ranges & ratios stay distinct while full dates still fold to `#`.
+        assert_ne!(normalize_loop_sig("read rows 1-10"), normalize_loop_sig("read rows 1-12"));
+        assert_ne!(normalize_loop_sig("process batch 1/10"), normalize_loop_sig("process batch 1/12"));
+        assert_ne!(normalize_loop_sig("pages 10-20"), normalize_loop_sig("pages 21-30"));
+        assert_eq!(normalize_loop_sig("log 2026-12-30 ok"), normalize_loop_sig("log 2026-12-31 ok"));
+        assert_eq!(normalize_loop_sig("log 12-30-26 ok"), normalize_loop_sig("log 12-31-26 ok"));
+
+        // 2. Bracketed prose & unclosed `[image...` reset the guard; machine tags remain synthetic.
+        assert!(is_synthetic_image_caption("[image]", "saved /tmp/a.png", None));
+        assert!(is_synthetic_image_caption("[image: /tmp/a.png]", "saved /tmp/a.png", None));
+        assert!(is_synthetic_image_caption("[screenshot #1]", "saved /tmp/a.png", None));
+        assert!(!is_synthetic_image_caption("[image: this table is wrong, re-read row 5]", "saved /tmp/a.png", None));
+        assert!(!is_synthetic_image_caption("[image unclosed caption", "saved /tmp/a.png", None));
+
+        // 3. Last-line exit-0 symmetry: header non-zero exit code is not erased by trailing exit-0 text.
+        assert_eq!(classify_tool_feedback("Exit code: 1\nchild process returned exit code 0"), (false, true, false));
+        assert_eq!(classify_tool_feedback("ok\nExit code: 0"), (true, false, false));
+
+        // 4. Parallel tool calls: sibling failure is not masked by sibling exit-0, and changing
+        //    first tool output is not hidden by a constant second tool output.
+        let dsml_par = "<｜DSML｜ calls><｜DSML｜ invoke name=\"check\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">poll_status</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        let mut par_fail = vec![ChatMessage::text("user", "run checks")];
+        for _ in 0..4 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(dsml_par.into());
+            par_fail.push(a);
+            par_fail.push(ChatMessage::text("tool", "Exit code: 0\nservice A healthy"));
+            par_fail.push(ChatMessage::text("tool", "Exit code: 1\nservice B failed"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&par_fail), CrossTurnLoopAction::Pivot { period: 1, .. }));
+
+        let mut par_prog = vec![ChatMessage::text("user", "run checks")];
+        for i in 1..=7 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(dsml_par.into());
+            par_prog.push(a);
+            par_prog.push(ChatMessage::text("tool", format!("Exit code: 0\nprocessed step {i} of 10")));
+            par_prog.push(ChatMessage::text("tool", "Exit code: 0\nheartbeat steady"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&par_prog), CrossTurnLoopAction::None);
+
+        // 5. Pivot on small max_tokens (< 128) with thinking=true must NOT set think budget > max_tokens.
+        let mut small_params = SamplingParams::normalized(
+            0.0, 0.9, 0, None, 64, true, None, None, Vec::new(), &wenfeng_guard::ThinkingGuardConfig::default(),
+        );
+        small_params.has_tools = true;
+        let mut small_tools = true;
+        let mut small_msgs = par_fail.clone();
+        let act = apply_cross_turn_tool_loop_guard(
+            &mut small_msgs,
+            &mut small_tools,
+            &mut small_params,
+            &crate::scheduler::ServerMetrics::default(),
+        );
+        assert!(matches!(act, CrossTurnLoopAction::Pivot { .. }));
+        assert_eq!(small_params.explicit_think_budget, None);
     }
 }

@@ -789,6 +789,7 @@ pub struct SlotLease {
     glp_inflight: Arc<[AtomicUsize; MAX_GLP_PROFILES]>,
     ultra_long_inflight: Arc<AtomicUsize>,
     is_ultra_long: bool,
+    prefix_cache_enabled: bool,
     pub slot_id: usize,
     pub prefix_match: PrefixMatch,
     pub guard: RequestThinkingGuard,
@@ -808,6 +809,9 @@ impl SlotLease {
     }
 
     pub fn commit_computed_prefix(&self, prompt_tokens: &[i32], computed_tokens: usize) -> (Option<i32>, bool) {
+        if !self.prefix_cache_enabled {
+            return (None, false);
+        }
         let mut p = self.pool.lock().unwrap();
         p.commit_computed_prefix_tagged_mm(
             self.slot_id,
@@ -821,6 +825,9 @@ impl SlotLease {
     }
 
     pub fn commit_computed_prefix_ex(&self, prompt_tokens: &[i32], computed_tokens: usize, save_snap: bool) -> (Option<i32>, bool) {
+        if !self.prefix_cache_enabled {
+            return (None, false);
+        }
         let mut p = self.pool.lock().unwrap();
         p.commit_computed_prefix_tagged_mm(
             self.slot_id,
@@ -834,6 +841,9 @@ impl SlotLease {
     }
 
     pub fn commit_short_prefix(&self, prompt_tokens: &[i32]) -> Option<(i32, [(i32, i32); 5], usize)> {
+        if !self.prefix_cache_enabled {
+            return None;
+        }
         let mut p = self.pool.lock().unwrap();
         p.commit_short_prefix_tagged_mm(
             self.slot_id,
@@ -851,6 +861,9 @@ impl SlotLease {
     }
 
     pub fn commit_tail_prefix(&self, computed_prefix: &[i32]) -> Option<(i32, [(i32, i32); 5], usize)> {
+        if !self.prefix_cache_enabled {
+            return None;
+        }
         let mut p = self.pool.lock().unwrap();
         p.commit_tail_prefix_tagged_mm(
             self.slot_id,
@@ -862,6 +875,9 @@ impl SlotLease {
     }
 
     pub fn commit_exact_replay(&self, prompt_tokens: &[i32]) -> Option<(i32, [(i32, i32); 5], usize)> {
+        if !self.prefix_cache_enabled {
+            return None;
+        }
         let mut p = self.pool.lock().unwrap();
         p.commit_exact_replay_tagged_mm(
             self.slot_id,
@@ -873,6 +889,9 @@ impl SlotLease {
     }
 
     pub fn reattach_prefix_if_better(&mut self, prompt_tokens: &[i32], allow_bridge: bool) -> Result<Option<PrefixMatch>, &'static str> {
+        if !self.prefix_cache_enabled {
+            return Ok(None);
+        }
         let mut p = self.pool.lock().unwrap();
         let res = p.reattach_prefix_if_better_tagged_mm(
             self.slot_id,
@@ -890,6 +909,9 @@ impl SlotLease {
     }
 
     pub fn attach_fork_swa_snap(&self, fork_tokens: usize) -> Option<i32> {
+        if !self.prefix_cache_enabled {
+            return None;
+        }
         let mut p = self.pool.lock().unwrap();
         p.attach_fork_swa_snap_tagged(self.slot_id, fork_tokens, self.plugin.swa_tag)
     }
@@ -2488,10 +2510,14 @@ impl BatchScheduler {
         let _ = self.reap_expired_states();
         let est_pages = state_pin_pages_for_tokens(prompt_tokens.len().max(1));
         let deadline = Instant::now() + Duration::from_secs(q_secs);
-        let (slot_id, prefix_match) = {
+        let (slot_id, prefix_match, prefix_cache_enabled) = {
             let mut p = self.kv_pool.lock().unwrap();
             let mut wait_guard: Option<WaitingGuard<'_>> = None;
             let mut prio_guard: Option<PriorityWaitGuard<'_>> = None;
+            // Diagnostic toggle (`WENFENG_PREFIX_CACHE=0`, default ON): disables prefix attach,
+            // lazy reattach, and all prefix/replay commits per request while keeping Vision DP active (#85).
+            let use_prefix_cache = allow_prefix_cache
+                && std::env::var("WENFENG_PREFIX_CACHE").as_deref() != Ok("0");
             loop {
                 let now = Instant::now();
                 let free_pages = p.free_pages();
@@ -2524,10 +2550,6 @@ impl BatchScheduler {
                 }
                 if my_turn && ultra_long_ok {
                     if let Some(sid) = p.alloc_slot() {
-                        // Diagnostic toggle (`WENFENG_PREFIX_CACHE=0`, default ON): disables
-                        // prefix/KV reuse per request while keeping Vision DP & all other paths active (#85).
-                        let use_prefix_cache = allow_prefix_cache
-                            && std::env::var("WENFENG_PREFIX_CACHE").as_deref() != Ok("0");
                         let res = if use_prefix_cache {
                             p.attach_prefix_and_reserve_tagged_mm(
                                 sid,
@@ -2546,7 +2568,7 @@ impl BatchScheduler {
                                 }
                                 drop(prio_guard);
                                 self.slot_cv.notify_all();
-                                break (sid, pm);
+                                break (sid, pm, use_prefix_cache);
                             }
                             Err(e) => {
                                 // Release slot and wait on `slot_cv` if KV pages are temporarily full
@@ -2650,6 +2672,7 @@ impl BatchScheduler {
             glp_inflight: Arc::clone(&self.glp_inflight),
             ultra_long_inflight: Arc::clone(&self.ultra_long_inflight),
             is_ultra_long,
+            prefix_cache_enabled,
             slot_id,
             prefix_match,
             guard,
@@ -3796,5 +3819,36 @@ mod tests {
         assert!(sched.kv_pool.lock().unwrap().used_pages() >= 5);
         drop(export_lease);
         assert_eq!(sched.reap_expired_states(), 1);
+    }
+
+    #[test]
+    fn test_prefix_cache_disabled_blocks_reattach_and_commits() {
+        let sched = BatchScheduler::new(ServerConfig {
+            max_concurrency: 4,
+            max_kv_pages: 512,
+            ..ServerConfig::default()
+        });
+        let prompt: Vec<i32> = (1000..1000 + (PREFIX_BLOCK_TOKENS * 2 + 16) as i32).collect();
+        let sp = SamplingParams::normalized(
+            0.0, 1.0, 0, None, 16, false, None, None, Vec::new(), &ThinkingGuardConfig::default(),
+        );
+        // First request populates prefix cache normally.
+        let lease1 = sched.acquire_slot_tagged(&sp, &prompt, true, PluginBinding::default()).unwrap();
+        let (snap1, _) = lease1.commit_computed_prefix(&prompt, PREFIX_BLOCK_TOKENS * 2);
+        assert!(snap1.is_some());
+        assert!(lease1.commit_exact_replay(&prompt).is_some());
+        drop(lease1);
+
+        // Second request with allow_prefix_cache=false (same gating as WENFENG_PREFIX_CACHE=0)
+        // must neither attach, lazily reattach, nor commit any prefix/replay entries.
+        let mut lease2 = sched.acquire_slot_tagged(&sp, &prompt, false, PluginBinding::default()).unwrap();
+        assert_eq!(lease2.prefix_match.matched_tokens, 0);
+        assert!(lease2.reattach_prefix_if_better(&prompt, true).unwrap().is_none());
+        assert_eq!(lease2.commit_computed_prefix(&prompt, PREFIX_BLOCK_TOKENS * 2), (None, false));
+        assert_eq!(lease2.commit_computed_prefix_ex(&prompt, PREFIX_BLOCK_TOKENS, false), (None, false));
+        assert_eq!(lease2.commit_short_prefix(&prompt[..32]), None);
+        assert_eq!(lease2.commit_tail_prefix(&prompt[..PREFIX_BLOCK_TOKENS * 2 + 4]), None);
+        assert_eq!(lease2.commit_exact_replay(&prompt), None);
+        assert_eq!(lease2.attach_fork_swa_snap(PREFIX_BLOCK_TOKENS), None);
     }
 }

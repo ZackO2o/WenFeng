@@ -1905,11 +1905,21 @@ fn apply_reattach_with<T>(
     }
     job.readonly_kv_end = new_pm.readonly_kv_end;
     job.fork_snap_pos = new_pm.fork_snap_pos;
-    job.bridge_start_pos = new_pm.prefill_start_tokens.min(job.prompt_len.saturating_sub(1));
-    job.prefill_cursor = job.bridge_start_pos;
+    if new_pm.exact_hidden_replay && !job.prefill_only_state && new_pm.swa_snap_id.is_some() {
+        job.exact_replay_snap_id = new_pm.swa_snap_id;
+        job.bridge_start_pos = job.prompt_len;
+        job.prefill_cursor = job.prompt_len;
+    } else {
+        job.exact_replay_snap_id = None;
+        job.bridge_start_pos = new_pm.prefill_start_tokens.min(job.prompt_len.saturating_sub(1));
+        job.prefill_cursor = job.bridge_start_pos;
+    }
     let new_cur = job.prefill_cursor;
     job.vision_spans.retain(|(sp_start, sp_len, _)| {
         image_needs_vit_encoding(*sp_start, *sp_len, new_cur)
+    });
+    job.pending_vision_images.retain(|(sp_start, img)| {
+        image_needs_vit_encoding(*sp_start, img.total_llm_tokens(), new_cur)
     });
     Ok(())
 }
@@ -2943,6 +2953,7 @@ pub fn spawn_gpu_coordinator(
             let mut reattach_failed: Vec<(usize, String)> = Vec::new();
             for (idx, j) in active.iter_mut().enumerate() {
                 if !j.ready_to_decode
+                    && !j.prefill_only_state
                     && j.donor_leader_slot.is_none()
                     && !j.cancel.load(Ordering::Acquire)
                     && !j.reattach_checked
@@ -3363,6 +3374,7 @@ pub fn spawn_gpu_coordinator(
                 // Pass 2: lazily upgrade ONLY the ONE selected prefill job into SWA-Bridge
                 // so it promotes the permanent fork snapshot ONCE for all other waiting agents!
                 if !job.reattach_checked
+                    && !job.prefill_only_state
                     && job.prefill_cursor == job.bridge_start_pos
                     && job.prompt_len >= PREFIX_BLOCK_TOKENS * 2
                 {
@@ -3386,6 +3398,9 @@ pub fn spawn_gpu_coordinator(
                             exit_if_fatal_cluster_err("pass2_reattach", &e);
                             continue;
                         }
+                    }
+                    if job.exact_replay_snap_id.is_some() {
+                        continue;
                     }
                 }
                 let start = job.prefill_cursor;
@@ -3561,12 +3576,15 @@ pub fn spawn_gpu_coordinator(
                 }
                 let scfg = if is_last_chunk { job.next_sample_cfg() } else { SlotSampleCfg::default() };
                 let mut vis_err: Option<String> = None;
+                let mut vis_set = false;
                 if !job.vision_spans.is_empty() {
                     let (vis_rows, vis_bf16) =
                         collect_chunk_vision_inject(&job.vision_spans, start, end, HIDDEN_SIZE);
                     if !vis_rows.is_empty() {
                         if let Err(e) = engine.set_vision_inject_head(&vis_rows, &vis_bf16) {
                             vis_err = Some(e);
+                        } else {
+                            vis_set = true;
                         }
                     }
                 }
@@ -3597,6 +3615,9 @@ pub fn spawn_gpu_coordinator(
                             vis_err = Some(e);
                         }
                     }
+                }
+                if vis_err.is_some() && vis_set {
+                    let _ = engine.set_vision_inject_head(&[], &[]);
                 }
                 let _prefill_active_guard = if m >= 4096 {
                     metrics.active_prefills.fetch_add(1, Ordering::Relaxed);
@@ -3791,22 +3812,6 @@ pub fn spawn_gpu_coordinator(
                                             &pairs[..n_pairs],
                                         );
                                     }
-                                }
-                            } else if !job.prefill_only_state
-                                && job.prefix_target > 0
-                                && (job.prompt_len & 1) == 1
-                                && job.prompt_len > job.prefix_target + 2
-                                && start < job.prompt_len - 1
-                            {
-                                if let Some((tail_sid, pairs, n_pairs)) = job.lease.commit_tail_prefix(&job.history[..job.prompt_len - 1]) {
-                                    finish_prefix_snapshot_commit(
-                                        "prefill_last_chunk_tail_prefix",
-                                        &mut engine,
-                                        &kv_pool,
-                                        job.slot_id,
-                                        tail_sid,
-                                        &pairs[..n_pairs],
-                                    );
                                 }
                             }
                             if !job.prefill_only_state {
@@ -6611,6 +6616,37 @@ mod pld_tests {
         assert!(r3.is_ok());
         assert_eq!(order, vec!["sync_pt", "copy_kv", "load_snap"]);
         assert_eq!(job.prefill_cursor, 140);
+        assert_eq!(job.exact_replay_snap_id, None);
+
+        // Case 4: reattach returns Ok(Some) with exact_hidden_replay=true -> sets exact_replay_snap_id,
+        // advances prefill_cursor to full prompt_len (never prompt_len - 1), and prunes pending_vision_images.
+        let mut exact_pm = job.lease.prefix_match;
+        exact_pm.prefill_start_tokens = job.prompt_len;
+        exact_pm.swa_snap_id = Some(9);
+        exact_pm.exact_hidden_replay = true;
+        exact_pm.short_kv_copy_len = 0;
+        let fake_img = crate::vision::PreparedImage {
+            patches_bf16: Arc::new(Vec::new()),
+            n_vit_h: 2,
+            n_vit_w: 2,
+            n_llm_h: 1,
+            n_llm_w: 1,
+        };
+        job.pending_vision_images.push_back((10, fake_img));
+        order.clear();
+        let r4 = apply_reattach_with(
+            &mut job,
+            Ok(Some(exact_pm)),
+            &mut order,
+            |o, _, _| { o.push("sync_pt"); Ok(()) },
+            |o, _| { o.push("copy_kv"); Ok(()) },
+            |o, _, sid| { assert_eq!(sid, 9); o.push("load_snap"); Ok(()) },
+        );
+        assert!(r4.is_ok());
+        assert_eq!(order, vec!["sync_pt", "load_snap"]);
+        assert_eq!(job.exact_replay_snap_id, Some(9));
+        assert_eq!(job.prefill_cursor, job.prompt_len);
+        assert!(job.pending_vision_images.is_empty());
     }
 
     #[test]

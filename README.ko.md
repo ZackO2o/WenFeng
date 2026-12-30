@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.23.3</h1>
+<h1 align="center">WenFeng v1.23.4</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,11 +17,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.23.3-10b981?style=flat-square" alt="Release v1.23.3" />
+  <img src="https://img.shields.io/badge/release-v1.23.4-10b981?style=flat-square" alt="Release v1.23.4" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
-  <img src="https://img.shields.io/badge/Tests-286%2F286_PASS-3b82f6?style=flat-square" alt="286/286 Tests" />
+  <img src="https://img.shields.io/badge/Tests-289%2F289_PASS-3b82f6?style=flat-square" alt="289/289 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -29,7 +29,7 @@
 
 ## 작동 방식 한눈에 보기
 
-![WenFeng v1.23.3 — 작동 방식](assets/wenfeng_overview.jpg)
+![WenFeng v1.23.4 — 작동 방식](assets/wenfeng_overview.jpg)
 
 - **공식 가중치 바로 실행**: 무개조 **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (비전 및 189 GiB 조건부 메모리 포함)를 공식 Hugging Face `*.safetensors` 에서 직접 로드합니다. 변환 불필요, Python 코어 없음, 외부 Rust 크레이트 0개, **Worker 3노드 로컬 디스크 `0 GiB`**.
 - **100% 네이티브 무손실 &amp; 안전한 클럭 보호**: 기본 `--mode lossless` 로 정확도 저하 없이 동작하며, 4대 GPU를 **`<= 2,200 MHz`** 로 고정해 저온(`52–59°C`)으로 안정 구동합니다.
@@ -39,7 +39,7 @@
 
 ## 실측 속도 및 안정성
 
-![WenFeng v1.23.3 — 실측 속도 한눈에 보기](assets/wenfeng_performance.jpg)
+![WenFeng v1.23.4 — 실측 속도 한눈에 보기](assets/wenfeng_performance.jpg)
 
 **4&times; NVIDIA DGX Spark (GB10)** · **`<= 2,200 MHz` 고정** · 외부 트래픽을 차단한 로컬 환경(`127.0.0.1:8199`, `--mode lossless`) 실측 결과:
 
@@ -51,7 +51,7 @@
 | **긴 코드/문서 읽기 (콜드 입력)** | **`32K` `2.0초` · `131K` `7.7초` · `262K` `15.8초`** | 최대 **`17.0K tok/s`** 콜드 입력 속도, 캐시 재사용 시 **`6–21 ms`** 즉시 응답. |
 | **긴 문맥 정확도 &amp; 기억력** | **`16K–131K` 검색 `24/24` 통과 · `0` NaN/Inf** | 모든 깊이에서 100% 정확 회수, 원본과 일치하는 로그 우도 (`short 1.2957` / `32K 0.5546`). |
 | **4명 × 16K 동시 혼합 부하** | **총 `15.52초` · 최대 멈춤 `0.57초`** | `100%` 완료 및 끊김 없는 부드러운 스트리밍. |
-| **안정성 &amp; 하드웨어 보호** | **Xid `0` · 크래시 `0` · Swap `0 MiB`** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% 동일 재현, **`286/286`** 단위 · **`271/271`** 제로스필 CUDA 검증 통과. |
+| **안정성 &amp; 하드웨어 보호** | **Xid `0` · 크래시 `0` · Swap `0 MiB`** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% 동일 재현, **`289/289`** 단위 · **`271/271`** 제로스필 CUDA 검증 통과. |
 
 ---
 
@@ -63,7 +63,7 @@
 # 1. 공식 가중치를 Node 0 에만 다운로드 (Worker 는 0 GiB)
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 빌드 · 단위 테스트 (286/286) · SASS 감사 (271/271)
+# 2. 빌드 · 단위 테스트 (289/289) · SASS 감사 (271/271)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.23.3</h1>
+<h1 align="center">WenFeng v1.23.4</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -17,11 +17,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.23.3-10b981?style=flat-square" alt="Release v1.23.3" />
+  <img src="https://img.shields.io/badge/release-v1.23.4-10b981?style=flat-square" alt="Release v1.23.4" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
-  <img src="https://img.shields.io/badge/Tests-286%2F286_PASS-3b82f6?style=flat-square" alt="286/286 Tests" />
+  <img src="https://img.shields.io/badge/Tests-289%2F289_PASS-3b82f6?style=flat-square" alt="289/289 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -29,7 +29,7 @@
 
 ## How WenFeng Works
 
-![WenFeng v1.23.3 — How It Works](assets/wenfeng_overview.jpg)
+![WenFeng v1.23.4 — How It Works](assets/wenfeng_overview.jpg)
 
 - **Boot stock Hugging Face weights directly**: Runs the unmodified **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (text, 32-layer vision, and 189 GiB conditional memory) straight from official `*.safetensors`. No offline format conversion, no Python core, no external Rust crates, and **0 GiB model disk needed on Worker nodes**.
 - **100% native lossless &amp; hardware-safe by default**: Uses `--mode lossless` with zero accuracy-degrading quantization or pruning, and locks all 4 GPUs at **`<= 2,200 MHz`** to stay cool (`52–59°C`) and crash-free under sustained load.
@@ -39,7 +39,7 @@
 
 ## Real-World Speed &amp; Reliability
 
-![WenFeng v1.23.3 — Real-World Speed at a Glance](assets/wenfeng_performance.jpg)
+![WenFeng v1.23.4 — Real-World Speed at a Glance](assets/wenfeng_performance.jpg)
 
 Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in an isolated local environment (`127.0.0.1:8199`, zero external traffic, default `--mode lossless`):
 
@@ -51,7 +51,7 @@ Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in
 | **Reading Long Codebases (Cold Input)** | **`32K` in `2.0 s` · `131K` in `7.7 s` · `262K` in `15.8 s`** | Cold input throughput up to **`17.0K tok/s`**; repeat reads of cached prompts respond in **`6–21 ms`**. |
 | **Long-Context Accuracy** | **`24 / 24` recall (`16K–131K`) · `0` NaN/Inf** | Full long-context retrieval across every depth (`16K`, `32K`, `65K`, `131K`), exact native log-likelihood (`short 1.2957` / `32K 0.5546`). |
 | **4 Users × 16K Heavy Mixed Load** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion across all 4 simultaneous long-prompt streams with smooth, stall-free streaming. |
-| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` crashes · `0 MiB` swap** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% repeatable output, **`286/286`** unit tests PASS, **`271/271`** zero-spill CUDA kernels. |
+| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` crashes · `0 MiB` swap** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% repeatable output, **`289/289`** unit tests PASS, **`271/271`** zero-spill CUDA kernels. |
 
 ---
 
@@ -64,7 +64,7 @@ Requires **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibver
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. Build, run all 286 unit tests, and audit zero-spill CUDA kernels (271/271)
+# 2. Build, run all 289 unit tests, and audit zero-spill CUDA kernels (271/271)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

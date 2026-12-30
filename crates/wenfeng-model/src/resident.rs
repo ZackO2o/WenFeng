@@ -1162,32 +1162,35 @@ impl PagedKvPool {
         let total = prompt_tokens.len().max(1);
         let pin_blocks = if use_bridge { exact_blocks } else { best_snap_blocks };
         let matched_tokens = pin_blocks * PREFIX_BLOCK_TOKENS;
-        // Also check whether a newer exact sub-block tail snapshot exists beneath `best_snap_blocks`.
-        let mut best_tail_key: Option<(u64, usize)> = None;
-        if !use_bridge && best_snap_blocks > 0 && best_snap.is_some() && total > matched_tokens + 2 {
+        // Also check whether a newer exact full-prompt or even sub-block tail snapshot exists beneath `best_snap_blocks`.
+        let mut best_tail_key: Option<(u64, usize, bool)> = None;
+        if !use_bridge && best_snap_blocks > 0 && best_snap.is_some() && total >= matched_tokens {
             let parent_h = chain_hashes[best_snap_blocks - 1];
             for e in &self.short_prefixes {
                 let elen = e.tokens.len();
+                let is_exact = e.has_last_hidden && matched_tokens + elen == total;
+                let is_strict_even_tail = elen >= 2 && (elen & 1) == 0 && matched_tokens + elen < total;
                 if !e.tainted
                     && e.parent_hash == parent_h
                     && e.kv_salt == kv_salt
                     && e.swa_tag == swa_tag
-                    && matched_tokens + elen < total
+                    && (is_exact || is_strict_even_tail)
                     && e.mm_hash == range_mm_hash(matched_tokens, matched_tokens + elen, image_spans)
                     && prompt_tokens[matched_tokens..matched_tokens + elen] == e.tokens[..]
-                    && best_tail_key.map_or(true, |(_, bl)| elen > bl)
+                    && best_tail_key.map_or(true, |(_, bl, bex)| (is_exact && !bex) || (is_exact == bex && elen > bl))
                 {
-                    best_tail_key = Some((e.key, elen));
+                    best_tail_key = Some((e.key, elen, is_exact));
                 }
             }
         }
         let new_start = if use_bridge {
             (exact_blocks - SWA_BRIDGE_BLOCKS) * PREFIX_BLOCK_TOKENS
         } else {
-            best_snap_blocks * PREFIX_BLOCK_TOKENS + best_tail_key.map_or(0, |(_, tl)| tl)
+            best_snap_blocks * PREFIX_BLOCK_TOKENS + best_tail_key.map_or(0, |(_, tl, _)| tl)
         };
+        let upgraded_to_exact = best_tail_key.is_some_and(|(_, _, ex)| ex) && !cur_match.exact_hidden_replay;
         let upgraded_to_snap = !use_bridge && best_snap.is_some() && cur_match.swa_snap_id.is_none() && new_start >= cur_match.prefill_start_tokens;
-        if new_start <= cur_match.prefill_start_tokens && !upgraded_to_snap {
+        if new_start <= cur_match.prefill_start_tokens && !upgraded_to_snap && !upgraded_to_exact {
             return Ok(None);
         }
         // Temporarily pin target prefix blocks (and optional tail snapshot) BEFORE preflight eviction
@@ -1199,7 +1202,7 @@ impl PagedKvPool {
                 temp_pinned.push(h);
             }
         }
-        let temp_tail_key = if let Some((tk, _)) = best_tail_key {
+        let temp_tail_key = if let Some((tk, _, _)) = best_tail_key {
             if let Some(entry) = self.short_prefixes.iter_mut().find(|e| e.key == tk) {
                 entry.refcount += 1;
                 Some(tk)
