@@ -5879,6 +5879,87 @@ fn has_matching_tool_image_filename(user_text: &str, tool_text: &str, asst_dsml:
         && (tool_text.contains(base) || asst_dsml.is_some_and(|d| d.contains(base)))
 }
 
+/// Returns true when an image caption is a pure client/tool wrapper: a recognized marker by
+/// itself, or a marker followed only by a single path/URL/filename token (or an exact filename
+/// from the preceding tool output/DSML, which may contain spaces). Human prose that merely
+/// starts with the same words ("attached image is blank. What should I do?") returns false so it
+/// still resets the loop guard (#147/#159 follow-up).
+fn is_image_wrapper_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>) -> bool {
+    const ASCII_MARKERS: [&str; 7] = [
+        "image loaded",
+        "image from",
+        "attached image",
+        "here is the image",
+        "screenshot:",
+        "tool image",
+        "image:",
+    ];
+    const CJK_MARKERS: [&str; 4] = ["读取图片", "已读取图片", "图片:", "图片："];
+    const SIMPLE_ACKS: [&str; 6] = ["ok", "loaded", "done", "success", "ready", "saved"];
+    let low = tr.to_ascii_lowercase();
+    if matches!(low.as_str(), "image" | "screenshot") {
+        return true;
+    }
+    // Bracketed wrappers (`[image]`, `[screenshot ...]`, `[tool ...]`) are machine-shaped by
+    // convention and keep their pre-existing treatment.
+    if low.starts_with("[image") || low.starts_with("[screenshot") || low.starts_with("[tool") {
+        return true;
+    }
+    let mut rest_opt: Option<&str> = None;
+    for marker in ASCII_MARKERS {
+        if low.starts_with(marker) {
+            rest_opt = Some(&tr[marker.len()..]);
+            break;
+        }
+    }
+    if rest_opt.is_none() {
+        for marker in CJK_MARKERS {
+            if let Some(rest) = tr.strip_prefix(marker) {
+                rest_opt = Some(rest);
+                break;
+            }
+        }
+    }
+    let Some(raw) = rest_opt else {
+        return false;
+    };
+    let rest = raw
+        .trim()
+        .trim_start_matches(|c: char| matches!(c, ':' | '：' | ',' | '，' | ';' | '；' | '-' | '—' | '·'))
+        .trim();
+    let rest = rest
+        .trim_end_matches(|c: char| matches!(c, ']' | ')' | '}' | '.' | '。' | '!' | '！'))
+        .trim();
+    if rest.is_empty() {
+        return true;
+    }
+    // "image loaded from /tmp/a.png" / "attached image at /tmp/a.png".
+    let rest_path = ["from ", "at "]
+        .iter()
+        .find_map(|prefix| {
+            let low_rest = rest.to_ascii_lowercase();
+            low_rest.starts_with(prefix).then(|| rest[prefix.len()..].trim())
+        })
+        .unwrap_or(rest);
+    let low_rest = rest_path.to_ascii_lowercase();
+    if SIMPLE_ACKS.contains(&low_rest.as_str()) {
+        return true;
+    }
+    let single_token = !rest_path.chars().any(char::is_whitespace);
+    let path_like = single_token
+        && (rest_path.contains('/')
+            || rest_path.contains('\\')
+            || rest_path.contains('.')
+            || low_rest.starts_with("http"));
+    if path_like {
+        return true;
+    }
+    // A filename containing spaces that exactly matches the preceding tool output/DSML.
+    let tool_low = tool_text.to_ascii_lowercase();
+    let dsml_low = asst_dsml.map(str::to_ascii_lowercase);
+    tool_low.contains(&low_rest) || dsml_low.as_deref().is_some_and(|d| d.contains(&low_rest))
+}
+
 /// Recognizes synthetic `role: "user"` image follow-ups injected right after a `role: "tool"`
 /// response (the standard OpenAI Chat Completions workaround for `read_image`/screenshot tools)
 /// without misclassifying genuine human image uploads or short human image captions (#147).
@@ -5902,40 +5983,24 @@ fn is_tool_image_followup(messages: &[ChatMessage], idx: usize) -> bool {
     };
     let clean = m.content.replace(IMG_SENTINEL, "");
     let tr = clean.trim();
-    if tr.is_empty()
-        || tr.starts_with("<tool_result")
-        || tr.starts_with("<tool_response")
-        || tr.starts_with("读取图片")
-        || tr.starts_with("已读取图片")
-        || tr.starts_with("图片:")
-        || tr.starts_with("图片：")
-    {
+    if tr.is_empty() || tr.starts_with("<tool_result") || tr.starts_with("<tool_response") {
         return true;
     }
-    let low = tr.to_ascii_lowercase();
-    if low.starts_with("[image")
-        || low.starts_with("[screenshot")
-        || low.starts_with("[tool")
-        || matches!(low.as_str(), "image" | "screenshot")
-        || low.starts_with("image:")
-        || low.starts_with("image loaded")
-        || low.starts_with("image from")
-        || low.starts_with("attached image")
-        || low.starts_with("here is the image")
-        || low.starts_with("screenshot:")
-        || low.starts_with("tool image")
-    {
+    let tool_text = &messages[tidx].content;
+    let prev_asst_dsml = messages[..tidx]
+        .iter()
+        .rev()
+        .find(|p| p.role == "assistant")
+        .and_then(|a| a.dsml_calls.as_deref());
+    if is_image_wrapper_caption(tr, tool_text, prev_asst_dsml) {
         return true;
     }
-    if tr.len() <= 256 && !tr.contains('?') && !tr.contains('？') {
-        let prev_asst_dsml = messages[..tidx]
-            .iter()
-            .rev()
-            .find(|p| p.role == "assistant")
-            .and_then(|a| a.dsml_calls.as_deref());
-        if has_matching_tool_image_filename(tr, &messages[tidx].content, prev_asst_dsml) {
-            return true;
-        }
+    if tr.len() <= 256
+        && !tr.contains('?')
+        && !tr.contains('？')
+        && has_matching_tool_image_filename(tr, tool_text, prev_asst_dsml)
+    {
+        return true;
     }
     false
 }
@@ -16260,6 +16325,36 @@ mod tests {
             m_img.push(ChatMessage::text("tool", "ok"));
             m_img.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} {short_caption}"), sample_imgs.clone()));
             assert_eq!(detect_cross_turn_tool_loop(&m_img), CrossTurnLoopAction::None, "human image reply must reset: {short_caption}");
+        }
+        // #147/#159 follow-up: a genuine human caption that merely *starts* with a wrapper phrase
+        // (plus prose/questions) must reset; pure wrapper captions still count as synthetic.
+        for human_marker_caption in [
+            "attached image is blank. What should I do?",
+            "image loaded from the path looks wrong, why?",
+            "screenshot: nothing changed, why?",
+            "here is the image of the error. Help?",
+            "已读取图片，但它是空白的，为什么？",
+            "图片：这是报错截图，请分析一下",
+        ] {
+            let mut m_img = loop_msgs.clone();
+            m_img.push(ChatMessage::text("tool", "ok"));
+            m_img.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} {human_marker_caption}"), sample_imgs.clone()));
+            assert_eq!(detect_cross_turn_tool_loop(&m_img), CrossTurnLoopAction::None, "human caption starting with a wrapper phrase must reset: {human_marker_caption}");
+        }
+        for pure_wrapper_caption in [
+            "attached image",
+            "[image]",
+            "image loaded",
+            "screenshot: /tmp/rdp.png",
+            "image from https://example.com/rdp.png",
+            "here is the image: /tmp/rdp.png",
+            "已读取图片",
+            "图片: rdp.png",
+        ] {
+            let mut m_img = loop_msgs.clone();
+            m_img.push(ChatMessage::text("tool", "ok"));
+            m_img.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} {pure_wrapper_caption}"), sample_imgs.clone()));
+            assert!(matches!(detect_cross_turn_tool_loop(&m_img), CrossTurnLoopAction::Break { .. }), "pure image wrapper must keep detecting the loop: {pure_wrapper_caption}");
         }
         let mut after_break_txt = rdp_msgs.clone();
         after_break_txt.push(ChatMessage::text("assistant", "I am stuck on the RDP screen after 4 identical attempts; please verify credentials."));
