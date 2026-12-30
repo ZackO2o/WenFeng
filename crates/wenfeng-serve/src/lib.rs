@@ -981,28 +981,46 @@ fn qualified_tool_name(name: &str, ns_val: Option<&JsonVal>) -> String {
 }
 
 /// Returns true when a `tools` element is an allowlisted hosted/built-in tool descriptor
-/// (OpenAI Responses / Chat built-ins that legitimately identify themselves via `"type"`
-/// rather than a callable function `"name"`). Unknown tool types fail closed with HTTP 400.
+/// (OpenAI Responses / Chat / Anthropic server tools that legitimately identify themselves via
+/// `"type"` rather than a callable function `"name"`). Unknown tool types fail closed with HTTP 400.
+/// Dated server-tool families (`web_fetch_*`, `code_execution_*`, `bash_*`, `text_editor_*`,
+/// `computer_*`, `memory_*`) are matched by prefix so new dated revisions do not silently become
+/// local functions (#154).
 #[inline]
 fn is_builtin_typed_tool(item: &JsonVal) -> bool {
+    if item.get("function").is_some() {
+        return false;
+    }
+    let Some(t) = item.get("type").and_then(|v| v.as_str()) else {
+        return false;
+    };
     matches!(
-        item.get("type").and_then(|v| v.as_str()),
-        Some(
-            "web_search"
-                | "web_search_preview"
-                | "web_search_preview_2025_03_11"
-                | "web_search_20250305"
-                | "web_search_2025_08_26"
-                | "file_search"
-                | "computer_use_preview"
-                | "code_interpreter"
-                | "image_generation"
-                | "local_shell"
-                | "shell"
-                | "apply_patch"
-                | "mcp"
-        )
-    ) && item.get("function").is_none()
+        t,
+        "web_search"
+            | "web_fetch"
+            | "file_search"
+            | "code_execution"
+            | "code_interpreter"
+            | "bash"
+            | "text_editor"
+            | "computer"
+            | "memory"
+            | "image_generation"
+            | "local_shell"
+            | "shell"
+            | "apply_patch"
+            | "mcp"
+    ) || [
+        "web_search_",
+        "web_fetch_",
+        "code_execution_",
+        "bash_",
+        "text_editor_",
+        "computer_",
+        "memory_",
+    ]
+    .iter()
+    .any(|p| t.starts_with(p))
 }
 
 /// Returns the non-empty function name of a locally callable tool descriptor.
@@ -15563,6 +15581,28 @@ mod tests {
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}],"tool_choice":{"type":"any"}}"#), false).unwrap_err().0, "tool_choice");
         assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}],"tool_choice":"auto"}"#), false).is_ok());
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{"name":"get_weather"}},{"type":"web_search","name":"web_search"}],"tool_choice":{"type":"function","function":{"name":"web_search"}}}"#), false).unwrap_err().0, "tool_choice");
+        // #154: remaining Anthropic server-tool families are hosted too, even when they carry a name.
+        for (typ, name) in [
+            ("web_fetch_20250910", "web_fetch"),
+            ("code_execution_20250522", "code_execution"),
+            ("bash_20250124", "bash"),
+            ("text_editor_20250429", "text_editor"),
+            ("computer_20250124", "computer"),
+            ("memory_20250818", "memory"),
+        ] {
+            let req_required = v(&format!(
+                r#"{{"tools":[{{"type":"{typ}","name":"{name}"}}],"tool_choice":"required"}}"#
+            ));
+            assert_eq!(validate_sampling_request(&req_required, false).unwrap_err().0, "tool_choice");
+            let req_auto = v(&format!(
+                r#"{{"tools":[{{"type":"{typ}","name":"{name}"}}],"tool_choice":"auto"}}"#
+            ));
+            assert!(validate_sampling_request(&req_auto, false).is_ok());
+        }
+        let req_other_bi = v(r#"{"tools":[{"type":"web_fetch_20250910","name":"web_fetch"}]}"#);
+        let mut msgs_other = vec![ChatMessage::text("user", "fetch")];
+        let (has_t_other, names_other) = configure_tools_for_request(&req_other_bi, &mut msgs_other);
+        assert!(!has_t_other && names_other.is_empty() && !msgs_other[0].content.contains("web_fetch"));
 
         // Malformed & unknown typed tools fail closed with 400 (#118).
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[123]}"#), false).unwrap_err().0, "tools");
