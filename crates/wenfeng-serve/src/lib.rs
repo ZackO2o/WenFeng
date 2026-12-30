@@ -5914,12 +5914,23 @@ fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>
         return false;
     }
     let low = tr.to_ascii_lowercase();
-    if matches!(low.as_str(), "image" | "screenshot")
-        || low.starts_with("[image")
-        || low.starts_with("[screenshot")
-        || low.starts_with("[tool")
-    {
+    if matches!(low.as_str(), "image" | "screenshot") {
         return true;
+    }
+    // Bracketed wrappers (`[image]`, `[screenshot: /tmp/rdp.png]`, `[tool]`) are synthetic only
+    // when the bracket is the whole caption or a path/simple ack follows the closing `]`.
+    // Bracketed human statements (`[image] this looks blank.`, `[tool] the output looks wrong.`)
+    // must reset the guard even without a `?` (#185): they fall through to the wrapper/path logic.
+    let mut bracket_after: Option<&str> = None;
+    if low.starts_with("[image") || low.starts_with("[screenshot") || low.starts_with("[tool") {
+        let Some(close) = tr.find(']') else {
+            return true; // legacy unterminated wrapper (e.g. `[screenshot: /tmp/rdp.png`)
+        };
+        let after = tr[close + 1..].trim();
+        if after.is_empty() {
+            return true;
+        }
+        bracket_after = Some(after);
     }
     if tr.len() > 256 {
         return false;
@@ -5927,21 +5938,28 @@ fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>
     let mut s = tr
         .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '<' | '>' | '"' | '\'' | '`'))
         .trim();
-    let s_low = s.to_ascii_lowercase();
     let mut had_wrapper = false;
-    for pfx in ASCII_WRAPPERS {
-        if s_low.starts_with(pfx) {
-            s = &s[pfx.len()..];
-            had_wrapper = true;
-            break;
-        }
-    }
-    if !had_wrapper {
-        for pfx in CJK_WRAPPERS {
-            if let Some(rest) = s.strip_prefix(pfx) {
-                s = rest;
+    if let Some(after) = bracket_after {
+        s = after
+            .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '<' | '>' | '"' | '\'' | '`'))
+            .trim();
+        had_wrapper = true;
+    } else {
+        let s_low = s.to_ascii_lowercase();
+        for pfx in ASCII_WRAPPERS {
+            if s_low.starts_with(pfx) {
+                s = &s[pfx.len()..];
                 had_wrapper = true;
                 break;
+            }
+        }
+        if !had_wrapper {
+            for pfx in CJK_WRAPPERS {
+                if let Some(rest) = s.strip_prefix(pfx) {
+                    s = rest;
+                    had_wrapper = true;
+                    break;
+                }
             }
         }
     }
@@ -17144,10 +17162,14 @@ mod tests {
             "[image] this looks blank, why?",
             "[screenshot] nothing changed, why?",
             "[tool] the output looks wrong, why?",
+            // #185: bracketed human statements without a question mark must reset as well.
+            "[image] this looks blank.",
+            "[screenshot] the screen is still red.",
+            "[tool] the output looks wrong.",
         ] {
             assert_eq!(detect_cross_turn_tool_loop(&make_loop("C:\\Users\\me\\Screenshot 2026-12-30 at 14.35.12.png", human)), CrossTurnLoopAction::None, "must reset: {human}");
         }
-        for wrapper in ["attached image", "[image]", "[screenshot: /tmp/rdp.png]", "image loaded", "screenshot: /tmp/rdp.png", "已读取图片", "图片: rdp.png"] {
+        for wrapper in ["attached image", "[image]", "[screenshot: /tmp/rdp.png]", "[image] rdp.png", "[image]: rdp.png", "image loaded", "screenshot: /tmp/rdp.png", "已读取图片", "图片: rdp.png"] {
             assert!(matches!(detect_cross_turn_tool_loop(&make_loop("rdp.png", wrapper)), CrossTurnLoopAction::Break { period: 2, .. }), "must stay synthetic: {wrapper}");
         }
         // #162 & #170: doc/source prose stays neutral, while timeouts after leading output and
