@@ -6023,23 +6023,11 @@ fn is_resume_or_interrupt_nudge(m: &ChatMessage) -> bool {
 /// Classifies a tool result into `(succeeded_zero_exit, failed, timed_out)` so
 /// `CrossTurnLoopGuard` can break single-tool blind-retry timeout/error stagnation even when the
 /// model varies shell flags each turn, while resetting immediately on any normal `exit code 0` turn.
+/// An explicit `Exit code: 0` is authoritative success: timeout words in command output/docs must
+/// not override it, and prose that merely mentions "timeout after 30 seconds" is not a live timeout
+/// unless the output starts with a timeout marker or carries a non-zero exit code.
 fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
     let low = text.to_ascii_lowercase();
-    let timed_out = low.contains("timed out")
-        || low.contains("command timeout")
-        || low.contains("execution timeout")
-        || low.contains("timeout after")
-        || low.contains("timeout exceeded")
-        || low.contains("exceeded timeout")
-        || low.contains("deadline exceeded")
-        || low.contains("etimedout")
-        || text.contains("命令超时")
-        || text.contains("执行超时")
-        || text.contains("请求超时")
-        || text.contains("连接超时")
-        || text.contains("等待超时")
-        || text.contains("已超时")
-        || text.contains("超时退出");
 
     let mut exit_zero = false;
     let mut exit_nonzero = false;
@@ -6073,9 +6061,71 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
             }
         }
     }
+    let explicit_success = exit_zero && !exit_nonzero;
+    let timeout_marker = low.contains("timed out")
+        || low.contains("command timeout")
+        || low.contains("execution timeout")
+        || low.contains("timeout after")
+        || low.contains("timeout exceeded")
+        || low.contains("exceeded timeout")
+        || low.contains("deadline exceeded")
+        || low.contains("etimedout")
+        || text.contains("命令超时")
+        || text.contains("执行超时")
+        || text.contains("请求超时")
+        || text.contains("连接超时")
+        || text.contains("等待超时")
+        || text.contains("已超时")
+        || text.contains("超时退出");
+    let timeout_head = {
+        let mut head = low.trim_start();
+        for prefix in ["error:", "error -", "tool error:", "tool error -", "exception:", "fatal:"] {
+            if let Some(rest) = head.strip_prefix(prefix) {
+                head = rest.trim_start();
+                break;
+            }
+        }
+        [
+            "command timed out",
+            "timed out",
+            "timeout",
+            "command timeout",
+            "execution timeout",
+            "request timed out",
+            "the request timed out",
+            "connection timed out",
+            "operation timed out",
+            "tool timed out",
+            "deadline exceeded",
+            "etimedout",
+            "命令超时",
+            "执行超时",
+            "请求超时",
+            "连接超时",
+            "等待超时",
+            "已超时",
+            "超时退出",
+        ]
+        .iter()
+        .any(|marker| head.starts_with(marker))
+    };
+    let timed_out = timeout_marker && !explicit_success && (timeout_head || exit_nonzero);
+
     let tr_low = low.trim_start();
+    let first_line = tr_low.lines().next().unwrap_or("");
+    // Require an `Error:` first line to read like an actual failure rather than documentation
+    // ("Error: documentation example") so consecutive doc reads don't trip the failure breaker.
+    let failure_words = [
+        "failed", "failure", "error", "denied", "refused", "not found", "cannot", "unable",
+        "invalid", "corrupt", "missing", "unsupported", "traceback", "panic", "fatal",
+        "exception", "wrong", "broken", "killed", "oom", "bad", "abort", "aborted", "crash",
+        "segfault", "unreachable", "unavailable", "timed out", "timeout", "失败",
+        "错误", "拒绝", "无法", "找不到", "不存在", "异常", "崩溃", "无效", "缺少", "超时",
+    ];
     let explicit_err = tr_low.starts_with("[error]")
-        || tr_low.starts_with("error:")
+        || first_line
+            .strip_prefix("error:")
+            .is_some_and(|rest| failure_words.iter().any(|word| rest.trim_start().contains(word)))
         || low.contains("command failed")
         || low.contains("connection refused")
         || low.contains("permission denied");
@@ -16381,6 +16431,37 @@ mod tests {
                 assert!(matches!(detect_cross_turn_tool_loop(&fail_msgs), CrossTurnLoopAction::Break { cycles: 8, .. }));
             }
         }
+
+        // Timeout/error words in ordinary tool output must not be misread as failed calls:
+        // explicit `Exit code: 0` wins, and doc prose is not a live timeout/error.
+        assert_eq!(classify_tool_feedback("Exit code: 0\n# Timeout Policy\nRequests timeout after 30 seconds by default. Retries: 2."), (true, false, false));
+        assert_eq!(classify_tool_feedback("# Timeout Policy\nRequests timeout after 30 seconds by default. Retries: 2."), (false, false, false));
+        assert_eq!(classify_tool_feedback("Error: documentation example\nThis section explains error handling."), (false, false, false));
+        assert_eq!(classify_tool_feedback("Command timed out after 300s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Exit code: 124\nCommand timed out after 300s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Error: file not found"), (false, true, false));
+        // Five consecutive docs mentioning "timeout after 30s" must NOT trigger stagnation.
+        let mut doc_msgs = vec![ChatMessage::text("user", "Read the timeout docs")];
+        for k in 1..=5 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">docs/timeout-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            doc_msgs.push(a);
+            doc_msgs.push(ChatMessage::text("tool", "Exit code: 0\n# Timeout Policy\nRequests timeout after 30 seconds by default. Retries: 2."));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&doc_msgs), CrossTurnLoopAction::None);
+        // Six docs starting with an `Error:` line (not an actual failure) must not Pivot either.
+        let mut doc_err_msgs = vec![ChatMessage::text("user", "Read the error docs")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">docs/error-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            doc_err_msgs.push(a);
+            doc_err_msgs.push(ChatMessage::text("tool", "Error: documentation example\nThis section explains error handling."));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&doc_err_msgs), CrossTurnLoopAction::None);
 
         // #155: Pivot and Break must release exact-greedy top_k=1 so the 0.55/0.95 sampling override can act.
         let mut p2_msgs = vec![ChatMessage::text("user", "start")];
