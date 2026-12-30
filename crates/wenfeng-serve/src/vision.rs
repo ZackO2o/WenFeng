@@ -19,6 +19,22 @@ use std::time::Duration;
 pub const MAX_IMAGE_RAW_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_VIDEO_RAW_BYTES: usize = 32 * 1024 * 1024;
 
+/// Formats a raw-byte-limit error. The 32 MiB video hard cap cannot be raised through
+/// `WENFENG_MAX_IMAGE_RAW_MB`, so don't suggest that env var when the hard cap itself rejected
+/// the payload (#164).
+pub(crate) fn media_raw_limit_message(used: usize, cap: usize, hard_cap: usize) -> String {
+    if cap == hard_cap && hard_cap > MAX_IMAGE_RAW_BYTES {
+        format!(
+            "total raw image bytes ({used}) exceed the fixed {} MiB video cap",
+            hard_cap / (1024 * 1024)
+        )
+    } else {
+        format!(
+            "total raw image bytes ({used}) exceed request limit ({cap}; set WENFENG_MAX_IMAGE_RAW_MB to raise)"
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VisionConfig {
     pub patch_size: usize,
@@ -573,7 +589,11 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
     Ok((is_https, host, port, path_owned))
 }
 
-fn decode_http_chunked_body(body: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+fn decode_http_chunked_body(
+    body: &[u8],
+    max_bytes: usize,
+    hard_cap: usize,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < body.len() {
@@ -594,9 +614,7 @@ fn decode_http_chunked_body(body: &[u8], max_bytes: usize) -> Result<Vec<u8>, St
             return Err("truncated chunked HTTP image response".into());
         }
         if out.len().saturating_add(sz) > max_bytes {
-            return Err(format!(
-                "downloaded raw image bytes exceed limit ({max_bytes} bytes; set WENFENG_MAX_IMAGE_RAW_MB to raise)"
-            ));
+            return Err(media_raw_limit_message(out.len().saturating_add(sz), max_bytes, hard_cap));
         }
         out.extend_from_slice(&body[i..i + sz]);
         i += sz + 2;
@@ -609,6 +627,7 @@ fn fetch_http_direct_pinned(
     host: &str,
     path: &str,
     max_bytes: usize,
+    hard_cap: usize,
 ) -> Result<Vec<u8>, String> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
         .map_err(|e| format!("failed connecting to remote image host: {e}"))?;
@@ -628,9 +647,7 @@ fn fetch_http_direct_pinned(
             break;
         }
         if raw.len().saturating_add(n) > max_bytes.saturating_add(16384) {
-            return Err(format!(
-                "downloaded raw image bytes exceed limit ({max_bytes} bytes; set WENFENG_MAX_IMAGE_RAW_MB to raise)"
-            ));
+            return Err(media_raw_limit_message(raw.len().saturating_add(n), max_bytes, hard_cap));
         }
         raw.extend_from_slice(&chunk[..n]);
     }
@@ -654,7 +671,7 @@ fn fetch_http_direct_pinned(
     });
     let raw_body = &raw[sep + 4..];
     let body = if is_chunked {
-        decode_http_chunked_body(raw_body, max_bytes)?
+        decode_http_chunked_body(raw_body, max_bytes, hard_cap)?
     } else {
         raw_body.to_vec()
     };
@@ -662,10 +679,7 @@ fn fetch_http_direct_pinned(
         return Err("empty response downloading image URL".into());
     }
     if body.len() > max_bytes {
-        return Err(format!(
-            "downloaded raw image bytes ({}) exceed limit ({max_bytes} bytes; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
-            body.len()
-        ));
+        return Err(media_raw_limit_message(body.len(), max_bytes, hard_cap));
     }
     Ok(body)
 }
@@ -687,10 +701,7 @@ fn fetch_media_bytes_bounded(
     match src {
         ImageSource::RawBytes(b) => {
             if b.len() > cap {
-                return Err(format!(
-                    "total raw image bytes ({}) exceed request limit ({cap}; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
-                    b.len()
-                ));
+                return Err(media_raw_limit_message(b.len(), cap, hard_cap));
             }
             Ok(b.clone())
         }
@@ -738,7 +749,7 @@ fn fetch_media_bytes_bounded(
             }
             let pinned = addrs[0];
             if !is_https {
-                return fetch_http_direct_pinned(pinned, &host, &path, cap);
+                return fetch_http_direct_pinned(pinned, &host, &path, cap, hard_cap);
             }
             // For HTTPS, pin exact validated public IP + disable redirects & non-HTTPS protocols!
             let resolve_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
@@ -772,10 +783,7 @@ fn fetch_media_bytes_bounded(
                 return Err("empty response downloading image URL".into());
             }
             if out.stdout.len() > cap {
-                return Err(format!(
-                    "downloaded raw image bytes ({}) exceed limit ({cap} bytes; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
-                    out.stdout.len()
-                ));
+                return Err(media_raw_limit_message(out.stdout.len(), cap, hard_cap));
             }
             Ok(out.stdout)
         }
@@ -1178,11 +1186,17 @@ mod tests {
             MAX_IMAGE_RAW_BYTES + 1024
         );
         let over_vid = vec![0u8; MAX_VIDEO_RAW_BYTES + 1];
+        let over_vid_err = extract_video_keyframes(&ImageSource::RawBytes(over_vid), 4).unwrap_err();
+        assert!(over_vid_err.contains("raw image bytes"));
         assert!(
-            extract_video_keyframes(&ImageSource::RawBytes(over_vid), 4)
-                .unwrap_err()
-                .contains("raw image bytes")
+            over_vid_err.contains("fixed 32 MiB video cap") && !over_vid_err.contains("WENFENG_MAX_IMAGE_RAW_MB"),
+            "hard video-cap rejection must not suggest the env var: {over_vid_err}"
         );
+        // Budget-limited video error keeps the env hint; image hard-cap error stays generic.
+        let budget_err = media_raw_limit_message(1024, 512, MAX_VIDEO_RAW_BYTES);
+        assert!(budget_err.contains("WENFENG_MAX_IMAGE_RAW_MB"));
+        let image_err = media_raw_limit_message(MAX_IMAGE_RAW_BYTES + 1, MAX_IMAGE_RAW_BYTES, MAX_IMAGE_RAW_BYTES);
+        assert!(image_err.contains("WENFENG_MAX_IMAGE_RAW_MB"));
         assert!(
             extract_video_keyframes_bounded(&ImageSource::RawBytes(vec![0u8; 2048]), 4, 1024)
                 .unwrap_err()
@@ -1229,10 +1243,10 @@ mod tests {
                 }
             }
         });
-        let fetched = fetch_http_direct_pinned(addr, "127.0.0.1", "/ok.bin", 1024).unwrap();
+        let fetched = fetch_http_direct_pinned(addr, "127.0.0.1", "/ok.bin", 1024, MAX_IMAGE_RAW_BYTES).unwrap();
         assert_eq!(fetched.len(), 1024);
         assert!(
-            fetch_http_direct_pinned(addr, "127.0.0.1", "/too_big.bin", 512)
+            fetch_http_direct_pinned(addr, "127.0.0.1", "/too_big.bin", 512, MAX_IMAGE_RAW_BYTES)
                 .unwrap_err()
                 .contains("raw image bytes")
         );

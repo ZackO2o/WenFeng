@@ -4839,9 +4839,10 @@ fn extract_multimodal_content_budget(
                     let est = estimate_image_source_raw_bytes(&vsrc).saturating_sub(2);
                     let cap = budget.remaining_raw_bytes().min(vision::MAX_VIDEO_RAW_BYTES);
                     if est > cap {
-                        return Err(format!(
-                            "total raw image bytes ({}) exceed request limit ({cap}; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
-                            budget.used_raw_bytes.saturating_add(est)
+                        return Err(vision::media_raw_limit_message(
+                            budget.used_raw_bytes.saturating_add(est),
+                            cap,
+                            vision::MAX_VIDEO_RAW_BYTES,
                         ));
                     }
                 }
