@@ -357,7 +357,7 @@ fn f32_to_bf16_bits(v: f32) -> u16 {
 }
 
 /// Pure-Rust RFC 4648 Base64 decoder (standard + URL-safe alphabets, ignores ASCII whitespace, optional `=` padding).
-pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+fn decode_base64_with_limit(input: &str, max_out: usize, kind: &str) -> Result<Vec<u8>, String> {
     let mut vals: Vec<u8> = Vec::with_capacity(input.len());
     let mut pad_seen = false;
     for b in input.bytes() {
@@ -390,8 +390,8 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         3 => 2,
         _ => 0,
     };
-    if out_len > MAX_IMAGE_RAW_BYTES {
-        return Err(format!("image payload too large ({out_len} bytes > {MAX_IMAGE_RAW_BYTES})"));
+    if out_len > max_out {
+        return Err(format!("{kind} payload too large ({out_len} bytes > {max_out})"));
     }
     let mut out = Vec::with_capacity(out_len);
     let mut i = 0usize;
@@ -415,6 +415,10 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         out.push(((n >> 8) & 0xFF) as u8);
     }
     Ok(out)
+}
+
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    decode_base64_with_limit(input, MAX_IMAGE_RAW_BYTES, "image")
 }
 
 #[inline]
@@ -691,14 +695,8 @@ fn fetch_media_bytes_bounded(
             Ok(b.clone())
         }
         ImageSource::Base64(b64) => {
-            let out = decode_base64(b64)?;
-            if out.len() > cap {
-                return Err(format!(
-                    "total raw image bytes ({}) exceed request limit ({cap}; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
-                    out.len()
-                ));
-            }
-            Ok(out)
+            let kind = if hard_cap > MAX_IMAGE_RAW_BYTES { "video" } else { "image" };
+            decode_base64_with_limit(b64, cap, kind)
         }
         ImageSource::DataUrl(url) => {
             let (hdr, payload) = url
@@ -707,14 +705,8 @@ fn fetch_media_bytes_bounded(
             if !hdr.to_ascii_lowercase().contains(";base64") {
                 return Err(format!("unsupported data URL encoding: {hdr}"));
             }
-            let out = decode_base64(payload)?;
-            if out.len() > cap {
-                return Err(format!(
-                    "total raw image bytes ({}) exceed request limit ({cap}; set WENFENG_MAX_IMAGE_RAW_MB to raise)",
-                    out.len()
-                ));
-            }
-            Ok(out)
+            let kind = if hard_cap > MAX_IMAGE_RAW_BYTES { "video" } else { "image" };
+            decode_base64_with_limit(payload, cap, kind)
         }
         ImageSource::HttpUrl(url) => {
             if cap == 0 {
@@ -1032,6 +1024,9 @@ mod tests {
         assert_eq!(decode_base64("TWE=").unwrap(), b"Ma");
         assert_eq!(decode_base64("TQ==").unwrap(), b"M");
         assert!(decode_base64("!!!invalid!!!").is_err());
+        // #153: video/media decoding accepts an explicit limit above the 25 MiB image hard cap.
+        assert_eq!(decode_base64_with_limit("TWFu", 3, "video").unwrap(), b"Man");
+        assert!(decode_base64_with_limit("TWFu", 2, "video").unwrap_err().contains("video payload too large"));
     }
 
     #[test]
@@ -1193,6 +1188,27 @@ mod tests {
                 .unwrap_err()
                 .contains("raw image bytes")
         );
+        // #153: Base64/DataURL video must also reach the 32 MiB video cap (not be stopped at 25 MiB).
+        let target = MAX_IMAGE_RAW_BYTES + 1024;
+        let b64_len = ((target + 2) / 3) * 4;
+        let b64_26m = "A".repeat(b64_len);
+        let decoded_len = (b64_len / 4) * 3;
+        assert!(decoded_len > MAX_IMAGE_RAW_BYTES && decoded_len <= MAX_VIDEO_RAW_BYTES);
+        let from_b64 = fetch_media_bytes_bounded(
+            &ImageSource::Base64(b64_26m.clone()),
+            MAX_VIDEO_RAW_BYTES,
+            MAX_VIDEO_RAW_BYTES,
+        )
+        .unwrap();
+        assert_eq!(from_b64.len(), decoded_len);
+        let data_url = format!("data:video/mp4;base64,{b64_26m}");
+        let from_data_url = fetch_media_bytes_bounded(
+            &ImageSource::DataUrl(data_url),
+            MAX_VIDEO_RAW_BYTES,
+            MAX_VIDEO_RAW_BYTES,
+        )
+        .unwrap();
+        assert_eq!(from_data_url.len(), decoded_len);
 
         // #145: direct HTTP fetch returns exact payload bytes within cap and fails closed above cap.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

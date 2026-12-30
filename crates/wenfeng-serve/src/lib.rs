@@ -1001,28 +1001,46 @@ fn qualified_tool_name(name: &str, ns_val: Option<&JsonVal>) -> String {
 }
 
 /// Returns true when a `tools` element is an allowlisted hosted/built-in tool descriptor
-/// (OpenAI Responses / Chat built-ins that legitimately identify themselves via `"type"`
-/// rather than a callable function `"name"`). Unknown tool types fail closed with HTTP 400.
+/// (OpenAI Responses / Chat / Anthropic server tools that legitimately identify themselves via
+/// `"type"` rather than a callable function `"name"`). Unknown tool types fail closed with HTTP 400.
+/// Dated server-tool families (`web_search_*`, `web_fetch_*`, `code_execution_*`, `bash_*`,
+/// `text_editor_*`, `computer_*`, `memory_*`) are matched by prefix so new dated revisions do not
+/// silently become local functions (#154).
 #[inline]
 fn is_builtin_typed_tool(item: &JsonVal) -> bool {
+    if item.get("function").is_some() {
+        return false;
+    }
+    let Some(t) = item.get("type").and_then(|v| v.as_str()) else {
+        return false;
+    };
     matches!(
-        item.get("type").and_then(|v| v.as_str()),
-        Some(
-            "web_search"
-                | "web_search_preview"
-                | "web_search_preview_2025_03_11"
-                | "web_search_20250305"
-                | "web_search_2025_08_26"
-                | "file_search"
-                | "computer_use_preview"
-                | "code_interpreter"
-                | "image_generation"
-                | "local_shell"
-                | "shell"
-                | "apply_patch"
-                | "mcp"
-        )
-    ) && item.get("function").is_none()
+        t,
+        "web_search"
+            | "web_fetch"
+            | "file_search"
+            | "code_execution"
+            | "code_interpreter"
+            | "bash"
+            | "text_editor"
+            | "computer"
+            | "memory"
+            | "image_generation"
+            | "local_shell"
+            | "shell"
+            | "apply_patch"
+            | "mcp"
+    ) || [
+        "web_search_",
+        "web_fetch_",
+        "code_execution_",
+        "bash_",
+        "text_editor_",
+        "computer_",
+        "memory_",
+    ]
+    .iter()
+    .any(|p| t.starts_with(p))
 }
 
 /// Returns the non-empty function name of a locally callable tool descriptor.
@@ -6275,6 +6293,10 @@ fn apply_cross_turn_tool_loop_guard(
             if params.top_p < 0.95 {
                 params.top_p = 0.95;
             }
+            // #155: top_k=1 forces exact greedy argmax, making the 0.55/0.95 diversification a no-op.
+            if params.top_k == 1 {
+                params.top_k = 0;
+            }
             metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
             metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
             eprintln!(
@@ -6302,6 +6324,9 @@ fn apply_cross_turn_tool_loop_guard(
             }
             if params.top_p < 0.95 {
                 params.top_p = 0.95;
+            }
+            if params.top_k == 1 {
+                params.top_k = 0;
             }
             metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
             metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
@@ -15887,6 +15912,28 @@ mod tests {
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}],"tool_choice":{"type":"any"}}"#), false).unwrap_err().0, "tool_choice");
         assert!(validate_sampling_request(&v(r#"{"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}],"tool_choice":"auto"}"#), false).is_ok());
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{"name":"get_weather"}},{"type":"web_search","name":"web_search"}],"tool_choice":{"type":"function","function":{"name":"web_search"}}}"#), false).unwrap_err().0, "tool_choice");
+        // #154: remaining Anthropic server-tool families are hosted too, even when carrying a name.
+        for (typ, name) in [
+            ("web_fetch_20250910", "web_fetch"),
+            ("code_execution_20250522", "code_execution"),
+            ("bash_20250124", "bash"),
+            ("text_editor_20250429", "text_editor"),
+            ("computer_20250124", "computer"),
+            ("memory_20250818", "memory"),
+        ] {
+            let req_required = v(&format!(
+                r#"{{"tools":[{{"type":"{typ}","name":"{name}"}}],"tool_choice":"required"}}"#
+            ));
+            assert_eq!(validate_sampling_request(&req_required, false).unwrap_err().0, "tool_choice");
+            let req_auto = v(&format!(
+                r#"{{"tools":[{{"type":"{typ}","name":"{name}"}}],"tool_choice":"auto"}}"#
+            ));
+            assert!(validate_sampling_request(&req_auto, false).is_ok());
+        }
+        let req_other_bi = v(r#"{"tools":[{"type":"web_fetch_20250910","name":"web_fetch"}]}"#);
+        let mut msgs_other = vec![ChatMessage::text("user", "fetch")];
+        let (has_t_other, names_other) = configure_tools_for_request(&req_other_bi, &mut msgs_other);
+        assert!(!has_t_other && names_other.is_empty() && !msgs_other[0].content.contains("web_fetch"));
 
         // Malformed & unknown typed tools fail closed with 400 (#118).
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[123]}"#), false).unwrap_err().0, "tools");
@@ -16221,6 +16268,40 @@ mod tests {
                 assert!(matches!(detect_cross_turn_tool_loop(&fail_msgs), CrossTurnLoopAction::Break { cycles: 8, .. }));
             }
         }
+
+        // #155: Pivot and Break must release exact-greedy top_k=1 so the 0.55/0.95 sampling override can act.
+        let mut p2_msgs = vec![ChatMessage::text("user", "start")];
+        for _ in 0..3 {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">click_arrow</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            p2_msgs.push(a1);
+            p2_msgs.push(ChatMessage::text("tool", "ok"));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">rdp.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            p2_msgs.push(a2);
+            p2_msgs.push(ChatMessage::text("tool", "same screenshot"));
+        }
+        let mut p2_params = SamplingParams::normalized(
+            0.0, 0.9, 1, None, 32, false, None, None, Vec::new(), &wenfeng_guard::ThinkingGuardConfig::default(),
+        );
+        p2_params.has_tools = true;
+        let mut p2_has_tools = true;
+        let p2_metrics = crate::scheduler::ServerMetrics::default();
+        let p2_action = apply_cross_turn_tool_loop_guard(&mut p2_msgs, &mut p2_has_tools, &mut p2_params, &p2_metrics);
+        assert!(matches!(p2_action, CrossTurnLoopAction::Pivot { period: 2, cycles: 3, .. }));
+        assert_eq!(p2_params.top_k, 0, "Pivot must release exact-greedy top_k=1");
+        assert_eq!(p2_params.temperature, 0.55);
+        assert_eq!(p2_params.top_p, 0.95);
+        // Break also releases top_k=1 consistently.
+        let mut brk_msgs = rdp_msgs.clone();
+        let mut brk_params = SamplingParams::normalized(
+            0.0, 0.9, 1, None, 32, false, None, None, Vec::new(), &wenfeng_guard::ThinkingGuardConfig::default(),
+        );
+        brk_params.has_tools = true;
+        let mut brk_has_tools = true;
+        let brk_action = apply_cross_turn_tool_loop_guard(&mut brk_msgs, &mut brk_has_tools, &mut brk_params, &p2_metrics);
+        assert!(matches!(brk_action, CrossTurnLoopAction::Break { .. }));
+        assert!(!brk_has_tools && !brk_params.has_tools && brk_params.top_k == 0 && brk_params.temperature == 0.55 && brk_params.top_p == 0.95);
 
         // #120 & #126: pre-decode raw byte budget rejects oversized payload on BOTH chat and Anthropic image paths.
         let big_b64 = "A".repeat(4000); // ~3000 estimated raw bytes
