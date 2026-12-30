@@ -6498,17 +6498,22 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             let b = &rev_sigs[n - 1 - p - k].6;
             a.is_empty() || b.is_empty() || a == b
         });
+        let all_same_out_sig = (0..matched).all(|k| {
+            let a = &rev_sigs[n - 1 - k].5;
+            let b = &rev_sigs[n - 1 - p - k].5;
+            a.is_empty() || b.is_empty() || a == b
+        });
         let (min_matched, break_matched) = if p == 1 {
-            if tail_all_ok && !tail_any_fail && !all_same_out_skel {
-                (13usize, 17usize) // Explicit exit-0 with changing text output: Pivot @ 14, Break @ 18
+            if tail_all_ok && !tail_any_fail && (!all_same_out_sig || !all_same_out_skel) {
+                (13usize, 17usize) // Explicit exit-0 with changing output: Pivot @ 14, Break @ 18
             } else if tail_all_ok && !tail_any_fail {
                 (5usize, 8usize) // Explicit exit-0 steady polling: Pivot @ 6, Break @ 9
             } else {
                 (3usize, 5usize) // Failing/unchanged repeat: Micro-Think Pivot @ 4 & 5, Break @ 6
             }
         } else if p == 2 {
-            if tail_all_ok && !tail_any_fail && !all_same_out_skel {
-                (8usize, 12usize) // Explicit exit-0 changing text: Pivot @ 5 cyc, Break @ 7 cyc
+            if tail_all_ok && !tail_any_fail && (!all_same_out_sig || !all_same_out_skel) {
+                (8usize, 12usize) // Explicit exit-0 changing output: Pivot @ 5 cyc, Break @ 7 cyc
             } else {
                 (4usize, 6usize) // Micro-Think Pivot @ 3 cyc (6,7 calls), Break @ 4 cyc (8 calls)
             }
@@ -17304,6 +17309,17 @@ mod tests {
             growing_log.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {st}")));
         }
         assert_eq!(detect_cross_turn_tool_loop(&growing_log), CrossTurnLoopAction::None);
+        // Numeric-only progress (`progress: 1/10`..`9/10`) is also real progress: the digit-folded
+        // output skeleton is equal, but the exact output signature changes, so it must not use the
+        // steady-polling thresholds (Pivot @ 6 / Break @ 9).
+        let mut numeric_progress = vec![ChatMessage::text("user", "watch build")];
+        for k in 1..=9 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">tail_build_log</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            numeric_progress.push(a);
+            numeric_progress.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {k}/10")));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&numeric_progress), CrossTurnLoopAction::None);
 
         //    d) `classify_tool_feedback`: a succeeded (`Exit code: 0`) command reading error logs
         //       that mention `"exit code 1"` in their body must classify as succeeded, NOT failed!
