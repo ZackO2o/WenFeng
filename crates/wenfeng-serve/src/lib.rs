@@ -6275,6 +6275,11 @@ fn apply_cross_turn_tool_loop_guard(
             if params.top_p < 0.95 {
                 params.top_p = 0.95;
             }
+            // #155: top_k=1 is exact greedy, which makes the Pivot temperature/top_p override a
+            // no-op. Release top-k on Pivot so the sampling-level diversification can take effect.
+            if params.top_k == 1 {
+                params.top_k = 0;
+            }
             metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
             metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
             eprintln!(
@@ -16221,6 +16226,30 @@ mod tests {
                 assert!(matches!(detect_cross_turn_tool_loop(&fail_msgs), CrossTurnLoopAction::Break { cycles: 8, .. }));
             }
         }
+
+        // #155: Pivot must release exact-greedy top_k=1 so the 0.55/0.95 sampling override can act.
+        let mut p2_msgs = vec![ChatMessage::text("user", "start")];
+        for _ in 0..3 {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">click_arrow</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            p2_msgs.push(a1);
+            p2_msgs.push(ChatMessage::text("tool", "ok"));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">rdp.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            p2_msgs.push(a2);
+            p2_msgs.push(ChatMessage::text("tool", "same screenshot"));
+        }
+        let mut p2_params = SamplingParams::normalized(
+            0.0, 0.9, 1, None, 32, false, None, None, Vec::new(), &wenfeng_guard::ThinkingGuardConfig::default(),
+        );
+        p2_params.has_tools = true;
+        let mut p2_has_tools = true;
+        let p2_metrics = crate::scheduler::ServerMetrics::default();
+        let p2_action = apply_cross_turn_tool_loop_guard(&mut p2_msgs, &mut p2_has_tools, &mut p2_params, &p2_metrics);
+        assert!(matches!(p2_action, CrossTurnLoopAction::Pivot { period: 2, cycles: 3, .. }));
+        assert_eq!(p2_params.top_k, 0, "Pivot must release exact-greedy top_k=1");
+        assert_eq!(p2_params.temperature, 0.55);
+        assert_eq!(p2_params.top_p, 0.95);
 
         // #120 & #126: pre-decode raw byte budget rejects oversized payload on BOTH chat and Anthropic image paths.
         let big_b64 = "A".repeat(4000); // ~3000 estimated raw bytes
