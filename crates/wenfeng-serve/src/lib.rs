@@ -6500,6 +6500,30 @@ fn has_numeric_progress_marker(text: &str) -> bool {
     false
 }
 
+/// Returns true when a raw DSML tool call carries paging intent: a `page`/`offset`/`cursor`/
+/// `batch`/`chunk`/`paging` token (parameter name, tool name, or URL/query value). Combined with
+/// `has_numeric_progress_marker`, this keeps the #186 numeric-pagination exemption from also
+/// exempting p2 GUI coordinate-echo loops whose output happens to contain `x/y`, `%` or `progress`
+/// markers (#193).
+fn has_paging_call_context(dsml: &str) -> bool {
+    let low = dsml.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    for kw in ["page", "offset", "cursor", "batch", "chunk", "paging"] {
+        let mut from = 0usize;
+        while let Some(rel) = low[from..].find(kw) {
+            let pos = from + rel;
+            let after = pos + kw.len();
+            from = after;
+            let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let right_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns the single invoked tool name when a DSML block invokes exactly one unique tool.
 fn single_dsml_tool_name(dsml: &str) -> Option<String> {
     let mut found: Option<String> = None;
@@ -6956,9 +6980,12 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                         next_same_exact &= cur.5 == tail.5;
                         next_same_skel_lenient &= cur.6.is_empty() || tail.6.is_empty() || cur.6 == tail.6;
                         next_fail |= cur.3 || cur.4;
-                        // #186: A non-substantial drifting leg whose exact output changes across cycles
-                        // AND carries explicit pagination/progress markers (`Page 1: 1 item` -> `Page 2: 1 item`,
-                        // `1/10` -> `2/10`) is advancing through pages, NOT unchanged GUI polling!
+                        // #186/#193: A non-substantial drifting leg whose exact output changes
+                        // across cycles AND carries explicit pagination/progress markers
+                        // (`Page 1: 1 item` -> `Page 2: 1 item`, `1/10` -> `2/10`) is advancing through
+                        // pages, NOT unchanged GUI polling — but only when the drifting call itself
+                        // has paging intent (page/offset/cursor/...). Otherwise `clicked 642/416`,
+                        // `progress: k/10` or `CPU 10%` on a click loop would be wrongly exempted (#193).
                         if !all_substantial
                             && !next_leg_exact[j]
                             && !cur.5.is_empty()
@@ -6966,6 +6993,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                             && cur.5 != tail.5
                             && cur.7
                             && tail.7
+                            && (has_paging_call_context(cur.1) || has_paging_call_context(tail.1))
                         {
                             drifting_numeric_progress = true;
                         }
@@ -17604,6 +17632,60 @@ mod tests {
             static_pair_num.push(ChatMessage::text("tool", "Image loaded"));
         }
         assert_eq!(detect_cross_turn_tool_loop(&static_pair_num), CrossTurnLoopAction::None);
+        // #193: the numeric-progress exemption applies only when the drifting call has paging
+        // intent; GUI loops echoing x/y coordinates, progress, percent, item or page words must
+        // still Pivot@4 / Break@6.
+        assert!(has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"page\" string=\"false\">2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+        assert!(!has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+        for out in ["clicked {x}/{y}", "progress: {step}/10", "CPU {pct}%", "item {step}", "page {step}"] {
+            let mut gui_marker = vec![ChatMessage::text("user", "submit RDP password")];
+            for step in 1..=6usize {
+                let (x, y) = (640 + step * 2, 415 + step);
+                let text = out
+                    .replace("{x}", &x.to_string())
+                    .replace("{y}", &y.to_string())
+                    .replace("{step}", &step.to_string())
+                    .replace("{pct}", &(step * 10).to_string());
+                let mut a1 = ChatMessage::text("assistant", "");
+                a1.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X {x} -Y {y}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                gui_marker.push(a1);
+                gui_marker.push(ChatMessage::text("tool", text));
+                let mut a2 = ChatMessage::text("assistant", "");
+                a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\rdp62061-click-arrow.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+                gui_marker.push(a2);
+                gui_marker.push(ChatMessage::text("tool", "Image loaded"));
+                gui_marker.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} Here is the image from the tool output."), sample_imgs.clone()));
+                if step == 6 {
+                    assert!(matches!(detect_cross_turn_tool_loop(&gui_marker), CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }), "GUI marker loop must still Break: {out}");
+                }
+            }
+        }
+        // Paging calls still exempt ratio and numeric-page outputs; a paging call with no marker
+        // still Breaks (unchanged polling without progress evidence).
+        for (out, expect_none) in [("Page {k}: 1 item", true), ("{k}/10 done", true), ("Count {k}", false)] {
+            let mut paging = vec![ChatMessage::text("user", "Process the pages.")];
+            for page in 1..=6usize {
+                let text = out.replace("{k}", &page.to_string());
+                let mut a1 = ChatMessage::text("assistant", "");
+                a1.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"page\" string=\"false\">{page}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+                paging.push(a1);
+                paging.push(ChatMessage::text("tool", text));
+                let mut a2 = ChatMessage::text("assistant", "");
+                a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+                paging.push(a2);
+                paging.push(ChatMessage::text("tool", "Image loaded"));
+                if page == 6 {
+                    let action = detect_cross_turn_tool_loop(&paging);
+                    if expect_none {
+                        assert_eq!(action, CrossTurnLoopAction::None, "paging progress must stay None: {out}");
+                    } else {
+                        assert!(matches!(action, CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }), "paging without marker must Break: {out}");
+                    }
+                }
+            }
+        }
 
         // 6) Regression for 2026-12-30 #1321 / #1347 / #1360 long-task false breaks:
         //    a) Linear multi-stage long task (AAA -> BBB -> CCC -> DDD) has zero cyclic interleaving -> None!
