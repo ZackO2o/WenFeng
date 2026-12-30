@@ -6695,10 +6695,13 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         }
 
         // 4. Unified digit/hex-folded periodic cycle detector (`p = 1..=8`, evaluated strictly at
-        //    the fundamental skeleton period): catches BOTH `p=1` counter-incrementing polling
-        //    loops, `p=2` GUI coordinate-drift (`click(x±Δ, y±Δ) <-> read(same.png)`) / wait-poll
-        //    pairs, AND `p=3..=8` multi-step script cycles (`A(i) -> B(i) -> C(i)`) where only
-        //    step counters/numbers/hex IDs drift while tool outputs stay stagnant or failing.
+        //    the fundamental skeleton period): catches `p=1` counter-incrementing polling loops,
+        //    `p=2` GUI coordinate-drift (`click(x±Δ, y±Δ) <-> read(same.png)`) / wait-poll pairs,
+        //    AND `p=3..=8` multi-step script cycles (`A(i) -> B(i) -> C(i)`) where step counters/
+        //    numbers/hex IDs drift while tool outputs stay stagnant or failing. For `p=1`, only
+        //    exact-stagnant or failing output counts as stagnant: changing output falls through to
+        //    Section 1's #171 progress-aware thresholds (Pivot @ 14 / Break @ 18) instead of being
+        //    folded into "unchanged polling" by the digits-only skeleton (#180).
         //    Leaves `#114` short numeric iteration (`fetch(page=i) -> save(page_i.json)`) and
         //    real iterative coding (`edit_file <-> cargo test`) 100% untouched.
         for p in 1..=8usize {
@@ -6770,7 +6773,12 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 // #172: Progressing text output on ANY leg (e.g. unique page content from `fetch(page=k)`
                 // paired with a constant `read_image(logo.png)`) means this is NOT unchanged polling!
                 let stagnant = if p == 1 {
-                    next_same_exact || next_same_skel || next_fail
+                    // #180: `next_same_skel` alone also matches numeric-only progress
+                    // (`progress: 1/10` -> `2/10`); leave changing output to Section 1's
+                    // progress-aware (13,17) thresholds. `next_same_exact` still catches
+                    // counter-incrementing args that poll static state, and `next_fail` catches
+                    // failing/unchanged loops.
+                    next_same_exact || next_fail
                 } else {
                     (next_same_skel_lenient || next_fail)
                         && (next_leg_exact.iter().any(|&e| e)
@@ -6788,7 +6796,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 cyc += 1;
             }
             let (pivot_cyc, break_cyc) = if p == 1 {
-                (8usize, 12usize) // Substantial >=160B unchanged/digit-echo polling: Pivot @ 8, Break @ 12
+                (8usize, 12usize) // Substantial >=260B exact-stagnant/failing polling: Pivot @ 8, Break @ 12
             } else if p == 2 {
                 (4usize, 6usize) // Period-2 drift/wait-poll: Pivot @ 4 cyc (8 turns), Break @ 6 cyc (12 turns)
             } else {
@@ -17448,6 +17456,38 @@ mod tests {
             numeric_progress.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {k}/10")));
         }
         assert_eq!(detect_cross_turn_tool_loop(&numeric_progress), CrossTurnLoopAction::None);
+        // #180: long scripts (>=260B DSML) with exit-0 numeric progress must not be treated as
+        // unchanged polling by Section 4. Static args fall through to Section 1's progress-aware
+        // (13,17) thresholds (Pivot @ 14, Break @ 18); changing args keep None (Section 4 no
+        // longer folds the numeric output). Both stay None at 8/12 calls.
+        let body_pad = "Invoke-RestMethod -Uri https://api.example.com/order/status -Headers @{Accept='application/json'} | ConvertTo-Json -Compress";
+        let mut long_static_numeric = vec![ChatMessage::text("user", "watch build")];
+        for k in 1..=18 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">{body_pad}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            long_static_numeric.push(a);
+            long_static_numeric.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {k}/10")));
+            match k {
+                8 | 12 | 13 => assert_eq!(detect_cross_turn_tool_loop(&long_static_numeric), CrossTurnLoopAction::None, "static long numeric progress k={k}"),
+                14 => assert!(matches!(detect_cross_turn_tool_loop(&long_static_numeric), CrossTurnLoopAction::Pivot { period: 1, cycles: 14, .. }), "static long numeric progress k=14"),
+                18 => assert!(matches!(detect_cross_turn_tool_loop(&long_static_numeric), CrossTurnLoopAction::Break { period: 1, cycles: 18, .. }), "static long numeric progress k=18"),
+                _ => {}
+            }
+        }
+        let mut long_numeric = vec![ChatMessage::text("user", "watch build")];
+        for k in 1..=18 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Write-Host 'progress={k}/10'; {body_pad}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            long_numeric.push(a);
+            long_numeric.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {k}/10")));
+            if k == 8 || k == 12 || k == 14 || k == 18 {
+                assert_eq!(detect_cross_turn_tool_loop(&long_numeric), CrossTurnLoopAction::None, "changing-arg long numeric progress k={k}");
+            }
+        }
 
         //    d) `classify_tool_feedback`: a succeeded (`Exit code: 0`) command reading error logs
         //       that mention `"exit code 1"` in their body must classify as succeeded, NOT failed!
