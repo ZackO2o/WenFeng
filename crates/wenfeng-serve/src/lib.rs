@@ -6193,6 +6193,7 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         || low.contains("exceeded timeout")
         || low.contains("deadline exceeded")
         || low.contains("etimedout")
+        || low.contains("i/o timeout")
         || text.contains("命令超时")
         || text.contains("执行超时")
         || text.contains("请求超时")
@@ -6237,28 +6238,62 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         }
         TIMEOUT_MARKERS.iter().any(|m| head.starts_with(m))
     });
-    let timed_out = timeout_marker && (timeout_head || exit_nonzero);
+    // #182: common network timeouts carry a command/error prefix (`ssh: ... Connection timed out`,
+    // `curl: (28) Operation timed out...`, `Error: connect ETIMEDOUT`, `dial tcp ...: i/o timeout`)
+    // and therefore never start with a timeout marker. Recognize the event phrase on the first line.
+    let first_line_timeout_event = first_line.contains("connection timed out")
+        || first_line.contains("operation timed out")
+        || first_line.contains("i/o timeout")
+        || first_line.contains("etimedout");
+    let timed_out = timeout_marker && (timeout_head || first_line_timeout_event || exit_nonzero);
 
     const FAILURE_WORDS: &[&str] = &[
         "failed", "failure", "error", "denied", "refused", "not found", "cannot", "unable",
         "invalid", "corrupt", "missing", "unsupported", "traceback", "panic", "fatal",
         "exception", "wrong", "broken", "killed", "oom", "bad", "abort", "aborted", "crash",
         "segfault", "unreachable", "unavailable", "reset", "econnreset", "econnrefused",
-        "hang up", "hangup", "timed out", "timeout", "失败",
+        "hang up", "hangup", "timed out", "timeout", "etimedout", "enotfound", "eai_again",
+        "econnaborted", "ehostunreach", "enetunreach", "epipe", "broken pipe", "i/o timeout",
+        "no route to host", "失败",
         "错误", "拒绝", "无法", "找不到", "不存在", "异常", "崩溃", "无效", "超时",
     ];
-    let head_err = first_line.starts_with("[error]")
-        || first_line
-            .strip_prefix("error:")
-            .is_some_and(|rest| FAILURE_WORDS.iter().any(|w| rest.trim_start().contains(w)))
-        || (text.len() <= 512
-            && (first_line.contains("command failed")
-                || first_line.contains("connection refused")
-                || first_line.contains("permission denied")
-                || first_line.contains("connection reset")
-                || first_line.contains("econnreset")
-                || first_line.contains("econnrefused")
-                || first_line.contains("hang up")));
+    // #182: error-prefixed lines after leading stdout (`Connecting...\nError: connection reset`)
+    // count as failures too; plain prose keeps the #162 protection (`Error: documentation example`
+    // has no failure word, and `This section explains connection refused.` is not error-prefixed).
+    let prefixed_error = non_empty.iter().enumerate().any(|(idx, line)| {
+        if !(idx < 3 || idx + 3 >= non_empty.len()) {
+            return false;
+        }
+        if line.starts_with("[error]") {
+            return true;
+        }
+        let mut rest = *line;
+        let mut matched = false;
+        for prefix in ["error:", "error -", "tool error:", "tool error -", "exception:", "fatal:"] {
+            if let Some(r) = rest.strip_prefix(prefix) {
+                rest = r.trim_start();
+                matched = true;
+                break;
+            }
+        }
+        matched && FAILURE_WORDS.iter().any(|w| rest.contains(w))
+    });
+    let first_line_net_err = first_line.contains("command failed")
+        || first_line.contains("connection refused")
+        || first_line.contains("permission denied")
+        || first_line.contains("connection reset")
+        || first_line.contains("econnreset")
+        || first_line.contains("econnrefused")
+        || first_line.contains("connection timed out")
+        || first_line.contains("operation timed out")
+        || first_line.contains("i/o timeout")
+        || first_line.contains("etimedout")
+        || first_line.contains("enotfound")
+        || first_line.contains("eai_again")
+        || first_line.contains("econnaborted")
+        || first_line.contains("broken pipe")
+        || first_line.contains("hang up");
+    let head_err = prefixed_error || (text.len() <= 512 && first_line_net_err);
     let failed = timed_out || exit_nonzero || head_err;
     (false, failed, timed_out)
 }
@@ -17179,6 +17214,15 @@ mod tests {
         assert_eq!(classify_tool_feedback("Command timed out after 300s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Exit code: 124\nCommand timed out after 300s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Error: file not found"), (false, true, false));
+        // #182: common prefixed/embedded network errors and error-prefixed lines after leading
+        // output are failures; doc prose with the same words stays neutral.
+        assert_eq!(classify_tool_feedback("ssh: connect to host 10.0.0.1 port 22: Connection timed out"), (false, true, true));
+        assert_eq!(classify_tool_feedback("curl: (28) Operation timed out after 30001 milliseconds"), (false, true, true));
+        assert_eq!(classify_tool_feedback("dial tcp 10.0.0.1:443: i/o timeout"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Error: connect ETIMEDOUT 10.0.0.1:443"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Error: getaddrinfo ENOTFOUND host.example"), (false, true, false));
+        assert_eq!(classify_tool_feedback("Connecting to host...\nError: connection reset"), (false, true, false));
+        assert_eq!(classify_tool_feedback("Error: documentation example\nThis section explains connection refused."), (false, false, false));
         let mut doc_msgs = vec![ChatMessage::text("user", "Read docs")];
         for k in 1..=6 {
             let mut a = ChatMessage::text("assistant", "");
@@ -17187,6 +17231,22 @@ mod tests {
             doc_msgs.push(ChatMessage::text("tool", "Exit code: 0\nRequests timeout after 30 seconds. Error: example."));
         }
         assert_eq!(detect_cross_turn_tool_loop(&doc_msgs), CrossTurnLoopAction::None);
+        let mut ssh_msgs = vec![ChatMessage::text("user", "Check service")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"terminal\"><｜DSML｜ parameter name=\"command\" string=\"true\">check node {k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            ssh_msgs.push(a);
+            ssh_msgs.push(ChatMessage::text("tool", "ssh: connect to host 10.0.0.1 port 22: Connection timed out"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&ssh_msgs), CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }));
+        let mut reset_l2_msgs = vec![ChatMessage::text("user", "Deploy service")];
+        for k in 1..=7 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"terminal\"><｜DSML｜ parameter name=\"command\" string=\"true\">deploy step {k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            reset_l2_msgs.push(a);
+            reset_l2_msgs.push(ChatMessage::text("tool", "Connecting to host...\nError: connection reset"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&reset_l2_msgs), CrossTurnLoopAction::Pivot { cycles: 7, .. }));
         // #163: telemetry only counts/logs offered tool names.
         let offered = vec!["get_weather".to_string()];
         let unoffered = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"SECRET_USER_TOKEN_123\"><｜DSML｜ parameter name=\"p\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
