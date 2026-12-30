@@ -5908,6 +5908,11 @@ fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>
     if tr.is_empty() || tr.starts_with("<tool_result") || tr.starts_with("<tool_response") {
         return true;
     }
+    // Any question mark means a human question (consistent with every other wrapper below):
+    // captions such as `[image] this looks blank, why?` must reset the guard (#173).
+    if tr.contains('?') || tr.contains('？') {
+        return false;
+    }
     let low = tr.to_ascii_lowercase();
     if matches!(low.as_str(), "image" | "screenshot")
         || low.starts_with("[image")
@@ -5916,7 +5921,7 @@ fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>
     {
         return true;
     }
-    if tr.len() > 256 || tr.contains('?') || tr.contains('？') {
+    if tr.len() > 256 {
         return false;
     }
     let mut s = tr
@@ -6195,45 +6200,51 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         || text.contains("等待超时")
         || text.contains("已超时")
         || text.contains("超时退出");
-    let timeout_head = {
-        let mut head = first_line;
+    // #170: Check the first 3 / last 3 non-empty lines for a line starting with a timeout marker
+    // (same header/footer rule as exit codes) so timeouts after leading stdout (`Connecting...\nCommand
+    // timed out after 300s`) are caught while doc prose stays neutral.
+    const TIMEOUT_MARKERS: [&str; 19] = [
+        "command timed out",
+        "timed out",
+        "timeout",
+        "command timeout",
+        "execution timeout",
+        "request timed out",
+        "the request timed out",
+        "connection timed out",
+        "operation timed out",
+        "tool timed out",
+        "deadline exceeded",
+        "etimedout",
+        "命令超时",
+        "执行超时",
+        "请求超时",
+        "连接超时",
+        "等待超时",
+        "已超时",
+        "超时退出",
+    ];
+    let timeout_head = non_empty.iter().enumerate().any(|(idx, line)| {
+        if !(idx < 3 || idx + 3 >= non_empty.len()) {
+            return false;
+        }
+        let mut head = *line;
         for prefix in ["[error]", "error:", "error -", "tool error:", "tool error -", "exception:", "fatal:"] {
             if let Some(rest) = head.strip_prefix(prefix) {
                 head = rest.trim_start();
                 break;
             }
         }
-        [
-            "command timed out",
-            "timed out",
-            "timeout",
-            "command timeout",
-            "execution timeout",
-            "request timed out",
-            "the request timed out",
-            "connection timed out",
-            "operation timed out",
-            "tool timed out",
-            "deadline exceeded",
-            "etimedout",
-            "命令超时",
-            "执行超时",
-            "请求超时",
-            "连接超时",
-            "等待超时",
-            "已超时",
-            "超时退出",
-        ]
-        .iter()
-        .any(|m| head.starts_with(m))
-    };
+        TIMEOUT_MARKERS.iter().any(|m| head.starts_with(m))
+    });
     let timed_out = timeout_marker && (timeout_head || exit_nonzero);
 
-    const FAILURE_WORDS: [&str; 39] = [
+    const FAILURE_WORDS: &[&str] = &[
         "failed", "failure", "error", "denied", "refused", "not found", "cannot", "unable",
         "invalid", "corrupt", "missing", "unsupported", "traceback", "panic", "fatal",
         "exception", "wrong", "broken", "killed", "oom", "bad", "abort", "aborted", "crash",
-        "segfault", "unreachable", "unavailable", "timed out", "timeout", "失败",
+        "segfault", "unreachable", "unavailable", "reset", "econnreset", "econnrefused",
+        "hang up", "hangup", "timed out", "timeout", "失败",
         "错误", "拒绝", "无法", "找不到", "不存在", "异常", "崩溃", "无效", "超时",
     ];
     let head_err = first_line.starts_with("[error]")
@@ -6243,7 +6254,11 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         || (text.len() <= 512
             && (first_line.contains("command failed")
                 || first_line.contains("connection refused")
-                || first_line.contains("permission denied")));
+                || first_line.contains("permission denied")
+                || first_line.contains("connection reset")
+                || first_line.contains("econnreset")
+                || first_line.contains("econnrefused")
+                || first_line.contains("hang up")));
     let failed = timed_out || exit_nonzero || head_err;
     (false, failed, timed_out)
 }
@@ -6523,17 +6538,24 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             let b = &rev_sigs[n - 1 - p - k].6;
             a.is_empty() || b.is_empty() || a == b
         });
+        // #171: Numeric-only progress (`progress: 1/10`..`9/10`) folds to the same `out_skel` but
+        // has distinct `out_sig` (which preserves short numbers while folding timestamps/IDs).
+        let all_same_out_sig = (0..matched).all(|k| {
+            let a = &rev_sigs[n - 1 - k].5;
+            let b = &rev_sigs[n - 1 - p - k].5;
+            a.is_empty() || b.is_empty() || a == b
+        });
         let (min_matched, break_matched) = if p == 1 {
-            if tail_all_ok && !tail_any_fail && !all_same_out_skel {
-                (13usize, 17usize) // Explicit exit-0 with changing text output: Pivot @ 14, Break @ 18
+            if tail_all_ok && !tail_any_fail && (!all_same_out_sig || !all_same_out_skel) {
+                (13usize, 17usize) // Explicit exit-0 with changing output: Pivot @ 14, Break @ 18
             } else if tail_all_ok && !tail_any_fail {
                 (5usize, 8usize) // Explicit exit-0 steady polling: Pivot @ 6, Break @ 9
             } else {
                 (3usize, 5usize) // Failing/unchanged repeat: Micro-Think Pivot @ 4 & 5, Break @ 6
             }
         } else if p == 2 {
-            if tail_all_ok && !tail_any_fail && !all_same_out_skel {
-                (8usize, 12usize) // Explicit exit-0 changing text: Pivot @ 5 cyc, Break @ 7 cyc
+            if tail_all_ok && !tail_any_fail && (!all_same_out_sig || !all_same_out_skel) {
+                (8usize, 12usize) // Explicit exit-0 changing output: Pivot @ 5 cyc, Break @ 7 cyc
             } else {
                 (4usize, 6usize) // Micro-Think Pivot @ 3 cyc (6,7 calls), Break @ 4 cyc (8 calls)
             }
@@ -6712,6 +6734,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             let mut leg_exact = vec![true; p];
             let mut all_same_out_exact = rev_sigs[n - p..n].iter().all(|t| !t.5.is_empty());
             let mut all_same_out_skel = rev_sigs[n - p..n].iter().all(|t| !t.6.is_empty());
+            let mut all_same_out_skel_lenient = true;
             let mut any_fail = rev_sigs[n - p..n].iter().any(|t| t.3 || t.4);
             let mut cyc = 1usize;
             while n >= (cyc + 1) * p {
@@ -6733,6 +6756,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 let mut next_leg_exact = leg_exact.clone();
                 let mut next_same_exact = all_same_out_exact;
                 let mut next_same_skel = all_same_out_skel;
+                let mut next_same_skel_lenient = all_same_out_skel_lenient;
                 let mut next_fail = any_fail;
                 for j in 0..p {
                     let cur = &rev_sigs[ia + j];
@@ -6740,14 +6764,18 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     next_leg_exact[j] &= cur.0 == tail.0;
                     next_same_exact &= cur.5 == tail.5;
                     next_same_skel &= cur.6 == tail.6;
+                    next_same_skel_lenient &= cur.6.is_empty() || tail.6.is_empty() || cur.6 == tail.6;
                     next_fail |= cur.3 || cur.4;
                 }
+                // #172: Progressing text output on ANY leg (e.g. unique page content from `fetch(page=k)`
+                // paired with a constant `read_image(logo.png)`) means this is NOT unchanged polling!
                 let stagnant = if p == 1 {
                     next_same_exact || next_same_skel || next_fail
                 } else {
-                    next_leg_exact.iter().any(|&e| e)
-                        || next_same_exact
-                        || (all_substantial && (next_same_skel || next_fail))
+                    (next_same_skel_lenient || next_fail)
+                        && (next_leg_exact.iter().any(|&e| e)
+                            || next_same_exact
+                            || (all_substantial && (next_same_skel || next_fail)))
                 };
                 if !stagnant {
                     break;
@@ -6755,6 +6783,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 leg_exact = next_leg_exact;
                 all_same_out_exact = next_same_exact;
                 all_same_out_skel = next_same_skel;
+                all_same_out_skel_lenient = next_same_skel_lenient;
                 any_fail = next_fail;
                 cyc += 1;
             }
@@ -17112,13 +17141,38 @@ mod tests {
             "已读取图片，但它是空白的，为什么？",
             "图片：这是报错截图，请分析一下",
             "Screenshot 2026-12-30 at 14.35.12.png is blank.",
+            "[image] this looks blank, why?",
+            "[screenshot] nothing changed, why?",
+            "[tool] the output looks wrong, why?",
         ] {
             assert_eq!(detect_cross_turn_tool_loop(&make_loop("C:\\Users\\me\\Screenshot 2026-12-30 at 14.35.12.png", human)), CrossTurnLoopAction::None, "must reset: {human}");
         }
-        for wrapper in ["attached image", "[image]", "image loaded", "screenshot: /tmp/rdp.png", "已读取图片", "图片: rdp.png"] {
+        for wrapper in ["attached image", "[image]", "[screenshot: /tmp/rdp.png]", "image loaded", "screenshot: /tmp/rdp.png", "已读取图片", "图片: rdp.png"] {
             assert!(matches!(detect_cross_turn_tool_loop(&make_loop("rdp.png", wrapper)), CrossTurnLoopAction::Break { period: 2, .. }), "must stay synthetic: {wrapper}");
         }
-        // #162: doc/source prose containing timeout/error words must not trip stagnation.
+        // #162 & #170: doc/source prose stays neutral, while timeouts after leading output and
+        // common network-reset errors (`connection reset`, `ECONNRESET`) are recognized.
+        assert_eq!(classify_tool_feedback("Connecting to host...\nCommand timed out after 300s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Error: connection reset\nCommand timed out after 300s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Error: connection reset"), (false, true, false));
+        assert_eq!(classify_tool_feedback("Error: ECONNRESET"), (false, true, false));
+        assert_eq!(classify_tool_feedback("# Timeout Policy\nRequests timeout after 30 seconds by default.\nRetries: 2."), (false, false, false));
+        let mut to_hdr_msgs = vec![ChatMessage::text("user", "Deploy service")];
+        for k in 1..=5 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"terminal\"><｜DSML｜ parameter name=\"command\" string=\"true\">deploy step {k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            to_hdr_msgs.push(a);
+            to_hdr_msgs.push(ChatMessage::text("tool", "Connecting to host...\nCommand timed out after 300s"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&to_hdr_msgs), CrossTurnLoopAction::Break { period: 1, cycles: 5, .. }));
+        let mut reset_msgs = vec![ChatMessage::text("user", "Deploy service")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"terminal\"><｜DSML｜ parameter name=\"command\" string=\"true\">deploy step {k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            reset_msgs.push(a);
+            reset_msgs.push(ChatMessage::text("tool", "Error: connection reset"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&reset_msgs), CrossTurnLoopAction::Pivot { cycles: 6, .. }));
         assert_eq!(classify_tool_feedback("Exit code: 0\n# Timeout Policy\nRequests timeout after 30 seconds by default."), (true, false, false));
         assert_eq!(classify_tool_feedback("# Timeout Policy\nRequests timeout after 30 seconds by default."), (false, false, false));
         assert_eq!(classify_tool_feedback("Error: documentation example\nThis section explains connection refused."), (false, false, false));
@@ -17297,6 +17351,30 @@ mod tests {
             legit_pair.push(ChatMessage::text("tool", format!("saved page_{page}.json")));
         }
         assert_eq!(detect_cross_turn_tool_loop(&legit_pair), CrossTurnLoopAction::None);
+        // #172: Progressing pagination paired with a constant read must NOT trip Section 4!
+        let mut static_pair = vec![ChatMessage::text("user", "Process the pages.")];
+        for (idx, topic) in [
+            "invoice totals and tax lines",
+            "shipping address validation",
+            "payment retry audit",
+            "customer notes and refunds",
+            "warehouse stock reservation",
+            "fraud review checklist",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let page = idx + 1;
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"page\" string=\"false\">{page}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            static_pair.push(a1);
+            static_pair.push(ChatMessage::text("tool", format!("Page {page} content: {topic} (unique paragraph {page}).")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            static_pair.push(a2);
+            static_pair.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&static_pair), CrossTurnLoopAction::None);
 
         // 6) Regression for 2026-12-30 #1321 / #1347 / #1360 long-task false breaks:
         //    a) Linear multi-stage long task (AAA -> BBB -> CCC -> DDD) has zero cyclic interleaving -> None!
@@ -17361,6 +17439,15 @@ mod tests {
             growing_log.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {st}")));
         }
         assert_eq!(detect_cross_turn_tool_loop(&growing_log), CrossTurnLoopAction::None);
+        // #171: Numeric-only progress (`progress: 1/10`..`9/10`) with Exit code 0 is real progress!
+        let mut numeric_progress = vec![ChatMessage::text("user", "watch build")];
+        for k in 1..=9 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">tail_build_log</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            numeric_progress.push(a);
+            numeric_progress.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {k}/10")));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&numeric_progress), CrossTurnLoopAction::None);
 
         //    d) `classify_tool_feedback`: a succeeded (`Exit code: 0`) command reading error logs
         //       that mention `"exit code 1"` in their body must classify as succeeded, NOT failed!

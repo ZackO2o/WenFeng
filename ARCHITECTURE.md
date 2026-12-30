@@ -107,6 +107,7 @@ WENFENG_KV_PAGES=262144               # 6.71M hot KV tokens (6x 1M context; defa
 WENFENG_VISION=1                      # Load 32L BF16 vision tensors from HF Safetensors (only literal "0" disables; must match on all 4 ranks)
 WENFENG_VISION_DP=1                   # 4-rank parallel Vision DP (~926 MiB/rank; literal "0" restores Rank-0-only; must match on all 4 ranks)
 WENFENG_VISION_LRU_MB=512             # Cross-request image-embedding LRU cache MiB (0 disables; optimization only)
+WENFENG_VMM_IDLE_EVICT_MIB=4096       # Idle VMM trim evicts hot unpinned prefix-cache tails only when host MemAvailable < this MiB (clamped 512..=32768); healthy-RAM trim preserves hot prefix cache
 WENFENG_MAX_IMAGES_PER_REQUEST=64     # Max image/frame blocks accepted per HTTP request before parallel CPU decode
 WENFENG_MAX_IMAGE_RAW_MB=128          # Pre-decode request-level raw image payload cap MiB (clamped 1..=1024; 400 before parallel decode)
 WENFENG_HTTP_ERROR_LOG=1              # Redacted single-line 4xx/5xx error preview log on stderr (literal "0" disables)
