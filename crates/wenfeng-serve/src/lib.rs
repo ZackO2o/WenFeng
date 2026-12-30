@@ -5745,7 +5745,36 @@ fn loop_digit_run_is_volatile(bytes: &[u8], start: usize, end: usize) -> bool {
     // Date component (`YYYY-MM-DD` / `YYYY/MM/DD` — requires a digit neighbor across `-` or `/`).
     let date_left = matches!(prev, Some(b'-' | b'/')) && start >= 2 && bytes[start - 2].is_ascii_digit();
     let date_right = matches!(next, Some(b'-' | b'/')) && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit();
-    if (date_left || date_right) && (len == 4 || (len == 2 && (date_left && date_right || prev == Some(b'-') || prev == Some(b'/')))) {
+    // Adjacent digit-run lengths across the separator: a 4-digit run is a year only when the
+    // neighboring month/day component is 1-2 digits. Otherwise 4-digit progress counters
+    // (`1000/2000`) and ranges (`1000-2000`) would be folded as dates and look stagnant (#184).
+    let left_run = if date_left {
+        let mut n = 0usize;
+        let mut p = start - 1;
+        while p > 0 && bytes[p - 1].is_ascii_digit() {
+            n += 1;
+            p -= 1;
+        }
+        n
+    } else {
+        0
+    };
+    let right_run = if date_right {
+        let mut n = 0usize;
+        let mut p = end + 1;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            n += 1;
+            p += 1;
+        }
+        n
+    } else {
+        0
+    };
+    let year_ok = len == 4 && ((date_left && left_run <= 2) || (date_right && right_run <= 2));
+    let short_date_ok = len == 2
+        && (date_left || date_right)
+        && (date_left && date_right || prev == Some(b'-') || prev == Some(b'/'));
+    if year_ok || short_date_ok {
         return true;
     }
     // Compact timestamps / temp IDs inside filenames (`shot_20261229_203011.png`, `rdp-123456-click.png`).
@@ -17448,6 +17477,21 @@ mod tests {
             numeric_progress.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {k}/10")));
         }
         assert_eq!(detect_cross_turn_tool_loop(&numeric_progress), CrossTurnLoopAction::None);
+        // #184: 4-digit slash progress (`1000/2000`) must not be folded as a date; exact out_sig
+        // keeps the counter visible so 9 exit-0 numeric-progress polls stay None. Real dates keep
+        // folding as before.
+        assert_ne!(normalize_loop_sig("progress: 1000/2000"), normalize_loop_sig("progress: 1001/2000"));
+        assert_eq!(normalize_loop_sig("2026/12/30"), "#/#/#");
+        assert_eq!(normalize_loop_sig("2026-12-30"), "#-#-#");
+        assert_eq!(normalize_loop_sig("range: 1000-2000"), "range: 1000-2000");
+        let mut numeric_progress_4digit = vec![ChatMessage::text("user", "watch build")];
+        for k in 1..=9 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">tail_build_log</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            numeric_progress_4digit.push(a);
+            numeric_progress_4digit.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {}/2000", 1000 + k)));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&numeric_progress_4digit), CrossTurnLoopAction::None);
 
         //    d) `classify_tool_feedback`: a succeeded (`Exit code: 0`) command reading error logs
         //       that mention `"exit code 1"` in their body must classify as succeeded, NOT failed!
