@@ -5685,21 +5685,37 @@ fn is_automated_context_injection(m: &ChatMessage) -> bool {
         return false;
     }
     let tr = m.content.trim();
-    // User-wrapped tool outputs (`<tool_result>` / `<tool_response>`) frequently exceed 2 KB;
-    // recognize them before applying the short-injection length cap.
-    if tr.starts_with("<tool_result") || tr.starts_with("<tool_response") {
+    // Machine-structured harness injections (`<tool_result>`, `<tool_response>`, `<system-reminder>`,
+    // `<environment_context>`, and client-side `Repeated tool call detected:` alerts that quote tool
+    // arguments) legitimately exceed 2 KB in production; recognize them before the short length cap!
+    if tr.starts_with("<tool_result")
+        || tr.starts_with("<tool_response")
+        || tr.starts_with("<system-reminder>")
+        || tr.starts_with("<system-reminder ")
+        || tr.starts_with("<environment_context>")
+        || tr.starts_with("<environment_context ")
+        || (tr.starts_with("Repeated tool call detected:")
+            && (tr.contains("\n- tool:") || tr.contains("consecutive_calls:")))
+    {
         return true;
     }
     if m.content.len() > 2048 {
         return false;
+    }
+    // Short client-harness loop reminders must NOT reset WenFeng's CrossTurnLoopGuard back to 0!
+    if (tr.starts_with("You are repeating the exact same tool call")
+        || tr.starts_with("You have repeated the exact same tool call"))
+        && tr.contains("identical arguments")
+        && !tr.contains('?')
+        && !tr.contains('？')
+    {
+        return true;
     }
     tr.starts_with("<time-context")
         || tr.starts_with("<time_context")
         || tr.starts_with("[time-context")
         || tr.starts_with("[time_context")
         || starts_with_timestamped_context(tr)
-        || tr.starts_with("<system-reminder")
-        || tr.starts_with("<environment_context")
         || tr.starts_with("[当前时间")
         || ((tr.starts_with("<context")
             || tr.starts_with("<injected")
@@ -6356,11 +6372,15 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     uniq.push((sig.as_str(), 1));
                 }
             }
+            uniq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            let top4_hits: usize = uniq.iter().take(4).map(|(_, c)| *c).sum();
             let tail4_all_repeated = slice[win - 4..]
                 .iter()
                 .all(|(sig, _, _, _)| uniq.iter().any(|(u, cnt)| *u == sig.as_str() && *cnt >= 2));
-            if uniq.len() <= 4 && tail4_all_repeated {
-                let p = uniq.len().max(1);
+            // Allow at most 1 single outlier call inside a 10/12-turn window (e.g. a one-off
+            // Pivot-tweaked command before immediately relapsing back into the exact same <=4 cycle).
+            if top4_hits >= win - 1 && tail4_all_repeated {
+                let p = uniq.len().min(4).max(1);
                 let cycles = win / p;
                 let raw_tail: Vec<&str> = slice.iter().map(|(_, r, _, _)| *r).collect();
                 let tools = summarize_dsml_tool_names(&raw_tail);
@@ -6456,11 +6476,11 @@ fn apply_cross_turn_tool_loop_guard(
             if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "tool" || m.role == "user") {
                 let notice = if tools.contains("(consecutive ") {
                     format!(
-                        "\n\n[WenFeng Loop Guard] Notice: {cycles} consecutive `{tools}` calls have failed or timed out without progress. Do NOT run another long-timeout or blind retry command. Switch to a quick non-blocking diagnostic, reduce scope/timeout, OR stop calling tools and concisely explain the blocker to the user."
+                        "\n\n[WenFeng Loop Guard] Notice: {cycles} consecutive `{tools}` calls have failed or timed out without progress. Do NOT run another long-timeout or blind retry command. Keep reasoning concise, switch to a quick non-blocking diagnostic or reduce scope/timeout, OR stop calling tools and concisely explain the blocker to the user."
                     )
                 } else {
                     format!(
-                        "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times with identical arguments and no state change. Do NOT emit the same command/arguments again. Immediately switch to a materially different approach (different tool, target, or diagnostic step) OR stop calling tools and concisely explain the blocker to the user."
+                        "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times with identical arguments and no state change. Do NOT emit the same command/arguments again and do NOT re-read already-loaded files/skills. Keep reasoning concise, immediately switch to a materially different approach (different tool, target, or diagnostic step), OR stop calling tools and concisely explain the blocker to the user."
                     )
                 };
                 last.content.push_str(&notice);
@@ -16747,5 +16767,57 @@ mod tests {
         assert_eq!(tc_n3, 1);
         assert_eq!(names3, "get_weather");
         assert!(!hash3.is_empty() && out3 > 0);
+
+        // Production harness-injection regressions:
+        // 1) Client-side loop warnings (`You are repeating the exact same tool call...` and
+        //    `Repeated tool call detected:\n- tool: pwsh\n- consecutive_calls: 5...`) AND
+        //    >2 KB `<system-reminder>` blocks must NEVER reset WenFeng's CrossTurnLoopGuard!
+        let mut harness_loop = vec![ChatMessage::text("user", "verify api")];
+        for k in 1..=5 {
+            if k == 2 {
+                harness_loop.push(ChatMessage::text(
+                    "user",
+                    format!("<system-reminder>\nThe available skill catalog changed. {}\n</system-reminder>", "s".repeat(3800)),
+                ));
+            }
+            if k == 4 {
+                harness_loop.push(ChatMessage::text(
+                    "user",
+                    "You are repeating the exact same tool call with identical arguments. Carefully analyze the previous result before continuing.",
+                ));
+            }
+            if k == 5 {
+                harness_loop.push(ChatMessage::text(
+                    "user",
+                    format!("Repeated tool call detected:\n- tool: pwsh\n- consecutive_calls: 5\n- arguments: {{\"command\":\"{}\"}}", "x".repeat(2500)),
+                ));
+            }
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">check_status</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            harness_loop.push(a);
+            harness_loop.push(ChatMessage::text("tool", "same output"));
+            if k == 4 {
+                assert!(matches!(detect_cross_turn_tool_loop(&harness_loop), CrossTurnLoopAction::Pivot { period: 1, cycles: 4, .. }));
+            }
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&harness_loop), CrossTurnLoopAction::Break { period: 1, cycles: 5, .. }));
+        // Genuine human question starting with the same words still resets!
+        let mut human_q = harness_loop.clone();
+        human_q.push(ChatMessage::text("user", "Repeated tool call detected: why did this happen?"));
+        assert_eq!(detect_cross_turn_tool_loop(&human_q), CrossTurnLoopAction::None);
+
+        // 2) 1-outlier Pivot relapse tolerance: A,B,C,D -> A,B',C,D -> A,B,C,D triggers Break at 12 turns!
+        let relapse_cmds = ["c1", "c2", "c3", "c4", "c1", "c2_tweaked", "c3", "c4", "c1", "c2", "c3", "c4"];
+        let mut rel_msgs = vec![ChatMessage::text("user", "debug")];
+        for (idx, cmd) in relapse_cmds.iter().enumerate() {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">{cmd}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            rel_msgs.push(a);
+            rel_msgs.push(ChatMessage::text("tool", "same"));
+            if idx == 9 {
+                assert!(matches!(detect_cross_turn_tool_loop(&rel_msgs), CrossTurnLoopAction::Pivot { .. }), "10-turn 1-outlier relapse must Pivot");
+            }
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&rel_msgs), CrossTurnLoopAction::Break { .. }), "12-turn 1-outlier relapse must Break");
     }
 }
