@@ -5908,6 +5908,11 @@ fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>
     if tr.is_empty() || tr.starts_with("<tool_result") || tr.starts_with("<tool_response") {
         return true;
     }
+    // Any question mark means a human question (consistent with every other wrapper below):
+    // captions such as `[image] this looks blank, why?` must reset the guard (#173).
+    if tr.contains('?') || tr.contains('？') {
+        return false;
+    }
     let low = tr.to_ascii_lowercase();
     if matches!(low.as_str(), "image" | "screenshot")
         || low.starts_with("[image")
@@ -5916,7 +5921,7 @@ fn is_synthetic_image_caption(tr: &str, tool_text: &str, asst_dsml: Option<&str>
     {
         return true;
     }
-    if tr.len() > 256 || tr.contains('?') || tr.contains('？') {
+    if tr.len() > 256 {
         return false;
     }
     let mut s = tr
@@ -17055,10 +17060,13 @@ mod tests {
             "已读取图片，但它是空白的，为什么？",
             "图片：这是报错截图，请分析一下",
             "Screenshot 2026-12-30 at 14.35.12.png is blank.",
+            "[image] this looks blank, why?",
+            "[screenshot] nothing changed, why?",
+            "[tool] the output looks wrong, why?",
         ] {
             assert_eq!(detect_cross_turn_tool_loop(&make_loop("C:\\Users\\me\\Screenshot 2026-12-30 at 14.35.12.png", human)), CrossTurnLoopAction::None, "must reset: {human}");
         }
-        for wrapper in ["attached image", "[image]", "image loaded", "screenshot: /tmp/rdp.png", "已读取图片", "图片: rdp.png"] {
+        for wrapper in ["attached image", "[image]", "[screenshot: /tmp/rdp.png]", "image loaded", "screenshot: /tmp/rdp.png", "已读取图片", "图片: rdp.png"] {
             assert!(matches!(detect_cross_turn_tool_loop(&make_loop("rdp.png", wrapper)), CrossTurnLoopAction::Break { period: 2, .. }), "must stay synthetic: {wrapper}");
         }
         // #162: doc/source prose containing timeout/error words must not trip stagnation.
