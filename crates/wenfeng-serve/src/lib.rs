@@ -6568,15 +6568,20 @@ fn has_numeric_progress_marker(text: &str) -> bool {
 }
 
 /// Zero-allocation detector for paging intent in a raw DSML tool call. Recognizes unambiguous
-/// paging words (`page`/`pages`/`pageno`/`pagenum`/`offset`/`cursor`/`batch`/`chunk`/`paging`)
-/// on word boundaries, plus common pagination parameter names (`start`/`limit`/`skip`/`after`/
-/// `before`/`next`/`since`/`until`/`p`) strictly in parameter-key position (DSML `name="..."`,
-/// URL query `?k=`/`&k=`, JSON key `"k":`, or `--k=` flag for `len >= 4`) so command prose and
-/// quoted GUI labels like `Click-Arrow -Title "Start"` never qualify (#193/#200).
+/// paging words (`page`/`pages`/`pageno`/`pagenum`/`pageSize`/`perPage`/`pageToken`/
+/// `nextPageToken`/`pageNumber`/`pageIndex`/`currentPage`/`nextCursor`/`startCursor`/
+/// `endCursor`/`continuationToken`/`starting_after`/`ending_before`/`since_id`/`max_id`/
+/// `offset`/`cursor`/`batch`/`chunk`/`paging`) on word boundaries, plus common pagination
+/// parameter names (`start`/`limit`/`skip`/`after`/`before`/`next`/`since`/`until`/`p`) strictly
+/// in parameter-key position (DSML `name="..."`, URL query `?k=`/`&k=`, JSON key `"k":`, or
+/// `--k=` / `--k value` flags for `len >= 4`) so command prose and quoted GUI labels like
+/// `Click-Arrow -Title "Start"` never qualify (#193/#200/#204).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const KWS: [&[u8]; 9] = [
-        b"page", b"pages", b"pageno", b"pagenum", b"offset", b"cursor", b"batch", b"chunk",
-        b"paging",
+    const KWS: [&[u8]; 24] = [
+        b"page", b"pages", b"pageno", b"pagenum", b"pagesize", b"perpage", b"pagetoken",
+        b"nextpagetoken", b"pagenumber", b"pageindex", b"currentpage", b"nextcursor",
+        b"startcursor", b"endcursor", b"continuationtoken", b"starting_after", b"ending_before",
+        b"since_id", b"max_id", b"offset", b"cursor", b"batch", b"chunk", b"paging",
     ];
     const PARAM_KWS: [&[u8]; 9] = [
         b"start", b"limit", b"skip", b"after", b"before", b"next", b"since", b"until", b"p",
@@ -6609,7 +6614,14 @@ fn has_paging_call_context(dsml: &str) -> bool {
                 let prev = pos.checked_sub(1).map(|i| bytes[i]);
                 let next = bytes.get(pos + klen).copied();
                 let is_query_key = matches!(prev, Some(b'?' | b'&')) && next == Some(b'=');
-                let is_long_flag = klen >= 4 && prev == Some(b'-') && next == Some(b'=');
+                let is_long_flag = klen >= 4
+                    && prev == Some(b'-')
+                    && (next == Some(b'=')
+                        || (next == Some(b' ')
+                            && bytes[pos + klen..]
+                                .iter()
+                                .find(|b| !b.is_ascii_whitespace())
+                                .is_some_and(|b| *b != b'-')));
                 let is_dsml_attr = matches!(prev, Some(b'"' | b'\''))
                     && next == prev
                     && pos >= 6
@@ -17802,6 +17814,23 @@ mod tests {
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?p=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?start=10&limit=10&since=2026-12-01&until=2026-12-31</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\" string=\"true\">{\"after\": \"tok-2\"}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"pageSize\" string=\"false\">10</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"pageToken\" string=\"true\">tok-1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"nextPageToken\" string=\"true\">tok-2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"perPage\" string=\"false\">25</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"pageNumber\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"pageIndex\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"currentPage\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"nextCursor\" string=\"true\">tok-3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"startCursor\" string=\"true\">tok-3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"endCursor\" string=\"true\">tok-3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"continuationToken\" string=\"true\">tok-3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"starting_after\" string=\"true\">tok-3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"ending_before\" string=\"true\">tok-3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"since_id\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"max_id\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"query\" string=\"true\">items --limit 10 --start 20</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"query\" string=\"true\">items --after tok-1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
         ] {
             assert!(has_paging_call_context(paging_call), "paging call must qualify: {paging_call}");
         }
@@ -17865,6 +17894,23 @@ mod tests {
             ("<｜DSML｜ parameter name=\"limit\" string=\"false\">10</｜DSML｜ parameter><｜DSML｜ parameter name=\"after\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "limit+after"),
             ("<｜DSML｜ parameter name=\"skip\" string=\"false\">{page_x}</｜DSML｜ parameter>", "skip"),
             ("<｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?p={page}</｜DSML｜ parameter>", "url?p"),
+            ("<｜DSML｜ parameter name=\"pageSize\" string=\"false\">{page_x}</｜DSML｜ parameter>", "pageSize"),
+            ("<｜DSML｜ parameter name=\"pageToken\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "pageToken"),
+            ("<｜DSML｜ parameter name=\"nextPageToken\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "nextPageToken"),
+            ("<｜DSML｜ parameter name=\"perPage\" string=\"false\">{page_x}</｜DSML｜ parameter>", "perPage"),
+            ("<｜DSML｜ parameter name=\"pageNumber\" string=\"false\">{page}</｜DSML｜ parameter>", "pageNumber"),
+            ("<｜DSML｜ parameter name=\"pageIndex\" string=\"false\">{page}</｜DSML｜ parameter>", "pageIndex"),
+            ("<｜DSML｜ parameter name=\"currentPage\" string=\"false\">{page}</｜DSML｜ parameter>", "currentPage"),
+            ("<｜DSML｜ parameter name=\"nextCursor\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "nextCursor"),
+            ("<｜DSML｜ parameter name=\"startCursor\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "startCursor"),
+            ("<｜DSML｜ parameter name=\"endCursor\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "endCursor"),
+            ("<｜DSML｜ parameter name=\"continuationToken\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "continuationToken"),
+            ("<｜DSML｜ parameter name=\"starting_after\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "starting_after"),
+            ("<｜DSML｜ parameter name=\"ending_before\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "ending_before"),
+            ("<｜DSML｜ parameter name=\"since_id\" string=\"false\">{page}</｜DSML｜ parameter>", "since_id"),
+            ("<｜DSML｜ parameter name=\"max_id\" string=\"false\">{page}</｜DSML｜ parameter>", "max_id"),
+            ("<｜DSML｜ parameter name=\"query\" string=\"true\">items --limit 10 --start {page_x}</｜DSML｜ parameter>", "flag space --limit/--start"),
+            ("<｜DSML｜ parameter name=\"query\" string=\"true\">items --after tok-{page}</｜DSML｜ parameter>", "flag space --after"),
         ] {
             let mut paging = vec![ChatMessage::text("user", "Process the pages.")];
             for page in 1..=6usize {
