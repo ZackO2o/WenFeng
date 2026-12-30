@@ -6206,6 +6206,60 @@ fn scan_exit_code_slice(low: &str) -> (bool, bool) {
     (exit_zero, exit_nonzero)
 }
 
+const TIMEOUT_HEAD_MARKERS: [&str; 18] = [
+    "command timed out",
+    "timed out",
+    "command timeout",
+    "execution timeout",
+    "request timed out",
+    "the request timed out",
+    "connection timed out",
+    "operation timed out",
+    "tool timed out",
+    "deadline exceeded",
+    "etimedout",
+    "命令超时",
+    "执行超时",
+    "请求超时",
+    "连接超时",
+    "等待超时",
+    "已超时",
+    "超时退出",
+];
+
+/// Zero-allocation matcher for a real timeout **event** at the start of a lowercased header/footer
+/// line. Requires end-of-line, punctuation, a digit (`timed out 30s`), or an event adjunct
+/// (`after`/`waiting`/`while`/...), so doc prose like `Timed out requests are retried twice.` or
+/// `Deadline exceeded errors are retried.` stays neutral (#195).
+fn timeout_head_matches(head: &str) -> bool {
+    const EVENT_ADJUNCTS: [&str; 32] = [
+        "after", "while", "waiting", "for", "on", "at", "during", "when", "because", "with",
+        "before", "trying", "connecting", "due", "receiving", "reading", "writing", "resolving",
+        "getting", "fetching", "sending", "opening", "loading", "starting", "running",
+        "processing", "contacting", "reaching", "establishing", "acquiring", "downloading",
+        "uploading",
+    ];
+    for marker in TIMEOUT_HEAD_MARKERS {
+        if let Some(rest) = head.strip_prefix(marker) {
+            if !marker.is_ascii() {
+                return true;
+            }
+            let rest = rest.trim_start();
+            let Some(&b0) = rest.as_bytes().first() else {
+                return true;
+            };
+            if matches!(b0, b'.' | b',' | b'!' | b';' | b':' | b'(' | b'-' | b'[')
+                || b0.is_ascii_digit()
+            {
+                return true;
+            }
+            let word_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            return EVENT_ADJUNCTS.contains(&&rest[..word_len]);
+        }
+    }
+    false
+}
+
 /// Classifies a tool result into `(succeeded_zero_exit, failed, timed_out)` so
 /// `CrossTurnLoopGuard` can break single-tool blind-retry timeout/error stagnation even when the
 /// model varies shell flags each turn, while resetting immediately on any normal `exit code 0` turn.
@@ -6251,29 +6305,9 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         return (true, false, false);
     }
     let first_line = non_empty.first().copied().unwrap_or("");
-    // #170/#182/#183: Unified timeout markers (without bare `"timeout"` so doc prose like
-    // `Timeout after 30s is the default...` stays neutral unless error-prefixed) plus common
-    // prefixed network timeouts (`ssh:`, `curl:`, `dial tcp`, `ETIMEDOUT`).
-    const TIMEOUT_HEAD_MARKERS: [&str; 18] = [
-        "command timed out",
-        "timed out",
-        "command timeout",
-        "execution timeout",
-        "request timed out",
-        "the request timed out",
-        "connection timed out",
-        "operation timed out",
-        "tool timed out",
-        "deadline exceeded",
-        "etimedout",
-        "命令超时",
-        "执行超时",
-        "请求超时",
-        "连接超时",
-        "等待超时",
-        "已超时",
-        "超时退出",
-    ];
+    // #170/#182/#183/#195: Unified timeout markers (without bare `"timeout"` and requiring event
+    // structure on header lines so doc prose like `Timed out requests are retried...` stays neutral)
+    // plus common prefixed network timeouts (`ssh:`, `curl:`, `dial tcp`, `ETIMEDOUT`).
     let timeout_marker = TIMEOUT_HEAD_MARKERS.iter().any(|m| low.contains(m))
         || ["timeout after", "timeout exceeded", "exceeded timeout", "i/o timeout"]
             .iter()
@@ -6291,8 +6325,7 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
                 break;
             }
         }
-        TIMEOUT_HEAD_MARKERS.iter().any(|m| head.starts_with(m))
-            || (err_pfx && head.starts_with("timeout"))
+        timeout_head_matches(head) || (err_pfx && head.starts_with("timeout"))
     });
     const FIRST_LINE_TIMEOUT_EVENTS: [&str; 4] = [
         "connection timed out",
@@ -6317,8 +6350,14 @@ fn classify_tool_feedback(text: &str) -> (bool, bool, bool) {
         if !(idx < 3 || idx + 3 >= non_empty.len()) {
             return false;
         }
-        if line.starts_with("[error]") {
-            return true;
+        if let Some(rest) = line.strip_prefix("[error]") {
+            // Preserve unconditional first-line `[error]` (e.g. Anthropic `is_error=true`), while
+            // later head/tail lines require an empty remainder or a failure word (#195).
+            if idx == 0 {
+                return true;
+            }
+            let r = rest.trim_start();
+            return r.is_empty() || FAILURE_WORDS.iter().any(|w| r.contains(w));
         }
         for prefix in ["error:", "error -", "tool error:", "tool error -", "exception:", "fatal:"] {
             if let Some(rest) = line.strip_prefix(prefix) {
@@ -6495,6 +6534,32 @@ fn has_numeric_progress_marker(text: &str) -> bool {
             }
         } else {
             i += 1;
+        }
+    }
+    false
+}
+
+/// Zero-allocation detector for paging intent in a raw DSML tool call (`page`/`pages`/`offset`/
+/// `cursor`/`batch`/`chunk`/`paging` as a word boundary). Keeps the #186 numeric-pagination
+/// exemption scoped to real paging calls so p=2 GUI loops echoing `x/y`, `%`, or `progress`
+/// markers are still caught (#193).
+fn has_paging_call_context(dsml: &str) -> bool {
+    const KWS: [&[u8]; 7] = [
+        b"page", b"pages", b"offset", b"cursor", b"batch", b"chunk", b"paging",
+    ];
+    let bytes = dsml.as_bytes();
+    for kw in KWS {
+        let klen = kw.len();
+        if bytes.len() < klen {
+            continue;
+        }
+        for pos in 0..=bytes.len() - klen {
+            if (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric())
+                && (pos + klen == bytes.len() || !bytes[pos + klen].is_ascii_alphanumeric())
+                && bytes[pos..pos + klen].eq_ignore_ascii_case(kw)
+            {
+                return true;
+            }
         }
     }
     false
@@ -6914,6 +6979,11 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             if p == 1 && !all_substantial {
                 continue;
             }
+            let leg_paging: Vec<bool> = if p >= 2 && !all_substantial {
+                rev_sigs[n - p..n].iter().map(|t| has_paging_call_context(t.1)).collect()
+            } else {
+                Vec::new()
+            };
             let mut leg_exact = vec![true; p];
             let mut all_same_out_exact = rev_sigs[n - p..n].iter().all(|t| !t.5.is_empty());
             let mut all_same_out_skel_lenient = true;
@@ -6956,9 +7026,10 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                         next_same_exact &= cur.5 == tail.5;
                         next_same_skel_lenient &= cur.6.is_empty() || tail.6.is_empty() || cur.6 == tail.6;
                         next_fail |= cur.3 || cur.4;
-                        // #186: A non-substantial drifting leg whose exact output changes across cycles
-                        // AND carries explicit pagination/progress markers (`Page 1: 1 item` -> `Page 2: 1 item`,
-                        // `1/10` -> `2/10`) is advancing through pages, NOT unchanged GUI polling!
+                        // #186/#193: A non-substantial drifting leg whose exact output changes across
+                        // cycles AND carries explicit pagination/progress markers (`Page 1: 1 item`,
+                        // `1/10`) is advancing through pages only when the drifting call itself has
+                        // paging intent (`page`/`offset`/`cursor`/...), never GUI coordinate echoes!
                         if !all_substantial
                             && !next_leg_exact[j]
                             && !cur.5.is_empty()
@@ -6966,6 +7037,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                             && cur.5 != tail.5
                             && cur.7
                             && tail.7
+                            && leg_paging[j]
                         {
                             drifting_numeric_progress = true;
                         }
@@ -17393,6 +17465,19 @@ mod tests {
         assert_eq!(classify_tool_feedback("Command timed out after 300s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Exit code: 124\nCommand timed out after 300s"), (false, true, true));
         assert_eq!(classify_tool_feedback("Error: file not found"), (false, true, false));
+        // #195: doc prose starting with timeout noun phrases or line-2+ `[error] example` stays
+        // neutral while real timeout events and `[error]` failures still match.
+        assert_eq!(classify_tool_feedback("Config snapshot 1\nTimed out requests are retried twice.\nStatus: OK"), (false, false, false));
+        assert_eq!(classify_tool_feedback("Config snapshot 1\nDeadline exceeded errors are retried.\nStatus: OK"), (false, false, false));
+        assert_eq!(classify_tool_feedback("Timed out requests are retried twice.\nConfig snapshot 1\nStatus: OK"), (false, false, false));
+        assert_eq!(classify_tool_feedback("Config snapshot 1\n[error] example only\nStatus: OK"), (false, false, false));
+        assert_eq!(classify_tool_feedback("Timed out after 30s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Timed out 30s"), (false, true, true));
+        assert_eq!(classify_tool_feedback("Deadline exceeded"), (false, true, true));
+        assert_eq!(classify_tool_feedback("[error] connection reset"), (false, true, false));
+        assert_eq!(classify_tool_feedback("Config snapshot 1\n[error] connection reset\nStatus: OK"), (false, true, false));
+        assert_eq!(classify_tool_feedback("Config snapshot 1\n[error]\nStatus: OK"), (false, true, false));
+        assert_eq!(classify_tool_feedback("[error]"), (false, true, false));
         let mut doc_msgs = vec![ChatMessage::text("user", "Read docs")];
         for k in 1..=6 {
             let mut a = ChatMessage::text("assistant", "");
@@ -17401,6 +17486,20 @@ mod tests {
             doc_msgs.push(ChatMessage::text("tool", "Exit code: 0\nRequests timeout after 30 seconds. Error: example."));
         }
         assert_eq!(detect_cross_turn_tool_loop(&doc_msgs), CrossTurnLoopAction::None);
+        for doc_body in [
+            "Config snapshot\nTimed out requests are retried twice.\nStatus: OK",
+            "Config snapshot\nDeadline exceeded errors are retried.\nStatus: OK",
+            "Config snapshot\n[error] example only\nStatus: OK",
+        ] {
+            let mut dmsgs = vec![ChatMessage::text("user", "Read docs")];
+            for k in 1..=6 {
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+                dmsgs.push(a);
+                dmsgs.push(ChatMessage::text("tool", doc_body));
+            }
+            assert_eq!(detect_cross_turn_tool_loop(&dmsgs), CrossTurnLoopAction::None, "doc prose must stay neutral: {doc_body}");
+        }
         // #163: telemetry only counts/logs offered tool names.
         let offered = vec!["get_weather".to_string()];
         let unoffered = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"SECRET_USER_TOKEN_123\"><｜DSML｜ parameter name=\"p\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
@@ -17604,6 +17703,58 @@ mod tests {
             static_pair_num.push(ChatMessage::text("tool", "Image loaded"));
         }
         assert_eq!(detect_cross_turn_tool_loop(&static_pair_num), CrossTurnLoopAction::None);
+        // #193: numeric-progress exemption requires paging call intent; GUI loops echoing x/y
+        // coordinates, progress, percent, item, or page words must still Break@6!
+        assert!(has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"page\" string=\"false\">2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+        assert!(!has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+        assert!(!has_paging_call_context("<｜DSML｜ calls><｜DSML｜ invoke name=\"open_webpage\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://example.com</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+        for out in ["clicked {x}/{y}", "progress: {step}/10", "CPU {pct}%", "item {step}", "page {step}"] {
+            let mut gui_marker = vec![ChatMessage::text("user", "submit RDP password")];
+            for step in 1..=6usize {
+                let (x, y) = (640 + step * 2, 415 + step);
+                let text = out
+                    .replace("{x}", &x.to_string())
+                    .replace("{y}", &y.to_string())
+                    .replace("{step}", &step.to_string())
+                    .replace("{pct}", &(step * 10).to_string());
+                let mut a1 = ChatMessage::text("assistant", "");
+                a1.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X {x} -Y {y}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                gui_marker.push(a1);
+                gui_marker.push(ChatMessage::text("tool", text));
+                let mut a2 = ChatMessage::text("assistant", "");
+                a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\rdp62061-click-arrow.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+                gui_marker.push(a2);
+                gui_marker.push(ChatMessage::text("tool", "Image loaded"));
+                gui_marker.push(ChatMessage::multimodal("user", format!("{IMG_SENTINEL} Here is the image from the tool output."), sample_imgs.clone()));
+                if step == 6 {
+                    assert!(matches!(detect_cross_turn_tool_loop(&gui_marker), CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }), "GUI marker loop must still Break: {out}");
+                }
+            }
+        }
+        for (out, expect_none) in [("Page {k}: 1 item", true), ("{k}/10 done", true), ("Count {k}", false)] {
+            let mut paging = vec![ChatMessage::text("user", "Process the pages.")];
+            for page in 1..=6usize {
+                let text = out.replace("{k}", &page.to_string());
+                let mut a1 = ChatMessage::text("assistant", "");
+                a1.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"page\" string=\"false\">{page}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+                paging.push(a1);
+                paging.push(ChatMessage::text("tool", text));
+                let mut a2 = ChatMessage::text("assistant", "");
+                a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+                paging.push(a2);
+                paging.push(ChatMessage::text("tool", "Image loaded"));
+                if page == 6 {
+                    let action = detect_cross_turn_tool_loop(&paging);
+                    if expect_none {
+                        assert_eq!(action, CrossTurnLoopAction::None, "paging progress must stay None: {out}");
+                    } else {
+                        assert!(matches!(action, CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }), "paging without marker must Break: {out}");
+                    }
+                }
+            }
+        }
 
         // 6) Regression for 2026-12-30 #1321 / #1347 / #1360 long-task false breaks:
         //    a) Linear multi-stage long task (AAA -> BBB -> CCC -> DDD) has zero cyclic interleaving -> None!

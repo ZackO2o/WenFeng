@@ -1,6 +1,6 @@
-# WenFeng v1.23.4 — Sampling, Numerical Exactness, Plugin Isolation & Security Contract
+# WenFeng v1.23.5 — Sampling, Numerical Exactness, Plugin Isolation & Security Contract
 
-This document states the exact engineering contracts, boundaries, and verification posture of **WenFeng v1.23.4** across sampling, Cert-INT8 LM Head exactness, strict `logprobs`, hot-plug plugin lifecycle, and network security.
+This document states the exact engineering contracts, boundaries, and verification posture of **WenFeng v1.23.5** across sampling, Cert-INT8 LM Head exactness, strict `logprobs`, hot-plug plugin lifecycle, and network security.
 
 ---
 
