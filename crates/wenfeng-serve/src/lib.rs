@@ -6421,6 +6421,60 @@ fn normalize_all_digits_sig(s: &str) -> String {
     out
 }
 
+/// Returns true when non-failing tool output carries an explicit pagination or progress indicator
+/// next to a numeric counter (`page 2`, `page=2`, `offset=20`, `batch 3`, `chunk 4`, `第2页`,
+/// `3/10`, `50%`). Used to distinguish numeric-only pagination (`Page 1: 1 item` -> `Page 2: 1 item`,
+/// #186) from GUI coordinate echo (`clicked 642,416`) without weakening GUI-drift detection.
+fn has_numeric_progress_marker(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    for kw in ["page", "offset", "batch", "chunk", "progress", "item", "cursor"] {
+        let mut from = 0usize;
+        while let Some(rel) = low[from..].find(kw) {
+            let pos = from + rel;
+            let after = pos + kw.len();
+            from = after;
+            if pos > 0 && bytes[pos - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let rest = low[after..].trim_start_matches(|c: char| matches!(c, ' ' | '\t' | ':' | '：' | '=' | '#' | '[' | '('));
+            if rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    if text.contains('第') && (text.contains('页') || text.contains('批')) {
+        return true;
+    }
+    // `<digits>/<digits>` ratio (excluding `YYYY/MM/DD` dates) or `<digits>%`.
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'%') {
+                return true;
+            }
+            if bytes.get(i) == Some(&b'/') && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let is_date = (i - start == 4 && j - (i + 1) <= 2 && bytes.get(j) == Some(&b'/'))
+                    || (start >= 2 && bytes[start - 1] == b'/' && bytes[start - 2].is_ascii_digit());
+                if !is_date {
+                    return true;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// Returns the single invoked tool name when a DSML block invokes exactly one unique tool.
 fn single_dsml_tool_name(dsml: &str) -> Option<String> {
     let mut found: Option<String> = None;
@@ -6476,14 +6530,15 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
         return CrossTurnLoopAction::None;
     }
 
-    // (normalized_sig, raw_dsml_for_names, succeeded_zero, timed_out, failed, out_sig, out_skel_sig)
-    let mut rev_sigs: Vec<(String, &str, bool, bool, bool, String, String)> = Vec::with_capacity(32);
+    // (normalized_sig, raw_dsml_for_names, succeeded_zero, timed_out, failed, out_sig, out_skel_sig, out_has_progress)
+    let mut rev_sigs: Vec<(String, &str, bool, bool, bool, String, String, bool)> = Vec::with_capacity(32);
     let mut skipped_short_asst = 0usize;
     let mut pending_ok = false;
     let mut pending_fail = false;
     let mut pending_to = false;
     let mut pending_out_sig = String::new();
     let mut pending_out_skel = String::new();
+    let mut pending_out_prog = false;
     for idx in (0..messages.len()).rev() {
         let m = &messages[idx];
         match m.role.as_str() {
@@ -6496,6 +6551,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 if pending_out_sig.is_empty() && !m.content.trim().is_empty() {
                     pending_out_sig = fnv1a_hash8(&normalize_loop_sig(&m.content));
                     pending_out_skel = fnv1a_hash8(&normalize_all_digits_sig(&m.content));
+                    pending_out_prog = !fail && !to && has_numeric_progress_marker(&m.content);
                 }
                 continue;
             }
@@ -6513,6 +6569,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     if pending_out_sig.is_empty() {
                         pending_out_sig = fnv1a_hash8(&normalize_loop_sig(tr));
                         pending_out_skel = fnv1a_hash8(&normalize_all_digits_sig(tr));
+                        pending_out_prog = !fail && !to && has_numeric_progress_marker(tr);
                     }
                 }
                 continue;
@@ -6523,9 +6580,11 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 let turn_ok = pending_ok && !turn_fail;
                 let turn_out_sig = std::mem::take(&mut pending_out_sig);
                 let turn_out_skel = std::mem::take(&mut pending_out_skel);
+                let turn_out_prog = pending_out_prog && !turn_fail;
                 pending_ok = false;
                 pending_fail = false;
                 pending_to = false;
+                pending_out_prog = false;
                 if let Some(dsml) = m.dsml_calls.as_deref() {
                     let trimmed = dsml.trim();
                     if !trimmed.is_empty() {
@@ -6537,6 +6596,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                             turn_fail,
                             turn_out_sig,
                             turn_out_skel,
+                            turn_out_prog,
                         ));
                         if rev_sigs.len() >= 32 {
                             break;
@@ -6554,6 +6614,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                         false,
                         String::new(),
                         String::new(),
+                        false,
                     ));
                     if rev_sigs.len() >= 32 {
                         break;
@@ -6672,7 +6733,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
     //    (`A ... B ... A`) so linear multi-stage long tasks (`AAA BBB CCC DDD` or `... C D D`)
     //    and distinct numeric iteration stay 100% false-positive free.
     if !rev_sigs[n - 1].0.starts_with("TXT:") {
-        let tool_sigs: Vec<&(String, &str, bool, bool, bool, String, String)> =
+        let tool_sigs: Vec<&(String, &str, bool, bool, bool, String, String, bool)> =
             rev_sigs.iter().filter(|t| !t.0.starts_with("TXT:")).collect();
         let tn = tool_sigs.len();
         for (win, is_break) in [(12usize, true), (10usize, false)] {
@@ -6850,6 +6911,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 let mut next_same_skel = all_same_out_skel;
                 let mut next_same_skel_lenient = all_same_out_skel_lenient;
                 let mut next_fail = any_fail;
+                let mut drifting_numeric_progress = false;
                 for j in 0..p {
                     let cur = &rev_sigs[ia + j];
                     let tail = &rev_sigs[n - p + j];
@@ -6858,15 +6920,29 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     next_same_skel &= cur.6 == tail.6;
                     next_same_skel_lenient &= cur.6.is_empty() || tail.6.is_empty() || cur.6 == tail.6;
                     next_fail |= cur.3 || cur.4;
+                    // #186: A non-substantial drifting leg whose exact output changes across cycles
+                    // AND carries explicit pagination/progress markers (`Page 1: 1 item` -> `Page 2: 1 item`,
+                    // `1/10` -> `2/10`) is advancing through pages, NOT unchanged GUI polling!
+                    if !all_substantial
+                        && !next_leg_exact[j]
+                        && !cur.5.is_empty()
+                        && !tail.5.is_empty()
+                        && cur.5 != tail.5
+                        && cur.7
+                        && tail.7
+                    {
+                        drifting_numeric_progress = true;
+                    }
                 }
-                // #172/#180: Progressing output on ANY leg means this is NOT unchanged polling.
+                // #172/#180/#186: Progressing output on ANY leg means this is NOT unchanged polling.
                 // For `p == 1`, require exact-stagnant or failing output (`next_same_exact || next_fail`)
                 // so long scripts with exit-0 numeric progress (`progress: 1/10..10/10`) are never
                 // folded into unchanged polling and fall through to Section 1's (13, 17) runway.
                 let stagnant = if p == 1 {
                     next_same_exact || next_fail
                 } else {
-                    (next_same_skel_lenient || next_fail)
+                    !(drifting_numeric_progress && !next_fail)
+                        && (next_same_skel_lenient || next_fail)
                         && (next_leg_exact.iter().any(|&e| e)
                             || next_same_exact
                             || (all_substantial && (next_same_skel || next_fail)))
@@ -17482,6 +17558,21 @@ mod tests {
             static_pair.push(ChatMessage::text("tool", "Image loaded"));
         }
         assert_eq!(detect_cross_turn_tool_loop(&static_pair), CrossTurnLoopAction::None);
+        // #186: p=2 pagination whose page output differs only in numbers (`Page {k}: 1 item`)
+        // paired with a constant `read_image(logo.png)` must stay None, while GUI coordinate echo
+        // (`clicked 642,416` tested in `gui_loop` above) still Pivots@4 / Breaks@6!
+        let mut static_pair_num = vec![ChatMessage::text("user", "Process numeric pages.")];
+        for page in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"page\" string=\"false\">{page}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            static_pair_num.push(a1);
+            static_pair_num.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            static_pair_num.push(a2);
+            static_pair_num.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&static_pair_num), CrossTurnLoopAction::None);
 
         // 6) Regression for 2026-12-30 #1321 / #1347 / #1360 long-task false breaks:
         //    a) Linear multi-stage long task (AAA -> BBB -> CCC -> DDD) has zero cyclic interleaving -> None!

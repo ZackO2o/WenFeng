@@ -2524,7 +2524,11 @@ impl BatchScheduler {
                 }
                 if my_turn && ultra_long_ok {
                     if let Some(sid) = p.alloc_slot() {
-                        let res = if allow_prefix_cache {
+                        // Diagnostic toggle (`WENFENG_PREFIX_CACHE=0`, default ON): disables
+                        // prefix/KV reuse per request while keeping Vision DP & all other paths active (#85).
+                        let use_prefix_cache = allow_prefix_cache
+                            && std::env::var("WENFENG_PREFIX_CACHE").as_deref() != Ok("0");
+                        let res = if use_prefix_cache {
                             p.attach_prefix_and_reserve_tagged_mm(
                                 sid,
                                 prompt_tokens,
