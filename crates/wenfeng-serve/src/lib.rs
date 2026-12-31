@@ -6574,11 +6574,14 @@ fn has_numeric_progress_marker(text: &str) -> bool {
 /// True when a DSML invoke/parameter identifier itself carries pagination intent (exact match or
 /// snake/kebab segment match against unambiguous pagination keys; rejects `webpage` and shell tools).
 fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
-    const PAGING_WORDS: [&str; 24] = [
+    const PAGING_WORDS: [&str; 43] = [
         "page", "pages", "pageno", "pagenum", "pageindex", "pagenumber", "pagesize", "perpage",
         "pagetoken", "nextpagetoken", "currentpage", "nextcursor", "startcursor", "endcursor",
         "continuationtoken", "starting_after", "ending_before", "since_id", "max_id", "offset",
-        "cursor", "batch", "chunk", "paging",
+        "cursor", "batch", "chunk", "paging", "nextpage", "prevpage", "previouspage",
+        "firstpage", "lastpage", "startpage", "endpage", "prevcursor", "previouscursor",
+        "afterid", "beforeid", "after_id", "before_id", "pagelimit", "pagination", "paginate",
+        "sinceid", "maxid", "nextpagenumber",
     ];
     const SHORT_PARAM_KEYS: [&str; 9] = [
         "start", "limit", "skip", "after", "before", "next", "since", "until", "p",
@@ -6595,14 +6598,18 @@ fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
 }
 
 /// Scans ONLY URL/query/body-like parameter VALUES (never `cmd`/`command`/`target`/`selector`/`path`/
-/// `file`) for pagination query keys (`?k=`/`&k=`), URL path segments (`/page/2`, `/api/.../page/2`,
-/// arbitrary length), JSON keys (`"k":`), or long CLI flags (`--k=` / `--k value` for `len >= 4`).
+/// `file`) for pagination query keys (`?k=`/`&k=`/`;k=` and a bare first `k=`), URL path segments
+/// (`/page/2`, `/api/.../page/2`, arbitrary length), JSON keys (`"k":`), or long CLI flags
+/// (`--k=` / `--k value` for `len >= 4`).
 fn value_has_paging_key(val: &str) -> bool {
-    const KWS: [&[u8]; 24] = [
+    const KWS: [&[u8]; 43] = [
         b"page", b"pages", b"pageno", b"pagenum", b"pageindex", b"pagenumber", b"pagesize",
         b"perpage", b"pagetoken", b"nextpagetoken", b"currentpage", b"nextcursor", b"startcursor",
         b"endcursor", b"continuationtoken", b"starting_after", b"ending_before", b"since_id",
-        b"max_id", b"offset", b"cursor", b"batch", b"chunk", b"paging",
+        b"max_id", b"offset", b"cursor", b"batch", b"chunk", b"paging", b"nextpage", b"prevpage",
+        b"previouspage", b"firstpage", b"lastpage", b"startpage", b"endpage", b"prevcursor",
+        b"previouscursor", b"afterid", b"beforeid", b"after_id", b"before_id", b"pagelimit",
+        b"pagination", b"paginate", b"sinceid", b"maxid", b"nextpagenumber",
     ];
     const PARAM_KWS: [&[u8]; 9] = [
         b"start", b"limit", b"skip", b"after", b"before", b"next", b"since", b"until", b"p",
@@ -6621,7 +6628,7 @@ fn value_has_paging_key(val: &str) -> bool {
                 {
                     let prev = pos.checked_sub(1).map(|i| bytes[i]);
                     let next = bytes.get(pos + klen).copied();
-                    let is_query = matches!(prev, Some(b'?' | b'&')) && next == Some(b'=');
+                    let is_query = matches!(prev, None | Some(b'?' | b'&' | b';')) && next == Some(b'=');
                     let is_flag = klen >= 4
                         && prev == Some(b'-')
                         && pos >= 2
@@ -18004,6 +18011,30 @@ mod tests {
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"query\" string=\"true\">items --after tok-1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/items/page/2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">/api/items/page/2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            // #217: camelCase compound paging keys, bare first query key in params/query, nextPage query.
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"nextPage\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"prevPage\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"firstPage\" string=\"false\">1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"lastPage\" string=\"false\">9</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"startPage\" string=\"false\">2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"endPage\" string=\"false\">8</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\" string=\"true\">page=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\" string=\"true\">page=2&sort=asc</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"query\" string=\"true\">page=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?nextPage=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            // #217 extension: cursor/pagination key variants.
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"prevCursor\" string=\"true\">tok-1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"previousCursor\" string=\"true\">tok-1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"afterId\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"beforeId\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"after_id\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"before_id\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"pageLimit\" string=\"false\">10</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"pagination\" string=\"true\">next</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"paginate\"><｜DSML｜ parameter name=\"id\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"sinceId\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"maxId\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"nextPageNumber\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
         ] {
             assert!(has_paging_call_context(paging_call), "paging call must qualify: {paging_call}");
         }
@@ -18022,6 +18053,7 @@ mod tests {
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"click\"><｜DSML｜ parameter name=\"target\" string=\"true\">Page Down (642,416)</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">read_image /tmp/page/1.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">/tmp/page/1.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"totalPages\" string=\"false\">9</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; click button[name=\"page\"]</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; echo '{\"page\":1}'</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; open http://x/?page=1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
@@ -18129,6 +18161,26 @@ mod tests {
             ("<｜DSML｜ parameter name=\"query\" string=\"true\">items --after tok-{page}</｜DSML｜ parameter>", "flag space --after"),
             ("<｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/items/page/{page}</｜DSML｜ parameter>", "long url path"),
             ("<｜DSML｜ parameter name=\"url\" string=\"true\">/api/items/page/{page}</｜DSML｜ parameter>", "relative url path"),
+            ("<｜DSML｜ parameter name=\"nextPage\" string=\"false\">{page}</｜DSML｜ parameter>", "nextPage"),
+            ("<｜DSML｜ parameter name=\"prevPage\" string=\"false\">{page}</｜DSML｜ parameter>", "prevPage"),
+            ("<｜DSML｜ parameter name=\"firstPage\" string=\"false\">{page}</｜DSML｜ parameter>", "firstPage"),
+            ("<｜DSML｜ parameter name=\"lastPage\" string=\"false\">{page}</｜DSML｜ parameter>", "lastPage"),
+            ("<｜DSML｜ parameter name=\"startPage\" string=\"false\">{page}</｜DSML｜ parameter>", "startPage"),
+            ("<｜DSML｜ parameter name=\"endPage\" string=\"false\">{page}</｜DSML｜ parameter>", "endPage"),
+            ("<｜DSML｜ parameter name=\"params\" string=\"true\">page={page}&sort=asc</｜DSML｜ parameter>", "params bare page"),
+            ("<｜DSML｜ parameter name=\"query\" string=\"true\">page={page}</｜DSML｜ parameter>", "query bare page"),
+            ("<｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?nextPage={page}</｜DSML｜ parameter>", "url?nextPage"),
+            ("<｜DSML｜ parameter name=\"prevCursor\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "prevCursor"),
+            ("<｜DSML｜ parameter name=\"previousCursor\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "previousCursor"),
+            ("<｜DSML｜ parameter name=\"afterId\" string=\"false\">{page}</｜DSML｜ parameter>", "afterId"),
+            ("<｜DSML｜ parameter name=\"beforeId\" string=\"false\">{page}</｜DSML｜ parameter>", "beforeId"),
+            ("<｜DSML｜ parameter name=\"after_id\" string=\"false\">{page}</｜DSML｜ parameter>", "after_id"),
+            ("<｜DSML｜ parameter name=\"before_id\" string=\"false\">{page}</｜DSML｜ parameter>", "before_id"),
+            ("<｜DSML｜ parameter name=\"pageLimit\" string=\"false\">{page_x}</｜DSML｜ parameter>", "pageLimit"),
+            ("<｜DSML｜ parameter name=\"pagination\" string=\"true\">next-{page}</｜DSML｜ parameter>", "pagination"),
+            ("<｜DSML｜ parameter name=\"sinceId\" string=\"false\">{page}</｜DSML｜ parameter>", "sinceId"),
+            ("<｜DSML｜ parameter name=\"maxId\" string=\"false\">{page}</｜DSML｜ parameter>", "maxId"),
+            ("<｜DSML｜ parameter name=\"nextPageNumber\" string=\"false\">{page}</｜DSML｜ parameter>", "nextPageNumber"),
         ] {
             let mut paging = vec![ChatMessage::text("user", "Process the pages.")];
             for page in 1..=6usize {
