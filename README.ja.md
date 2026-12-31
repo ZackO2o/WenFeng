@@ -21,6 +21,7 @@
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
+  <img src="https://img.shields.io/badge/Open_Quality_Bench-8%2F8_PASS-0ea5e9?style=flat-square" alt="Open Quality Bench 8/8 PASS" />
   <img src="https://img.shields.io/badge/Tests-289%2F289_PASS-3b82f6?style=flat-square" alt="289/289 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
@@ -51,7 +52,8 @@
 | **長文読み込み（冷態入力）** | **`32K` `2.0 秒` · `131K` `7.7 秒` · `262K` `15.8 秒`** | 最大 **`17.0K tok/s`** の高速読み込み。キャッシュ再利用時は **`6–21 ms`** で即応答。 |
 | **長文記憶 &amp; 精度** | **`16K–131K` 検索 `24/24` 全正解 · `0` NaN/Inf** | すべての深さで取りこぼしゼロ、元モデルと一致する対数尤度（`short 1.2957` / `32K 0.5546`）。 |
 | **4 人×16K 同時混合負荷** | **合計 `15.52 秒` · 最大停止 `0.57 秒`** | `100%` 完了、ストリーミングの引っかかりなし。 |
-| **安定性 &amp; ハードウェア保護** | **Xid `0` · クラッシュ `0` · Swap `0 MiB`** | `2,184–2,203 MHz`、`52–59°C`、`T=0` 100% 再現、**`289/289`** 単体・**`271/271`** ゼロスピル CUDA 監査合格。 |
+| **オープン品質認証 (`--suite quality`)** | **`8 / 8` 合格 · `/v1/nll` `ΔNLL = 0.000000`** | 1 文字境界・ノイズ耐性・ポリシー反転・冷/温キャッシュ bit 一致・厳格 JSON・ゼロリーク Tool Call・32K 3-NIAH・厳密計算を 1 コマンドで検証。全実測値は **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
+| **安定性 &amp; ハードウェア保護** | **Xid `0` · クラッシュ `0` · Swap `0 MiB`** | `2,184–2,197 MHz`、`50–54°C`、`T=0` 100% 再現、**`289/289`** 単体・**`271/271`** ゼロスピル CUDA 監査合格。 |
 
 ---
 
@@ -71,10 +73,11 @@ RUSTFLAGS="-D warnings" cargo test --release --workspace
 # 3. 4 ノードファームウェア検証・最適化・起動 & 内蔵ベンチマーク
 export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100.13
 ./scripts/launch_cluster.sh check-fw && ./scripts/launch_cluster.sh tune && ./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
+./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite quality
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite all
 ```
 
-詳細ドキュメント：[README.md](README.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md) · [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) · [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md) · [docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md) · [CONTRIBUTORS.md](CONTRIBUTORS.md)
+詳細ドキュメント：[README.md](README.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md) · [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) · [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md) · [docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md) · [CONTRIBUTORS.md](CONTRIBUTORS.md)
 
 ---
 

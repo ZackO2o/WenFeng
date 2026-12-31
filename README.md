@@ -21,6 +21,7 @@
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
+  <img src="https://img.shields.io/badge/Open_Quality_Bench-8%2F8_PASS-0ea5e9?style=flat-square" alt="Open Quality Bench 8/8 PASS" />
   <img src="https://img.shields.io/badge/Tests-289%2F289_PASS-3b82f6?style=flat-square" alt="289/289 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
@@ -51,7 +52,8 @@ Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in
 | **Reading Long Codebases (Cold Input)** | **`32K` in `2.0 s` · `131K` in `7.7 s` · `262K` in `15.8 s`** | Cold input throughput up to **`17.0K tok/s`**; repeat reads of cached prompts respond in **`6–21 ms`**. |
 | **Long-Context Accuracy** | **`24 / 24` recall (`16K–131K`) · `0` NaN/Inf** | Full long-context retrieval across every depth (`16K`, `32K`, `65K`, `131K`), exact native log-likelihood (`short 1.2957` / `32K 0.5546`). |
 | **4 Users × 16K Heavy Mixed Load** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion across all 4 simultaneous long-prompt streams with smooth, stall-free streaming. |
-| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` crashes · `0 MiB` swap** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% repeatable output, **`289/289`** unit tests PASS, **`271/271`** zero-spill CUDA kernels. |
+| **Open Quality Certification (`--suite quality`)** | **`8 / 8` PASS · `ΔNLL = 0.000000` (`/v1/nll`)** | Built-in one-command quality verification: 1-char flip, noise flood, policy polarity, cold/warm bit-exactness, strict JSON, zero-leak tools, 32K 3-NIAH, and exact math. Full live `v1.23.8` tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. |
+| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` crashes · `0 MiB` swap** | `2,184–2,197 MHz`, `50–54°C`, `T=0` 100% repeatable output, **`289/289`** unit tests PASS, **`271/271`** zero-spill CUDA kernels. |
 
 ---
 
@@ -75,7 +77,8 @@ export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.
 ./scripts/launch_cluster.sh tune
 ./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
 
-# 4. Run the built-in self-test benchmark (`wenfeng bench --suite all`: 7 suites)
+# 4. Run the open quality certification (`--suite quality`: 8 probes) and built-in perf benchmark (`wenfeng bench --suite all`: 7 suites)
+./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite quality
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite all
 ```
 
@@ -105,6 +108,7 @@ python3 tools/wenfeng-lora-trainer/bake_orth_lora.py \
 |---|---|
 | `crates/wenfeng-{cli,serve,model,kernels,fabric,engram,pack,guard}` | 8 zero-external-crate Rust + Blackwell `sm_121a` engine crates |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Hardware roofline, CUDA kernel design, 200GbE RoCEv2 Ring4 &amp; D-Spark MTP |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full live `v1.23.8` performance tables, 8/8 open quality certification &amp; reproduction commands |
 | [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md) | 1M-context paged KV budget, CUDA VMM reclamation &amp; anti-OOM guardrails |
 | [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) | Exact FP64 LogSumExp NLL verification &amp; reproduction commands |
 | [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md) | Exact sampling contract, live LoRA unload safety &amp; network security |

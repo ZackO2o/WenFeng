@@ -21,6 +21,7 @@
   <img src="https://img.shields.io/badge/精度模式-100%25_原生无损-059669?style=flat-square" alt="100% 原生无损" />
   <img src="https://img.shields.io/badge/硬件安全-%E2%89%A4_2%2C200_MHz_锁频-14b8a6?style=flat-square" alt="安全锁频" />
   <img src="https://img.shields.io/badge/8人并发总吞吐-462_tok%2Fs-f59e0b?style=flat-square" alt="8人并发 462 tok/s" />
+  <img src="https://img.shields.io/badge/开放质量基准-8%2F8_PASS-0ea5e9?style=flat-square" alt="开放质量基准 8/8 PASS" />
   <img src="https://img.shields.io/badge/测试-289%2F289_PASS-3b82f6?style=flat-square" alt="289/289 通过" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
@@ -51,7 +52,8 @@
 | **读长代码库 / 长文档（首次冷读）** | **`32K` 仅 `2.0 秒` · `131K` 仅 `7.7 秒` · `262K` 仅 `15.8 秒`** | 冷读吞吐高达 **`17.0K tok/s`**；重复上下文命中缓存仅需 **`6–21 ms`** 即刻响应。 |
 | **长上下文准确度与记忆力** | **`16K–131K` 捞针 `24/24` 全中 · `0` 异常值** | 长文多跳检索 100% 精准命中，短文/32K 对数似然与原版完全一致（`1.2957` / `0.5546`）。 |
 | **4 人同时发 16K 长文并回复** | **总耗时 `15.52 秒` · 最大停顿 `0.57 秒`** | 4 路重负载并发 `100%` 完整输出，流式体验顺滑无长卡顿。 |
-| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` 崩溃 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,203 MHz`、温度 `52–59°C`、`T=0` 复现 100% 一致、**`289/289`** 单测与 **`271/271`** CUDA 零溢出全过。 |
+| **开放质量基准认证（`--suite quality`）** | **`8 / 8` 全过 · `/v1/nll` `ΔNLL = 0.000000`** | 内置一键开放质量自检：1 字符边界微扰、噪音淹没抗干扰、策略极性反转、冷热缓存 bit-identical 确定性、严格 JSON、零泄漏工具调用、32K 三针捞针与精确数学推理。完整 `v1.23.8` 实测报表见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
+| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` 崩溃 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,197 MHz`、温度 `50–54°C`、`T=0` 复现 100% 一致、**`289/289`** 单测与 **`271/271`** CUDA 零溢出全过。 |
 
 ---
 
@@ -75,7 +77,8 @@ export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.
 ./scripts/launch_cluster.sh tune
 ./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
 
-# 4. 运行内置纯 Rust 端到端自检基准
+# 4. 运行内置开放质量认证（8 项无损探针）与端到端性能自检基准（7 大性能套件）
+./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite quality
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite all
 ```
 
@@ -90,6 +93,7 @@ export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.
 ## 技术深入文档
 
 - 系统与内核架构：[ARCHITECTURE.md](ARCHITECTURE.md)
+- 完整实测性能与开放质量认证报告：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)
 - 百万上下文 KV 池容量与防爆分析：[docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md)
 - 精确 FP64 NLL 保真校验说明：[docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md)
 - 采样边界、热卸载安全与网络鉴权：[docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md)

@@ -21,6 +21,7 @@
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
+  <img src="https://img.shields.io/badge/Open_Quality_Bench-8%2F8_PASS-0ea5e9?style=flat-square" alt="Open Quality Bench 8/8 PASS" />
   <img src="https://img.shields.io/badge/Tests-289%2F289_PASS-3b82f6?style=flat-square" alt="289/289 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
@@ -51,7 +52,8 @@
 | **긴 코드/문서 읽기 (콜드 입력)** | **`32K` `2.0초` · `131K` `7.7초` · `262K` `15.8초`** | 최대 **`17.0K tok/s`** 콜드 입력 속도, 캐시 재사용 시 **`6–21 ms`** 즉시 응답. |
 | **긴 문맥 정확도 &amp; 기억력** | **`16K–131K` 검색 `24/24` 통과 · `0` NaN/Inf** | 모든 깊이에서 100% 정확 회수, 원본과 일치하는 로그 우도 (`short 1.2957` / `32K 0.5546`). |
 | **4명 × 16K 동시 혼합 부하** | **총 `15.52초` · 최대 멈춤 `0.57초`** | `100%` 완료 및 끊김 없는 부드러운 스트리밍. |
-| **안정성 &amp; 하드웨어 보호** | **Xid `0` · 크래시 `0` · Swap `0 MiB`** | `2,184–2,203 MHz`, `52–59°C`, `T=0` 100% 동일 재현, **`289/289`** 단위 · **`271/271`** 제로스필 CUDA 검증 통과. |
+| **오픈 품질 인증 (`--suite quality`)** | **`8 / 8` 통과 · `/v1/nll` `ΔNLL = 0.000000`** | 1글자 경계·노이즈 내성·정책 반전·콜드/웜 캐시 비트 일치·엄격 JSON·제로 리크 Tool Call·32K 3-NIAH·정밀 수학을 단일 명령으로 검증. 전체 `v1.23.8` 실측표는 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** 참조. |
+| **안정성 &amp; 하드웨어 보호** | **Xid `0` · 크래시 `0` · Swap `0 MiB`** | `2,184–2,197 MHz`, `50–54°C`, `T=0` 100% 동일 재현, **`289/289`** 단위 · **`271/271`** 제로스필 CUDA 검증 통과. |
 
 ---
 
@@ -71,10 +73,11 @@ RUSTFLAGS="-D warnings" cargo test --release --workspace
 # 3. 4노드 펌웨어 점검 · 시스템 튜닝 · 클러스터 실행 & 내장 벤치마크
 export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.168.100.13
 ./scripts/launch_cluster.sh check-fw && ./scripts/launch_cluster.sh tune && ./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
+./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite quality
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite all
 ```
 
-상세 문서: [README.md](README.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md) · [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) · [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md) · [docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md) · [CONTRIBUTORS.md](CONTRIBUTORS.md)
+상세 문서: [README.md](README.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md) · [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) · [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md) · [docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md) · [CONTRIBUTORS.md](CONTRIBUTORS.md)
 
 ---
 

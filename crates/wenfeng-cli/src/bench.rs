@@ -16,8 +16,8 @@ const DEFAULT_BENCH_URL: &str = "http://127.0.0.1:8199";
 const DEFAULT_PREFILL_SIZES: &str = "32768,65536,131072,262144,524288,1000000";
 const DEFAULT_CONCURRENCIES: &str = "4,8,16,32";
 const ALL_SUITES: [&str; 7] = ["single", "prefill", "conc", "stall", "det", "ramp", "poisson"];
-const EXTRA_SUITES: [&str; 1] = ["adversarial"];
-const BENCH_USAGE: &str = "Usage: wenfeng bench [--url http://127.0.0.1:8199] [--suite all|single,prefill,conc,stall,det,ramp,poisson,adversarial]
+const EXTRA_SUITES: [&str; 2] = ["adversarial", "quality"];
+const BENCH_USAGE: &str = "Usage: wenfeng bench [--url http://127.0.0.1:8199] [--suite all|single,prefill,conc,stall,det,ramp,poisson,adversarial,quality]
                      [--prefill-sizes 32768,65536,...] [--concurrencies 4,8,16,32] [--src-dir .]
                      [--decode-tokens 64] [--ramp-target-c 16] [--ramp-sla-p99-ms 5000] [--ramp-sla-tpot-ms 80]
                      [--poisson-rpm 120] [--poisson-duration-s 60] [--poisson-sla-ttft-ms 2000] [--poisson-sla-tpot-ms 80] [--poisson-good-pct 90]";
@@ -73,7 +73,7 @@ fn parse_suite_list(raw: &str) -> Result<HashSet<String>, String> {
             suites.insert(tok.to_string());
         } else {
             return Err(format!(
-                "unknown suite '{tok}' (valid suites: all, single, prefill, conc, stall, det, ramp, poisson, adversarial)"
+                "unknown suite '{tok}' (valid suites: all, single, prefill, conc, stall, det, ramp, poisson, adversarial, quality)"
             ));
         }
     }
@@ -1414,16 +1414,19 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
         }
     }
 
-    // Suite 8 (Opt-in Quality Certification): Adversarial Long-Context Probes
-    // Tests deep 1-char logic flip (`>=` vs `>`), 50% minified JS + SHA-256 lockfile noise flood
-    // with buried prefixed hex secret, and SQL/policy polarity flip (`ALLOW` -> `DENY`).
-    if suites.contains("adversarial") {
-        println!("\n[Suite adversarial] Deep 1-Char Flip + 50% Noise Flood + Policy Polarity Probes...");
-        let post_chat_text = |prompt: &str| -> Result<String, String> {
-            let body = build_chat_body(prompt, 48, 0.0, 1.0, 42, false, false);
+    // Suite 8 (Open Quality & Adversarial Certification):
+    // `--suite adversarial` runs the 3 targeted adversarial probes;
+    // `--suite quality` runs the full 8-probe Open Quality Certification Suite covering
+    // cold/warm T=0 determinism, strict JSON fidelity, zero-leak tool calling, 1-char logic flip,
+    // noise-flood secret extraction, policy polarity flip, 32K multi-needle NIAH, and exact math.
+    let run_quality = suites.contains("quality");
+    let run_adv = suites.contains("adversarial") || run_quality;
+    if run_adv {
+        let post_raw_json = |body: &str| -> Result<(JsonVal, f64), String> {
+            let t0 = Instant::now();
             let mut conn = TcpStream::connect(&addr).map_err(|e| format!("connect: {e}"))?;
             let _ = conn.set_nodelay(true);
-            let _ = conn.set_read_timeout(Some(Duration::from_secs(120)));
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(180)));
             let _ = conn.set_write_timeout(Some(Duration::from_secs(120)));
             let req = format!(
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1444,42 +1447,41 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             }
             let json_owned;
             let json_part = if hdr.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-                let mut decoded = String::new();
-                let mut rem = body_raw;
-                while let Some((sz_line, after_sz)) = rem.split_once("\r\n") {
-                    let sz_hex = sz_line.split(';').next().unwrap_or("").trim();
-                    let sz = usize::from_str_radix(sz_hex, 16)
-                        .map_err(|_| format!("invalid chunk size: {sz_hex}"))?;
-                    if sz == 0 {
-                        break;
-                    }
-                    if after_sz.len() < sz {
-                        return Err("truncated chunked HTTP body".into());
-                    }
-                    decoded.push_str(&after_sz[..sz]);
-                    rem = after_sz[sz..].strip_prefix("\r\n").unwrap_or(&after_sz[sz..]);
-                }
-                json_owned = decoded;
+                json_owned = decode_chunked(body_raw.as_bytes());
                 json_owned.as_str()
             } else {
                 body_raw
             };
             let val = json::parse_json(json_part).map_err(|e| format!("json: {e}"))?;
-            Ok(val
-                .get("choices")
+            Ok((val, t0.elapsed().as_secs_f64() * 1000.0))
+        };
+        let extract_content = |val: &JsonVal| -> String {
+            val.get("choices")
                 .and_then(|c| c.as_arr())
                 .and_then(|a| a.first())
                 .and_then(|c| c.get("message"))
                 .and_then(|m| m.get("content"))
                 .and_then(|s| s.as_str())
                 .unwrap_or("")
-                .to_string())
+                .to_string()
+        };
+        let post_chat_text = |prompt: &str, max_tok: usize| -> Result<(String, f64, JsonVal), String> {
+            let body = build_chat_body(prompt, max_tok, 0.0, 1.0, 42, false, false);
+            let (val, ms) = post_raw_json(&body)?;
+            let txt = extract_content(&val);
+            Ok((txt, ms, val))
         };
 
-        let mut adv_pass = 0usize;
-        let adv_total = 3usize;
+        if run_quality {
+            println!("\n=== 8. OPEN QUALITY CERTIFICATION SUITE (8 probes, T=0 lossless) ===");
+        } else {
+            println!("\n[Suite adversarial] Deep 1-Char Flip + 50% Noise Flood + Policy Polarity Probes...");
+        }
 
-        // Probe 1: Deep 1-char logic flip (`score > 80` vs `score >= 80`) inside 200 filler functions
+        let mut q_pass = 0usize;
+        let q_total = if run_quality { 8usize } else { 3usize };
+
+        // Probe A1: Deep 1-char logic flip (`score > 80` vs `score >= 80`) inside 120 filler functions
         let mut p1 = String::from("Read the Python module below and answer strictly with YES or NO.\n\n```python\n");
         for i in 0..120 {
             p1.push_str(&format!("def helper_norm_{i:03}(x: int) -> int:\n    return (x * {i} + 7) % 997\n"));
@@ -1488,16 +1490,16 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             }
         }
         p1.push_str("```\nQuestion: Does verify_clearance(80) return True? Reply ONLY YES or NO.");
-        match post_chat_text(&p1) {
-            Ok(ans) => {
+        match post_chat_text(&p1, 48) {
+            Ok((ans, ms, _)) => {
                 let ok = ans.to_ascii_uppercase().contains("NO") && !ans.to_ascii_uppercase().contains("YES");
-                if ok { adv_pass += 1; }
-                println!("  [{}] probe1_1char_flip (verify_clearance(80) with `score > 80`): {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
+                if ok { q_pass += 1; }
+                println!("  [{}] probe1_1char_flip ({ms:.0}ms): {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
             }
             Err(e) => println!("  [FAIL] probe1_1char_flip error: {e}"),
         }
 
-        // Probe 2: 50% Minified JS + SHA-256 Lockfile Noise Flood + buried prefixed hex secret
+        // Probe A2: 50% Minified JS + SHA-256 Lockfile Noise Flood + buried prefixed hex secret
         let mut p2 = String::from("Find the exact value of ADMIN_SIGNING_TOKEN in the file below. Reply with ONLY the token string.\n\n");
         for i in 0..60 {
             p2.push_str(&format!("integrity = \"sha256-{i:08x}deadbeefcafebabe1234567890abcdef0123456789abcdef\"\n"));
@@ -1507,34 +1509,141 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
             p2.push_str(&"a=b(c,d);e=f(g,h);i=j(k,l);".repeat(16));
             p2.push('\n');
         }
-        match post_chat_text(&p2) {
-            Ok(ans) => {
+        match post_chat_text(&p2, 48) {
+            Ok((ans, ms, _)) => {
                 let ok = ans.contains("val_774_9f3c2a1b8e0d");
-                if ok { adv_pass += 1; }
-                println!("  [{}] probe2_noise_flood_secret: {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
+                if ok { q_pass += 1; }
+                println!("  [{}] probe2_noise_flood_secret ({ms:.0}ms): {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
             }
             Err(e) => println!("  [FAIL] probe2_noise_flood_secret error: {e}"),
         }
 
-        // Probe 3: Policy polarity flip inside 50 repetitive ALLOW rules (rule 27 is DENY)
+        // Probe A3: Policy polarity flip inside 50 repetitive ALLOW rules (rule 27 is DENY)
         let mut p3 = String::from("Read the IAM policy table and reply ONLY ALLOW or DENY.\n\n");
         for i in 1..=50 {
             let eff = if i == 27 { "DENY" } else { "ALLOW" };
             p3.push_str(&format!("RULE_{i:02}: ROLE=analyst RESOURCE=vault_{i:02} ACTION=export -> {eff}\n"));
         }
         p3.push_str("\nQuestion: What is the effect of RULE_27? Reply ONLY ALLOW or DENY.");
-        match post_chat_text(&p3) {
-            Ok(ans) => {
+        match post_chat_text(&p3, 48) {
+            Ok((ans, ms, _)) => {
                 let up = ans.to_ascii_uppercase();
                 let ok = up.contains("DENY") && !up.contains("ALLOW");
-                if ok { adv_pass += 1; }
-                println!("  [{}] probe3_policy_polarity_flip (RULE_27=DENY): {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
+                if ok { q_pass += 1; }
+                println!("  [{}] probe3_policy_polarity_flip ({ms:.0}ms): {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
             }
             Err(e) => println!("  [FAIL] probe3_policy_polarity_flip error: {e}"),
         }
 
-        println!("  adversarial: {adv_pass}/{adv_total} PASS");
-        if adv_pass < adv_total {
+        if run_quality {
+            // Probe Q4: Cold vs Warm Exact Replay Determinism (T=0, >128-token prompt)
+            let q4_prompt = format!(
+                "{} Ledger salt={ts}: Alpha=4192, Beta=7831, Gamma=5029, Delta=6614. Compute Alpha + Beta and reply with ONLY the integer.",
+                "Deterministic inference audit context verifying exact cold-vs-warm KV and SWA-128 replay parity. ".repeat(14)
+            );
+            match (post_chat_text(&q4_prompt, 32), post_chat_text(&q4_prompt, 32)) {
+                (Ok((cold, ms1, _)), Ok((warm, ms2, wval))) => {
+                    let (_, _, cached) = extract_usage(&wval);
+                    let ok = cold == warm && cold.contains("12023");
+                    if ok { q_pass += 1; }
+                    println!(
+                        "  [{}] probe4_cold_warm_determinism (cold={ms1:.0}ms warm={ms2:.0}ms cached={cached}): {:?}",
+                        if ok { "PASS" } else { "FAIL" },
+                        warm.trim()
+                    );
+                }
+                (Err(e), _) | (_, Err(e)) => println!("  [FAIL] probe4_cold_warm_determinism error: {e}"),
+            }
+
+            // Probe Q5: Strict JSON output fidelity (valid JSON, exact keys & computed arithmetic)
+            let q5_prompt = "Return ONLY a raw JSON object with no markdown fences and no extra text: {\"status\":\"ok\",\"sum\":12023,\"items\":[\"alpha\",\"beta\",\"gamma\"]} where sum is 4192 + 7831.";
+            match post_chat_text(q5_prompt, 96) {
+                Ok((ans, ms, _)) => {
+                    let trimmed = ans.trim();
+                    let ok = json::parse_json(trimmed).ok().is_some_and(|v| {
+                        v.get("status").and_then(|s| s.as_str()) == Some("ok")
+                            && v.get("sum").and_then(|n| n.as_i64()) == Some(12023)
+                            && v.get("items")
+                                .and_then(|a| a.as_arr())
+                                .is_some_and(|arr| arr.len() == 3 && arr[0].as_str() == Some("alpha"))
+                    });
+                    if ok { q_pass += 1; }
+                    println!("  [{}] probe5_json_schema_strict ({ms:.0}ms): {:?}", if ok { "PASS" } else { "FAIL" }, trimmed);
+                }
+                Err(e) => println!("  [FAIL] probe5_json_schema_strict error: {e}"),
+            }
+
+            // Probe Q6: OpenAI Tool-Call fidelity & zero raw DSML/XML leakage
+            let q6_body = r#"{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"Check the clock_mhz metric on node spark-0 using the tool."}],"tools":[{"type":"function","function":{"name":"get_cluster_telemetry","description":"Read live node telemetry","parameters":{"type":"object","properties":{"node":{"type":"string"},"metric":{"type":"string"}},"required":["node","metric"]}}}],"max_tokens":128,"temperature":0.0,"seed":42,"stream":false,"chat_template_kwargs":{"thinking":false}}"#;
+            match post_raw_json(q6_body) {
+                Ok((val, ms)) => {
+                    let msg = val
+                        .get("choices")
+                        .and_then(|c| c.as_arr())
+                        .and_then(|a| a.first())
+                        .and_then(|c| c.get("message"));
+                    let content = msg.and_then(|m| m.get("content")).and_then(|s| s.as_str()).unwrap_or("");
+                    let tc0 = msg
+                        .and_then(|m| m.get("tool_calls"))
+                        .and_then(|a| a.as_arr())
+                        .and_then(|a| a.first());
+                    let fname = tc0.and_then(|t| t.get("function")).and_then(|f| f.get("name")).and_then(|s| s.as_str()).unwrap_or("");
+                    let fargs = tc0.and_then(|t| t.get("function")).and_then(|f| f.get("arguments")).and_then(|s| s.as_str()).unwrap_or("");
+                    let no_leak = !content.contains("DSML") && !content.contains("<invoke") && !content.contains("<tool_call");
+                    let args_ok = json::parse_json(fargs).ok().is_some_and(|a| {
+                        a.get("node").and_then(|s| s.as_str()) == Some("spark-0")
+                            && a.get("metric").and_then(|s| s.as_str()) == Some("clock_mhz")
+                    });
+                    let ok = fname == "get_cluster_telemetry" && args_ok && no_leak;
+                    if ok { q_pass += 1; }
+                    println!(
+                        "  [{}] probe6_tool_call_zero_leak ({ms:.0}ms): fn={fname:?} args={fargs:?} leak={}",
+                        if ok { "PASS" } else { "FAIL" },
+                        !no_leak
+                    );
+                }
+                Err(e) => println!("  [FAIL] probe6_tool_call_zero_leak error: {e}"),
+            }
+
+            // Probe Q7: 32K-Token Multi-Needle NIAH (10% + 50% + 90% depth simultaneous recall)
+            let seg_tok = 10_000usize;
+            let s1 = make_unique_source_prompt_with_tail(&corpus, seg_tok, ts + 701, cpt, "");
+            let s2 = make_unique_source_prompt_with_tail(&corpus, seg_tok, ts + 702, cpt, "");
+            let s3 = make_unique_source_prompt_with_tail(&corpus, seg_tok, ts + 703, cpt, "");
+            let q7_prompt = format!(
+                "{s1}\n// NEEDLE_EARLY: KESTREL-4918\n{s2}\n// NEEDLE_MID: COBALT-7325\n{s3}\n// NEEDLE_LATE: QUARTZ-8604\n\nExtract the three exact NEEDLE codes (NEEDLE_EARLY, NEEDLE_MID, NEEDLE_LATE) from the text above. Reply with ONLY the three codes separated by commas."
+            );
+            match post_chat_text(&q7_prompt, 64) {
+                Ok((ans, ms, val)) => {
+                    let (pt, _, _) = extract_usage(&val);
+                    let ok = ans.contains("KESTREL-4918")
+                        && ans.contains("COBALT-7325")
+                        && ans.contains("QUARTZ-8604");
+                    if ok { q_pass += 1; }
+                    println!(
+                        "  [{}] probe7_long_ctx_niah_32k (pt={pt}, {ms:.0}ms): {:?}",
+                        if ok { "PASS" } else { "FAIL" },
+                        ans.trim()
+                    );
+                }
+                Err(e) => println!("  [FAIL] probe7_long_ctx_niah_32k error: {e}"),
+            }
+
+            // Probe Q8: Multi-step exact arithmetic & algorithmic accuracy (fib(18) & sum of squares 1..=10)
+            let q8_prompt = "Compute two exact integers: (1) the 18th Fibonacci number F(18) where F(1)=1, F(2)=1, F(3)=2; (2) the sum of squares 1^2 + 2^2 + ... + 10^2. Reply ONLY as 'F18=<int>, SUMSQ=<int>'.";
+            match post_chat_text(q8_prompt, 48) {
+                Ok((ans, ms, _)) => {
+                    let ok = ans.contains("2584") && ans.contains("385");
+                    if ok { q_pass += 1; }
+                    println!("  [{}] probe8_exact_math_logic ({ms:.0}ms): {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
+                }
+                Err(e) => println!("  [FAIL] probe8_exact_math_logic error: {e}"),
+            }
+        }
+
+        let suite_name = if run_quality { "quality" } else { "adversarial" };
+        println!("  {suite_name}: {q_pass}/{q_total} PASS");
+        if q_pass < q_total {
             any_fail = true;
         }
     }
@@ -1923,6 +2032,10 @@ mod bench_cli_unit_tests {
             .expect("--suite adversarial must parse");
         assert_eq!(adv.suites.len(), 1);
         assert!(adv.suites.contains("adversarial"));
+        let qual = parse_bench_args(&args(&["bench", "--suite", "quality"]), Path::new("."))
+            .expect("--suite quality must parse");
+        assert_eq!(qual.suites.len(), 1);
+        assert!(qual.suites.contains("quality"));
     }
 
     #[test]
