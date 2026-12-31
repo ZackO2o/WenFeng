@@ -496,6 +496,7 @@ struct NrEngineCtx {
     int            sp4_l20_comp_only;
     int            sp4_nvfp4;
     int            dec_nvfp4;
+    float          moe_tail_prune;
     int            saved_ced_swa_min_pos;
     int            saved_inline_snap_id;
     uint8_t       *d_qa_nvf4;      // [kNMaxSpBatch, 640] (3.9 MiB)
@@ -1074,6 +1075,13 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     } else {
         c->dec_nvfp4 = (turbo_mode != 0) ? 1 : 0;
     }
+    const char* mtp_env = std::getenv("WENFENG_MOE_TAIL_PRUNE");
+    if (mtp_env && mtp_env[0]) {
+        float v = std::strtof(mtp_env, nullptr);
+        c->moe_tail_prune = (std::isfinite(v) && v > 0.0f) ? std::min(0.85f, v) : 0.0f;
+    } else {
+        c->moe_tail_prune = 0.0f;
+    }
     c->saved_ced_swa_min_pos = 0;
     c->saved_inline_snap_id  = -1;
     if (cublasLtCreate(&c->lt_handle) != CUBLAS_STATUS_SUCCESS) {
@@ -1101,10 +1109,10 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         }
         if (rank == 0) {
             std::fprintf(stderr,
-                "[WenFeng Engine] precision_policy: mode=%s prefill_mxfp4=%d prefill_quest=%d idx_2lvl=%d attn64_fp8=%d sp4_nvfp4=%d dec_nvfp4=%d quest_pages=%d pdl=%d bf16_pack12=%d\n",
+                "[WenFeng Engine] precision_policy: mode=%s prefill_mxfp4=%d prefill_quest=%d idx_2lvl=%d attn64_fp8=%d sp4_nvfp4=%d dec_nvfp4=%d moe_tail_prune=%.2f quest_pages=%d pdl=%d bf16_pack12=%d\n",
                 turbo_mode ? "turbo" : "lossless",
                 c->prefill_mxfp4, c->prefill_quest, c->idx_2lvl, c->attn64_fp8,
-                c->sp4_nvfp4, c->dec_nvfp4,
+                c->sp4_nvfp4, c->dec_nvfp4, c->moe_tail_prune,
                 c->quest_pages, c->pdl_enabled, c->bf16_pack12);
             std::fflush(stderr);
         }
@@ -1756,8 +1764,9 @@ extern "C" int nr_engine_load_layer_dense(
     swizzle_into(L.sh_s3, L.sh_s3_swz, kNMoeI, kNH, 0);
     swizzle_into(L.sh_s2, L.sh_s2_swz, kNH, kNMoeI, 0);
 
-    // Optional VEC16_UE4M3 NVFP4 Small-M (M <= 12) Decode Dense Arena (L1..L38, enabled in --mode turbo; 0 B in --mode lossless!)
-    if (!L.turbo_fp4 && c->dec_nvfp4 != 0 && layer_id >= 1 && layer_id <= 38) {
+    // Optional VEC16_UE4M3 NVFP4 Small-M (M=1..12) Decode Dense Arena (L2..L37, wo_a kept native FP8 for NLL fidelity;
+    // enabled in --mode turbo or WENFENG_DEC_NVFP4=1; 0 B in --mode lossless!)
+    if (!L.turbo_fp4 && c->dec_nvfp4 != 0 && layer_id >= 2 && layer_id <= 37) {
         size_t off4 = 0;
         auto a4 = [&](size_t sz) -> size_t {
             off4 = (off4 + 255ULL) & ~255ULL;
@@ -1769,8 +1778,6 @@ extern "C" int nr_engine_load_layer_dense(
         const size_t o_wqakv_lin = a4(1792ULL * 320ULL);
         const size_t o_wqb_w4    = a4(8192ULL * 640ULL);
         const size_t o_wqb_lin4  = a4(8192ULL * 80ULL);
-        const size_t o_woa_w4    = a4(2048ULL * 2048ULL);
-        const size_t o_woa_lin4  = a4(2048ULL * 256ULL);
         const size_t o_wob_w4    = a4(5120ULL * 1024ULL);
         const size_t o_wob_lin4  = a4(5120ULL * 128ULL);
         const size_t o_sh1_w4    = a4(static_cast<size_t>(kNMoeI) * (kNH >> 1));
@@ -1789,8 +1796,8 @@ extern "C" int nr_engine_load_layer_dense(
             L.wkv_nv4_lin = L.wqa_nv4_lin + 1280ULL * 320ULL;
             L.wqb_nv4_w   = b4 + o_wqb_w4;
             L.wqb_nv4_lin = b4 + o_wqb_lin4;
-            L.woa_nv4_w   = b4 + o_woa_w4;
-            L.woa_nv4_lin = b4 + o_woa_lin4;
+            L.woa_nv4_w   = nullptr;
+            L.woa_nv4_lin = nullptr;
             L.wob_nv4_w   = b4 + o_wob_w4;
             L.wob_nv4_lin = b4 + o_wob_lin4;
             L.sh_w1_nv4_w = b4 + o_sh1_w4;  L.sh_w1_nv4_lin = b4 + o_sh1_lin4;
@@ -1804,7 +1811,6 @@ extern "C" int nr_engine_load_layer_dense(
             rpk(L.wqa_w, L.wqa_s, L.wqa_nv4_w, L.wqa_nv4_lin, 1280, 5120);
             rpk(L.wkv_w, L.wkv_s, L.wkv_nv4_w, L.wkv_nv4_lin,  512, 5120);
             rpk(L.wqb_w, L.wqb_s, L.wqb_nv4_w, L.wqb_nv4_lin, 8192, 1280);
-            rpk(L.woa_w, L.woa_s, L.woa_nv4_w, L.woa_nv4_lin, 2048, 4096);
             rpk(L.wob_w, L.wob_s, L.wob_nv4_w, L.wob_nv4_lin, 5120, 2048);
             rpk(L.sh_w1, L.sh_s1, L.sh_w1_nv4_w, L.sh_w1_nv4_lin, kNMoeI, kNH);
             rpk(L.sh_w3, L.sh_s3, L.sh_w3_nv4_w, L.sh_w3_nv4_lin, kNMoeI, kNH);
@@ -3909,7 +3915,7 @@ extern "C" int nr_engine_launch_segment_ag4(
         const auto& L = c->layers[lid];
         const float* freqs = c->d_freqs + ((lid < 2) ? 0 : 32);
         const int smallm_gemv_max_m = L.dec_nvfp4 ? 12 : 0;
-        const bool use_smallm_gemv = (!L.turbo_fp4 && M >= 2 && (M <= smallm_gemv_max_m || (!c->smallm_tc && M <= 16)));
+        const bool use_smallm_gemv = (!L.turbo_fp4 && M >= (L.dec_nvfp4 ? 1 : 2) && (M <= smallm_gemv_max_m || (!c->smallm_tc && M <= 16)));
         const bool use_smallm_tc   = (!L.turbo_fp4 && !use_smallm_gemv && c->smallm_tc && M >= 1 && M < c->lt_min_m && M <= 256);
 
         // 0. D-Spark tap + GLP + Attn pre-mix+norm:
@@ -4335,7 +4341,7 @@ extern "C" int nr_engine_launch_segment_ag4(
         } else if (use_smallm_tc) {
             nr_launch_mxfp8_binv(c->stream, use_pdl,
                 reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc, L.woa_w, L.woa_s, c->d_o_mid, static_cast<float*>(nullptr), M, 1024, 4096, 0, 8192, 2048, 4096, 1024, 1024, 2);
-        } else if (use_dec_nvf4) {
+        } else if (use_dec_nvf4 && L.woa_nv4_w != nullptr) {
             nr_launch_maybe_pdl(use_pdl, dim3((1024 + 3) / 4, (M + 11) / 12, 2), dim3(128), 0, c->stream, ntc_gemv_nvfp4_fp8_multi_kernel,
                 reinterpret_cast<const uint8_t*>(c->d_o_fp8), c->d_o_sc, L.woa_nv4_w, L.woa_nv4_lin, c->d_o_mid, static_cast<float*>(nullptr), M, 1024, 4096, 0, 8192, 2048, 4096, 1024, 1024);
         } else if (use_smallm_gemv) {
@@ -4462,25 +4468,26 @@ extern "C" int nr_engine_launch_segment_ag4(
         if (c->async_mhc) {
             cudaEventRecord(c->ev_mhc_done, c->mhc_stream);
         }
+        const float moe_tp = (lid >= 3 && lid <= 36) ? c->moe_tail_prune : 0.0f;
         if (M >= c->lt_min_m && np4_cublaslt_bf16_f32(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.gate_w, c->d_x_bf16, c->d_r_raw, M, kNExp, kNH)) {
-            ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M);
+            ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, moe_tp);
         } else if (L.gate_wi8 != nullptr) {
             nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(256), 0, c->stream, ndsp_quant_x_i8_batch_kernel, c->d_x_bf16, c->d_xq_batch, c->d_xmeta_batch, M);
             nr_launch_maybe_pdl(use_pdl, dim3((kNExp + 7) / 8, (M + 7) / 8), dim3(256), 0, c->stream, ntc_router_i8_smallm_kernel,
                 c->d_xq_batch, c->d_xmeta_batch, L.gate_wi8, L.gate_wsc, c->d_r_raw, M, kNExp);
-            nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel, c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 1, 0);
+            nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel, c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 1, 0, moe_tp);
         } else if (M < c->lt_min_m && M <= 256 && c->bf16_pack12 && L.gate_p12_data != nullptr) {
             const int rtr_sk = nr_launch_router_pack12_binv(c->stream, use_pdl, c->d_x_bf16, L.gate_p12_data, L.gate_p12_meta, L.gate_w, c->d_r_raw, M, kNExp);
             nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel,
-                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), rtr_sk, 0);
+                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), rtr_sk, 0, moe_tp);
         } else if (M <= 16) {
             nr_launch_maybe_pdl(use_pdl, dim3((kNExp + 7) / 8, (M + 7) / 8), dim3(256), 0, c->stream, ntc_router_bf16_smallm_kernel,
                 c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp);
             nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel,
-                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 1, 0);
+                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 1, 0, moe_tp);
         } else {
             ntc_gemm_bf16_sm121_kernel<<<dim3((kNExp + 63) / 64, (M + 31) / 32), 256, 0, c->stream>>>(c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp, kNH);
-            ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M);
+            ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, moe_tp);
         }
 
         // 10. Routed MoE + Fused Shared Expert -> directly into ag4 slot 1!

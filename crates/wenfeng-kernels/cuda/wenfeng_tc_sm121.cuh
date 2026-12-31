@@ -3577,7 +3577,8 @@ __global__ void ntc_moe_router_act_top6_batch_kernel(
     int M,
     const float* __restrict__ inv_rms_all = nullptr,
     int sk_parts = 1,
-    int sys_flush = 0
+    int sys_flush = 0,
+    float tail_prune_tau = 0.0f
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -3638,12 +3639,47 @@ __global__ void ntc_moe_router_act_top6_batch_kernel(
         if (best_e == we && best_j >= 0) lb[best_j] = -1e30f;
     }
     if (tid == 0) {
+        if (tail_prune_tau > 0.0f) {
+            // WenFeng Adaptive Tail-Weight Pruning (strictly preserves >= Top-4 experts per token):
+            // Drops up to 2 weakest experts below `tail_prune_tau * max_weight`, then renormalizes
+            // remaining active weights to exact sum 1.5 so FFN residual magnitude is preserved.
+            float r_max = rs[0];
+            #pragma unroll
+            for (int k = 1; k < 6; ++k) {
+                if (rs[k] > r_max) r_max = rs[k];
+            }
+            const float thresh = r_max * tail_prune_tau;
+            for (int pass = 0; pass < 2; ++pass) {
+                int min_k = -1;
+                float min_r = 1e30f;
+                #pragma unroll
+                for (int k = 0; k < 6; ++k) {
+                    if (ids[k] >= 0 && rs[k] < min_r) {
+                        min_r = rs[k];
+                        min_k = k;
+                    }
+                }
+                if (min_k >= 0 && min_r < thresh) {
+                    #pragma unroll
+                    for (int k = 0; k < 6; ++k) {
+                        if (k == min_k) {
+                            ids[k] = -1;
+                            rs[k]  = 0.0f;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
         float denom = 0.0f;
         #pragma unroll
-        for (int k = 0; k < 6; ++k) denom += rs[k];
+        for (int k = 0; k < 6; ++k) {
+            if (ids[k] >= 0) denom += rs[k];
+        }
         const float inv_d = (denom > 0.0f) ? (1.5f / denom) : 1.5f;
         #pragma unroll
-        for (int k = 0; k < 6; ++k) rs[k] *= inv_d;
+        for (int k = 0; k < 6; ++k) rs[k] = (ids[k] >= 0) ? (rs[k] * inv_d) : 0.0f;
         for (int i = 0; i < 6; ++i) {
             for (int j = i + 1; j < 6; ++j) {
                 if (ids[j] < ids[i]) {
