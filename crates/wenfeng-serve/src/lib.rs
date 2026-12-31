@@ -6304,15 +6304,28 @@ fn timeout_head_is_prose(head: &str) -> bool {
         }
     }
     let sentence = &head[..end];
-    const DOC_CUES: [&str; 31] = [
-        " is the default", "default)", "by default", "default is ", "default timeout is",
+    const DOC_CUES: [&str; 35] = [
+        " is the default", "default)", "by default", "default is ", "default 30s",
+        "default value is", "defaults are", "default retry is", "default timeout is",
         "default timeout of", "timeout defaults to", "defaults to", "default:",
         "default retry count", "default limit is", "use the default",
         " should be ", " must be ", "retried", "retries", "retry twice", "retry policy",
         "timeout policy", "configured timeout", "expected timeout", "默认", "策略", "配置",
         "设置", "预期", "超时时间", "重试两次", "重试策略", "重试次数", "说明",
     ];
-    DOC_CUES.iter().any(|cue| sentence.contains(cue))
+    if DOC_CUES.iter().any(|cue| sentence.contains(cue)) {
+        return true;
+    }
+    // Numeric default-policy statements (`default timeout 30s`, `default limit 20 items`) are
+    // config documentation; operational `default timeout exceeded` stays a real event (#241).
+    for prefix in ["default timeout ", "default limit "] {
+        if let Some(rest) = sentence.split(prefix).nth(1) {
+            if rest.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Zero-allocation matcher for a real timeout **event** at the start of a lowercased header/footer
@@ -17871,6 +17884,57 @@ mod tests {
         let arr2 = parsed2.get("content").and_then(|v| v.as_arr()).unwrap();
         assert_eq!(arr2.len(), 1);
         assert_eq!(arr2[0].get("token").and_then(|v| v.as_str()), Some("Hello"));
+    }
+
+    #[test]
+    fn test_guard_default_config_doc_cues_numeric() {
+        // #241: default-config prose with numeric values stays neutral.
+        for doc in [
+            "Config snapshot 1\nTimed out: default 30s timeout.\nStatus: OK",
+            "Config snapshot 1\nTimed out: the default 30s timeout.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default timeout 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default timeout 60s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default value is 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: defaults are 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default retry is 3.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default limit 20 items.\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(doc), (false, false, false), "default-config doc must stay neutral: {doc}");
+        }
+        for doc in [
+            "Config snapshot 1\nTimed out: default timeout is 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out after 30s is the default for requests.\nStatus: OK",
+            "Config snapshot 1\nTimed out: timeout default: 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: retry defaults to 3 attempts.\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(doc), (false, false, false), "existing doc controls must stay neutral: {doc}");
+        }
+        // Operational events with default/network wording stay real timeouts.
+        for event in [
+            "Config snapshot 1\nTimed out: retrying\nStatus: OK",
+            "Config snapshot 1\nTimed out: server is not responding\nStatus: OK",
+            "Config snapshot 1\nTimed out: default gateway unreachable\nStatus: OK",
+            "Config snapshot 1\nTimed out: default timeout exceeded\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(event), (false, true, true), "real timeout event must stay timed_out: {event}");
+        }
+        // Six numeric-default doc reads stay None; six real events still Break.
+        let mut doc_loop = vec![ChatMessage::text("user", "Read the docs.")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            doc_loop.push(a);
+            doc_loop.push(ChatMessage::text("tool", "Config snapshot 1\nTimed out: default timeout 30s.\nStatus: OK"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&doc_loop), CrossTurnLoopAction::None);
+        let mut ev_loop = vec![ChatMessage::text("user", "Read the docs.")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            ev_loop.push(a);
+            ev_loop.push(ChatMessage::text("tool", "Config snapshot 1\nTimed out: retrying\nStatus: OK"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&ev_loop), CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }));
     }
 
     #[test]
