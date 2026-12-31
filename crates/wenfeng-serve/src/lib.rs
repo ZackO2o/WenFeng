@@ -6232,8 +6232,9 @@ const TIMEOUT_HEAD_MARKERS: [&str; 18] = [
 /// retried twice.`, `Deadline exceeded: retry twice.`, `Timed out: retry policy applies.`,
 /// `命令超时：默认 30 秒`). Inspects only the first sentence so multi-sentence events like
 /// `Connection timed out. The host is down.` stay matched, and uses explicit policy phrases rather
-/// than bare operational words (`retry later`, `configuration reload failed`, `settings sync failed`,
-/// `expected response not received`, `policy check failed` remain real timeouts) (#195/#199/#203/#212).
+/// than bare operational words or copulas (`retry later`, `configuration reload failed`,
+/// `server is not responding`, `connection was reset`, `default gateway unreachable` remain real
+/// timeouts) (#195/#199/#203/#212/#221).
 fn timeout_head_is_prose(head: &str) -> bool {
     let mut end = head.len();
     let mut chars = head.char_indices().peekable();
@@ -6249,8 +6250,8 @@ fn timeout_head_is_prose(head: &str) -> bool {
         }
     }
     let sentence = &head[..end];
-    const DOC_CUES: [&str; 24] = [
-        " is ", " are ", " was ", " were ", " should be ", " must be ", "default", "retried",
+    const DOC_CUES: [&str; 22] = [
+        " is the default", "default)", "by default", " should be ", " must be ", "retried",
         "retries", "retry twice", "retry policy", "timeout policy", "configured timeout",
         "expected timeout", "默认", "策略", "配置", "设置", "预期", "超时时间", "重试两次",
         "重试策略", "重试次数", "说明",
@@ -17725,9 +17726,33 @@ mod tests {
             "Config snapshot 1\nTimed out: timeout policy is 30s.\nStatus: OK",
             "Config snapshot 1\nTimed out: configured timeout is 30s.\nStatus: OK",
             "Config snapshot 1\nTimed out: expected timeout 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out (30s default) for requests.\nStatus: OK",
+            "Config snapshot 1\nTimed out: requests are retried twice.\nStatus: OK",
         ] {
             assert_eq!(classify_tool_feedback(doc), (false, false, false), "doc prose with policy phrases must stay neutral: {doc}");
         }
+        // #221: copula/default event grammar stays a real timeout.
+        for event in [
+            "Config snapshot 1\nTimed out: server is not responding\nStatus: OK",
+            "Config snapshot 1\nTimed out: connection is closed\nStatus: OK",
+            "Config snapshot 1\nTimed out: service is unavailable\nStatus: OK",
+            "Config snapshot 1\nTimed out: host is unreachable\nStatus: OK",
+            "Config snapshot 1\nTimed out: the operation is taking too long\nStatus: OK",
+            "Config snapshot 1\nTimed out: connection was reset\nStatus: OK",
+            "Config snapshot 1\nTimed out: request was aborted\nStatus: OK",
+            "Config snapshot 1\nTimed out: endpoints are down\nStatus: OK",
+            "Config snapshot 1\nTimed out: default gateway unreachable\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(event), (false, true, true), "real timeout event must stay timed_out: {event}");
+        }
+        let mut copula_msgs = vec![ChatMessage::text("user", "Run the check")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            copula_msgs.push(a);
+            copula_msgs.push(ChatMessage::text("tool", "Config snapshot 1\nTimed out: server is not responding\nStatus: OK"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&copula_msgs), CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }));
         // #163: telemetry only counts/logs offered tool names.
         let offered = vec!["get_weather".to_string()];
         let unoffered = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"SECRET_USER_TOKEN_123\"><｜DSML｜ parameter name=\"p\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
