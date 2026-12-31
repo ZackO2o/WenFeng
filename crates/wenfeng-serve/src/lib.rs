@@ -6683,9 +6683,11 @@ fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
 }
 
 /// True when a tool name denotes a GUI/input/screenshot action whose arguments like `cursor`,
-/// `page` (tab/screen name), or `batch` are NOT API pagination (#223/#226).
+/// `page` (tab/screen name), or `batch` are NOT API pagination. Covers keyboard/navigation and
+/// `browser_*` automation tools (history, tabs, wait, evaluate, snapshot, forms, upload/download,
+/// keyboard/text/wheel) as well as click/mouse/drag/scroll/screenshot/read_image (#223/#226/#242).
 fn is_gui_action_tool(tool_name: &str) -> bool {
-    const GUI_TOOLS: [&str; 39] = [
+    const GUI_TOOLS: [&str; 59] = [
         "click", "double_click", "right_click", "middle_click", "mouse", "mouse_move",
         "move_mouse", "drag", "scroll", "type", "type_text", "key", "hotkey", "press",
         "tap", "swipe", "screenshot", "read_image",
@@ -6693,6 +6695,11 @@ fn is_gui_action_tool(tool_name: &str) -> bool {
         "keyboard", "browser_navigate", "browser_type", "browser_key", "browser_press",
         "navigate", "browser_scroll", "browser_hover", "browser_select_option", "browser_goto",
         "browser_open", "fill", "select_option", "key_tap", "type_into",
+        "browser_back", "browser_forward", "browser_reload", "browser_close", "browser_wait",
+        "browser_evaluate", "browser_snapshot", "browser_fill_form", "browser_check",
+        "browser_uncheck", "browser_upload_file", "browser_download_file", "browser_new_tab",
+        "browser_switch_tab", "browser_close_tab", "browser_tab", "browser_open_tab",
+        "browser_send_keys", "browser_type_text", "browser_wheel",
     ];
     let tr = tool_name.trim();
     GUI_TOOLS.iter().any(|g| tr.eq_ignore_ascii_case(g))
@@ -18669,6 +18676,56 @@ mod tests {
         assert!(matches!(mt2_act, CrossTurnLoopAction::Pivot { period: 3, cycles: 3, .. }));
         assert!(mt2_params.thinking && mt2_tools && mt2_params.has_tools);
         assert!(mt2_msgs[1].reasoning_content.is_none(), "2nd micro-think Pivot must clear prior reasoning_content to preserve 100% KV cache hit");
+    }
+
+    #[test]
+    fn test_guard_browser_automation_tools() {
+        // #242: browser_* automation tools are GUI actions (their `page` args must not suppress p2 detection).
+        for tool in [
+            "browser_back", "browser_forward", "browser_reload", "browser_close", "browser_wait",
+            "browser_evaluate", "browser_snapshot", "browser_fill_form", "browser_check",
+            "browser_uncheck", "browser_upload_file", "browser_download_file", "browser_new_tab",
+            "browser_switch_tab", "browser_close_tab", "browser_tab", "browser_open_tab",
+            "browser_send_keys", "browser_type_text", "browser_wheel", "browser_press_key",
+            "browser_scroll_into_view", "browser_move_mouse",
+        ] {
+            assert!(is_gui_action_tool(tool), "expected GUI action tool: {tool}");
+        }
+        for non_gui in [
+            "fetch", "run_command", "pwsh", "browser_fetch", "browser_search", "api_key",
+            "read_file", "get_weather", "search", "list_items", "save",
+        ] {
+            assert!(!is_gui_action_tool(non_gui), "non-GUI tool must stay non-GUI: {non_gui}");
+        }
+        // p2 GUI loops with `page` args must Break for each new browser_* tool.
+        for tool in [
+            "browser_back", "browser_forward", "browser_reload", "browser_close", "browser_wait",
+            "browser_evaluate", "browser_snapshot", "browser_fill_form", "browser_check",
+            "browser_uncheck", "browser_upload_file", "browser_download_file", "browser_new_tab",
+            "browser_switch_tab", "browser_close_tab", "browser_tab", "browser_open_tab",
+            "browser_send_keys", "browser_type_text", "browser_wheel",
+        ] {
+            let mut loop_msgs = vec![ChatMessage::text("user", "submit RDP password")];
+            for step in 1..=6usize {
+                let (x, y) = (640 + step * 2, 415 + step);
+                let mut a1 = ChatMessage::text("assistant", "");
+                a1.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"x\" string=\"false\">{x}</｜DSML｜ parameter><｜DSML｜ parameter name=\"y\" string=\"false\">{y}</｜DSML｜ parameter><｜DSML｜ parameter name=\"page\" string=\"true\">tab-1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                loop_msgs.push(a1);
+                loop_msgs.push(ChatMessage::text("tool", format!("clicked {x}/{y}")));
+                let mut a2 = ChatMessage::text("assistant", "");
+                a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\rdp62061-click-arrow.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+                loop_msgs.push(a2);
+                loop_msgs.push(ChatMessage::text("tool", "Image loaded"));
+                if step == 6 {
+                    assert!(
+                        matches!(detect_cross_turn_tool_loop(&loop_msgs), CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }),
+                        "browser GUI tool with page arg must Break: {tool}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
