@@ -6601,19 +6601,28 @@ fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
 }
 
 /// True when a tool name denotes a GUI/input/screenshot action whose arguments like `cursor`,
-/// `page` (tab/screen name), or `batch` are NOT API pagination (#223).
+/// `page` (tab/screen name), or `batch` are NOT API pagination. Covers click/mouse/drag/scroll/
+/// typing tools plus keyboard, browser-automation and navigation actions (`press_key`,
+/// `key_press`, `send_keys`, `type_keys`, `keyboard`, `browser_navigate`, `browser_scroll`,
+/// `browser_hover`, `browser_select_option`, `fill`, `select_option`, `key_tap`, `navigate`, ...)
+/// (#223/#226).
 fn is_gui_action_tool(tool_name: &str) -> bool {
-    const GUI_TOOLS: [&str; 18] = [
+    const GUI_TOOLS: [&str; 39] = [
         "click", "double_click", "right_click", "middle_click", "mouse", "mouse_move",
         "move_mouse", "drag", "scroll", "type", "type_text", "key", "hotkey", "press",
         "tap", "swipe", "screenshot", "read_image",
+        "press_key", "key_press", "send_keys", "send_key", "type_keys", "key_combo",
+        "keyboard", "browser_navigate", "browser_type", "browser_key", "browser_press",
+        "navigate", "browser_scroll", "browser_hover", "browser_select_option", "browser_goto",
+        "browser_open", "fill", "select_option", "key_tap", "type_into",
     ];
     let tr = tool_name.trim();
     GUI_TOOLS.iter().any(|g| tr.eq_ignore_ascii_case(g))
         || tr.split(['_', '-']).any(|seg| {
             matches!(
                 seg.to_ascii_lowercase().as_str(),
-                "click" | "mouse" | "screenshot" | "hotkey" | "keystroke"
+                "click" | "mouse" | "screenshot" | "hotkey" | "keystroke" | "press"
+                    | "keyboard" | "navigate" | "scroll" | "drag" | "hover" | "tap" | "swipe"
             )
         })
 }
@@ -18517,6 +18526,70 @@ mod tests {
                 assert!(matches!(detect_cross_turn_tool_loop(&short_prog), CrossTurnLoopAction::Pivot { period: 1, cycles: 24, .. }));
             } else if step == 30 {
                 assert!(matches!(detect_cross_turn_tool_loop(&short_prog), CrossTurnLoopAction::Break { period: 1, cycles: 30, .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn test_guard_issue_226_gui_keyboard_navigation_tools() {
+        // #226: keyboard/navigation GUI tools are recognized as GUI actions (so `page`/`cursor`
+        // arguments on them never count as API pagination), while paging tools stay non-GUI.
+        for gui in [
+            "click", "browser_click", "press", "mouse_move", "long_press", "press_key", "key_press",
+            "send_keys", "send_key", "type_keys", "key_combo", "keyboard", "keyboard_shortcut",
+            "browser_navigate", "web_navigate", "browser_type", "browser_key", "browser_press",
+            "navigate", "drag", "scroll", "read_image", "browser_scroll", "browser_drag",
+            "browser_hover", "browser_select_option", "browser_goto", "browser_open", "fill",
+            "select_option", "key_tap", "type_into", "hover", "browser_keyboard",
+            "web_scroll",
+        ] {
+            assert!(is_gui_action_tool(gui), "expected GUI action tool: {gui}");
+        }
+        for non_gui in [
+            "fetch", "run_command", "pwsh", "browser_fetch", "read_file", "get_weather", "search",
+            "list_items", "save", "api_key",
+        ] {
+            assert!(!is_gui_action_tool(non_gui), "non-GUI tool must not be treated as GUI: {non_gui}");
+        }
+        // #226: p2 GUI loops using a keyboard/navigation tool with a `page` argument must still Break.
+        for (tool, page_arg) in [
+            ("press_key", "login"),
+            ("key_press", "login"),
+            ("send_keys", "login"),
+            ("type_keys", "login"),
+            ("keyboard", "login"),
+            ("browser_navigate", "tab-2"),
+            ("browser_scroll", "tab-2"),
+            ("browser_drag", "tab-2"),
+            ("browser_hover", "tab-2"),
+            ("browser_select_option", "login"),
+            ("browser_goto", "tab-2"),
+            ("browser_open", "tab-2"),
+            ("fill", "login"),
+            ("select_option", "login"),
+            ("key_tap", "login"),
+            ("type_into", "login"),
+            ("hover", "login"),
+        ] {
+            let mut loop_msgs = vec![ChatMessage::text("user", "submit RDP password")];
+            for step in 1..=6usize {
+                let (x, y) = (640 + step * 2, 415 + step);
+                let mut a1 = ChatMessage::text("assistant", "");
+                a1.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"x\" string=\"false\">{x}</｜DSML｜ parameter><｜DSML｜ parameter name=\"y\" string=\"false\">{y}</｜DSML｜ parameter><｜DSML｜ parameter name=\"page\" string=\"true\">{page_arg}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                loop_msgs.push(a1);
+                loop_msgs.push(ChatMessage::text("tool", format!("clicked {x}/{y}")));
+                let mut a2 = ChatMessage::text("assistant", "");
+                a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\rdp62061-click-arrow.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+                loop_msgs.push(a2);
+                loop_msgs.push(ChatMessage::text("tool", "Image loaded"));
+                if step == 6 {
+                    assert!(
+                        matches!(detect_cross_turn_tool_loop(&loop_msgs), CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }),
+                        "GUI keyboard/navigation tool with page arg must Break: {tool}"
+                    );
+                }
             }
         }
     }
