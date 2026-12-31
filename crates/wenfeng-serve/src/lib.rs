@@ -6229,10 +6229,12 @@ const TIMEOUT_HEAD_MARKERS: [&str; 18] = [
 
 /// Zero-allocation check whether the first sentence of a lowercased timeout-like header reads as
 /// documentation/policy prose (`Timed out after 30s is the default…`, `Timed out: requests are
-/// retried twice.`, `Deadline exceeded: retry twice.`, `命令超时：默认 30 秒`). Inspects only the
-/// first sentence so multi-sentence events like `Connection timed out. The host is down.` stay
-/// matched, and uses policy phrases rather than bare event words (`retry later`, `config reload
-/// failed`, `setting up connection` remain real timeouts) (#195/#199/#203).
+/// retried twice.`, `Deadline exceeded: retry twice.`, `Timed out: retry policy applies.`,
+/// `命令超时：默认 30 秒`). Inspects only the first sentence so multi-sentence events like
+/// `Connection timed out. The host is down.` stay matched, and uses policy phrases rather than
+/// bare event words (`retry later`, `config reload failed`, `setting up connection`,
+/// `configuration reload failed`, `settings sync failed`, `expected response not received`,
+/// `policy check failed` remain real timeouts) (#195/#199/#203/#212).
 fn timeout_head_is_prose(head: &str) -> bool {
     let mut end = head.len();
     let mut chars = head.char_indices().peekable();
@@ -6248,11 +6250,11 @@ fn timeout_head_is_prose(head: &str) -> bool {
         }
     }
     let sentence = &head[..end];
-    const DOC_CUES: [&str; 25] = [
-        " is ", " are ", " was ", " were ", " should be ", " must be ", "default", "policy",
-        "retried", "retries", "retry twice", "configured", "configuration", "settings", "expected",
-        "默认", "策略", "配置", "设置", "预期", "超时时间", "重试两次", "重试策略", "重试次数",
-        "说明",
+    const DOC_CUES: [&str; 24] = [
+        " is ", " are ", " was ", " were ", " should be ", " must be ", "default", "retried",
+        "retries", "retry twice", "retry policy", "timeout policy", "configured timeout",
+        "expected timeout", "默认", "策略", "配置", "设置", "预期", "超时时间", "重试两次",
+        "重试策略", "重试次数", "说明",
     ];
     DOC_CUES.iter().any(|cue| sentence.contains(cue))
 }
@@ -17671,6 +17673,26 @@ mod tests {
             retry_later_msgs.push(ChatMessage::text("tool", "Config snapshot 1\nTimed out: retry later\nStatus: OK"));
         }
         assert!(matches!(detect_cross_turn_tool_loop(&retry_later_msgs), CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }));
+        // #212: events containing configuration/settings/expected/policy/configured stay timeouts.
+        for event in [
+            "Config snapshot 1\nTimed out: configuration reload failed\nStatus: OK",
+            "Config snapshot 1\nTimed out: settings sync failed\nStatus: OK",
+            "Config snapshot 1\nTimed out: expected response not received\nStatus: OK",
+            "Config snapshot 1\nTimed out: policy check failed\nStatus: OK",
+            "Config snapshot 1\nTimed out: configured endpoint unreachable\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(event), (false, true, true), "real timeout event must stay timed_out: {event}");
+        }
+        // Policy phrases keep documentation prose neutral.
+        for doc in [
+            "Config snapshot 1\nTimed out: requests are configured to retry twice.\nStatus: OK",
+            "Config snapshot 1\nTimed out: retry policy applies.\nStatus: OK",
+            "Config snapshot 1\nTimed out: timeout policy is 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: configured timeout is 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: expected timeout 30s.\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(doc), (false, false, false), "doc prose with policy phrases must stay neutral: {doc}");
+        }
         // #163: telemetry only counts/logs offered tool names.
         let offered = vec!["get_weather".to_string()];
         let unoffered = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"SECRET_USER_TOKEN_123\"><｜DSML｜ parameter name=\"p\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
