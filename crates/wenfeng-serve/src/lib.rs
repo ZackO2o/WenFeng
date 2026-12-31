@@ -3151,11 +3151,19 @@ pub(crate) fn parse_json_tool_calls(content: &str, valid_tool_names: &[String]) 
         return None;
     }
     let lead_raw = &content[..first_span_start.unwrap_or(0)];
-    // Strip trailing markdown fence opener (` ```json ` / ` ``` `) or hallucinated Chinese invoke tags (`<｜调用｜>` / `<|调用|>`)
+    // Strip trailing markdown fence/backtick openers (` ```json ` / ` ``` ` / `` ` ``) and
+    // hallucinated Chinese invoke tags (`<｜调用｜>` / `<|调用|>`), repeating until stable so a
+    // fence opener preceding the tag (` ```json\n<｜调用｜> `) is removed as well (#231).
     let mut lead = lead_raw.trim();
-    for sfx in ["```json", "```", "<｜调用｜>", "<|调用|>", "<｜DSML｜ 调用>", "<｜DSML｜调用>"] {
-        if let Some(stripped) = lead.strip_suffix(sfx) {
-            lead = stripped.trim();
+    loop {
+        let before = lead;
+        for sfx in ["```json", "```", "`", "<｜调用｜>", "<|调用|>", "<｜DSML｜ 调用>", "<｜DSML｜调用>"] {
+            if let Some(stripped) = lead.strip_suffix(sfx) {
+                lead = stripped.trim();
+            }
+        }
+        if lead == before {
+            break;
         }
     }
     Some(ParsedToolOutput {
@@ -18455,16 +18463,40 @@ mod tests {
     #[test]
     fn test_hallucinated_cn_invoke_tag_recovery() {
         let offered = vec!["get_weather".to_string()];
-        let raw = "Checking now.\n<｜调用｜>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}<｜DSML｜ parameter name=\"x\">junk</｜DSML｜ parameter>";
-        match parse_model_tool_calls_ex(raw, &offered) {
-            ToolParseOutcome::Parsed { output } => {
-                assert_eq!(output.calls.len(), 1);
-                assert_eq!(output.calls[0].name, "get_weather");
-                assert!(output.calls[0].arguments_json.contains("Beijing"));
-                assert_eq!(output.residual_content.as_deref(), Some("Checking now."));
+        let parse_residual = |raw: &str| -> Option<String> {
+            match parse_model_tool_calls_ex(raw, &offered) {
+                ToolParseOutcome::Parsed { output } => {
+                    assert_eq!(output.calls.len(), 1, "expected one recovered call for {raw}");
+                    assert_eq!(output.calls[0].name, "get_weather");
+                    assert!(output.calls[0].arguments_json.contains("Beijing"));
+                    output.residual_content
+                }
+                other => panic!("expected Parsed, got {other:?}"),
             }
-            other => panic!("expected Parsed, got {other:?}"),
-        }
+        };
+        let raw = "Checking now.\n<｜调用｜>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}<｜DSML｜ parameter name=\"x\">junk</｜DSML｜ parameter>";
+        assert_eq!(parse_residual(raw).as_deref(), Some("Checking now."));
+        // #231: a fence/backtick opener before the CN tag must be stripped as well.
+        assert_eq!(
+            parse_residual("Let me check.\n```json\n<｜调用｜>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}\n```").as_deref(),
+            Some("Let me check.")
+        );
+        assert_eq!(
+            parse_residual("Checking now.\n`<｜调用｜>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}`").as_deref(),
+            Some("Checking now.")
+        );
+        assert_eq!(
+            parse_residual("Checking now.\n<｜调用｜>\n```json\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}\n```").as_deref(),
+            Some("Checking now.")
+        );
+        assert_eq!(
+            parse_residual("<｜调用｜>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}").as_deref(),
+            None
+        );
+        assert_eq!(
+            parse_residual("Checking now.\n<｜调用｜><｜调用｜>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}").as_deref(),
+            Some("Checking now.")
+        );
     }
 
     #[test]
