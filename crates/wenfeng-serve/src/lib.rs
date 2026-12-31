@@ -6229,10 +6229,11 @@ const TIMEOUT_HEAD_MARKERS: [&str; 18] = [
 
 /// Zero-allocation check whether the first sentence of a lowercased timeout-like header reads as
 /// documentation/policy prose (`Timed out after 30s is the default…`, `Timed out: requests are
-/// retried twice.`, `Deadline exceeded: retry twice.`, `命令超时：默认 30 秒`). Inspects only the
-/// first sentence so multi-sentence events like `Connection timed out. The host is down.` stay
-/// matched, and uses policy phrases rather than bare event words (`retry later`, `config reload
-/// failed`, `setting up connection` remain real timeouts) (#195/#199/#203).
+/// retried twice.`, `Deadline exceeded: retry twice.`, `Timed out: retry policy applies.`,
+/// `命令超时：默认 30 秒`). Inspects only the first sentence so multi-sentence events like
+/// `Connection timed out. The host is down.` stay matched, and uses explicit policy phrases rather
+/// than bare operational words (`retry later`, `configuration reload failed`, `settings sync failed`,
+/// `expected response not received`, `policy check failed` remain real timeouts) (#195/#199/#203/#212).
 fn timeout_head_is_prose(head: &str) -> bool {
     let mut end = head.len();
     let mut chars = head.char_indices().peekable();
@@ -6248,11 +6249,11 @@ fn timeout_head_is_prose(head: &str) -> bool {
         }
     }
     let sentence = &head[..end];
-    const DOC_CUES: [&str; 25] = [
-        " is ", " are ", " was ", " were ", " should be ", " must be ", "default", "policy",
-        "retried", "retries", "retry twice", "configured", "configuration", "settings", "expected",
-        "默认", "策略", "配置", "设置", "预期", "超时时间", "重试两次", "重试策略", "重试次数",
-        "说明",
+    const DOC_CUES: [&str; 24] = [
+        " is ", " are ", " was ", " were ", " should be ", " must be ", "default", "retried",
+        "retries", "retry twice", "retry policy", "timeout policy", "configured timeout",
+        "expected timeout", "默认", "策略", "配置", "设置", "预期", "超时时间", "重试两次",
+        "重试策略", "重试次数", "说明",
     ];
     DOC_CUES.iter().any(|cue| sentence.contains(cue))
 }
@@ -6570,103 +6571,133 @@ fn has_numeric_progress_marker(text: &str) -> bool {
     false
 }
 
-/// True when a paging key at `bytes[pos..pos + klen]` sits in strict parameter-key position:
-/// DSML `name="..."` attribute, URL query `?k=`/`&k=`, JSON key `"k":`, or `--k=` flag (`len >= 4`).
-fn paging_key_context(bytes: &[u8], pos: usize, klen: usize) -> bool {
-    let prev = pos.checked_sub(1).map(|i| bytes[i]);
-    let next = bytes.get(pos + klen).copied();
-    let is_query_key = matches!(prev, Some(b'?' | b'&')) && next == Some(b'=');
-    let is_long_flag = klen >= 4 && prev == Some(b'-') && next == Some(b'=');
-    let is_dsml_attr = matches!(prev, Some(b'"' | b'\''))
-        && next == prev
-        && pos >= 6
-        && bytes[pos - 6..pos - 1].eq_ignore_ascii_case(b"name=");
-    let is_json_key = matches!(prev, Some(b'"' | b'\''))
-        && next == prev
-        && bytes[pos + klen + 1..]
-            .iter()
-            .find(|b| !b.is_ascii_whitespace())
-            == Some(&b':');
-    is_query_key || is_long_flag || is_dsml_attr || is_json_key
-}
-
-/// True when a paging word sits inside a URL path segment (`https://.../page/2`, `.../page?x`)
-/// or inside a DSML `name="..."` attribute (tool name `fetch_pages`, argument `target_page`).
-/// Rejects local file paths (`/tmp/page/1.png`) and command/label prose (`Page Down`, `move cursor`).
-fn paging_word_in_path_or_name(bytes: &[u8], pos: usize, klen: usize) -> bool {
-    let prev = pos.checked_sub(1).map(|i| bytes[i]);
-    let next = bytes.get(pos + klen).copied();
-    if prev == Some(b'/')
-        && matches!(next, None | Some(b'/' | b'?' | b'#' | b'"' | b'\'' | b'>' | b'<'))
-        && bytes[pos.saturating_sub(128)..pos].windows(3).any(|w| w == b"://")
-    {
+/// True when a DSML invoke/parameter identifier itself carries pagination intent (exact match or
+/// snake/kebab segment match against unambiguous pagination keys; rejects `webpage` and shell tools).
+fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
+    const PAGING_WORDS: [&str; 24] = [
+        "page", "pages", "pageno", "pagenum", "pageindex", "pagenumber", "pagesize", "perpage",
+        "pagetoken", "nextpagetoken", "currentpage", "nextcursor", "startcursor", "endcursor",
+        "continuationtoken", "starting_after", "ending_before", "since_id", "max_id", "offset",
+        "cursor", "batch", "chunk", "paging",
+    ];
+    const SHORT_PARAM_KEYS: [&str; 9] = [
+        "start", "limit", "skip", "after", "before", "next", "since", "until", "p",
+    ];
+    let tr = ident.trim();
+    if PAGING_WORDS.iter().any(|w| tr.eq_ignore_ascii_case(w)) {
         return true;
     }
-    let mut i = pos;
-    while i > 0 && pos - i < 96 {
-        i -= 1;
-        let b = bytes[i];
-        if matches!(b, b'>' | b'<' | b'\n' | b'\r') {
-            return false;
-        }
-        if b == b'"' || b == b'\'' {
-            return i >= 5
-                && bytes[i - 5..i].eq_ignore_ascii_case(b"name=")
-                && bytes[pos + klen..]
-                    .iter()
-                    .take(96)
-                    .take_while(|&&x| !matches!(x, b'>' | b'<' | b'\n' | b'\r'))
-                    .any(|&x| x == b);
+    if allow_short_param && SHORT_PARAM_KEYS.iter().any(|w| tr.eq_ignore_ascii_case(w)) {
+        return true;
+    }
+    tr.split(['_', '-'])
+        .any(|seg| !seg.is_empty() && PAGING_WORDS.iter().any(|w| seg.eq_ignore_ascii_case(w)))
+}
+
+/// Scans ONLY URL/query/body-like parameter VALUES (never `cmd`/`command`/`target`/`selector`/`path`/
+/// `file`) for pagination query keys (`?k=`/`&k=`), URL path segments (`/page/2`, `/api/.../page/2`,
+/// arbitrary length), JSON keys (`"k":`), or long CLI flags (`--k=` / `--k value` for `len >= 4`).
+fn value_has_paging_key(val: &str) -> bool {
+    const KWS: [&[u8]; 24] = [
+        b"page", b"pages", b"pageno", b"pagenum", b"pageindex", b"pagenumber", b"pagesize",
+        b"perpage", b"pagetoken", b"nextpagetoken", b"currentpage", b"nextcursor", b"startcursor",
+        b"endcursor", b"continuationtoken", b"starting_after", b"ending_before", b"since_id",
+        b"max_id", b"offset", b"cursor", b"batch", b"chunk", b"paging",
+    ];
+    const PARAM_KWS: [&[u8]; 9] = [
+        b"start", b"limit", b"skip", b"after", b"before", b"next", b"since", b"until", b"p",
+    ];
+    let bytes = val.as_bytes();
+    for (is_word, list) in [(true, KWS.as_slice()), (false, PARAM_KWS.as_slice())] {
+        for &kw in list {
+            let klen = kw.len();
+            if bytes.len() < klen {
+                continue;
+            }
+            for pos in 0..=bytes.len() - klen {
+                if (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric())
+                    && (pos + klen == bytes.len() || !bytes[pos + klen].is_ascii_alphanumeric())
+                    && bytes[pos..pos + klen].eq_ignore_ascii_case(kw)
+                {
+                    let prev = pos.checked_sub(1).map(|i| bytes[i]);
+                    let next = bytes.get(pos + klen).copied();
+                    let is_query = matches!(prev, Some(b'?' | b'&')) && next == Some(b'=');
+                    let is_flag = klen >= 4
+                        && prev == Some(b'-')
+                        && pos >= 2
+                        && bytes[pos - 2] == b'-'
+                        && (next == Some(b'=')
+                            || (next == Some(b' ')
+                                && bytes[pos + klen..]
+                                    .iter()
+                                    .find(|b| !b.is_ascii_whitespace())
+                                    .is_some_and(|b| *b != b'-')));
+                    let is_json = matches!(prev, Some(b'"' | b'\''))
+                        && next == prev
+                        && bytes[pos + klen + 1..]
+                            .iter()
+                            .find(|b| !b.is_ascii_whitespace())
+                            == Some(&b':');
+                    let is_url_path = is_word
+                        && prev == Some(b'/')
+                        && matches!(next, None | Some(b'/' | b'?' | b'#' | b'"' | b'\''));
+                    if is_query || is_flag || is_json || is_url_path {
+                        return true;
+                    }
+                }
+            }
         }
     }
     false
 }
 
-/// Zero-allocation detector for paging intent in a raw DSML tool call. Recognizes paging words
-/// (`page`/`pages`/`pageno`/`pagenum`/`pageIndex`/`pageNumber`/`pageSize`/`perPage`/`pageToken`/
-/// `nextPageToken`/`offset`/`cursor`/`batch`/`chunk`/`paging`) and common pagination parameters
-/// (`start`/`limit`/`skip`/`after`/`before`/`next`/`since`/`until`/`p`) strictly in real paging-key
-/// position: DSML `name="..."` (including tool/arg parts like `fetch_pages`), URL query `?k=`/`&k=`,
-/// JSON key `"k":`, `--k=` flag (`len >= 4`), or URL path segment (`/page/2`). Rejects command/label
-/// prose (`Page Down`, `move cursor`, `batch step`, `chunk 1`, `-Title "Start"`) (#193/#200/#204/#207).
+/// Structural DSML detector for pagination intent: walks `<invoke name="...">` and
+/// `<parameter name="...">VALUE</parameter>` blocks directly, checking only tool names, DSML
+/// parameter names, and values of URL/query/body-like parameters (`url`/`uri`/`endpoint`/`href`/
+/// `link`/`api`/`query`/`params`/`body`/`json`/`data`/`payload`). Completely skips `cmd`/`command`/
+/// `target`/`selector`/`path`/`file` values so GUI commands containing `Page Down`, `move cursor`,
+/// `button[name="page"]`, `{"page":1}`, `?start=0`, `--start=0`, or `/tmp/page/1.png` never mask
+/// p=2 GUI loop detection (#193/#200/#204/#207/#209/#211/#213).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const KWS: [&[u8]; 15] = [
-        b"page", b"pages", b"pageno", b"pagenum", b"pageindex", b"pagenumber", b"pagesize",
-        b"perpage", b"pagetoken", b"nextpagetoken", b"offset", b"cursor", b"batch", b"chunk",
-        b"paging",
+    const VALUE_SCANNED_PARAMS: [&str; 12] = [
+        "url", "uri", "endpoint", "href", "link", "api", "query", "params", "body", "json",
+        "data", "payload",
     ];
-    const PARAM_KWS: [&[u8]; 9] = [
-        b"start", b"limit", b"skip", b"after", b"before", b"next", b"since", b"until", b"p",
-    ];
-    let bytes = dsml.as_bytes();
-    for kw in KWS {
-        let klen = kw.len();
-        if bytes.len() < klen {
+    let mut pos = 0usize;
+    while let Some((ts, _)) = find_next_dsml_tag(dsml, pos, false) {
+        let Some(t) = dsml_tag_at(dsml, ts) else { break };
+        pos = t.header_end;
+        if t.is_close {
             continue;
         }
-        for pos in 0..=bytes.len() - klen {
-            if (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric())
-                && (pos + klen == bytes.len() || !bytes[pos + klen].is_ascii_alphanumeric())
-                && bytes[pos..pos + klen].eq_ignore_ascii_case(kw)
-                && (paging_key_context(bytes, pos, klen)
-                    || paging_word_in_path_or_name(bytes, pos, klen))
+        if is_invoke_alias(&t.word) {
+            if let Some(nm) = extract_xml_attr(&t.header, "name")
+                .or_else(|| extract_xml_attr(&t.header, "function"))
             {
+                if is_paging_identifier(&nm, false) {
+                    return true;
+                }
+            }
+        } else if is_param_alias(&t.word) {
+            let Some(nm) = extract_xml_attr(&t.header, "name") else {
+                continue;
+            };
+            if is_paging_identifier(&nm, true) {
                 return true;
             }
-        }
-    }
-    for kw in PARAM_KWS {
-        let klen = kw.len();
-        if bytes.len() < klen {
-            continue;
-        }
-        for pos in 0..=bytes.len() - klen {
-            if (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric())
-                && (pos + klen == bytes.len() || !bytes[pos + klen].is_ascii_alphanumeric())
-                && bytes[pos..pos + klen].eq_ignore_ascii_case(kw)
-                && paging_key_context(bytes, pos, klen)
-            {
-                return true;
+            if !t.self_closing {
+                let close_end = find_depth_matched_dsml_end(dsml, t.header_end, is_param_alias)
+                    .unwrap_or(dsml.len());
+                let val_end = dsml[t.header_end..close_end]
+                    .rfind('<')
+                    .map(|rel| t.header_end + rel)
+                    .unwrap_or(close_end);
+                if VALUE_SCANNED_PARAMS.iter().any(|p| nm.eq_ignore_ascii_case(p))
+                    && value_has_paging_key(&dsml[t.header_end..val_end])
+                {
+                    return true;
+                }
+                pos = close_end;
             }
         }
     }
@@ -7082,9 +7113,10 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             }
             // Substantial script threshold (`>=260B` incl. ~160B DSML wrapper => >=100B real script
             // payload) cleanly separates short #114 numeric calls (`fetch(page=1)` ~164B) from real
-            // multi-clause polling/retry scripts (`300B..2500B`).
+            // multi-clause polling/retry scripts (`300B..2500B`). Short non-paging p=1 polling loops
+            // without progress markers still get a conservative (16, 22) cap (#214).
             let all_substantial = rev_sigs[n - p..n].iter().all(|t| t.1.len() >= 260);
-            if p == 1 && !all_substantial {
+            if p == 1 && !all_substantial && has_paging_call_context(rev_sigs[n - 1].1) {
                 continue;
             }
             let leg_paging: Vec<bool> = if p >= 2 && !all_substantial {
@@ -7107,7 +7139,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 for j in 0..p {
                     let cur = &rev_sigs[ia + j];
                     if cur.0.starts_with("TXT:")
-                        || (p == 1 && cur.1.len() < 260)
+                        || (p == 1 && all_substantial && cur.1.len() < 260)
                         || normalize_all_digits_sig(cur.1) != skels[j]
                     {
                         skel_ok = false;
@@ -7132,10 +7164,10 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     } else {
                         exact_fail_open = false;
                     }
-                    // #180 + live p=1 digit-echoing loop: exact-stagnant/failing keeps (8, 12);
-                    // exit-0 skeleton-identical polling without progress markers gets (14, 18);
-                    // exit-0 scripts with explicit numeric progress (`progress: k/20`) stay None
-                    // through 23 turns and cap at (24, 30) so runaway 100-turn loops cannot bloat 1M!
+                    // #180/#214 + live p=1 digit-echoing loop: substantial scripts keep (8, 12) for
+                    // unchanged/failing, (14, 18) for counter-echoing without progress markers, and
+                    // (24, 30) cap for explicit numeric progress; short (<260B) non-paging counter-
+                    // echoing loops without progress markers cap conservatively at (16, 22).
                     next_same_exact || next_fail || next_same_skel
                 } else {
                     let mut next_leg_exact = leg_exact.clone();
@@ -7184,12 +7216,18 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 cyc += 1;
             }
             let (eff_cyc, pivot_cyc, break_cyc) = if p == 1 {
-                if exact_fail_cyc >= 8 {
-                    (exact_fail_cyc, 8usize, 12usize) // Unchanged/failing >=260B polling: Pivot @ 8, Break @ 12
-                } else if all_have_prog {
-                    (cyc, 24usize, 30usize) // Exit-0 numeric-progress >=260B script: cap @ 24/30 (#180 safe!)
+                if all_substantial {
+                    if exact_fail_cyc >= 8 {
+                        (exact_fail_cyc, 8usize, 12usize) // Unchanged/failing >=260B polling: Pivot @ 8, Break @ 12
+                    } else if all_have_prog {
+                        (cyc, 24usize, 30usize) // Exit-0 numeric-progress >=260B script: cap @ 24/30 (#180 safe!)
+                    } else {
+                        (cyc, 14usize, 18usize) // Exit-0 digit-echoing >=260B polling: Pivot @ 14, Break @ 18
+                    }
+                } else if !all_have_prog {
+                    (cyc, 16usize, 22usize) // #214: Short (<260B) non-paging counter-echoing cap: Pivot @ 16, Break @ 22
                 } else {
-                    (cyc, 14usize, 18usize) // Exit-0 digit-echoing >=260B polling: Pivot @ 14, Break @ 18
+                    (0usize, 16usize, 22usize)
                 }
             } else if p == 2 {
                 (cyc, 4usize, 6usize) // Period-2 drift/wait-poll: Pivot @ 4 cyc (8 turns), Break @ 6 cyc (12 turns)
@@ -17671,6 +17709,25 @@ mod tests {
             retry_later_msgs.push(ChatMessage::text("tool", "Config snapshot 1\nTimed out: retry later\nStatus: OK"));
         }
         assert!(matches!(detect_cross_turn_tool_loop(&retry_later_msgs), CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }));
+        // #212: operational events containing configuration/settings/expected/policy/configured stay timeouts.
+        for event in [
+            "Config snapshot 1\nTimed out: configuration reload failed\nStatus: OK",
+            "Config snapshot 1\nTimed out: settings sync failed\nStatus: OK",
+            "Config snapshot 1\nTimed out: expected response not received\nStatus: OK",
+            "Config snapshot 1\nTimed out: policy check failed\nStatus: OK",
+            "Config snapshot 1\nTimed out: configured endpoint unreachable\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(event), (false, true, true), "real timeout event must stay timed_out: {event}");
+        }
+        for doc in [
+            "Config snapshot 1\nTimed out: requests are configured to retry twice.\nStatus: OK",
+            "Config snapshot 1\nTimed out: retry policy applies.\nStatus: OK",
+            "Config snapshot 1\nTimed out: timeout policy is 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: configured timeout is 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: expected timeout 30s.\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(doc), (false, false, false), "doc prose with policy phrases must stay neutral: {doc}");
+        }
         // #163: telemetry only counts/logs offered tool names.
         let offered = vec!["get_weather".to_string()];
         let unoffered = "BEFORE <｜DSML｜ calls><｜DSML｜ invoke name=\"SECRET_USER_TOKEN_123\"><｜DSML｜ parameter name=\"p\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> AFTER";
@@ -17770,6 +17827,24 @@ mod tests {
                 assert!(matches!(detect_cross_turn_tool_loop(&echo_poll), CrossTurnLoopAction::Pivot { period: 1, cycles: 14, .. }));
             } else if step == 18 {
                 assert!(matches!(detect_cross_turn_tool_loop(&echo_poll), CrossTurnLoopAction::Break { period: 1, cycles: 18, .. }));
+            }
+        }
+        // #214: Short (<260B) non-paging p=1 counter-echoing polling caps at Pivot@16 / Break@22,
+        // while short paging (`fetch(page=1..25)`) stays None!
+        let mut short_echo = vec![ChatMessage::text("user", "poll short command")];
+        for step in 1..=25usize {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Write-Host 'round={step}'</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            short_echo.push(a);
+            short_echo.push(ChatMessage::text("tool", format!("Exit code: 0\nround={step} status=WAITING")));
+            if step == 15 {
+                assert_eq!(detect_cross_turn_tool_loop(&short_echo), CrossTurnLoopAction::None);
+            } else if step == 18 {
+                assert!(matches!(detect_cross_turn_tool_loop(&short_echo), CrossTurnLoopAction::Pivot { period: 1, cycles: 18, .. }));
+            } else if step == 25 {
+                assert!(matches!(detect_cross_turn_tool_loop(&short_echo), CrossTurnLoopAction::Break { period: 1, cycles: 25, .. }));
             }
         }
         // Any real state transition in tool output immediately resets the polling streak!
@@ -17915,6 +17990,20 @@ mod tests {
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?page=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"query\" string=\"true\">items --page=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch_pages\"><｜DSML｜ parameter name=\"id\" string=\"false\">2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            // #209/#211: remaining CamelCase/prefixed pagination keys, --k value flags, long/relative URL paths.
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"currentPage\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"nextCursor\" string=\"true\">tok-3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"startCursor\" string=\"true\">tok-3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"endCursor\" string=\"true\">tok-3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"continuationToken\" string=\"true\">tok-3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"starting_after\" string=\"true\">tok-3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"ending_before\" string=\"true\">tok-3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"since_id\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"max_id\" string=\"false\">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"query\" string=\"true\">items --limit 10 --start 20</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"query\" string=\"true\">items --after tok-1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/items/page/2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">/api/items/page/2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
         ] {
             assert!(has_paging_call_context(paging_call), "paging call must qualify: {paging_call}");
         }
@@ -17923,7 +18012,7 @@ mod tests {
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">click text=Start; skip intro; limit fps</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -Title \"Start\" -Btn 'Next'</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">read_image /tmp/start.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
-            // #207: bare paging words in command/label/selector values or local paths must NOT qualify.
+            // #207/#211/#213: paging words, markup, JSON, URLs, flags, or local paths inside cmd/path/target values must NOT qualify!
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; Page Down</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; move cursor</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; batch step</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
@@ -17932,6 +18021,12 @@ mod tests {
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -Title \"Page Down\" -Btn '[data-cursor]'</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"click\"><｜DSML｜ parameter name=\"target\" string=\"true\">Page Down (642,416)</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">read_image /tmp/page/1.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">/tmp/page/1.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; click button[name=\"page\"]</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; echo '{\"page\":1}'</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; open http://x/?page=1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; fetch --start=0</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; curl http://x/?start=0</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
         ] {
             assert!(!has_paging_call_context(non_paging), "GUI/command text must NOT qualify: {non_paging}");
         }
@@ -17960,8 +18055,17 @@ mod tests {
                 }
             }
         }
-        // #207: GUI p2 loop mentioning Page Down / move cursor / batch step / chunk 1 must still Break!
-        for suffix in ["; Page Down", "; move cursor", "; batch step", "; chunk 1"] {
+        // #207/#213: GUI p2 loop with paging words, markup, JSON, URLs, or flags inside `cmd` must still Break!
+        for suffix in [
+            "; Page Down",
+            "; move cursor",
+            "; batch step",
+            "; chunk 1",
+            "; click button[name=\"page\"]",
+            "; echo '{\"page\":1}'",
+            "; open http://x/?page=1",
+            "; fetch --start=0",
+        ] {
             let mut gui_page = vec![ChatMessage::text("user", "submit RDP password")];
             for step in 1..=6usize {
                 let (x, y) = (640 + step * 2, 415 + step);
@@ -18012,6 +18116,19 @@ mod tests {
             ("<｜DSML｜ parameter name=\"pageToken\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "pageToken"),
             ("<｜DSML｜ parameter name=\"nextPageToken\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "nextPageToken"),
             ("<｜DSML｜ parameter name=\"perPage\" string=\"false\">{page_x}</｜DSML｜ parameter>", "perPage"),
+            ("<｜DSML｜ parameter name=\"currentPage\" string=\"false\">{page}</｜DSML｜ parameter>", "currentPage"),
+            ("<｜DSML｜ parameter name=\"nextCursor\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "nextCursor"),
+            ("<｜DSML｜ parameter name=\"startCursor\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "startCursor"),
+            ("<｜DSML｜ parameter name=\"endCursor\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "endCursor"),
+            ("<｜DSML｜ parameter name=\"continuationToken\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "continuationToken"),
+            ("<｜DSML｜ parameter name=\"starting_after\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "starting_after"),
+            ("<｜DSML｜ parameter name=\"ending_before\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "ending_before"),
+            ("<｜DSML｜ parameter name=\"since_id\" string=\"false\">{page}</｜DSML｜ parameter>", "since_id"),
+            ("<｜DSML｜ parameter name=\"max_id\" string=\"false\">{page}</｜DSML｜ parameter>", "max_id"),
+            ("<｜DSML｜ parameter name=\"query\" string=\"true\">items --limit 10 --start {page_x}</｜DSML｜ parameter>", "flag space --limit/--start"),
+            ("<｜DSML｜ parameter name=\"query\" string=\"true\">items --after tok-{page}</｜DSML｜ parameter>", "flag space --after"),
+            ("<｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/items/page/{page}</｜DSML｜ parameter>", "long url path"),
+            ("<｜DSML｜ parameter name=\"url\" string=\"true\">/api/items/page/{page}</｜DSML｜ parameter>", "relative url path"),
         ] {
             let mut paging = vec![ChatMessage::text("user", "Process the pages.")];
             for page in 1..=6usize {
