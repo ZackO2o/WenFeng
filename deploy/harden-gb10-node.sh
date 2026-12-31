@@ -11,9 +11,18 @@ install -m 0644 "${SCRIPT_DIR}/gpu-clock-lock.service" /etc/systemd/system/gpu-c
 systemctl daemon-reload
 systemctl enable --now gpu-clock-lock.service
 
-echo "[2/7] Applying LPDDR5X unified-memory VM sysctl hardening..."
+echo "[2/7] Applying LPDDR5X unified-memory VM sysctl, memlock, and logrotate hardening..."
 install -m 0644 "${SCRIPT_DIR}/99-wenfeng-vm.conf" /etc/sysctl.d/99-wenfeng-vm.conf
 sysctl --system >/dev/null
+cat >/etc/security/limits.d/99-wenfeng-memlock.conf <<'EOF'
+* soft memlock unlimited
+* hard memlock unlimited
+root soft memlock unlimited
+root hard memlock unlimited
+EOF
+if [ -f "${SCRIPT_DIR}/wenfeng-logrotate.conf" ] && [ -d /etc/logrotate.d ]; then
+  install -m 0644 "${SCRIPT_DIR}/wenfeng-logrotate.conf" /etc/logrotate.d/wenfeng
+fi
 
 echo "[3/7] Setting Hybrid Grace CPU governor (all active CUDA/RDMA/Engram cores=performance) & THP=madvise..."
 # Align performance cores strictly with WenFeng thread affinity:

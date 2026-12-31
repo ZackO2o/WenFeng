@@ -1473,13 +1473,13 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
         };
 
         if run_quality {
-            println!("\n=== 8. OPEN QUALITY CERTIFICATION SUITE (8 probes, T=0 lossless) ===");
+            println!("\n=== 8. OPEN QUALITY CERTIFICATION SUITE (9 probes, T=0 lossless) ===");
         } else {
             println!("\n[Suite adversarial] Deep 1-Char Flip + 50% Noise Flood + Policy Polarity Probes...");
         }
 
         let mut q_pass = 0usize;
-        let q_total = if run_quality { 8usize } else { 3usize };
+        let q_total = if run_quality { 9usize } else { 3usize };
 
         // Probe A1: Deep 1-char logic flip (`score > 80` vs `score >= 80`) inside 120 filler functions
         let mut p1 = String::from("Read the Python module below and answer strictly with YES or NO.\n\n```python\n");
@@ -1638,6 +1638,32 @@ pub fn cmd_bench(args: &[String]) -> ExitCode {
                     println!("  [{}] probe8_exact_math_logic ({ms:.0}ms): {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
                 }
                 Err(e) => println!("  [FAIL] probe8_exact_math_logic error: {e}"),
+            }
+
+            // Probe Q9: Number-space hygiene (catches head.weight / re-quantization digit-gluing like `across141`)
+            let q9_prompt = "Write one single English sentence summarizing that a 4-node cluster distributes 763 billion parameters across 141 test cases with 96.27 percent cache hit rate across 32 layers.";
+            match post_chat_text(q9_prompt, 96) {
+                Ok((ans, ms, _)) => {
+                    let has_glue = ans.split_whitespace().any(|tok| {
+                        let clean = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                        let mut seen_alpha = 0usize;
+                        for ch in clean.chars() {
+                            if ch.is_ascii_alphabetic() {
+                                seen_alpha += 1;
+                            } else if ch.is_ascii_digit() {
+                                if seen_alpha >= 3 {
+                                    return true;
+                                }
+                                break;
+                            }
+                        }
+                        false
+                    });
+                    let ok = !has_glue && ans.contains("141") && ans.contains("32");
+                    if ok { q_pass += 1; }
+                    println!("  [{}] probe9_number_space_hygiene ({ms:.0}ms): glue={has_glue} {:?}", if ok { "PASS" } else { "FAIL" }, ans.trim());
+                }
+                Err(e) => println!("  [FAIL] probe9_number_space_hygiene error: {e}"),
             }
         }
 

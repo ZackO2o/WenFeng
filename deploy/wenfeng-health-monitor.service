@@ -1,0 +1,9 @@
+[Unit]
+Description=WenFeng 1-Minute Cluster Health, Thermal, UMA & 16-HCA RDMA Monitor
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wenfeng-health-monitor.sh
+Nice=10
+IOSchedulingClass=idle

@@ -684,13 +684,56 @@ static void ring4_fault_log(int rank, const char* site, uint64_t ep, const RailL
             (r && r->qp) ? (int)r->qp->state : -1, rc, errno, strerror(errno));
 }
 
+/* ARMv8.7/v9 FEAT_WFxT (`wfet`) power/thermal-friendly spin helper for GB10 shared SoC.
+ * Keeps sub-15us hot RDMA polls pure busy-spin (0 latency penalty), then enters low-power
+ * timed WFE (`wfet`, 1 us default) to avoid starving Blackwell GPU TDP/memory bus.
+ * Controllable via WENFENG_HOST_WFET=0|1 (default 1 on aarch64) and WENFENG_HOST_WFET_NS. */
+static int ring4_wfet_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* e = getenv("WENFENG_HOST_WFET");
+        if (e && e[0] == '0') cached = 0;
+        else cached = 1;
+    }
+    return cached;
+}
+
+static uint64_t ring4_wfet_ns_cfg(void) {
+    static uint64_t cached = 0;
+    if (cached == 0) {
+        const char* e = getenv("WENFENG_HOST_WFET_NS");
+        long v = (e && e[0]) ? atol(e) : 1000L;
+        if (v < 100L) v = 100L;
+        if (v > 50000L) v = 50000L;
+        cached = (uint64_t)v;
+    }
+    return cached;
+}
+
+static inline void ring4_host_wait_hint(uint32_t spins) {
+    /* Stay pure busy-spin for ~20us (8192 iterations) so active RDMA collectives
+     * never pay a WFET wakeup penalty; engage 1us WFET only on longer stalls/waits. */
+    if (spins < 8192u || !ring4_wfet_enabled()) return;
+#if defined(__aarch64__)
+    uint64_t cnt = 0, freq = 0;
+    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(cnt));
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
+    uint64_t ticks = (freq * ring4_wfet_ns_cfg()) / 1000000000ULL;
+    uint64_t target = cnt + (ticks > 0ULL ? ticks : 1ULL);
+    __asm__ __volatile__(".arch armv8.7-a\n wfet %0" :: "r"(target) : "memory");
+#elif defined(__x86_64__)
+    __asm__ __volatile__("pause" ::: "memory");
+#endif
+}
+
 static int drain_one_cq(RailLink* r) {
     struct ibv_wc wc;
     double deadline = 0.0;
     uint32_t spins = 0;
     int n;
     while ((n = ibv_poll_cq(r->cq, 1, &wc)) == 0) {
-        if ((++spins & 4095u) == 0) {
+        ++spins;
+        if ((spins & 4095u) == 0) {
             if (deadline == 0.0) deadline = now_us() + 5000000.0;
             else if (now_us() > deadline) {
                 /* Fault diagnostics: CQ drain timeout was silent; log device + QP state
@@ -700,6 +743,7 @@ static int drain_one_cq(RailLink* r) {
                 return -1;
             }
         }
+        ring4_host_wait_hint(spins);
     }
     if (n < 0 || wc.status != IBV_WC_SUCCESS) {
         /* Fault diagnostics: capture WC error detail (status/opcode/vendor_err/wr_id)
@@ -719,10 +763,12 @@ static int wait_flag(volatile uint64_t* flag_ptr, uint64_t epoch) {
     double deadline = 0.0;
     uint32_t spins = 0;
     while (__atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE) < epoch) {
-        if ((++spins & 4095u) == 0) {
+        ++spins;
+        if ((spins & 4095u) == 0) {
             if (deadline == 0.0) deadline = now_us() + 5000000.0;
             else if (now_us() > deadline) return -1;
         }
+        ring4_host_wait_hint(spins);
     }
     return 0;
 }

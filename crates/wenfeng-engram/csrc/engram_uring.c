@@ -213,7 +213,8 @@ int wenfeng_bench_engram_uring(const char* path, WenfengEngramBenchResult* out) 
 #define ENGRAM_ROWS_PER_TOK 24
 #define ENGRAM_ROW_CACHE_BITS_HI 24
 #define ENGRAM_ROW_CACHE_BITS_LO 21
-#define ENGRAM_ROW_CACHE_BITS_FS 21
+#define ENGRAM_ROW_CACHE_BITS_FS 23
+#define ENGRAM_ROW_CACHE_BITS_FS_LO 21
 #define ENGRAM_CACHE_LOCK_STRIPES 256
 
 static uint64_t engram_host_mem_avail_mib(void) {
@@ -394,9 +395,24 @@ static void engram_decode_scale_bytes(const uint8_t* src, uint32_t elem_bytes, u
 static void engram_init_row_cache(WenfengEngramReader* r, int default_bits) {
     int req_bits = default_bits;
     const char* eb = getenv("WENFENG_ENGRAM_BITS");
+    const char* emib = getenv("WENFENG_ENGRAM_CACHE_MIB");
     if (eb && eb[0]) {
         int v = atoi(eb);
         if (v >= 16 && v <= 25) req_bits = v;
+    } else if (emib && emib[0]) {
+        /* Convert total desired Engram RAM budget (MiB) into row-cache bits after scale tables. */
+        int total_mib = atoi(emib);
+        int scale_mib = r->full_scale_enabled ? 5860 : 64;
+        int row_mib = total_mib - scale_mib;
+        if (row_mib >= 64) {
+            /* 2 layers * (1<<bits) * ~273 bytes ≈ (546 << bits) / 1048576 MiB */
+            int best = 16;
+            for (int b = 16; b <= 25; ++b) {
+                double est_mib = (546.0 * (double)(1ULL << b)) / (1024.0 * 1024.0);
+                if (est_mib <= (double)row_mib) best = b;
+            }
+            req_bits = best;
+        }
     }
     int try_bits[2] = { req_bits, (req_bits > 22) ? (req_bits - 1) : ((req_bits > 16) ? (req_bits - 1) : 16) };
     for (int bi = 0; bi < 2; ++bi) {
@@ -1096,7 +1112,15 @@ void* wenfeng_engram_reader_open_hf_head(
         }
     }
 
-    engram_init_row_cache(r, r->full_scale_enabled ? ENGRAM_ROW_CACHE_BITS_FS : ENGRAM_ROW_CACHE_BITS_LO);
+    int row_default_bits = ENGRAM_ROW_CACHE_BITS_LO;
+    if (r->full_scale_enabled) {
+        /* Promote to 2^23 (~4.27 GiB row cache + 5.72 GiB full scale = ~10 GiB total)
+         * whenever host has >= 18 GiB MemAvailable (e.g. 128 GiB GB10 UMA nodes). */
+        row_default_bits = (engram_host_mem_avail_mib() >= 18432ULL)
+            ? ENGRAM_ROW_CACHE_BITS_FS
+            : ENGRAM_ROW_CACHE_BITS_FS_LO;
+    }
+    engram_init_row_cache(r, row_default_bits);
 
     /* Fallback 32 MiB/layer 4 KiB Scale-Page Cache (only allocated when full_scale is disabled) */
     if (!r->full_scale_enabled) {

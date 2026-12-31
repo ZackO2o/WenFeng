@@ -3151,13 +3151,13 @@ pub(crate) fn parse_json_tool_calls(content: &str, valid_tool_names: &[String]) 
         return None;
     }
     let lead_raw = &content[..first_span_start.unwrap_or(0)];
-    // Strip trailing markdown fence opener (` ```json ` or ` ``` `) if model wrapped JSON in code fences
-    let lead = lead_raw
-        .trim()
-        .strip_suffix("```json")
-        .or_else(|| lead_raw.trim().strip_suffix("```"))
-        .unwrap_or(lead_raw.trim())
-        .trim();
+    // Strip trailing markdown fence opener (` ```json ` / ` ``` `) or hallucinated Chinese invoke tags (`<｜调用｜>` / `<|调用|>`)
+    let mut lead = lead_raw.trim();
+    for sfx in ["```json", "```", "<｜调用｜>", "<|调用|>", "<｜DSML｜ 调用>", "<｜DSML｜调用>"] {
+        if let Some(stripped) = lead.strip_suffix(sfx) {
+            lead = stripped.trim();
+        }
+    }
     Some(ParsedToolOutput {
         calls,
         residual_content: if lead.is_empty() { None } else { Some(lead.to_string()) },
@@ -18425,5 +18425,20 @@ mod tests {
         );
         assert!(matches!(act, CrossTurnLoopAction::Pivot { .. }));
         assert_eq!(small_params.explicit_think_budget, None);
+    }
+
+    #[test]
+    fn test_hallucinated_cn_invoke_tag_recovery() {
+        let offered = vec!["get_weather".to_string()];
+        let raw = "Checking now.\n<｜调用｜>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}<｜DSML｜ parameter name=\"x\">junk</｜DSML｜ parameter>";
+        match parse_model_tool_calls_ex(raw, &offered) {
+            ToolParseOutcome::Parsed { output } => {
+                assert_eq!(output.calls.len(), 1);
+                assert_eq!(output.calls[0].name, "get_weather");
+                assert!(output.calls[0].arguments_json.contains("Beijing"));
+                assert_eq!(output.residual_content.as_deref(), Some("Checking now."));
+            }
+            other => panic!("expected Parsed, got {other:?}"),
+        }
     }
 }

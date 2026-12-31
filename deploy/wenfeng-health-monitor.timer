@@ -1,0 +1,11 @@
+[Unit]
+Description=Run WenFeng Cluster Health & 16-HCA RDMA Monitor every 1 minute
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=wenfeng-health-monitor.service
+
+[Install]
+WantedBy=timers.target

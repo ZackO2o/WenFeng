@@ -57,9 +57,10 @@ if [ -w /proc/sys/vm/drop_caches ]; then
 fi
 # Disable NVMe APST (eliminates Samsung 100ms->PS3 8.5ms Engram wake cliff on every boot!)
 nvme set-feature /dev/nvme0 -f 0x0c -v 0 >/dev/null 2>&1 || true
-# Lock GB10 GPU clock <= 2200 MHz (ClockGuard) & pin hot-path CPU cores to performance
+# Lock GB10 GPU clock (default strict 2200,2200 eliminates cold-ramp stragglers) & pin hot-path CPU cores
+GPU_CLK_LOCK="${WENFENG_GPU_CLOCK_LOCK:-2200,2200}"
 nvidia-smi -pm 1 >/dev/null 2>&1 || true
-nvidia-smi -lgc 300,2200 >/dev/null 2>&1 || true
+nvidia-smi -lgc "$GPU_CLK_LOCK" >/dev/null 2>&1 || true
 for p in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
   [ -e "$p" ] || continue
   c="${p%/cpufreq/scaling_governor}"
@@ -161,7 +162,7 @@ ulimit -l unlimited || true
 ulimit -n 65536 || true
 nvme set-feature /dev/nvme0 -f 0x0c -v 0 </dev/null >/dev/null 2>&1 || true
 nvidia-smi -pm 1 </dev/null >/dev/null 2>&1 || true
-nvidia-smi -lgc 300,2200 </dev/null >/dev/null 2>&1 || true
+nvidia-smi -lgc "${WENFENG_GPU_CLOCK_LOCK:-2200,2200}" </dev/null >/dev/null 2>&1 || true
 for p in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
   [ -e "$p" ] || continue
   c="${p%/cpufreq/scaling_governor}"
