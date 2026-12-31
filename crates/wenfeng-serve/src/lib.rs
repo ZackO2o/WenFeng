@@ -6654,14 +6654,15 @@ fn value_has_paging_key(val: &str) -> bool {
 /// Structural DSML detector for pagination intent: walks `<invoke name="...">` and
 /// `<parameter name="...">VALUE</parameter>` blocks directly, checking only tool names, DSML
 /// parameter names, and values of URL/query/body-like parameters (`url`/`uri`/`endpoint`/`href`/
-/// `link`/`api`/`query`/`params`/`body`/`json`/`data`/`payload`). Completely skips `cmd`/`command`/
-/// `target`/`selector`/`path`/`file` values so GUI commands containing `Page Down`, `move cursor`,
-/// `button[name="page"]`, `{"page":1}`, `?start=0`, `--start=0`, or `/tmp/page/1.png` never mask
-/// p=2 GUI loop detection (#193/#200/#204/#207/#209/#211/#213).
+/// `link`/`api`/`query`/`params`/`body`/`json`/`data`/`payload`/`args`/`filter`/`filters`/`search`/
+/// `options`). Completely skips `cmd`/`command`/`target`/`selector`/`path`/`file` values so GUI
+/// commands containing `Page Down`, `move cursor`, `button[name="page"]`, `{"page":1}`, `?start=0`,
+/// `--start=0`, or `/tmp/page/1.png` never mask p=2 GUI loop detection
+/// (#193/#200/#204/#207/#209/#211/#213/#222).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const VALUE_SCANNED_PARAMS: [&str; 12] = [
+    const VALUE_SCANNED_PARAMS: [&str; 17] = [
         "url", "uri", "endpoint", "href", "link", "api", "query", "params", "body", "json",
-        "data", "payload",
+        "data", "payload", "args", "filter", "filters", "search", "options",
     ];
     let mut pos = 0usize;
     while let Some((ts, _)) = find_next_dsml_tag(dsml, pos, false) {
@@ -18004,6 +18005,11 @@ mod tests {
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"query\" string=\"true\">items --after tok-1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/items/page/2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">/api/items/page/2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            // #222: args/filter/search/options containers are value-scanned for strict paging keys.
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"args\" string=\"true\">items --page=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"filter\" string=\"true\">{\"page\": 2}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"search\" string=\"true\">?page=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"options\" string=\"true\">--page=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
         ] {
             assert!(has_paging_call_context(paging_call), "paging call must qualify: {paging_call}");
         }
@@ -18022,6 +18028,7 @@ mod tests {
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"click\"><｜DSML｜ parameter name=\"target\" string=\"true\">Page Down (642,416)</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">read_image /tmp/page/1.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">/tmp/page/1.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; fetch --page=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; click button[name=\"page\"]</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; echo '{\"page\":1}'</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -X 642 -Y 416; open http://x/?page=1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
@@ -18129,6 +18136,10 @@ mod tests {
             ("<｜DSML｜ parameter name=\"query\" string=\"true\">items --after tok-{page}</｜DSML｜ parameter>", "flag space --after"),
             ("<｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/items/page/{page}</｜DSML｜ parameter>", "long url path"),
             ("<｜DSML｜ parameter name=\"url\" string=\"true\">/api/items/page/{page}</｜DSML｜ parameter>", "relative url path"),
+            ("<｜DSML｜ parameter name=\"args\" string=\"true\">items --page={page}</｜DSML｜ parameter>", "args --page"),
+            ("<｜DSML｜ parameter name=\"filter\" string=\"true\">{\"page\": {page}}</｜DSML｜ parameter>", "filter JSON page"),
+            ("<｜DSML｜ parameter name=\"search\" string=\"true\">?page={page}</｜DSML｜ parameter>", "search ?page"),
+            ("<｜DSML｜ parameter name=\"options\" string=\"true\">--page={page}</｜DSML｜ parameter>", "options --page"),
         ] {
             let mut paging = vec![ChatMessage::text("user", "Process the pages.")];
             for page in 1..=6usize {
