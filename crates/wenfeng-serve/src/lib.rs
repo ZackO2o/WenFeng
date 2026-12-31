@@ -7227,7 +7227,7 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 } else if !all_have_prog {
                     (cyc, 16usize, 22usize) // #214: Short (<260B) non-paging counter-echoing cap: Pivot @ 16, Break @ 22
                 } else {
-                    (0usize, 16usize, 22usize)
+                    (cyc, 24usize, 30usize) // #218: Short (<260B) non-paging numeric-progress cap mirrors the >=260B (24, 30) runway
                 }
             } else if p == 2 {
                 (cyc, 4usize, 6usize) // Period-2 drift/wait-poll: Pivot @ 4 cyc (8 turns), Break @ 6 cyc (12 turns)
@@ -17845,6 +17845,36 @@ mod tests {
                 assert!(matches!(detect_cross_turn_tool_loop(&short_echo), CrossTurnLoopAction::Pivot { period: 1, cycles: 18, .. }));
             } else if step == 25 {
                 assert!(matches!(detect_cross_turn_tool_loop(&short_echo), CrossTurnLoopAction::Break { period: 1, cycles: 25, .. }));
+            }
+        }
+        // #218: Short (<260B) non-paging p=1 numeric-progress loops cap at Pivot@24 / Break@30.
+        let mut short_progress = vec![ChatMessage::text("user", "poll short progress")];
+        for step in 1..=30usize {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Write-Host 'progress: {step}/20'</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            short_progress.push(a);
+            short_progress.push(ChatMessage::text("tool", format!("Exit code: 0\nprogress: {step}/20 done")));
+            if step == 23 {
+                assert_eq!(detect_cross_turn_tool_loop(&short_progress), CrossTurnLoopAction::None);
+            } else if step == 24 {
+                assert!(matches!(detect_cross_turn_tool_loop(&short_progress), CrossTurnLoopAction::Pivot { period: 1, cycles: 24, .. }));
+            } else if step == 30 {
+                assert!(matches!(detect_cross_turn_tool_loop(&short_progress), CrossTurnLoopAction::Break { period: 1, cycles: 30, .. }));
+            }
+        }
+        // Short paging (`fetch(page=1..25)`) stays exempt (has_paging_call_context skip).
+        let mut short_paging = vec![ChatMessage::text("user", "iterate short pages")];
+        for page in 1..=25usize {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"page\" string=\"false\">{page}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            short_paging.push(a);
+            short_paging.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+            if page == 25 {
+                assert_eq!(detect_cross_turn_tool_loop(&short_paging), CrossTurnLoopAction::None);
             }
         }
         // Any real state transition in tool output immediately resets the polling streak!
