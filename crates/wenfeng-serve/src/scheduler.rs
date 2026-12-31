@@ -503,8 +503,15 @@ impl PluginRegistry {
             return Some((format!("{configured}-ultra"), self.make_binding(Some((l, l.default_scale)), None)));
         }
         if suffix.eq_ignore_ascii_case("uncensored") {
-            let g = self.find_glp("uncensored").or_else(|| self.first_glp())?;
-            return Some((format!("{configured}-uncensored"), self.make_binding(None, Some((g, g.default_alpha)))));
+            let l = self.find_lora("uncensored");
+            let g = self.find_glp("uncensored").or_else(|| if l.is_none() { self.first_glp() } else { None });
+            if l.is_some() || g.is_some() {
+                return Some((
+                    format!("{configured}-uncensored"),
+                    self.make_binding(l.map(|x| (x, x.default_scale)), g.map(|x| (x, x.default_alpha))),
+                ));
+            }
+            return None;
         }
         if let Some(l) = self.find_lora(suffix) {
             return Some((format!("{configured}-{}", l.name), self.make_binding(Some((l, l.default_scale)), None)));

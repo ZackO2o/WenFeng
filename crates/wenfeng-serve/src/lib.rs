@@ -15374,6 +15374,29 @@ mod tests {
         assert!(models.contains(&"DeepSeek-V4.1-Flash-ultra".to_string()));
         assert!(models.contains(&"DeepSeek-V4.1-Flash-uncensored".to_string()));
         assert!(models.contains(&"DeepSeek-V4.1-Flash-ultra-uncensored".to_string()));
+
+        // LoRA-only `uncensored` (no GLP loaded) must resolve `<base>-uncensored` instead of 404!
+        let mut reg_lora_only = PluginRegistry::default();
+        let unc_lora = wenfeng_model::plugins::LoadedLoraBundle {
+            name: "uncensored".to_string(),
+            path: "/tmp/dwm-v2-prod".to_string(),
+            rank: 10,
+            alpha: 10.0,
+            scale: 1.0,
+            first_layer: 10,
+            last_layer: 35,
+            targets: Vec::new(),
+            trust_audit: wenfeng_model::plugins::LoraTrustAudit::default(),
+        };
+        let ulid = reg_lora_only.alloc_lora_slot("uncensored").unwrap();
+        reg_lora_only.register_lora(ulid, &unc_lora);
+        let (canon, bl_only) = reg_lora_only
+            .resolve_model("DeepSeek-V4.1-Flash-uncensored", base)
+            .expect("LoRA-only uncensored alias must resolve");
+        assert_eq!(canon, "DeepSeek-V4.1-Flash-uncensored");
+        assert_eq!(bl_only.lora_id, 1);
+        assert_eq!(bl_only.glp_id, 0);
+        assert_ne!(bl_only.kv_salt, 0);
     }
 
     #[test]
