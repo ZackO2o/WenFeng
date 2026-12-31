@@ -6773,16 +6773,18 @@ fn value_has_paging_key(val: &str) -> bool {
 /// DSML parameter names, and values of URL/query/body-like parameters (`url`/`uri`/`endpoint`/
 /// `href`/`link`/`api`/`query`/`params`/`body`/`json`/`data`/`payload`/`args`/`filter`/`filters`/
 /// `search`/`options`/`input`/`variables`/`form`/`formData`/`request`/`queryParams`/`requestParams`/
-/// `urlParams`/`searchParams`). Skips GUI action tools (`click`/`mouse`/`screenshot`/`read_image`/...)
-/// and `cmd`/`command`/`target`/`selector`/`path`/`file` values so GUI commands or GUI args named
-/// `cursor`/`page`/`batch` never mask p=2 GUI loop detection (#193/#200/#204/#207/#209/#211/#213/#217/#222/#223/#226/#228/#229).
+/// `urlParams`/`searchParams`/`arguments`/`kwargs`/`parameters`/`payloads`/`body_json`/`jsonBody`/
+/// `formBody`). Skips GUI action tools (`click`/`mouse`/`screenshot`/`read_image`/...) and
+/// `cmd`/`command`/`target`/`selector`/`path`/`file` values so GUI commands or GUI args named
+/// `cursor`/`page`/`batch` never mask p=2 GUI loop detection (#193/#200/#204/#207/#209/#211/#213/#217/#222/#223/#226/#228/#229/#240).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const VALUE_SCANNED_PARAMS: [&str; 31] = [
+    const VALUE_SCANNED_PARAMS: [&str; 40] = [
         "url", "uri", "endpoint", "href", "link", "api", "query", "params", "body", "json",
         "data", "payload", "args", "filter", "filters", "search", "options", "input",
         "variables", "form", "formData", "form_data", "request", "queryParams", "query_params",
         "requestParams", "request_params", "urlParams", "url_params", "searchParams",
-        "search_params",
+        "search_params", "arguments", "kwargs", "parameters", "payloads", "body_json",
+        "json_body", "jsonBody", "formBody", "form_body",
     ];
     let mut pos = 0usize;
     let mut skip_gui_params = false;
@@ -18895,6 +18897,57 @@ mod tests {
             matches!(detect_cross_turn_tool_loop(&pwsh_drift), CrossTurnLoopAction::Pivot { period: 1, cycles: 16, .. }),
             "16 identical-skeleton >=260B scripts with drifting stdout must Pivot (never Break)"
         );
+    }
+
+    #[test]
+    fn test_guard_paging_extra_containers() {
+        // #240: JSON-RPC/tool-call and form/JSON body wrappers are scanned for paging keys.
+        for container in [
+            "arguments", "kwargs", "parameters", "payloads", "body_json", "json_body",
+            "jsonBody", "formBody", "form_body",
+        ] {
+            let json_dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\" string=\"true\">{{\"page\": 2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&json_dsml), "expected paging context in {container}: {json_dsml}");
+            let query_dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\" string=\"true\">page=2&sort=asc</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&query_dsml), "expected paging context in {container}: {query_dsml}");
+        }
+        assert!(has_paging_call_context(
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"arguments\">{\"afterCursor\":\"c2\"}</｜DSML｜ parameter></｜DSML｜ invoke>"
+        ));
+        // Weaker wrappers, skipped values, and GUI actions stay non-paging.
+        for dsml in [
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"metadata\">{\"page\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"context\">{\"page\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"config\">{\"page\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"headers\">{\"page\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"cmd\">curl \"https://api.example.com/items?page=2\"</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"path\">/api/items/page/2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"click\"><｜DSML｜ parameter name=\"x\">1</｜DSML｜ parameter><｜DSML｜ parameter name=\"arguments\">{\"page\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ] {
+            assert!(!has_paging_call_context(dsml), "non-scanned/GUI context must stay non-paging: {dsml}");
+        }
+        assert!(!has_paging_call_context(
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"arguments\">{\"pageCount\":2}</｜DSML｜ parameter></｜DSML｜ invoke>"
+        ));
+        // #240: a p2 loop passing paging keys through `arguments` stays exempt.
+        let mut args_loop = vec![ChatMessage::text("user", "Process the pages.")];
+        for page in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"arguments\" string=\"true\">{{\"page\": {page}}}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            args_loop.push(a1);
+            args_loop.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            args_loop.push(a2);
+            args_loop.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&args_loop), CrossTurnLoopAction::None);
     }
 
     #[test]
