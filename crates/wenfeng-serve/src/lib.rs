@@ -6633,7 +6633,7 @@ fn has_numeric_progress_marker(text: &str) -> bool {
 }
 
 /// Single canonical pagination keyword list shared by identifier & value scanning (#217/#228).
-const PAGING_WORDS: [&str; 83] = [
+const PAGING_WORDS: [&str; 114] = [
     "page", "pages", "pageno", "pagenum", "pageindex", "pagenumber", "pagesize", "perpage",
     "pagetoken", "nextpagetoken", "currentpage", "nextcursor", "startcursor", "endcursor",
     "continuationtoken", "starting_after", "ending_before", "since_id", "max_id", "offset",
@@ -6648,6 +6648,11 @@ const PAGING_WORDS: [&str; 83] = [
     "beforepage", "nextoffset", "pageoffset", "startoffset", "aftertoken", "after_token",
     "beforetoken", "before_token", "cursorafter", "cursorbefore", "startindex", "start_index",
     "pageidx",
+    "afterkey", "after_key", "beforekey", "before_key", "firstkey", "first_key", "fromkey",
+    "from_key", "tokey", "to_key", "prevtoken", "prev_token", "prevpagetoken",
+    "lastpagetoken", "firstpagetoken", "pagecursor", "nextpagecursor", "prevpagecursor",
+    "itemoffset", "recordoffset", "endoffset", "minoffset", "maxoffset", "byteoffset",
+    "lastoffset", "pagestart", "pageend", "pagefrom", "pageto", "cursorfrom", "cursorto",
 ];
 const SHORT_PAGING_PARAMS: [&str; 9] = [
     "start", "limit", "skip", "after", "before", "next", "since", "until", "p",
@@ -18798,6 +18803,60 @@ mod tests {
                 assert!(matches!(detect_cross_turn_tool_loop(&short_prog), CrossTurnLoopAction::Break { period: 1, cycles: 30, .. }));
             }
         }
+    }
+
+    #[test]
+    fn test_guard_paging_camel_compounds() {
+        // #239: camelCase/snake_case paging compounds beyond the 83-entry list.
+        for key in [
+            "afterKey", "after_key", "beforeKey", "before_key", "firstKey", "first_key",
+            "fromKey", "from_key", "toKey", "to_key", "prevToken", "prev_token",
+            "prevPageToken", "lastPageToken", "firstPageToken", "pageCursor", "nextPageCursor",
+            "prevPageCursor", "itemOffset", "recordOffset", "endOffset", "minOffset",
+            "maxOffset", "byteOffset", "lastOffset", "pageStart", "pageEnd", "pageFrom",
+            "pageTo", "cursorFrom", "cursorTo",
+        ] {
+            assert!(is_paging_identifier(key, true), "paging key must be recognized: {key}");
+        }
+        // Metadata/ambiguous names stay non-paging (no generic camel split).
+        for key in [
+            "pageCount", "totalPages", "pageId", "startAt", "endAt", "fromId", "nextFrom",
+            "last", "first", "top", "webpage", "api_key",
+        ] {
+            assert!(!is_paging_identifier(key, true), "non-paging key must stay excluded: {key}");
+        }
+        // Value scanning covers the new spellings in query / URL / JSON / flag values.
+        for dsml in [
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">prevPageToken=t2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"query\">afterKey=id2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\">https://api.example.com/items?pageCursor=c2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"itemOffset\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"args\">items --lastpagetoken tok</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ] {
+            assert!(has_paging_call_context(dsml), "expected paging context: {dsml}");
+        }
+        for dsml in [
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"pageCount\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"totalPages\":5}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\">curl \"https://x?prevPageToken=t2\"</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ] {
+            assert!(!has_paging_call_context(dsml), "expected non-paging context: {dsml}");
+        }
+        // A p2 loop passing a token key through `params` stays exempt.
+        let mut key_loop = vec![ChatMessage::text("user", "Process the pages.")];
+        for page in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\" string=\"true\">prevPageToken=t{page}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            key_loop.push(a1);
+            key_loop.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            key_loop.push(a2);
+            key_loop.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&key_loop), CrossTurnLoopAction::None);
     }
 
     #[test]
