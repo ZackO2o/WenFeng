@@ -6573,7 +6573,7 @@ fn has_numeric_progress_marker(text: &str) -> bool {
 }
 
 /// Single canonical pagination keyword list shared by identifier & value scanning (#217).
-const PAGING_WORDS: [&str; 43] = [
+const PAGING_WORDS: [&str; 83] = [
     "page", "pages", "pageno", "pagenum", "pageindex", "pagenumber", "pagesize", "perpage",
     "pagetoken", "nextpagetoken", "currentpage", "nextcursor", "startcursor", "endcursor",
     "continuationtoken", "starting_after", "ending_before", "since_id", "max_id", "offset",
@@ -6581,23 +6581,50 @@ const PAGING_WORDS: [&str; 43] = [
     "firstpage", "lastpage", "startpage", "endpage", "prevcursor", "previouscursor",
     "afterid", "beforeid", "after_id", "before_id", "pagelimit", "pagination", "paginate",
     "sinceid", "maxid", "nextpagenumber",
+    "aftercursor", "beforecursor", "nexttoken", "next_token", "startafter", "start_after",
+    "endbefore", "end_before", "lastid", "last_id", "firstid", "first_id", "minid", "min_id",
+    "untilid", "until_id", "nextkey", "next_key", "startkey", "start_key", "lastkey",
+    "last_key", "scrollid", "scroll_id", "searchafter", "search_after", "afterpage",
+    "beforepage", "nextoffset", "pageoffset", "startoffset", "aftertoken", "after_token",
+    "beforetoken", "before_token", "cursorafter", "cursorbefore", "startindex", "start_index",
+    "pageidx",
 ];
 const SHORT_PAGING_PARAMS: [&str; 9] = [
     "start", "limit", "skip", "after", "before", "next", "since", "until", "p",
 ];
 
-/// True when a DSML invoke/parameter identifier itself carries pagination intent (exact match or
-/// snake/kebab segment match against unambiguous pagination keys; rejects `webpage` and shell tools).
+/// Canonical paging key form: lowercase ASCII alphanumerics only, so camelCase / snake_case /
+/// kebab-case and mixed separators compare equal (`nextToken` / `next_token` / `next-token` ->
+/// `nexttoken`) (#228).
+fn canonical_paging_key(ident: &str) -> String {
+    ident
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// True when a DSML invoke/parameter identifier itself carries pagination intent (exact or
+/// canonical match against unambiguous pagination keys, or a snake/kebab segment match; rejects
+/// `webpage`, `pageCount`/`totalPages` and shell tools).
 fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
     let tr = ident.trim();
-    if PAGING_WORDS.iter().any(|w| tr.eq_ignore_ascii_case(w)) {
+    let canon = canonical_paging_key(tr);
+    if PAGING_WORDS
+        .iter()
+        .any(|w| tr.eq_ignore_ascii_case(w) || canonical_paging_key(w) == canon)
+    {
         return true;
     }
     if allow_short_param && SHORT_PAGING_PARAMS.iter().any(|w| tr.eq_ignore_ascii_case(w)) {
         return true;
     }
-    tr.split(['_', '-'])
-        .any(|seg| !seg.is_empty() && PAGING_WORDS.iter().any(|w| seg.eq_ignore_ascii_case(w)))
+    tr.split(['_', '-']).any(|seg| {
+        !seg.is_empty()
+            && PAGING_WORDS.iter().any(|w| {
+                seg.eq_ignore_ascii_case(w) || canonical_paging_key(w) == canonical_paging_key(seg)
+            })
+    })
 }
 
 /// True when a tool name denotes a GUI/input/screenshot action whose arguments like `cursor`,
@@ -6638,7 +6665,15 @@ fn value_has_paging_key(val: &str) -> bool {
                 {
                     let prev = pos.checked_sub(1).map(|i| bytes[i]);
                     let next = bytes.get(pos + klen).copied();
-                    let is_query = matches!(prev, None | Some(b'?' | b'&' | b';')) && next == Some(b'=');
+                    // A bare first query key may be preceded by leading whitespace, and `?`/`&`/`;`
+                    // separators may be followed by whitespace (`" page=2"`, `"? page=2"`) (#228).
+                    let mut bound = pos;
+                    while bound > 0 && bytes[bound - 1].is_ascii_whitespace() {
+                        bound -= 1;
+                    }
+                    let query_boundary =
+                        bound == 0 || matches!(bytes[bound - 1], b'?' | b'&' | b';');
+                    let is_query = query_boundary && next == Some(b'=');
                     let is_flag = klen >= 4
                         && prev == Some(b'-')
                         && pos >= 2
@@ -18390,6 +18425,68 @@ mod tests {
         assert!(matches!(mt2_act, CrossTurnLoopAction::Pivot { period: 3, cycles: 3, .. }));
         assert!(mt2_params.thinking && mt2_tools && mt2_params.has_tools);
         assert!(mt2_msgs[1].reasoning_content.is_none(), "2nd micro-think Pivot must clear prior reasoning_content to preserve 100% KV cache hit");
+    }
+
+    #[test]
+    fn test_guard_paging_token_keys_and_whitespace_boundary() {
+        // #228: camelCase/snake_case/kebab-case cursor, token and keyset paging identifiers.
+        for key in [
+            "afterCursor", "after_cursor", "after-cursor", "beforeCursor", "before_cursor",
+            "nextToken", "next_token", "next-token", "startAfter", "start_after",
+            "endBefore", "end_before", "lastId", "last_id", "firstId", "first_id",
+            "minId", "min_id", "untilId", "until_id", "nextKey", "next_key",
+            "startKey", "start_key", "lastKey", "last_key", "scrollId", "scroll_id",
+            "searchAfter", "search_after", "afterToken", "after_token", "beforeToken",
+            "before_token", "cursorAfter", "cursor_after", "cursorBefore", "cursor_before",
+            "startIndex", "start_index", "pageIdx", "page_idx", "nextOffset", "pageOffset",
+            "startOffset", "afterPage", "beforePage",
+        ] {
+            assert!(is_paging_identifier(key, true), "paging key must be recognized: {key}");
+        }
+        // Deliberately not treated as pagination (ambiguous windows/identity/limits).
+        for key in [
+            "pageCount", "totalPages", "webpage", "api_key", "startAt", "endAt", "fromId",
+            "nextFrom", "pageId", "last", "first", "top",
+        ] {
+            assert!(!is_paging_identifier(key, true), "ambiguous key must stay non-paging: {key}");
+        }
+        // Value scanning: camel keys in query / JSON / URL, and whitespace-led bare first keys.
+        for dsml in [
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">afterCursor=c2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\">https://api.example.com/items?afterCursor=c2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"startAfter\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"scroll_id\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">nextToken=t2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\"> page=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">\npage=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"query\">? page=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ] {
+            assert!(has_paging_call_context(dsml), "expected paging key in value: {dsml}");
+        }
+        for dsml in [
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">set page=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">pageCount=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"startAt\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"pageCount\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"cmd\">curl \"https://x?afterCursor=c2\"</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ] {
+            assert!(!has_paging_call_context(dsml), "ambiguous/non-scanned context must stay non-paging: {dsml}");
+        }
+        // #228: a token-key pagination p2 loop stays exempt.
+        let mut token_loop = vec![ChatMessage::text("user", "Process the pages.")];
+        for page in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\" string=\"true\">afterCursor=c{page}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            token_loop.push(a1);
+            token_loop.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            token_loop.push(a2);
+            token_loop.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&token_loop), CrossTurnLoopAction::None);
     }
 
     #[test]
