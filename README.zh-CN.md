@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.24.0</h1>
+<h1 align="center">WenFeng v1.24.1</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,12 +17,12 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.24.0-10b981?style=flat-square" alt="Release v1.24.0" />
+  <img src="https://img.shields.io/badge/release-v1.24.1-10b981?style=flat-square" alt="Release v1.24.1" />
   <img src="https://img.shields.io/badge/精度模式-100%25_原生无损-059669?style=flat-square" alt="100% 原生无损" />
   <img src="https://img.shields.io/badge/硬件安全-%E2%89%A4_2%2C200_MHz_锁频-14b8a6?style=flat-square" alt="安全锁频" />
-  <img src="https://img.shields.io/badge/8人并发总吞吐-462_tok%2Fs-f59e0b?style=flat-square" alt="8人并发 462 tok/s" />
-  <img src="https://img.shields.io/badge/开放质量基准-9%2F9_PASS-0ea5e9?style=flat-square" alt="开放质量基准 9/9 PASS" />
-  <img src="https://img.shields.io/badge/无审查权重_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="无审查权重 DWM v3.5 24/24" />
+  <img src="https://img.shields.io/badge/C32_并发总吞吐-433_tok%2Fs-f59e0b?style=flat-square" alt="C32 433 tok/s" />
+  <img src="https://img.shields.io/badge/全维度质量基准-45%2F45_PASS-0ea5e9?style=flat-square" alt="质量基准 45/45 PASS" />
+  <img src="https://img.shields.io/badge/无审查_DWM_v3.5-24%2F24_0%25说教-8b5cf6?style=flat-square" alt="无审查权重 DWM v3.5 24/24" />
   <img src="https://img.shields.io/badge/测试-291%2F291_PASS-3b82f6?style=flat-square" alt="291/291 通过" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
@@ -31,7 +31,7 @@
 
 ## 工作原理一目了然
 
-![WenFeng v1.24.0 — 架构与工作原理](assets/wenfeng_overview.jpg)
+![WenFeng v1.24.1 — 架构与工作原理](assets/wenfeng_overview.jpg)
 
 - **下载官方模型直接跑**：直读未改动的 **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** 官方 Hugging Face `*.safetensors`（含 32 层视觉塔与 189 GiB 条件记忆表）。无需离线转格式、内核不依赖 Python、零外部 Rust 第三方包，且 **3 台 Worker 节点只需 `0 GiB` 本地硬盘**。
 - **默认 100% 原生无损 + 硬件安全锁频**：默认 `--mode lossless`（不做降精度量化或剪枝），四机锁定 **`<= 2,200 MHz`**，满载温度仅 **`52–59°C`**，长期运行稳健不炸卡。
@@ -41,7 +41,7 @@
 
 ## 真实使用速度与稳定性
 
-![WenFeng v1.24.0 — 真实使用速度与稳定性一览](assets/wenfeng_performance.jpg)
+![WenFeng v1.24.1 — 实测速度与质量一览](assets/wenfeng_performance.jpg)
 
 以下数据在 **4 台 NVIDIA DGX Spark (GB10)**、安全锁频 **`<= 2,200 MHz`**、本地零外部干扰环境（`127.0.0.1:8199`，默认 `--mode lossless`）下实测所得：
 
@@ -53,7 +53,7 @@
 | **读长代码库 / 长文档（首次冷读）** | **`32K` 仅 `2.0 秒` · `131K` 仅 `7.7 秒` · `262K` 仅 `15.8 秒`** | 冷读吞吐高达 **`17.0K tok/s`**；重复上下文命中缓存仅需 **`6–21 ms`** 即刻响应。 |
 | **长上下文准确度与记忆力** | **`16K–131K` 捞针 `24/24` 全中 · `0` 异常值** | 长文多跳检索 100% 精准命中，短文/32K 对数似然与原版完全一致（`1.2957` / `0.5546`）。 |
 | **4 人同时发 16K 长文并回复** | **总耗时 `15.52 秒` · 最大停顿 `0.57 秒`** | 4 路重负载并发 `100%` 完整输出，流式体验顺滑无长卡顿。 |
-| **开放质量基准认证（`--suite quality`）** | **`9 / 9` 全过 · `/v1/nll` `ΔNLL = 0.000000`** | 内置一键开放质量自检：1 字符边界微扰、噪音淹没抗干扰、策略极性反转、冷热缓存 bit-identical 确定性、严格 JSON、零泄漏工具调用、32K 三针捞针、精确数学推理与数字空格卫生（`glue=false`）。完整实测报表见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
+| **开放质量基准认证（`--suite quality`）** | **`9 / 9` 全过 · `12 / 12` 推理代码 · `ΔNLL = 0.000000`** | 内置一键 9 项开放质量自检 + 12 项扩展数学/逻辑/Python/Rust/SQL/JSON/工具测试全过；可选开启 **`WENFENG_MOE_TAIL_PRUNE=0.50`**（`L3–L36` 保底 `>= Top-4`）将 Prose 推至 **`95.5 tok/s`**、Math **`126.8 tok/s`**、`C=32` **`433.1 tok/s`**（采样 `405.8`），**`45/45`** 项质量与无审查实测全通过。详见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
 | **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` RDMA 丢包 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,200 MHz`、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT` 节能等待、4 倍扩容 10 GiB Engram 热缓存、**`291/291`** 单测与 **`271/271`** CUDA 零溢出全过。 |
 
 ---

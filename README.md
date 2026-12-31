@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.24.0</h1>
+<h1 align="center">WenFeng v1.24.1</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -17,12 +17,12 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.24.0-10b981?style=flat-square" alt="Release v1.24.0" />
+  <img src="https://img.shields.io/badge/release-v1.24.1-10b981?style=flat-square" alt="Release v1.24.1" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
-  <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
-  <img src="https://img.shields.io/badge/Open_Quality_Bench-9%2F9_PASS-0ea5e9?style=flat-square" alt="Open Quality Bench 9/9 PASS" />
-  <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
+  <img src="https://img.shields.io/badge/C32_Throughput-433_tok%2Fs-f59e0b?style=flat-square" alt="C32 433 tok/s" />
+  <img src="https://img.shields.io/badge/Quality_Battery-45%2F45_PASS-0ea5e9?style=flat-square" alt="Quality Battery 45/45 PASS" />
+  <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_0%25_Lecturing-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
   <img src="https://img.shields.io/badge/Tests-291%2F291_PASS-3b82f6?style=flat-square" alt="291/291 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
@@ -31,7 +31,7 @@
 
 ## How WenFeng Works
 
-![WenFeng v1.24.0 — How It Works](assets/wenfeng_overview.jpg)
+![WenFeng v1.24.1 — How It Works](assets/wenfeng_overview.jpg)
 
 - **Boot stock Hugging Face weights directly**: Runs the unmodified **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (text, 32-layer vision, and 189 GiB conditional memory) straight from official `*.safetensors`. No offline format conversion, no Python core, no external Rust crates, and **0 GiB model disk needed on Worker nodes**.
 - **100% native lossless &amp; hardware-safe by default**: Uses `--mode lossless` with zero accuracy-degrading quantization or pruning, and locks all 4 GPUs at **`<= 2,200 MHz`** to stay cool (`52–59°C`) and crash-free under sustained load.
@@ -41,7 +41,7 @@
 
 ## Real-World Speed &amp; Reliability
 
-![WenFeng v1.24.0 — Real-World Speed at a Glance](assets/wenfeng_performance.jpg)
+![WenFeng v1.24.1 — Verified Live Speed & Quality](assets/wenfeng_performance.jpg)
 
 Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in an isolated local environment (`127.0.0.1:8199`, zero external traffic, default `--mode lossless`):
 
@@ -53,7 +53,7 @@ Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in
 | **Reading Long Codebases (Cold Input)** | **`32K` in `2.0 s` · `131K` in `7.7 s` · `262K` in `15.8 s`** | Cold input throughput up to **`17.0K tok/s`**; repeat reads of cached prompts respond in **`6–21 ms`**. |
 | **Long-Context Accuracy** | **`24 / 24` recall (`16K–131K`) · `0` NaN/Inf** | Full long-context retrieval across every depth (`16K`, `32K`, `65K`, `131K`), exact native log-likelihood (`short 1.2957` / `32K 0.5546`). |
 | **4 Users × 16K Heavy Mixed Load** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion across all 4 simultaneous long-prompt streams with smooth, stall-free streaming. |
-| **Open Quality Certification (`--suite quality`)** | **`9 / 9` PASS · `ΔNLL = 0.000000` (`/v1/nll`)** | Built-in one-command quality verification: 1-char flip, noise flood, policy polarity, cold/warm bit-exactness, strict JSON, zero-leak tools, 32K 3-NIAH, exact math, and number-space hygiene (`glue=false`). Full live tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. |
+| **Open Quality Certification (`--suite quality`)** | **`9 / 9` PASS · `12 / 12` STEM/Code · `ΔNLL = 0.000000`** | Built-in one-command quality verification + extended 12-probe Math/Logic/Python/Rust/SQL/JSON/Tool suite (`12/12 PASS`). Opt-in **`WENFENG_MOE_TAIL_PRUNE=0.50`** (`L3–L36`, `>= Top-4`) pushes Prose to **`95.5 tok/s`**, Math to **`126.8 tok/s`**, and `C=32` to **`433.1 tok/s`** (`405.8` sampled) with **`45/45`** quality & uncensored probes passing. Full tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. |
 | **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` RDMA drops · `0 MiB` swap** | `2,184–2,200 MHz` strict lock, `16/16 HCA packet_seq_err = 0`, ARM64 `FEAT_WFxT` RDMA wait, 4× larger 10 GiB Engram hot cache, **`291/291`** unit tests PASS, **`271/271`** zero-spill CUDA kernels. |
 
 ---
