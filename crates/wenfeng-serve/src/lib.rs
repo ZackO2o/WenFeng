@@ -6719,8 +6719,11 @@ fn is_gui_action_tool(tool_name: &str) -> bool {
 /// Scans ONLY URL/query/body-like parameter VALUES (never `cmd`/`command`/`target`/`selector`/`path`/
 /// `file`) for pagination query keys (`?k=`/`&k=`/`;k=`/bare or whitespace-led first `k=`), URL
 /// path segments (`/page/2`, `/api/.../page/2`), JSON keys (`"k":`), or long CLI flags (`--k=` /
-/// `--k value` for `len >= 4`) (#217/#228).
+/// `--k value` for `len >= 4`) (#217/#228/#237/#243).
 fn value_has_paging_key(val: &str) -> bool {
+    if value_has_paging_key_name(val) {
+        return true;
+    }
     let bytes = val.as_bytes();
     for (is_word, list) in [(true, PAGING_WORDS.as_slice()), (false, SHORT_PAGING_PARAMS.as_slice())] {
         for &kw_str in list {
@@ -6736,9 +6739,16 @@ fn value_has_paging_key(val: &str) -> bool {
                 {
                     let prev = pos.checked_sub(1).map(|i| bytes[i]);
                     let next = bytes.get(pos + klen).copied();
-                    let leading_ws_only = bytes[..pos].iter().all(|b| b.is_ascii_whitespace());
-                    let is_query = (leading_ws_only || matches!(prev, Some(b'?' | b'&' | b';')))
-                        && next == Some(b'=');
+                    // A bare first query key is a boundary at the start of the value or after
+                    // `?`/`&`/`;`, even when whitespace separates the separator from the key
+                    // (`"? page=2"`, `"& page=2"`), as well as after leading whitespace (#228/#237).
+                    let mut query_start = pos;
+                    while query_start > 0 && bytes[query_start - 1].is_ascii_whitespace() {
+                        query_start -= 1;
+                    }
+                    let query_boundary =
+                        query_start == 0 || matches!(bytes[query_start - 1], b'?' | b'&' | b';');
+                    let is_query = query_boundary && next == Some(b'=');
                     let is_flag = klen >= 4
                         && prev == Some(b'-')
                         && pos >= 2
@@ -6763,6 +6773,86 @@ fn value_has_paging_key(val: &str) -> bool {
                     }
                 }
             }
+        }
+    }
+    false
+}
+
+/// True when a value contains a query / JSON / YAML / long-flag **key** whose name is a paging
+/// identifier (`next_page_token=`, `"item_offset":`, `page = 2`, `--next-page-token 1`). Delegates
+/// to `is_paging_identifier()` so snake/camel/kebab compounds are matched through canonical and
+/// segment rules without enumerating every spelling (#237/#243). Unquoted keys require a structural
+/// boundary so prose (`set page=2`, `see page: 2`, `"text": "page=2"`) stays non-paging; metadata
+/// (`pageCount`, `totalPages`) and ambiguous keys stay excluded by `is_paging_identifier()`.
+fn value_has_paging_key_name(val: &str) -> bool {
+    let b = val.as_bytes();
+    for i in 0..b.len() {
+        // `--key`, `--key=value`, `--key value` long flags.
+        if b[i] == b'-' && i + 2 < b.len() && b[i + 1] == b'-' && b[i + 2] != b'-' {
+            let mut e = i + 2;
+            while e < b.len() && (b[e].is_ascii_alphanumeric() || matches!(b[e], b'_' | b'-')) {
+                e += 1;
+            }
+            if e > i + 2 {
+                let after = b.get(e).copied();
+                let has_value = match after {
+                    Some(b'=') => true,
+                    Some(c) if c.is_ascii_whitespace() => b[e..]
+                        .iter()
+                        .find(|c| !c.is_ascii_whitespace())
+                        .is_some_and(|c| *c != b'-'),
+                    _ => false,
+                };
+                if has_value && is_paging_identifier(&val[i + 2..e], true) {
+                    return true;
+                }
+            }
+        }
+        if b[i] != b'=' && b[i] != b':' {
+            continue;
+        }
+        // Skip whitespace before the separator (`page = 2`, `"page" : 2`).
+        let mut end = i;
+        while end > 0 && b[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if end == 0 {
+            continue;
+        }
+        let quoted = matches!(b[end - 1], b'"' | b'\'');
+        let (key_start, key_end) = if quoted {
+            let q = b[end - 1];
+            let mut s = end - 1;
+            while s > 0 && b[s - 1] != q {
+                s -= 1;
+            }
+            if s == 0 {
+                continue;
+            }
+            (s, end - 1)
+        } else {
+            let mut s = end;
+            while s > 0 && (b[s - 1].is_ascii_alphanumeric() || matches!(b[s - 1], b'_' | b'-')) {
+                s -= 1;
+            }
+            if s == end {
+                continue;
+            }
+            (s, end)
+        };
+        if !quoted {
+            // Unquoted keys must start at a structural boundary (`?k=`, `&k=`, `;k=`, `{k:`, `,k:`,
+            // start of value); this rejects prose like `set page=2` / `see page: 2`.
+            let mut s = key_start;
+            while s > 0 && b[s - 1].is_ascii_whitespace() {
+                s -= 1;
+            }
+            if !(s == 0 || matches!(b[s - 1], b'?' | b'&' | b';' | b'{' | b',' | b'[')) {
+                continue;
+            }
+        }
+        if is_paging_identifier(&val[key_start..key_end], true) {
+            return true;
         }
     }
     false
@@ -18980,5 +19070,84 @@ mod tests {
             panic!("expected backtick CN invoke parse");
         };
         assert_eq!(out2.residual_content.as_deref(), Some("Checking now."));
+    }
+
+    #[test]
+    fn test_guard_value_paging_name_extraction() {
+        // #237: whitespace between a query separator and the bare first key is still a boundary.
+        // #243: snake_case / spaced / YAML / flag key names are matched via is_paging_identifier.
+        for value in [
+            "? page=2", "?  page=2", "sort=asc& page=2", "sort=asc; page=2", " page=2",
+            "\npage=2", "\tpage=2", "?page=2", "page = 2", "page: 2", "page : 2",
+            "? page_size=10", "next_page_token=t2", "current_page=2", "page_token=t2",
+            "start_cursor=c2", "end_cursor=c2", "next_cursor=c2", "prev_cursor=c2",
+            "after_cursor=c2", "before_cursor=c2", "item_offset=2", "record_offset=2",
+            "next_offset=2", "page_offset=2", "start_offset=2", "page_start=2", "page_end=2",
+            "prev_page_token=t2", "last_page_token=t2", "page_index=2", "page_limit=10",
+            "after_page=2", "before_page=2", "next_page=2", "prev_page=2",
+            "continuation_token=t2", "page_number=2", "page_no=2", "?  afterCursor=c2",
+            "items --page-size=10", "items --next-page-token=t", "items --next-page-token 2",
+            "items --item-offset 2", "items --page 2",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">{value}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "expected paging context for params={value:?}");
+        }
+        for value in [
+            "https://api.example.com/items?next_page_token=t2",
+            "https://api.example.com/items?page_size=10",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\">{value}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "expected paging context for url={value:?}");
+        }
+        for value in [
+            "{\"next_page_token\":\"t2\"}",
+            "{\"item_offset\":2}",
+            "{\"page_size\":10}",
+            "{\"page\": 2}",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{value}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "expected paging context for body={value:?}");
+        }
+        // Non-paging prose, metadata, ambiguous keys, and JSON string contents stay negative.
+        for dsml in [
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">set page=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">note: page=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">see page: 2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">set page_size=10</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">pageCount=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"pageCount\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"totalPages\":5}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"startAt\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"pageId\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"last\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"text\":\"page=2\"}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"text\":\"next_page_token=t\"}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"text\":\"see page: 2\"}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"args\">items --item-count=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\">curl \"https://x? page=2\"</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ] {
+            assert!(!has_paging_call_context(dsml), "expected non-paging for {dsml}");
+        }
+        // A p2 loop passing a snake_case key through `params` stays exempt.
+        let mut ws_loop = vec![ChatMessage::text("user", "Process the pages.")];
+        for page in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\" string=\"true\">? next_page_token=t{page}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            ws_loop.push(a1);
+            ws_loop.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            ws_loop.push(a2);
+            ws_loop.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&ws_loop), CrossTurnLoopAction::None);
     }
 }
