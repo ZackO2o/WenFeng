@@ -5167,6 +5167,18 @@ where
             } else {
                 None
             },
+            pivot_mask: if params.min_think_tokens > 0
+                || (params.force_tool_after_think && params.has_tools && !params.json_strict)
+            {
+                let prefix = if params.force_tool_after_think && params.has_tools && !params.json_strict {
+                    state.tok.encode_assistant_text("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"", true)
+                } else {
+                    Vec::new()
+                };
+                Some(crate::gpu_worker::ToolPivotMask::new(params.min_think_tokens, prefix))
+            } else {
+                None
+            },
             prefill_only_state: false,
             plugin,
             has_tools: params.has_tools,
@@ -5687,6 +5699,19 @@ fn starts_with_timestamped_context(tr: &str) -> bool {
             || r_low.contains("time context")
             || has_time_payload(rest);
     }
+    if tr.starts_with("[上下文注入") && tr.contains(']') {
+        let r_low = tr.to_ascii_lowercase();
+        return r_low.contains("time-context")
+            || r_low.contains("time_context")
+            || r_low.contains("time context")
+            || has_time_payload(tr);
+    }
+    if low.starts_with("context injection") || low.starts_with("[context injection") {
+        return low.contains("time-context")
+            || low.contains("time_context")
+            || low.contains("time context")
+            || has_time_payload(tr);
+    }
     false
 }
 
@@ -5735,9 +5760,13 @@ fn is_automated_context_injection(m: &ChatMessage) -> bool {
         || tr.starts_with("[当前时间")
         || tr.starts_with("[系统时间")
         || ((low.starts_with("<context")
+            || low.starts_with("<system_context")
+            || low.starts_with("<runtime_context")
+            || low.starts_with("<attached_context")
             || low.starts_with("<injected")
             || low.starts_with("[context")
             || low.starts_with("<!--")
+            || low.starts_with("---")
             || low.starts_with("{\"type\":\"time-context")
             || low.starts_with("{\"type\": \"time-context"))
             && (low.contains("time-context")
@@ -6304,15 +6333,46 @@ fn timeout_head_is_prose(head: &str) -> bool {
         }
     }
     let sentence = &head[..end];
-    const DOC_CUES: [&str; 31] = [
-        " is the default", "default)", "by default", "default is ", "default timeout is",
-        "default timeout of", "timeout defaults to", "defaults to", "default:",
-        "default retry count", "default limit is", "use the default",
-        " should be ", " must be ", "retried", "retries", "retry twice", "retry policy",
-        "timeout policy", "configured timeout", "expected timeout", "默认", "策略", "配置",
-        "设置", "预期", "超时时间", "重试两次", "重试策略", "重试次数", "说明",
+    const DOC_CUES: [&str; 34] = [
+        " is the default", "default)", "by default", "default is ", "default value is",
+        "defaults are", "default retry is", "default timeout is", "default timeout of",
+        "timeout defaults to", "defaults to", "default:", "default retry count",
+        "default limit is", "use the default", " should be ", " must be ", "retried",
+        "retries", "retry twice", "retry policy", "timeout policy", "configured timeout",
+        "expected timeout", "默认", "策略", "配置", "设置", "预期", "超时时间",
+        "重试两次", "重试策略", "重试次数", "说明",
     ];
-    DOC_CUES.iter().any(|cue| sentence.contains(cue))
+    if DOC_CUES.iter().any(|cue| sentence.contains(cue)) {
+        return true;
+    }
+    // Numeric default-policy statements (`default timeout 30s`, `default limit 20 items`,
+    // `default 30s timeout`) are config documentation; operational phrases like
+    // `default timeout exceeded` or `default gateway unreachable` stay real events (#241).
+    for prefix in ["default timeout ", "default limit ", "default retry "] {
+        if let Some(rest) = sentence.split(prefix).nth(1) {
+            if rest.trim_start().as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    let mut scan = sentence;
+    while let Some(pos) = scan.find("default ") {
+        let after = scan[pos + "default ".len()..].trim_start();
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 {
+            let unit_rest = &after[digits..];
+            let unit_len = unit_rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            let unit = &unit_rest[..unit_len];
+            let tail = unit_rest[unit_len..].trim_start();
+            if matches!(unit, "ms" | "s" | "sec" | "secs" | "m" | "min" | "mins" | "h" | "hr")
+                && (tail.starts_with("timeout") || tail.starts_with("limit") || tail.starts_with("window"))
+            {
+                return true;
+            }
+        }
+        scan = &scan[pos + "default ".len()..];
+    }
+    false
 }
 
 /// Zero-allocation matcher for a real timeout **event** at the start of a lowercased header/footer
@@ -6632,137 +6692,232 @@ fn has_numeric_progress_marker(text: &str) -> bool {
     false
 }
 
-/// Single canonical pagination keyword list shared by identifier & value scanning (#217/#228).
-const PAGING_WORDS: [&str; 83] = [
-    "page", "pages", "pageno", "pagenum", "pageindex", "pagenumber", "pagesize", "perpage",
-    "pagetoken", "nextpagetoken", "currentpage", "nextcursor", "startcursor", "endcursor",
-    "continuationtoken", "starting_after", "ending_before", "since_id", "max_id", "offset",
-    "cursor", "batch", "chunk", "paging", "nextpage", "prevpage", "previouspage",
-    "firstpage", "lastpage", "startpage", "endpage", "prevcursor", "previouscursor",
-    "afterid", "beforeid", "after_id", "before_id", "pagelimit", "pagination", "paginate",
-    "sinceid", "maxid", "nextpagenumber",
-    "aftercursor", "beforecursor", "nexttoken", "next_token", "startafter", "start_after",
-    "endbefore", "end_before", "lastid", "last_id", "firstid", "first_id", "minid", "min_id",
-    "untilid", "until_id", "nextkey", "next_key", "startkey", "start_key", "lastkey",
-    "last_key", "scrollid", "scroll_id", "searchafter", "search_after", "afterpage",
-    "beforepage", "nextoffset", "pageoffset", "startoffset", "aftertoken", "after_token",
-    "beforetoken", "before_token", "cursorafter", "cursorbefore", "startindex", "start_index",
-    "pageidx",
-];
-const SHORT_PAGING_PARAMS: [&str; 9] = [
-    "start", "limit", "skip", "after", "before", "next", "since", "until", "p",
-];
-
-/// Canonical paging key form: lowercase ASCII alphanumerics only, so camelCase / snake_case /
-/// kebab-case compare equal (`nextToken` / `next_token` / `next-token` -> `nexttoken`) (#228).
-fn canonical_paging_key(ident: &str) -> String {
-    ident
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+/// Split an ASCII identifier into lowercase words across `_`, `-`, and camelCase boundaries
+/// (`prevPageToken` -> `["prev", "page", "token"]`, `item_offset` -> `["item", "offset"]`).
+fn split_ident_words(ident: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let bytes = ident.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'_' || b == b'-' || !b.is_ascii_alphanumeric() {
+            if i > start {
+                words.push(ident[start..i].to_ascii_lowercase());
+            }
+            start = i + 1;
+        } else if i > start {
+            let prev = bytes[i - 1];
+            let next_lower = bytes.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            if (prev.is_ascii_lowercase() && b.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase() && b.is_ascii_uppercase() && next_lower)
+                || (prev.is_ascii_digit() && b.is_ascii_alphabetic())
+            {
+                words.push(ident[start..i].to_ascii_lowercase());
+                start = i;
+            }
+        }
+        i += 1;
+    }
+    if bytes.len() > start {
+        words.push(ident[start..].to_ascii_lowercase());
+    }
+    words
 }
 
-/// True when a DSML invoke/parameter identifier itself carries pagination intent (exact or
-/// canonical match against unambiguous pagination keys, or snake/kebab segment match; rejects
-/// `webpage`, `pageCount`/`totalPages`, and shell tools).
+/// True when a DSML invoke/parameter identifier or extracted value key carries pagination intent.
+/// Uses structural camelCase/snake_case/kebab-case word decomposition instead of an unbounded
+/// hardcoded table: matches unambiguous paging roots, `page` compounds, and directional keyset
+/// pairs (`prevPageToken`, `afterKey`, `itemOffset`, `pageStart`, `next_page_token`, ...) while
+/// rejecting aggregates/non-paging nouns (`webpage`, `pageCount`, `totalPages`, `pageId`,
+/// `startAt`, `endAt`, `fromId`, `nextFrom`, `last`, `first`, `top`) (#217/#228/#239/#243).
 fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
-    let tr = ident.trim();
-    let canon = canonical_paging_key(tr);
-    if PAGING_WORDS
+    let words = split_ident_words(ident.trim());
+    if words.is_empty() {
+        return false;
+    }
+    if words.iter().any(|w| matches!(w.as_str(), "count" | "counts" | "total" | "totals")) {
+        return false;
+    }
+    if words.len() == 1 {
+        let w = words[0].as_str();
+        if matches!(
+            w,
+            "page" | "pages" | "pageno" | "pagenum" | "pageidx" | "cursor" | "offset"
+                | "batch" | "chunk" | "paging" | "pagination" | "paginate"
+        ) {
+            return true;
+        }
+        return allow_short_param
+            && matches!(w, "start" | "limit" | "skip" | "after" | "before" | "next" | "since" | "until" | "p");
+    }
+    // Unambiguous paging core nouns in any compound (`itemOffset`, `nextPageCursor`, `cursorFrom`).
+    if words
         .iter()
-        .any(|w| tr.eq_ignore_ascii_case(w) || canonical_paging_key(w) == canon)
+        .any(|w| matches!(w.as_str(), "cursor" | "offset" | "batch" | "chunk" | "paging" | "pagination" | "paginate"))
     {
         return true;
     }
-    if allow_short_param && SHORT_PAGING_PARAMS.iter().any(|w| tr.eq_ignore_ascii_case(w)) {
+    // `page`/`pages` compounds where every other word is a paging modifier/noun (rejects `pageId`/`pageUrl`).
+    if words.iter().any(|w| matches!(w.as_str(), "page" | "pages" | "pageno" | "pagenum" | "pageidx")) {
+        return words.iter().all(|w| {
+            matches!(
+                w.as_str(),
+                "page" | "pages" | "pageno" | "pagenum" | "pageidx"
+                    | "next" | "prev" | "previous" | "first" | "last" | "current" | "curr"
+                    | "start" | "end" | "from" | "to" | "after" | "before" | "per"
+                    | "size" | "limit" | "num" | "number" | "no" | "index" | "idx"
+                    | "token" | "max" | "min" | "step" | "range"
+                    | "item" | "items" | "record" | "records" | "result" | "results"
+                    | "list" | "get" | "fetch" | "load" | "read"
+            )
+        });
+    }
+    // Directional keyset / token / id / index compounds (`afterKey`, `prevToken`, `sinceId`, `startIndex`).
+    let has_dir = |allow_from_to: bool| {
+        words.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "next" | "prev" | "previous" | "after" | "before" | "start" | "starting"
+                    | "end" | "ending" | "first" | "last" | "min" | "max" | "since" | "until"
+                    | "continuation" | "scroll" | "search"
+            ) || (allow_from_to && matches!(w.as_str(), "from" | "to"))
+        })
+    };
+    if words.iter().any(|w| matches!(w.as_str(), "key" | "token")) && has_dir(true) {
         return true;
     }
-    tr.split(['_', '-'])
-        .any(|seg| !seg.is_empty() && PAGING_WORDS.iter().any(|w| seg.eq_ignore_ascii_case(w)))
+    if words.iter().any(|w| w == "id") && has_dir(false) {
+        return true;
+    }
+    if words.iter().any(|w| matches!(w.as_str(), "index" | "idx")) && has_dir(true) {
+        return true;
+    }
+    words.iter().any(|w| matches!(w.as_str(), "after" | "before"))
+        && words
+            .iter()
+            .any(|w| matches!(w.as_str(), "starting" | "start" | "ending" | "end" | "search"))
 }
 
-/// True when a tool name denotes a GUI/input/screenshot action whose arguments like `cursor`,
-/// `page` (tab/screen name), or `batch` are NOT API pagination (#223/#226).
+/// True when a tool name denotes a GUI/input/screenshot/browser-automation action whose arguments
+/// like `cursor`, `page` (tab/screen name), or `batch` are NOT API pagination (#223/#226/#242).
 fn is_gui_action_tool(tool_name: &str) -> bool {
-    const GUI_TOOLS: [&str; 39] = [
+    const GUI_TOOLS: [&str; 31] = [
         "click", "double_click", "right_click", "middle_click", "mouse", "mouse_move",
         "move_mouse", "drag", "scroll", "type", "type_text", "key", "hotkey", "press",
-        "tap", "swipe", "screenshot", "read_image",
-        "press_key", "key_press", "send_keys", "send_key", "type_keys", "key_combo",
-        "keyboard", "browser_navigate", "browser_type", "browser_key", "browser_press",
-        "navigate", "browser_scroll", "browser_hover", "browser_select_option", "browser_goto",
-        "browser_open", "fill", "select_option", "key_tap", "type_into",
+        "tap", "swipe", "screenshot", "read_image", "press_key", "key_press", "send_keys",
+        "send_key", "type_keys", "key_combo", "keyboard", "navigate", "fill", "select_option",
+        "key_tap", "type_into", "wheel",
     ];
     let tr = tool_name.trim();
-    GUI_TOOLS.iter().any(|g| tr.eq_ignore_ascii_case(g))
-        || tr.split(['_', '-']).any(|seg| {
-            matches!(
-                seg.to_ascii_lowercase().as_str(),
-                "click"
-                    | "mouse"
-                    | "screenshot"
-                    | "hotkey"
-                    | "keystroke"
-                    | "press"
-                    | "keyboard"
-                    | "navigate"
-                    | "scroll"
-                    | "drag"
-                    | "hover"
-                    | "tap"
-                    | "swipe"
-            )
-        })
+    if GUI_TOOLS.iter().any(|g| tr.eq_ignore_ascii_case(g)) {
+        return true;
+    }
+    // Any `browser_*` / `browser-*` automation tool is GUI unless its action is a pure data-fetch
+    // verb (`browser_fetch`, `browser_search`, `browser_query`, `browser_api`, `browser_request`).
+    let low = tr.to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("browser_").or_else(|| low.strip_prefix("browser-")) {
+        let is_data_verb = rest.split(['_', '-']).any(|seg| {
+            matches!(seg, "fetch" | "search" | "query" | "api" | "request" | "graphql")
+        });
+        return !rest.is_empty() && !is_data_verb;
+    }
+    low.split(['_', '-']).any(|seg| {
+        matches!(
+            seg,
+            "click"
+                | "mouse"
+                | "screenshot"
+                | "hotkey"
+                | "keystroke"
+                | "press"
+                | "keyboard"
+                | "navigate"
+                | "scroll"
+                | "drag"
+                | "hover"
+                | "tap"
+                | "swipe"
+        )
+    })
 }
 
-/// Scans ONLY URL/query/body-like parameter VALUES (never `cmd`/`command`/`target`/`selector`/`path`/
-/// `file`) for pagination query keys (`?k=`/`&k=`/`;k=`/bare or whitespace-led first `k=`), URL
-/// path segments (`/page/2`, `/api/.../page/2`), JSON keys (`"k":`), or long CLI flags (`--k=` /
-/// `--k value` for `len >= 4`) (#217/#228).
+/// Single-pass O(N) scanner over URL/query/body-like parameter VALUES (never `cmd`/`command`/
+/// `target`/`selector`/`path`/`file`) that extracts full identifier key names (camelCase,
+/// snake_case, kebab-case) and matches query pairs (`?k=`/`&k=`/`;k=`/bare or spaced `? page=2`,
+/// `page = 2`), JSON/YAML keys (`"k":`, `k: 2`), long CLI flags (`--k=`/`--k value` for `len>=4`),
+/// and URL path segments (`/page/2`) (#217/#228/#237/#239/#243).
 fn value_has_paging_key(val: &str) -> bool {
     let bytes = val.as_bytes();
-    for (is_word, list) in [(true, PAGING_WORDS.as_slice()), (false, SHORT_PAGING_PARAMS.as_slice())] {
-        for &kw_str in list {
-            let kw = kw_str.as_bytes();
-            let klen = kw.len();
-            if bytes.len() < klen {
-                continue;
-            }
-            for pos in 0..=bytes.len() - klen {
-                if (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric())
-                    && (pos + klen == bytes.len() || !bytes[pos + klen].is_ascii_alphanumeric())
-                    && bytes[pos..pos + klen].eq_ignore_ascii_case(kw)
-                {
-                    let prev = pos.checked_sub(1).map(|i| bytes[i]);
-                    let next = bytes.get(pos + klen).copied();
-                    let leading_ws_only = bytes[..pos].iter().all(|b| b.is_ascii_whitespace());
-                    let is_query = (leading_ws_only || matches!(prev, Some(b'?' | b'&' | b';')))
-                        && next == Some(b'=');
-                    let is_flag = klen >= 4
-                        && prev == Some(b'-')
-                        && pos >= 2
-                        && bytes[pos - 2] == b'-'
-                        && (next == Some(b'=')
-                            || (next == Some(b' ')
-                                && bytes[pos + klen..]
-                                    .iter()
-                                    .find(|b| !b.is_ascii_whitespace())
-                                    .is_some_and(|b| *b != b'-')));
-                    let is_json = matches!(prev, Some(b'"' | b'\''))
-                        && next == prev
-                        && bytes[pos + klen + 1..]
-                            .iter()
-                            .find(|b| !b.is_ascii_whitespace())
-                            == Some(&b':');
-                    let is_url_path = is_word
-                        && prev == Some(b'/')
-                        && matches!(next, None | Some(b'/' | b'?' | b'#' | b'"' | b'\''));
-                    if is_query || is_flag || is_json || is_url_path {
-                        return true;
-                    }
-                }
-            }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let is_long_flag_prefix = start >= 2
+            && bytes[start - 1] == b'-'
+            && bytes[start - 2] == b'-'
+            && (start == 2 || bytes[start - 3].is_ascii_whitespace() || bytes[start - 3] == b'"' || bytes[start - 3] == b'\'');
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric()
+                || bytes[i] == b'_'
+                || (bytes[i] == b'-'
+                    && bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphanumeric())))
+        {
+            i += 1;
+        }
+        let end = i;
+        let tok = &val[start..end];
+        let prev_byte = start.checked_sub(1).map(|k| bytes[k]);
+        let next_byte = bytes.get(end).copied();
+        let prev_ws_trimmed = bytes[..start]
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map(|k| bytes[k]);
+        let prev_hws_trimmed = bytes[..start]
+            .iter()
+            .rposition(|b| !matches!(b, b' ' | b'\t'))
+            .map(|k| bytes[k]);
+        let next_hws_pos = bytes[end..]
+            .iter()
+            .position(|b| !matches!(b, b' ' | b'\t'))
+            .map(|rel| end + rel);
+        let next_hws = next_hws_pos.map(|k| bytes[k]);
+
+        // 1. Query / key=value (`?page=2`, `? page=2`, `& page=2`, `; page=2`, `page = 2`, `next_page_token=2`).
+        let is_query = matches!(prev_ws_trimmed, None | Some(b'?' | b'&' | b';' | b','))
+            && next_hws == Some(b'=');
+        // 2. Quoted JSON/object key (`"next_page_token":`, `'page':`).
+        let is_json = matches!(prev_byte, Some(b'"' | b'\''))
+            && next_byte == prev_byte
+            && bytes[end + 1..]
+                .iter()
+                .find(|b| !b.is_ascii_whitespace())
+                == Some(&b':');
+        // 3. Unquoted YAML/KV key (`page: 2`, `next_page_token: abc`; rejects URL schemes `http://`).
+        let is_yaml_kv = matches!(prev_hws_trimmed, None | Some(b'\n' | b'\r' | b'{' | b','))
+            && next_hws == Some(b':')
+            && next_hws_pos.is_some_and(|p| bytes.get(p + 1) != Some(&b'/'));
+        // 4. Long CLI flag (`--page-size=10`, `--next-page-token 2`, `--item-offset 2`).
+        let is_flag = is_long_flag_prefix
+            && tok.len() >= 4
+            && (next_byte == Some(b'=')
+                || (next_byte == Some(b' ')
+                    && bytes[end..]
+                        .iter()
+                        .find(|b| !b.is_ascii_whitespace())
+                        .is_some_and(|b| *b != b'-')));
+        // 5. URL path segment (`/page/2`, `/api/.../cursor/abc`).
+        let is_url_path = prev_byte == Some(b'/')
+            && matches!(next_byte, None | Some(b'/' | b'?' | b'#' | b'"' | b'\''));
+
+        if (is_query || is_json || is_yaml_kv || is_flag) && is_paging_identifier(tok, true) {
+            return true;
+        }
+        if is_url_path && is_paging_identifier(tok, false) {
+            return true;
         }
     }
     false
@@ -6771,19 +6926,27 @@ fn value_has_paging_key(val: &str) -> bool {
 /// Structural DSML detector for pagination intent: walks `<invoke name="...">` and
 /// `<parameter name="...">VALUE</parameter>` blocks directly, checking only non-GUI tool names,
 /// DSML parameter names, and values of URL/query/body-like parameters (`url`/`uri`/`endpoint`/
-/// `href`/`link`/`api`/`query`/`params`/`body`/`json`/`data`/`payload`/`args`/`filter`/`filters`/
-/// `search`/`options`/`input`/`variables`/`form`/`formData`/`request`/`queryParams`/`requestParams`/
-/// `urlParams`/`searchParams`). Skips GUI action tools (`click`/`mouse`/`screenshot`/`read_image`/...)
-/// and `cmd`/`command`/`target`/`selector`/`path`/`file` values so GUI commands or GUI args named
-/// `cursor`/`page`/`batch` never mask p=2 GUI loop detection (#193/#200/#204/#207/#209/#211/#213/#217/#222/#223/#226/#228/#229).
+/// `href`/`link`/`api`/`query`/`params`/`body`/`json`/`data`/`payload`/`payloads`/`args`/
+/// `arguments`/`kwargs`/`parameters`/`filter`/`filters`/`search`/`options`/`input`/`variables`/
+/// `form`/`formData`/`formBody`/`bodyJson`/`jsonBody`/`request`/`queryParams`/`requestParams`/
+/// `urlParams`/`searchParams`). Skips GUI/browser-automation tools and `cmd`/`command`/`target`/
+/// `selector`/`path`/`file` values so GUI args never mask p=2 GUI loop detection (#193-#243).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const VALUE_SCANNED_PARAMS: [&str; 31] = [
+    const VALUE_SCANNED_CANON: [&str; 31] = [
         "url", "uri", "endpoint", "href", "link", "api", "query", "params", "body", "json",
-        "data", "payload", "args", "filter", "filters", "search", "options", "input",
-        "variables", "form", "formData", "form_data", "request", "queryParams", "query_params",
-        "requestParams", "request_params", "urlParams", "url_params", "searchParams",
-        "search_params",
+        "data", "payload", "payloads", "args", "arguments", "kwargs", "parameters", "filter",
+        "filters", "search", "options", "input", "variables", "form", "formdata", "formbody",
+        "bodyjson", "jsonbody", "request", "queryparams", "requestparams",
     ];
+    let is_scanned_container = |name: &str| {
+        let canon: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        VALUE_SCANNED_CANON.contains(&canon.as_str())
+            || matches!(canon.as_str(), "urlparams" | "searchparams")
+    };
     let mut pos = 0usize;
     let mut skip_gui_params = false;
     while let Some((ts, _)) = find_next_dsml_tag(dsml, pos, false) {
@@ -6821,7 +6984,7 @@ fn has_paging_call_context(dsml: &str) -> bool {
                     .map(|rel| t.header_end + rel)
                     .unwrap_or(close_end);
                 if !skip_gui_params
-                    && VALUE_SCANNED_PARAMS.iter().any(|p| nm.eq_ignore_ascii_case(p))
+                    && is_scanned_container(&nm)
                     && value_has_paging_key(&dsml[t.header_end..val_end])
                 {
                     return true;
@@ -6856,6 +7019,46 @@ fn single_dsml_tool_name(dsml: &str) -> Option<String> {
         }
     }
     found
+}
+
+/// Extracts a canonical `(tool_name, normalized_intent_label)` signature from a single-tool DSML
+/// call when it carries a descriptive summary parameter (`description`, `toolSummary`, `summary`,
+/// `title`, `explanation`, `reason`, `purpose`) of at least 12 bytes. Used ONLY for multi-step
+/// periodic `p >= 2` intent cycles (`A -> B -> C -> D -> A -> B -> C -> D`) so slightly rephrased
+/// shell scripts cycling through the exact same diagnostic intents cannot burn 20+ minutes.
+fn extract_dsml_intent_sig(dsml: &str) -> String {
+    let Some(tool_name) = single_dsml_tool_name(dsml) else {
+        return String::new();
+    };
+    const INTENT_KEYS: [&str; 8] = [
+        "toolsummary",
+        "tool_summary",
+        "description",
+        "summary",
+        "title",
+        "explanation",
+        "reason",
+        "purpose",
+    ];
+    let mut pos = 0usize;
+    while let Some((ts, _)) = find_next_dsml_tag(dsml, pos, false) {
+        let Some(t) = dsml_tag_at(dsml, ts) else { break };
+        pos = t.header_end;
+        if !t.is_close && is_param_alias(&t.word) {
+            if let Some(pname) = extract_xml_attr(&t.header, "name") {
+                let p_low = pname.to_ascii_lowercase();
+                if INTENT_KEYS.contains(&p_low.as_str()) {
+                    if let Some((cs, _)) = find_next_dsml_tag(dsml, t.header_end, true) {
+                        let raw_val = dsml[t.header_end..cs].trim();
+                        if raw_val.len() >= 12 {
+                            return format!("{tool_name}::{}", normalize_loop_sig(raw_val));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 /// Detects cross-turn cyclic agent stagnation (both repeating tool calls with exact or
@@ -7414,6 +7617,129 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 }
             }
         }
+
+        // 5. Multi-step periodic & relapse intent-cycle detector (`p = 2..=6`, strictly requiring
+        //    >=2 distinct non-empty intent labels so p=1 generic summaries like "Run tests" NEVER
+        //    false-positive): catches `A -> B -> C -> D` diagnostic loops even when the underlying
+        //    shell script is slightly rephrased between cycles while repeating identical tool intents.
+        let intents: Vec<String> = rev_sigs
+            .iter()
+            .map(|t| if t.0.starts_with("TXT:") { String::new() } else { extract_dsml_intent_sig(t.1) })
+            .collect();
+        for p in 2..=6usize {
+            let pivot_cyc = if p == 2 { 3usize } else { 2usize };
+            let break_cyc = if p == 2 { 5usize } else { 3usize };
+            if n < p * pivot_cyc {
+                continue;
+            }
+            if intents[n - p..n].iter().any(String::is_empty) {
+                continue;
+            }
+            // Fundamental period check (requires >=2 distinct intents so p=1 never maps here).
+            let mut distinct: Vec<&str> = Vec::new();
+            for s in &intents[n - p..n] {
+                if !distinct.contains(&s.as_str()) {
+                    distinct.push(s.as_str());
+                }
+            }
+            if distinct.len() < 2 {
+                continue;
+            }
+            if (1..p).any(|d| p % d == 0 && (0..p - d).all(|i| intents[n - p + i] == intents[n - p + i + d])) {
+                continue;
+            }
+            let mut matched = 0usize;
+            while n > p + matched
+                && !intents[n - 1 - p - matched].is_empty()
+                && intents[n - 1 - matched] == intents[n - 1 - p - matched]
+            {
+                matched += 1;
+            }
+            let cycles = matched / p + 1;
+            if cycles >= pivot_cyc {
+                let tail_start = n - p - matched;
+                let any_paging = rev_sigs[tail_start..n].iter().any(|t| has_paging_call_context(t.1));
+                let all_ok_prog = rev_sigs[tail_start..n].iter().all(|t| t.2 && t.7 && !t.3 && !t.4);
+                if !any_paging && !all_ok_prog {
+                    let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|t| t.1).collect();
+                    let tools = summarize_dsml_tool_names(&raw_tail);
+                    return if cycles >= break_cyc {
+                        CrossTurnLoopAction::Break { period: p, cycles, tools }
+                    } else {
+                        CrossTurnLoopAction::Pivot { period: p, cycles, tools }
+                    };
+                }
+            }
+        }
+        // Shuffled/relapse intent window (mirrors Section 2 for `<=4` recurring intents across 10/12
+        // tool turns, tolerating 1 outlier call such as a Pivot-tweaked step before relapsing).
+        let intent_tools: Vec<(usize, &str)> = rev_sigs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.0.starts_with("TXT:"))
+            .map(|(i, _)| (i, intents[i].as_str()))
+            .collect();
+        let itn = intent_tools.len();
+        for (win, is_break) in [(12usize, true), (10usize, false)] {
+            if itn < win {
+                continue;
+            }
+            let slice = &intent_tools[itn - win..itn];
+            let last_int = slice[win - 1].1;
+            if last_int.is_empty() {
+                continue;
+            }
+            let mut uniq: Vec<(&str, usize)> = Vec::new();
+            for &(_, s) in slice {
+                if s.is_empty() {
+                    continue;
+                }
+                if let Some(e) = uniq.iter_mut().find(|(u, _)| *u == s) {
+                    e.1 += 1;
+                } else {
+                    uniq.push((s, 1));
+                }
+            }
+            if uniq.len() < 2 {
+                continue;
+            }
+            uniq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            let top4_hits: usize = uniq.iter().take(4).map(|(_, c)| *c).sum();
+            let last_cnt = uniq.iter().find(|(u, _)| *u == last_int).map(|(_, c)| *c).unwrap_or(0);
+            let tail_run_start = (0..win)
+                .rev()
+                .take_while(|&i| slice[i].1 == last_int)
+                .last()
+                .unwrap_or(win - 1);
+            let last_interleaved_recur = slice[..tail_run_start].iter().any(|&(_, s)| s == last_int);
+            let min_last_cnt = if is_break { 3usize } else { 2usize };
+            let tail4_repeated_cnt = slice[win - 4..]
+                .iter()
+                .filter(|&&(_, s)| !s.is_empty() && uniq.iter().any(|(u, cnt)| *u == s && *cnt >= 2))
+                .count();
+            if top4_hits >= win - 1
+                && last_interleaved_recur
+                && last_cnt >= min_last_cnt
+                && tail4_repeated_cnt >= 3
+            {
+                let any_paging = slice.iter().any(|&(idx, _)| has_paging_call_context(rev_sigs[idx].1));
+                let all_ok_prog = slice.iter().all(|&(idx, _)| {
+                    let t = &rev_sigs[idx];
+                    t.2 && t.7 && !t.3 && !t.4
+                });
+                if !any_paging && !all_ok_prog {
+                    let p = uniq.len().min(4).max(2);
+                    let cycles = win / p;
+                    let raw_tail: Vec<&str> = slice.iter().map(|&(idx, _)| rev_sigs[idx].1).collect();
+                    let tools = summarize_dsml_tool_names(&raw_tail);
+                    return if is_break {
+                        CrossTurnLoopAction::Break { period: p, cycles, tools }
+                    } else {
+                        CrossTurnLoopAction::Pivot { period: p, cycles, tools }
+                    };
+                }
+            }
+        }
     }
     CrossTurnLoopAction::None
 }
@@ -7447,8 +7773,8 @@ fn needs_greedy_copy_lock_stabilize(messages: &[ChatMessage]) -> bool {
     if !saw_tool_or_auto {
         return false;
     }
-    // (sig, failed, out_sig, out_skel, has_prog)
-    let mut rev: Vec<(String, bool, String, String, bool)> = Vec::with_capacity(12);
+    // (sig, intent_sig, failed, out_sig, out_skel, has_prog)
+    let mut rev: Vec<(String, String, bool, String, String, bool)> = Vec::with_capacity(12);
     let mut p_fail = false;
     let mut p_sig = String::new();
     let mut p_skel = String::new();
@@ -7498,7 +7824,7 @@ fn needs_greedy_copy_lock_stabilize(messages: &[ChatMessage]) -> bool {
                 let Some(dsml) = m.dsml_calls.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                     break;
                 };
-                rev.push((normalize_loop_sig(dsml), fail, osig, oskel, prog));
+                rev.push((normalize_loop_sig(dsml), extract_dsml_intent_sig(dsml), fail, osig, oskel, prog));
                 if rev.len() >= 10 {
                     break;
                 }
@@ -7513,12 +7839,30 @@ fn needs_greedy_copy_lock_stabilize(messages: &[ChatMessage]) -> bool {
     let prev = &rev[1];
     // Immediate 2-in-a-row exact repeat on a failing or unchanged-output call.
     if last.0 == prev.0 {
-        let same_out = last.2.is_empty()
-            || prev.2.is_empty()
-            || last.2 == prev.2
-            || (last.3 == prev.3 && !last.4 && !prev.4);
-        if last.1 || prev.1 || same_out {
+        let same_out = last.3.is_empty()
+            || prev.3.is_empty()
+            || last.3 == prev.3
+            || (last.4 == prev.4 && !last.5 && !prev.5);
+        if last.2 || prev.2 || same_out {
             return true;
+        }
+    }
+    // Immediate onset of a p=2..4 cycle (`A -> B -> C -> D -> A` by exact call OR non-empty
+    // intent label) on failing or unchanged output — breaks the cycle before Cycle 2 finishes!
+    for lag in 2..=4usize {
+        if lag < rev.len() {
+            let prior = &rev[lag];
+            let exact_hit = last.0 == prior.0;
+            let intent_hit = !last.1.is_empty() && last.1 == prior.1 && rev[1..lag].iter().any(|t| t.1 != last.1);
+            if exact_hit || intent_hit {
+                let same_out = last.3.is_empty()
+                    || prior.3.is_empty()
+                    || last.3 == prior.3
+                    || (last.4 == prior.4 && !last.5 && !prior.5);
+                if last.2 || prior.2 || same_out {
+                    return true;
+                }
+            }
         }
     }
     // Relapse into a recent p=2..4 exact call when the last 10 turns already contain a repeat.
@@ -7551,19 +7895,25 @@ fn apply_cross_turn_tool_loop_guard(
     let action = detect_cross_turn_tool_loop(messages);
     match &action {
         CrossTurnLoopAction::None => {
-            if !params.thinking
-                && params.temperature < 0.20
+            if params.temperature < 0.20
                 && params.max_tokens >= 128
                 && !params.json_strict
                 && needs_greedy_copy_lock_stabilize(messages)
             {
-                for m in messages.iter_mut() {
-                    if m.role == "assistant" {
-                        m.reasoning_content = None;
+                if !params.thinking {
+                    for m in messages.iter_mut() {
+                        if m.role == "assistant" {
+                            m.reasoning_content = None;
+                        }
                     }
+                    params.thinking = true;
+                    params.min_think_tokens = 16;
+                    params.explicit_think_budget = Some((params.max_tokens / 4).clamp(64, 256));
+                } else if params.explicit_think_budget.is_none() {
+                    // Greedy thinking copy-lock (`thinking=true, T=0.0` burning 6143 tok x 6 identical
+                    // tool calls): diversify temperature and bound thinking before it spirals.
+                    params.explicit_think_budget = Some((params.max_tokens / 3).clamp(128, 1024));
                 }
-                params.thinking = true;
-                params.explicit_think_budget = Some((params.max_tokens / 4).clamp(64, 256));
                 params.temperature = 0.45;
                 if params.top_p < 0.95 {
                     params.top_p = 0.95;
@@ -7573,7 +7923,8 @@ fn apply_cross_turn_tool_loop_guard(
                 }
                 LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.set("stabilize"));
                 eprintln!(
-                    "[WenFeng CrossTurnLoopGuard] stage=stabilize micro_think=true budget={} temp=0.45",
+                    "[WenFeng CrossTurnLoopGuard] stage=stabilize micro_think=true min_think={} budget={} temp=0.45",
+                    params.min_think_tokens,
                     params.explicit_think_budget.unwrap_or(0)
                 );
             } else {
@@ -7612,9 +7963,14 @@ fn apply_cross_turn_tool_loop_guard(
                     }
                 }
                 params.thinking = true;
+                params.min_think_tokens = 16;
                 params.explicit_think_budget = Some((params.max_tokens / 3).clamp(64, 512));
             } else if params.thinking && params.explicit_think_budget.is_none() && params.max_tokens >= 128 {
+                params.min_think_tokens = 16;
                 params.explicit_think_budget = Some((params.max_tokens / 2).clamp(128, 512));
+            }
+            if *has_tools && !params.json_strict && params.max_tokens >= 128 {
+                params.force_tool_after_think = true;
             }
             if params.temperature < 0.75 {
                 params.temperature = 0.75;
@@ -7629,8 +7985,8 @@ fn apply_cross_turn_tool_loop_guard(
             metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
             metrics.guard_loop_triggers_request.fetch_add(1, Ordering::Relaxed);
             eprintln!(
-                "[WenFeng CrossTurnLoopGuard] stage=pivot period={period} cycles={cycles} tools={tools} micro_think={}",
-                params.thinking
+                "[WenFeng CrossTurnLoopGuard] stage=pivot period={period} cycles={cycles} tools={tools} micro_think={} min_think={} force_tool={}",
+                params.thinking, params.min_think_tokens, params.force_tool_after_think
             );
         }
         CrossTurnLoopAction::Break { period, cycles, tools } => {
@@ -11691,6 +12047,7 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
         cancel,
         out_tx,
         json_fsm: None,
+        pivot_mask: None,
         prefill_only_state: true,
         plugin: PluginBinding::default(),
         has_tools: false,
@@ -12858,6 +13215,7 @@ fn create_resident_state_from_tokens(
             cancel,
             out_tx,
             json_fsm: None,
+            pivot_mask: None,
             prefill_only_state: true,
             plugin,
             has_tools: false,
@@ -18980,5 +19338,252 @@ mod tests {
             panic!("expected backtick CN invoke parse");
         };
         assert_eq!(out2.residual_content.as_deref(), Some("Checking now."));
+    }
+
+    #[test]
+    fn test_p4_rephrased_intent_cycle_time_context_and_structural_pivot_enforcement() {
+        let intents = [
+            "Check local browser automation packages and Node version",
+            "Check local browser automation availability for UI verification",
+            "Check browser automation packages in existing local projects",
+            "Check existing browser test dependencies in local projects",
+        ];
+        // Build 3 cycles where the shell command varies slightly every cycle (defeating exact &
+        // digit-folded signatures) AND `[上下文注入 · time-context]` appears mid-cycle!
+        let mut msgs = vec![ChatMessage::text("user", "Verify local UI automation setup and finish all tasks.")];
+        for cyc in 0..3usize {
+            for (step, intent) in intents.iter().enumerate() {
+                if cyc == 1 && step == 3 {
+                    msgs.push(ChatMessage::text("user", "[上下文注入 · time-context] 2027-01-01 00:15:00"));
+                }
+                let mut a = ChatMessage::text("assistant", "");
+                let varied_cmd = match cyc {
+                    0 => format!("node -v && npm ls --depth=0 # s{step}"),
+                    1 => format!("node --version; pnpm list --depth 0 # alt{step}"),
+                    _ => format!("which node; Get-ChildItem package.json # check{step}"),
+                };
+                a.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"CommandLine\" string=\"true\">{varied_cmd}</｜DSML｜ parameter><｜DSML｜ parameter name=\"toolSummary\" string=\"true\">{intent}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                msgs.push(a);
+                msgs.push(ChatMessage::text("tool", format!("exit code 0\nv22.12.{cyc}\nnone")));
+            }
+            if cyc == 0 {
+                assert_eq!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::None);
+            } else if cyc == 1 {
+                // At 2 full cycles (8 calls, surviving mid-cycle time-context injection): Pivot!
+                let mut p = SamplingParams::normalized(
+                    0.0, 1.0, 0, None, 4096, false, None, None, Vec::new(),
+                    &wenfeng_guard::ThinkingGuardConfig::default(),
+                );
+                p.has_tools = true;
+                let mut ht = true;
+                let mut m2 = msgs.clone();
+                let act = apply_cross_turn_tool_loop_guard(&mut m2, &mut ht, &mut p, &crate::scheduler::ServerMetrics::default());
+                assert!(matches!(act, CrossTurnLoopAction::Pivot { period: 4, cycles: 2, .. }), "got {act:?}");
+                assert!(ht && p.has_tools, "Pivot must keep tools active");
+                assert_eq!(p.min_think_tokens, 16, "Pivot must prevent thk=0 escape");
+                assert!(p.force_tool_after_think, "Pivot must structurally force post-</think> DSML tool opener");
+            }
+        }
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::Break { period: 4, cycles: 3, .. }),
+            "3 full rephrased p=4 intent cycles must Break"
+        );
+
+        // Turn 5 onset (`A -> B -> C -> D -> A`) triggers early stabilize for BOTH thinking=false
+        // AND greedy thinking=true (T=0.0) sessions!
+        let mut onset = vec![ChatMessage::text("user", "Inspect browser packages.")];
+        for step in 0..5usize {
+            let intent = intents[step % 4];
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"CommandLine\" string=\"true\">cmd_{step}</｜DSML｜ parameter><｜DSML｜ parameter name=\"toolSummary\" string=\"true\">{intent}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            onset.push(a);
+            onset.push(ChatMessage::text("tool", "exit code 0\nnone"));
+        }
+        let mut p_nothk = SamplingParams::normalized(
+            0.0, 1.0, 0, None, 4096, false, None, None, Vec::new(),
+            &wenfeng_guard::ThinkingGuardConfig::default(),
+        );
+        p_nothk.has_tools = true;
+        let mut ht1 = true;
+        let mut o1 = onset.clone();
+        let _ = apply_cross_turn_tool_loop_guard(&mut o1, &mut ht1, &mut p_nothk, &crate::scheduler::ServerMetrics::default());
+        assert!(p_nothk.thinking && p_nothk.min_think_tokens == 16 && (p_nothk.temperature - 0.45).abs() < 1e-5);
+
+        let mut p_thk = SamplingParams::normalized(
+            0.0, 1.0, 0, None, 4096, true, None, None, Vec::new(),
+            &wenfeng_guard::ThinkingGuardConfig::default(),
+        );
+        p_thk.has_tools = true;
+        let mut ht2 = true;
+        let mut o2 = onset.clone();
+        let _ = apply_cross_turn_tool_loop_guard(&mut o2, &mut ht2, &mut p_thk, &crate::scheduler::ServerMetrics::default());
+        assert!((p_thk.temperature - 0.45).abs() < 1e-5 && p_thk.explicit_think_budget == Some(1024));
+
+        // False-positive guard: single generic p=1 toolSummary ("Run unit tests") on distinct
+        // commands with distinct outputs must NEVER trip Section 5!
+        let mut p1_generic = vec![ChatMessage::text("user", "Run all tests.")];
+        for i in 0..8usize {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"CommandLine\" string=\"true\">cargo test module_{i}</｜DSML｜ parameter><｜DSML｜ parameter name=\"toolSummary\" string=\"true\">Run workspace unit test suite</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            p1_generic.push(a);
+            p1_generic.push(ChatMessage::text("tool", format!("exit code 0\nmodule_{i} passed ({i}/8)")));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&p1_generic), CrossTurnLoopAction::None);
+    }
+
+    #[test]
+    fn test_guard_whitespace_after_query_separator() {
+        // #237: whitespace between a query separator (?/&/;) and the bare first key is still a boundary.
+        for value in [
+            "? page=2",
+            "?  page=2",
+            "sort=asc& page=2",
+            "sort=asc; page=2",
+            " page=2",
+            "\npage=2",
+            "\tpage=2",
+            "?page=2",
+            "?  afterCursor=c2",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">{value}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "expected paging context for params={value:?}");
+        }
+        // Non-paging prose, metadata, and cmd values must remain negative.
+        for dsml in [
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">set page=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">note: page=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">pageCount=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{\"pageCount\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\">curl \"https://x? page=2\"</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ] {
+            assert!(!has_paging_call_context(dsml), "unexpected paging context for {dsml}");
+        }
+        // End-to-end p=2 paging loop with "? page=k" must stay exempt from Break.
+        let mut msgs = vec![ChatMessage::text("user", "Fetch pages and inspect images.")];
+        for k in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">? page={k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            msgs.push(a1);
+            msgs.push(ChatMessage::text("tool", format!("Page {k}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\">/tmp/p.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".to_string(),
+            );
+            msgs.push(a2);
+            msgs.push(ChatMessage::text("tool", "ok"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::None);
+
+        // #239: camelCase / snake_case paging compounds + keyset/token pairs & strict negatives.
+        for key in [
+            "prevPageToken", "lastPageToken", "firstPageToken", "pageCursor", "nextPageCursor",
+            "prevPageCursor", "itemOffset", "recordOffset", "endOffset", "minOffset", "maxOffset",
+            "byteOffset", "lastOffset", "pageStart", "pageEnd", "pageFrom", "pageTo", "cursorFrom",
+            "cursorTo", "afterKey", "after_key", "beforeKey", "before_key", "firstKey", "first_key",
+            "fromKey", "from_key", "toKey", "to_key", "prevToken", "prev_token",
+        ] {
+            assert!(is_paging_identifier(key, true), "expected paging identifier: {key}");
+        }
+        for neg in [
+            "pageCount", "totalPages", "startAt", "endAt", "pageId", "fromId", "nextFrom",
+            "last", "first", "top", "webpage", "pageTitle", "pageUrl",
+        ] {
+            assert!(!is_paging_identifier(neg, true), "non-paging identifier matched: {neg}");
+        }
+
+        // #243 & #237: snake_case keys, spaced `=`, YAML `k: v`, and long flags inside values.
+        for val in [
+            "next_page_token=tok2",
+            "start_cursor=c2",
+            "item_offset=20",
+            "page_size=50",
+            "current_page=3",
+            "page_start=10",
+            "after_page=2",
+            "page = 2",
+            "page: 2",
+            "next_page_token: tok2",
+            "{\"next_page_token\": \"tok2\"}",
+            "--page-size=10",
+            "--next-page-token 2",
+            "--item-offset 2",
+        ] {
+            assert!(value_has_paging_key(val), "expected value paging key: {val:?}");
+        }
+        for neg_val in [
+            "http://example.com/status",
+            "pageCount: 2",
+            "page_id=99",
+            "set page = 2",
+        ] {
+            assert!(!value_has_paging_key(neg_val), "unexpected value paging key: {neg_val:?}");
+        }
+
+        // #240: extra paging containers (`arguments`, `kwargs`, `parameters`, `payloads`, `body_json`, `jsonBody`, `formBody`).
+        for container in [
+            "arguments", "kwargs", "parameters", "payloads", "body_json", "json_body", "jsonBody",
+            "formBody", "form_body",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\">{{\"page\":2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "expected container scan: {container}");
+        }
+        for skipped in ["metadata", "context", "config", "headers"] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{skipped}\">{{\"page\":2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(!has_paging_call_context(&dsml), "container should stay unscanned: {skipped}");
+        }
+
+        // #241: numeric default-config prose stays neutral; operational timeouts stay real events.
+        for doc in [
+            "timed out: default 30s timeout.",
+            "timed out: the default 30s timeout.",
+            "timed out: default 60s timeout.",
+            "timed out: default timeout 30s.",
+            "timed out: default timeout 60s.",
+            "timed out: default value is 30s.",
+            "timed out: defaults are 30s.",
+            "timed out: default retry is 3.",
+            "timed out: default limit 20 items.",
+        ] {
+            assert!(timeout_head_is_prose(doc), "default-config prose misclassified: {doc}");
+        }
+        for ev in [
+            "timed out: default timeout exceeded",
+            "timed out: default gateway unreachable",
+            "timed out: retrying",
+        ] {
+            assert!(!timeout_head_is_prose(ev), "real timeout event misclassified: {ev}");
+        }
+
+        // #242: browser_* automation tools recognized structurally while browser_fetch/search stay non-GUI.
+        for tool in [
+            "browser_back", "browser_forward", "browser_reload", "browser_close", "browser_wait",
+            "browser_evaluate", "browser_snapshot", "browser_fill_form", "browser_check",
+            "browser_uncheck", "browser_upload_file", "browser_download_file", "browser_new_tab",
+            "browser_switch_tab", "browser_close_tab", "browser_tab", "browser_open_tab",
+            "browser_send_keys", "browser_type_text", "browser_wheel",
+        ] {
+            assert!(is_gui_action_tool(tool), "expected browser GUI tool: {tool}");
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\">tab-1</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(!has_paging_call_context(&dsml), "GUI tool masked by page arg: {tool}");
+        }
+        for non_gui in ["browser_fetch", "browser_search", "browser_query", "browser_api", "browser_request"] {
+            assert!(!is_gui_action_tool(non_gui), "data tool misclassified as GUI: {non_gui}");
+        }
     }
 }

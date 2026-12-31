@@ -603,6 +603,12 @@ pub struct SamplingParams {
     pub confidence_audit: bool,
     /// Enable runaway / n-gram loop circuit breaker (mapped to standard OpenAI `finish_reason`).
     pub loop_guard: bool,
+    /// Minimum `<think>` tokens before `</think>`/`<EOS>` are allowed (set only on loop-guard
+    /// `stabilize`/`pivot` turns to prevent `thk=0` copy-head relapses; 0 on normal traffic).
+    pub min_think_tokens: u32,
+    /// Structurally force the native DSML tool-call opener immediately after `</think>` closes
+    /// (set only on loop-guard `Pivot` turns with active tools so mid-task agents never stop early).
+    pub force_tool_after_think: bool,
 }
 
 impl SamplingParams {
@@ -641,6 +647,8 @@ impl SamplingParams {
             priority: RequestPriority::Interactive,
             confidence_audit: false,
             loop_guard: true,
+            min_think_tokens: 0,
+            force_tool_after_think: false,
         }
     }
 }

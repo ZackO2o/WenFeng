@@ -517,7 +517,9 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
     __nv_bfloat16* __restrict__ tap_out = nullptr, // [tap_cap, 3, 5120] (nullable: fused D-Spark tap before L37/38/39!)
     int tap_m_off = 0,
     int tap_n = 0,
-    int tap_slot = 0
+    int tap_slot = 0,
+    uint8_t* __restrict__ x_nv4 = nullptr,         // [M, 2560] optional fused NVFP4
+    uint8_t* __restrict__ x_sc4 = nullptr          // [M, 320]  optional fused UE4M3
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -667,7 +669,29 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
     }
     __syncthreads();
 
-    if ((x_fp8 && x_sc) || x_f16) {
+    if (x_nv4 && x_sc4 && !x_fp8 && !x_f16) {
+        uint8_t* xq4 = x_nv4 + static_cast<size_t>(m) * (kNH >> 1);
+        uint8_t* xs4 = x_sc4 + static_cast<size_t>(m) * (kNH >> 4);
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int b = wid + it * 20;
+            const float v = __bfloat162float(sm_x[b * 32 + lane]);
+            float am4 = fabsf(v);
+            am4 = fmaxf(am4, __shfl_xor_sync(0xFFFFFFFFu, am4, 8));
+            am4 = fmaxf(am4, __shfl_xor_sync(0xFFFFFFFFu, am4, 4));
+            am4 = fmaxf(am4, __shfl_xor_sync(0xFFFFFFFFu, am4, 2));
+            am4 = fmaxf(am4, __shfl_xor_sync(0xFFFFFFFFu, am4, 1));
+            float inv4 = 0.0f;
+            const uint8_t sf4 = ntc_f32_to_ue4m3_sf_hw(am4, inv4);
+            const float v_odd = __shfl_down_sync(0xFFFFFFFFu, v, 1);
+            if ((lane & 1) == 0) {
+                const int b16 = b * 2 + (lane >> 4);
+                const int p8  = (lane & 15) >> 1;
+                xq4[static_cast<size_t>(b16) * 8ULL + p8] = ntc_f32x2_to_e2m1x2_hw(v * inv4, v_odd * inv4);
+                if ((lane & 15) == 0) xs4[b16] = sf4;
+            }
+        }
+    } else if ((x_fp8 && x_sc) || x_f16) {
         __nv_fp8_e4m3* xq = x_fp8 ? (x_fp8 + row_off) : nullptr;
         uint8_t* xs       = x_sc  ? (x_sc  + static_cast<size_t>(m) * (kNH >> 5)) : nullptr;
         __half*  xh       = x_f16 ? (x_f16 + row_off) : nullptr;

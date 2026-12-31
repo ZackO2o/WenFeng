@@ -1524,6 +1524,90 @@ fn interactive_decode_burst_size() -> usize {
         .unwrap_or(INTERACTIVE_DECODE_BURST)
 }
 
+/// Lightweight structural mask used ONLY on `CrossTurnLoopGuard` `stabilize`/`pivot` turns
+/// (zero overhead on normal traffic):
+/// 1) During `<think>`, masks out `TOKEN_THINK_END` and `TOKEN_EOS` for the first `min_think_tokens`
+///    tokens so a `thinking=false -> true` copy-head lock cannot escape at `thk=0`.
+/// 2) Right after `</think>` closes (when `post_think_prefix` is non-empty on `Pivot` turns),
+///    forces the canonical DSML tool opener (`<｜DSML｜ calls>\n<｜DSML｜ invoke name="`) token-by-token
+///    so the model executes its new tool call instead of stopping mid-task with plain prose + EOS.
+#[derive(Debug, Clone)]
+pub struct ToolPivotMask {
+    pub min_think_tokens: u32,
+    pub post_think_prefix: Vec<i32>,
+    pub prefix_cursor: usize,
+}
+
+impl ToolPivotMask {
+    #[inline]
+    pub fn new(min_think_tokens: u32, post_think_prefix: Vec<i32>) -> Self {
+        Self {
+            min_think_tokens,
+            post_think_prefix,
+            prefix_cursor: 0,
+        }
+    }
+
+    #[inline]
+    pub fn needs_mask_now(&self, in_thinking: bool, thinking_tokens: u32) -> bool {
+        if in_thinking {
+            thinking_tokens < self.min_think_tokens
+        } else {
+            self.prefix_cursor < self.post_think_prefix.len()
+        }
+    }
+
+    #[inline]
+    pub fn has_pending_prefix(&self) -> bool {
+        self.prefix_cursor < self.post_think_prefix.len()
+    }
+
+    pub fn build_mask_words(
+        &self,
+        in_thinking: bool,
+        thinking_tokens: u32,
+        vocab: &JsonVocabTable,
+    ) -> Vec<u32> {
+        let n_words = (vocab.vocab_size + 31) / 32;
+        let mut words = vec![0u32; n_words];
+        if in_thinking && thinking_tokens < self.min_think_tokens {
+            words.fill(u32::MAX);
+            for ban in [TOKEN_EOS, wenfeng_guard::TOKEN_THINK_END] {
+                if ban >= 0 {
+                    let id = ban as usize;
+                    if (id >> 5) < words.len() {
+                        words[id >> 5] &= !(1u32 << (id & 31));
+                    }
+                }
+            }
+        } else if !in_thinking && self.prefix_cursor < self.post_think_prefix.len() {
+            let forced = self.post_think_prefix[self.prefix_cursor];
+            if forced >= 0 {
+                let id = forced as usize;
+                if (id >> 5) < words.len() {
+                    words[id >> 5] |= 1u32 << (id & 31);
+                }
+            } else {
+                words.fill(u32::MAX);
+            }
+        } else {
+            words.fill(u32::MAX);
+        }
+        words
+    }
+
+    #[inline]
+    pub fn advance_committed(&mut self, tok: i32, in_thinking_after: bool) {
+        if !in_thinking_after
+            && tok != wenfeng_guard::TOKEN_THINK_END
+            && self.prefix_cursor < self.post_think_prefix.len()
+            && tok == self.post_think_prefix[self.prefix_cursor]
+        {
+            self.prefix_cursor += 1;
+        }
+    }
+}
+
 /// Returns true when the job requires attaching the GPU JSON vocabulary bitmask,
 /// including while `<think>` is open so `TOK_EOS` stays masked out.
 #[inline]
@@ -1546,6 +1630,27 @@ pub(crate) fn resolve_job_vocab_mask(
     } else {
         None
     }
+}
+
+#[inline]
+fn resolve_job_effective_mask(
+    j: &ActiveJob,
+    vocab: &JsonVocabTable,
+) -> Option<Arc<Vec<u32>>> {
+    if j.prefill_only_state {
+        return None;
+    }
+    if let Some(mask) = resolve_job_vocab_mask(false, j.json_fsm.as_ref(), vocab) {
+        return Some(mask);
+    }
+    if let Some(ref pm) = j.pivot_mask {
+        let in_t = j.lease.in_thinking();
+        let tt = j.lease.thinking_tokens();
+        if pm.needs_mask_now(in_t, tt) {
+            return Some(Arc::new(pm.build_mask_words(in_t, tt, vocab)));
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2292,6 +2397,7 @@ pub struct GpuJob {
     pub cancel: Arc<AtomicBool>,
     pub out_tx: Sender<GpuTokenEvent>,
     pub json_fsm: Option<JsonGrammarFsm>,
+    pub pivot_mask: Option<ToolPivotMask>,
     pub prefill_only_state: bool,
     pub plugin: PluginBinding,
     pub has_tools: bool,
@@ -2334,6 +2440,7 @@ struct ActiveJob {
     cancel: Arc<AtomicBool>,
     out_tx: Sender<GpuTokenEvent>,
     json_fsm: Option<JsonGrammarFsm>,
+    pivot_mask: Option<ToolPivotMask>,
     force_masked_next_step: bool,
     prefill_only_state: bool,
     exact_replay_snap_id: Option<i32>,
@@ -2458,6 +2565,24 @@ impl ActiveJob {
             self.glp_json_depth = self.glp_json_depth.saturating_sub(1);
         }
     }
+    #[inline]
+    fn needs_vocab_mask_now(&self) -> bool {
+        if self.prefill_only_state {
+            return false;
+        }
+        if should_attach_json_vocab_mask(false, self.json_fsm.as_ref()) {
+            return true;
+        }
+        self.pivot_mask.as_ref().is_some_and(|pm| {
+            pm.needs_mask_now(self.lease.in_thinking(), self.lease.thinking_tokens())
+        })
+    }
+
+    #[inline]
+    fn has_pending_pivot_prefix(&self) -> bool {
+        self.pivot_mask.as_ref().is_some_and(ToolPivotMask::has_pending_prefix)
+    }
+
     fn next_sample_cfg(&mut self) -> SlotSampleCfg {
         let cfg = self.sample_cfg;
         self.sample_cfg.seed = self.sample_cfg.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -2618,6 +2743,7 @@ pub fn spawn_gpu_coordinator(
             .clamp(0, 500);
         let c1_max_k: usize = 11;
         let chain2_enabled: bool = std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0");
+        let spec_blk7_on: bool = std::env::var("WENFENG_SPEC_BLK7").as_deref() == Ok("1");
         let sp4_interleave_on: bool = std::env::var("WENFENG_SP4_INTERLEAVE").as_deref() != Ok("0");
         let sp4_interleave_min_rem: usize = std::env::var("WENFENG_INTERLEAVE_MIN_REM")
             .ok()
@@ -3109,7 +3235,7 @@ pub fn spawn_gpu_coordinator(
                             rem: j.prompt_len.saturating_sub(j.prefill_cursor),
                             fork_snap_pos: j.fork_snap_pos,
                             has_vision: !j.vision_spans.is_empty(),
-                            has_json_fsm: j.json_fsm.is_some(),
+                            has_json_fsm: j.json_fsm.is_some() || j.pivot_mask.is_some(),
                             prefill_only_state: j.prefill_only_state,
                             needs_sys_split: j.sys_prefix_split_pos >= PREFIX_BLOCK_TOKENS
                                 && j.sys_prefix_split_pos < j.prefix_target
@@ -3612,8 +3738,7 @@ pub fn spawn_gpu_coordinator(
                         }
                     }
                 }
-                let use_json_mask = is_last_chunk
-                    && should_attach_json_vocab_mask(job.prefill_only_state, job.json_fsm.as_ref());
+                let use_json_mask = is_last_chunk && job.needs_vocab_mask_now();
                 let job_slot_id = job.slot_id;
                 let (job_egid, job_egal) = job.effective_glp();
                 if vis_err.is_none() {
@@ -3632,8 +3757,7 @@ pub fn spawn_gpu_coordinator(
                 }
                 let do_interleave = want_sp4_interleave && !use_json_mask && vis_err.is_none() && m >= 8192 && (m & 3) == 0;
                 if use_json_mask && vis_err.is_none() {
-                    if let Some(ref fsm) = job.json_fsm {
-                        let mask = fsm.build_mask_words(&json_vocab);
+                    if let Some(mask) = resolve_job_effective_mask(job, &json_vocab) {
                         if let Err(e) = engine.set_vocab_mask_head(Some(&mask)) {
                             exit_if_fatal_cluster_err("prefill_set_vocab_mask", &e);
                             vis_err = Some(e);
@@ -3879,6 +4003,10 @@ pub fn spawn_gpu_coordinator(
                                 if let Some(ref mut fsm) = job.json_fsm {
                                     fsm.advance_committed(first_tok, &json_vocab);
                                 }
+                                let in_t_after = job.lease.in_thinking();
+                                if let Some(ref mut pm) = job.pivot_mask {
+                                    pm.advance_committed(first_tok, in_t_after);
+                                }
                                 if (!job.ignore_eos && first_tok == TOKEN_EOS) || job.max_tokens == 0 {
                                     let _ = job.out_tx.send(GpuTokenEvent::Done);
                                     active.remove(pidx);
@@ -4031,6 +4159,7 @@ pub fn spawn_gpu_coordinator(
                     && {
                         let j = &active[dec_indices[0]];
                         should_attach_json_vocab_mask(j.prefill_only_state, j.json_fsm.as_ref())
+                            && j.pivot_mask.is_none()
                             && (j.sample_cfg.temperature <= 0.0 || j.sample_cfg.top_k == 1)
                             && !j.force_masked_next_step
                             && j.history.len() >= 2
@@ -4039,9 +4168,7 @@ pub fn spawn_gpu_coordinator(
                 let mut normal_dec = Vec::with_capacity(dec_indices.len());
                 let mut json_slot_ids: Vec<i32> = Vec::new();
                 for &idx in &dec_indices {
-                    if !single_greedy_json_spec
-                        && should_attach_json_vocab_mask(active[idx].prefill_only_state, active[idx].json_fsm.as_ref())
-                    {
+                    if !single_greedy_json_spec && active[idx].needs_vocab_mask_now() {
                         json_slot_ids.push(active[idx].slot_id);
                     } else {
                         normal_dec.push(idx);
@@ -4112,7 +4239,9 @@ pub fn spawn_gpu_coordinator(
                             let mut used_ngram_skip = false;
                             let mut used_fsm_forced = false;
                             let mut sm_feedback: Option<(u8, u64)> = None;
-                            let want_blk = if !chain2_enabled && (active[idx].decoded < 6 || active[idx].last_spec_full_acc || active[idx].acc_ema >= 2.8) {
+                            let want_blk = if (!chain2_enabled || spec_blk7_on)
+                                && (active[idx].decoded < 6 || active[idx].last_spec_full_acc || active[idx].acc_ema >= 2.4)
+                            {
                                 7usize
                             } else {
                                 DSPARK_BLOCK_SIZE
@@ -4381,6 +4510,10 @@ pub fn spawn_gpu_coordinator(
                                                 } else {
                                                     None
                                                 };
+                                                let was_thinking = j.lease.in_thinking();
+                                                if was_thinking && tok == TOKEN_EOS && j.has_pending_pivot_prefix() {
+                                                    tok = wenfeng_guard::TOKEN_THINK_END;
+                                                }
                                                 let trig = j.lease.filter_committed_token(&mut tok, &metrics);
                                                 let _ = maybe_soft_pivot_reasoning_loop(j, &mut tok, &json_vocab, &metrics);
                                                 if let Some(ref cur_fsm) = fsm_sim {
@@ -4405,6 +4538,9 @@ pub fn spawn_gpu_coordinator(
                                                 j.decoded += 1;
                                                 if j.decoded >= j.max_tokens {
                                                     finished = true;
+                                                    break;
+                                                }
+                                                if was_thinking && !j.lease.in_thinking() && j.has_pending_pivot_prefix() {
                                                     break;
                                                 }
                                                 if k >= k_draft || tok != raw_y || tok != drafts[k] {
@@ -4965,6 +5101,10 @@ pub fn spawn_gpu_coordinator(
                                                     break;
                                                 }
                                                 let mut tok = raw_y;
+                                                let was_thinking = j.lease.in_thinking();
+                                                if was_thinking && tok == TOKEN_EOS && j.has_pending_pivot_prefix() {
+                                                    tok = wenfeng_guard::TOKEN_THINK_END;
+                                                }
                                                 let trig = j.lease.filter_committed_token(&mut tok, &metrics);
                                                 let _ = maybe_soft_pivot_reasoning_loop(j, &mut tok, &json_vocab, &metrics);
                                                 if !j.ignore_eos && tok == TOKEN_EOS {
@@ -4978,6 +5118,9 @@ pub fn spawn_gpu_coordinator(
                                                 j.decoded += 1;
                                                 if j.decoded >= j.max_tokens {
                                                     finished = true;
+                                                    break;
+                                                }
+                                                if was_thinking && !j.lease.in_thinking() && j.has_pending_pivot_prefix() {
                                                     break;
                                                 }
                                                 if k >= k_draft || tok != raw_y || tok != all_drafts[bi][k] {
@@ -5286,11 +5429,7 @@ fn run_batched_masked_decode_step(
     let mut row_gal = Vec::with_capacity(n);
 
     for &idx in json_dec {
-        let mask_arc = resolve_job_vocab_mask(
-            active[idx].prefill_only_state,
-            active[idx].json_fsm.as_ref(),
-            json_vocab,
-        );
+        let mask_arc = resolve_job_effective_mask(&active[idx], json_vocab);
         let fallback_mask;
         let mask_slice: &[u32] = match mask_arc.as_deref() {
             Some(m) => m,
@@ -5346,6 +5485,10 @@ fn run_batched_masked_decode_step(
                 j.observe_shield_token(tok, shield_vocab);
                 if let Some(ref mut fsm) = j.json_fsm {
                     fsm.advance_committed(tok, json_vocab);
+                }
+                let in_t_after = j.lease.in_thinking();
+                if let Some(ref mut pm) = j.pivot_mask {
+                    pm.advance_committed(tok, in_t_after);
                 }
                 if !j.ignore_eos && tok == TOKEN_EOS {
                     let ev = if j.loop_guard && trig == GuardTrigger::LoopDetected {
@@ -5460,12 +5603,10 @@ fn run_interleave_boundary_step(
             let r_gal = vec![egal; m];
             let _ = engine.set_batch_plugins_head(&r_lid, &r_lsc, &r_gid, &r_gal);
             let scfg = job.next_sample_cfg();
-            let use_json_mask =
-                should_attach_json_vocab_mask(job.prefill_only_state, job.json_fsm.as_ref());
+            let use_json_mask = job.needs_vocab_mask_now();
             let mut mask_err: Option<String> = None;
             if use_json_mask {
-                if let Some(ref fsm) = job.json_fsm {
-                    let mask = fsm.build_mask_words(json_vocab);
+                if let Some(mask) = resolve_job_effective_mask(job, json_vocab) {
                     if let Err(e) = engine.set_vocab_mask_head(Some(&mask)) {
                         exit_if_fatal_cluster_err("interleave_set_vocab_mask", &e);
                         mask_err = Some(e);
@@ -5502,6 +5643,10 @@ fn run_interleave_boundary_step(
                     job.observe_shield_token(first_tok, shield_vocab);
                     if let Some(ref mut fsm) = job.json_fsm {
                         fsm.advance_committed(first_tok, json_vocab);
+                    }
+                    let in_t_after = job.lease.in_thinking();
+                    if let Some(ref mut pm) = job.pivot_mask {
+                        pm.advance_committed(first_tok, in_t_after);
                     }
                     if (!job.ignore_eos && first_tok == TOKEN_EOS) || job.max_tokens == 0 {
                         let _ = job.out_tx.send(GpuTokenEvent::Done);
@@ -5579,7 +5724,7 @@ fn run_interleave_boundary_step(
     let mut normal_dec = Vec::with_capacity(dec_indices.len());
     let mut json_slot_ids: Vec<i32> = Vec::new();
     for &idx in &dec_indices {
-        if should_attach_json_vocab_mask(active[idx].prefill_only_state, active[idx].json_fsm.as_ref()) {
+        if active[idx].needs_vocab_mask_now() {
             json_slot_ids.push(active[idx].slot_id);
         } else {
             normal_dec.push(idx);
@@ -5681,6 +5826,10 @@ fn run_interleave_boundary_step(
                     break;
                 }
                 let mut tok = raw_y;
+                let was_thinking = j.lease.in_thinking();
+                if was_thinking && tok == TOKEN_EOS && j.has_pending_pivot_prefix() {
+                    tok = wenfeng_guard::TOKEN_THINK_END;
+                }
                 j.lease.filter_committed_token(&mut tok, metrics);
                 if !j.ignore_eos && tok == TOKEN_EOS {
                     finished = true;
@@ -5690,6 +5839,9 @@ fn run_interleave_boundary_step(
                 j.decoded += 1;
                 if j.decoded >= j.max_tokens {
                     finished = true;
+                    break;
+                }
+                if was_thinking && !j.lease.in_thinking() && j.has_pending_pivot_prefix() {
                     break;
                 }
                 if k >= k_draft || tok != raw_y || tok != all_drafts[bi][k] {
@@ -6090,7 +6242,10 @@ fn accept_job(
     let prompt_len = job.prompt_ids.len();
     let readonly_kv_end = job.lease.prefix_match.readonly_kv_end;
     let fork_snap_pos = job.lease.prefix_match.fork_snap_pos;
-    let exact_replay_snap_id = if job.lease.prefix_match.exact_hidden_replay && !job.prefill_only_state {
+    let exact_replay_snap_id = if job.lease.prefix_match.exact_hidden_replay
+        && !job.prefill_only_state
+        && job.pivot_mask.is_none()
+    {
         job.lease.prefix_match.swa_snap_id
     } else {
         None
@@ -6155,6 +6310,7 @@ fn accept_job(
         cancel: job.cancel,
         out_tx: job.out_tx,
         json_fsm: job.json_fsm,
+        pivot_mask: job.pivot_mask,
         force_masked_next_step: false,
         prefill_only_state: job.prefill_only_state,
         exact_replay_snap_id,
@@ -6286,6 +6442,46 @@ mod pld_tests {
             resolve_job_vocab_mask(true, Some(&fsm), &vocab).is_none(),
             "prefill_only_state jobs must not attach vocab mask"
         );
+    }
+
+    #[test]
+    fn test_tool_pivot_mask_enforces_min_think_and_post_think_prefix() {
+        use super::ToolPivotMask;
+        use crate::grammar::JsonVocabTable;
+        use wenfeng_guard::{TOKEN_EOS, TOKEN_THINK_END};
+
+        let mut pieces = vec!["a"; 128_826];
+        pieces[TOKEN_EOS as usize] = "</s>";
+        pieces[TOKEN_THINK_END as usize] = "</think>";
+        let vocab = JsonVocabTable::from_pieces(&pieces);
+
+        let mut pm = ToolPivotMask::new(16, vec![30, 128_825, 42]);
+        assert!(pm.needs_mask_now(true, 0));
+        assert!(pm.needs_mask_now(true, 15));
+        assert!(!pm.needs_mask_now(true, 16));
+
+        let m_thk = pm.build_mask_words(true, 0, &vocab);
+        assert_eq!((m_thk[TOKEN_EOS as usize >> 5] >> (TOKEN_EOS as usize & 31)) & 1, 0);
+        assert_eq!(
+            (m_thk[TOKEN_THINK_END as usize >> 5] >> (TOKEN_THINK_END as usize & 31)) & 1,
+            0
+        );
+        assert_eq!((m_thk[30 >> 5] >> (30 & 31)) & 1, 1);
+
+        // Closing </think> transitions to post-think forced prefix without advancing prefix_cursor.
+        pm.advance_committed(TOKEN_THINK_END, false);
+        assert!(pm.needs_mask_now(false, 20));
+        let m0 = pm.build_mask_words(false, 20, &vocab);
+        assert_eq!((m0[30 >> 5] >> (30 & 31)) & 1, 1);
+        assert_eq!((m0[TOKEN_EOS as usize >> 5] >> (TOKEN_EOS as usize & 31)) & 1, 0);
+        pm.advance_committed(30, false);
+        let m1 = pm.build_mask_words(false, 20, &vocab);
+        assert_eq!((m1[128_825 >> 5] >> (128_825 & 31)) & 1, 1);
+        assert_eq!((m1[30 >> 5] >> (30 & 31)) & 1, 0);
+        pm.advance_committed(128_825, false);
+        pm.advance_committed(42, false);
+        assert!(!pm.needs_mask_now(false, 20));
+        assert!(!pm.has_pending_prefix());
     }
 
     #[test]
@@ -6553,6 +6749,7 @@ mod pld_tests {
             cancel: Arc::new(AtomicBool::new(false)),
             out_tx: tx,
             json_fsm: None,
+            pivot_mask: None,
             force_masked_next_step: false,
             prefill_only_state: false,
             exact_replay_snap_id: None,
@@ -6810,6 +7007,7 @@ mod pld_tests {
                 cancel: Arc::new(AtomicBool::new(false)),
                 out_tx: tx,
                 json_fsm: None,
+                pivot_mask: None,
                 force_masked_next_step: false,
                 prefill_only_state: false,
                 exact_replay_snap_id: None,

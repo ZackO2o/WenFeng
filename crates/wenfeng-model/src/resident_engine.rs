@@ -16,6 +16,9 @@ struct RuntimeEnvCfg {
     prefill_mxfp4_env: Option<bool>,
     chain2_on: bool,
     moe_tail_prune_active: bool,
+    spec_cum_tau: Option<f32>,
+    spec_step_tau: Option<f32>,
+    chain2_tau: Option<f32>,
 }
 
 fn rt_env() -> &'static RuntimeEnvCfg {
@@ -38,7 +41,23 @@ fn rt_env() -> &'static RuntimeEnvCfg {
         moe_tail_prune_active: std::env::var("WENFENG_MOE_TAIL_PRUNE")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
-            .is_some_and(|v| v.is_finite() && v > 0.0),
+            .is_some_and(|v| v.is_finite() && v > 0.0)
+            || std::env::var("WENFENG_MOE_SINGLETON_TAU")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .is_some_and(|v| v.is_finite() && v > 0.0),
+        spec_cum_tau: std::env::var("WENFENG_SPEC_CUM_TAU")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0),
+        spec_step_tau: std::env::var("WENFENG_SPEC_STEP_TAU")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0),
+        chain2_tau: std::env::var("WENFENG_CHAIN2_TAU")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0),
     })
 }
 
@@ -4344,14 +4363,15 @@ impl ResidentClusterEngine {
             }
 
             // Cumulative-survival `mtp.2.confidence_head` pruning on C=1 (`j >= 1` floor):
-            // empirically verified peak across prose/code/structured on 384-expert Top-6 MoE.
-            let surv_tau_c1: f32 = 0.08;
-            let cum_surv_tau_c1: f32 = if inv_temp > 0.0 { 0.10 } else { 0.08 };
+            // supports 1-pass blk=5 or blk=7 + optional CHAIN2 (+5 -> up to 12 drafts, 0.00000 KL!).
+            let surv_tau_c1: f32 = rcfg.spec_step_tau.unwrap_or(0.08);
+            let cum_surv_tau_c1: f32 = rcfg.spec_cum_tau.unwrap_or(if inv_temp > 0.0 { 0.10 } else { 0.08 });
             let chain2_on = rcfg.chain2_on;
-            let chain2_cum_tau: f32 = if inv_temp > 0.0 { 0.30 } else { 0.24 };
+            let chain2_cum_tau: f32 = rcfg.chain2_tau.unwrap_or(if inv_temp > 0.0 { 0.30 } else { 0.24 });
             let chain2_r2_cum_tau: f32 = 0.14;
-            let mut drafts = Vec::with_capacity(if blk == DSPARK_BLOCK_SIZE && chain2_on { 10 } else { blk });
+            let mut drafts = Vec::with_capacity(if chain2_on { blk + DSPARK_BLOCK_SIZE } else { blk });
             let mut prev_tok = anchor_tok;
+            let mut win4 = self.last_engram_t4.get();
             let mut cum_surv = 1.0f32;
             let mut send_b = [0u8; 12];
             let mut recv_4x = [0u8; 48];
@@ -4395,19 +4415,25 @@ impl ResidentClusterEngine {
                 cum_surv = next_surv;
                 drafts.push(best_id);
                 prev_tok = best_id;
+                win4 = [best_id, win4[0], win4[1], win4[2]];
+                if self.rank == 0 {
+                    if let Some(ref w) = self.engram_worker {
+                        w.warm_anchor(self.engram_hash.row_ids(0, win4));
+                    }
+                }
             }
-            if chain2_on && full_rc == 0 && blk == DSPARK_BLOCK_SIZE && drafts.len() == DSPARK_BLOCK_SIZE
+            if chain2_on && full_rc == 0 && (blk == DSPARK_BLOCK_SIZE || blk == 7) && drafts.len() == blk
                 && cum_surv >= chain2_cum_tau && prev_tok != 1 && prev_tok != 2
             {
                 let rc2 = unsafe {
                     wenfeng_kernels::nr_engine_dspark_embed_k(
-                        self.gpu, prev_tok, anchor_pos + (DSPARK_BLOCK_SIZE as i32), DSPARK_BLOCK_SIZE as i32,
+                        self.gpu, prev_tok, anchor_pos + (blk as i32), DSPARK_BLOCK_SIZE as i32,
                     )
                 };
                 if rc2 == 0 {
                     let f2_rc = unsafe {
                         wenfeng_kernels::nr_engine_dspark_launch_full_chain_k(
-                            self.gpu, slot, anchor_pos, DSPARK_BLOCK_SIZE as i32, DSPARK_BLOCK_SIZE as i32,
+                            self.gpu, slot, anchor_pos, DSPARK_BLOCK_SIZE as i32, blk as i32,
                         )
                     };
                     if f2_rc == 0 {
@@ -4418,7 +4444,7 @@ impl ResidentClusterEngine {
                             let mut loc_lg = 0.0f32;
                             let mut conf_p = 1.0f32;
                             let step_seed = if inv_temp > 0.0 {
-                                base_seed.wrapping_add(((DSPARK_BLOCK_SIZE + j) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                                base_seed.wrapping_add(((blk + j) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
                             } else {
                                 0u64
                             };
@@ -4452,6 +4478,12 @@ impl ResidentClusterEngine {
                             }
                             drafts.push(best_id);
                             prev_tok = best_id;
+                            win4 = [best_id, win4[0], win4[1], win4[2]];
+                            if self.rank == 0 {
+                                if let Some(ref w) = self.engram_worker {
+                                    w.warm_anchor(self.engram_hash.row_ids(0, win4));
+                                }
+                            }
                             if best_id == 1 || best_id == 2 { break; }
                         }
                     }
@@ -5175,13 +5207,18 @@ impl ResidentClusterEngine {
                     for i in 0..out_m {
                         let mut best_id = -1i32;
                         let mut best_sc = f32::NEG_INFINITY;
-                        let mut any_bad = false;
+                        let mut any_missing = false;
+                        let mut any_nonfinite = false;
                         for r in 0..4 {
                             let off = r * chunk_bytes + i * 8;
                             let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
                             let sc = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
-                            if tid < 0 || !sc.is_finite() {
-                                any_bad = true;
+                            if !sc.is_finite() {
+                                any_nonfinite = true;
+                                continue;
+                            }
+                            if tid < 0 {
+                                any_missing = true;
                                 continue;
                             }
                             if sc > best_sc || (sc == best_sc && (best_id < 0 || tid < best_id)) {
@@ -5189,7 +5226,8 @@ impl ResidentClusterEngine {
                                 best_id = tid;
                             }
                         }
-                        best_tokens.push(if any_bad { -1 } else { best_id });
+                        let bad = any_nonfinite || (!self.vocab_mask_set && any_missing) || best_id < 0;
+                        best_tokens.push(if bad { -1 } else { best_id });
                     }
                     if lm_head_mode == LM_HEAD_ALL {
                         best_tokens.resize(m, 0);
@@ -5319,13 +5357,18 @@ impl ResidentClusterEngine {
             for i in 0..out_m {
                 let mut best_id = -1i32;
                 let mut best_lg = f32::NEG_INFINITY;
-                let mut any_bad = false;
+                let mut any_missing = false;
+                let mut any_nonfinite = false;
                 for r in 0..4 {
                     let off = r * chunk_bytes + i * 8;
                     let tid = i32::from_le_bytes(recv_4x[off..off + 4].try_into().unwrap());
                     let lg = f32::from_le_bytes(recv_4x[off + 4..off + 8].try_into().unwrap());
-                    if tid < 0 || !lg.is_finite() {
-                        any_bad = true;
+                    if !lg.is_finite() {
+                        any_nonfinite = true;
+                        continue;
+                    }
+                    if tid < 0 {
+                        any_missing = true;
                         continue;
                     }
                     if lg > best_lg || (lg == best_lg && (best_id < 0 || tid < best_id)) {
@@ -5333,7 +5376,8 @@ impl ResidentClusterEngine {
                         best_id = tid;
                     }
                 }
-                best_tokens.push(if any_bad { -1 } else { best_id });
+                let bad = any_nonfinite || (!self.vocab_mask_set && any_missing) || best_id < 0;
+                best_tokens.push(if bad { -1 } else { best_id });
             }
             if lm_head_mode == LM_HEAD_ALL {
                 best_tokens.resize(m, 0);

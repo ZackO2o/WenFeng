@@ -428,7 +428,9 @@ void nr_qkv_norm_rope_quant_batch_kernel(
     const int32_t* __restrict__ positions,    // [M]
     __nv_fp8_e4m3* __restrict__ cur_fp8,      // [M, 512]
     uint8_t* __restrict__ cur_sc,             // [M, 16]
-    int M
+    int M,
+    uint8_t* __restrict__ qa_nv4 = nullptr,   // [M, 640] (optional fused NVFP4)
+    uint8_t* __restrict__ qa_sc4 = nullptr    // [M, 80]  (optional fused UE4M3)
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -466,15 +468,34 @@ void nr_qkv_norm_rope_quant_batch_kernel(
             const int blk = wid * 5 + bi;
             const int d   = blk * 32 + lane;
             const float nv = __bfloat162float(__float2bfloat16(__bfloat162float(__ldg(qw + d)) * (vals[bi] * inv_rms)));
-            float amax = fabsf(nv);
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-            const uint8_t s = nr_ue8m0_from_amax_fp8(amax);
-            const float sv = nv * nr_ue8m0_inv(s);
-            __nv_fp8_e4m3 qv;
-            if (isfinite(sv)) qv = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sv))); else qv.__x = 0x7Fu;
-            qm[d] = qv;
-            if (lane == 0) sm[blk] = s;
+            if (qa_fp8 != nullptr && qa_sc != nullptr) {
+                float amax = fabsf(nv);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                const uint8_t s = nr_ue8m0_from_amax_fp8(amax);
+                const float sv = nv * nr_ue8m0_inv(s);
+                __nv_fp8_e4m3 qv;
+                if (isfinite(sv)) qv = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, sv))); else qv.__x = 0x7Fu;
+                qm[d] = qv;
+                if (lane == 0) sm[blk] = s;
+            }
+            if (qa_nv4 != nullptr) {
+                float am4 = fabsf(nv);
+                am4 = fmaxf(am4, __shfl_xor_sync(0xFFFFFFFFu, am4, 8));
+                am4 = fmaxf(am4, __shfl_xor_sync(0xFFFFFFFFu, am4, 4));
+                am4 = fmaxf(am4, __shfl_xor_sync(0xFFFFFFFFu, am4, 2));
+                am4 = fmaxf(am4, __shfl_xor_sync(0xFFFFFFFFu, am4, 1));
+                float inv4 = 0.0f;
+                const uint8_t sf4 = ntc_f32_to_ue4m3_sf_hw(am4, inv4);
+                const float nv_odd = __shfl_down_sync(0xFFFFFFFFu, nv, 1);
+                if ((lane & 1) == 0) {
+                    const int b16 = blk * 2 + (lane >> 4);
+                    const int p8  = (lane & 15) >> 1;
+                    qa_nv4[static_cast<size_t>(m) * 640ULL + static_cast<size_t>(b16) * 8ULL + p8] =
+                        ntc_f32x2_to_e2m1x2_hw(nv * inv4, nv_odd * inv4);
+                    if ((lane & 15) == 0) qa_sc4[static_cast<size_t>(m) * 80ULL + b16] = sf4;
+                }
+            }
         }
         nr_pdl_launch_dependents();
     } else {
