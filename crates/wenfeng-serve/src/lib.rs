@@ -6590,15 +6590,111 @@ fn paging_key_context(bytes: &[u8], pos: usize, klen: usize) -> bool {
     is_query_key || is_long_flag || is_dsml_attr || is_json_key
 }
 
-/// True when a paging word sits inside a URL path segment (`https://.../page/2`, `.../page?x`)
+/// True when a URL scheme (`://`) appears between `pos` and the nearest whitespace/quote/tag
+/// boundary (up to 2048 bytes back). Accepts long absolute URLs while local paths stay rejected.
+fn paging_url_scheme_before(bytes: &[u8], pos: usize) -> bool {
+    let mut i = pos;
+    let mut steps = 0usize;
+    while i > 0 && steps < 2048 {
+        i -= 1;
+        steps += 1;
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'>' | b'<' | b'\n' | b'\r') {
+            break;
+        }
+        if b == b':' && bytes.get(i + 1) == Some(&b'/') && bytes.get(i + 2) == Some(&b'/') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Best-effort slice of an XML attribute value inside a DSML tag header (no allocation).
+fn xml_attr_slice<'a>(header: &'a str, attr_name: &str) -> Option<&'a str> {
+    let bytes = header.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = header[pos..].find(attr_name) {
+        let start = pos + rel;
+        let boundary_ok = start == 0
+            || bytes[start - 1].is_ascii_whitespace()
+            || matches!(bytes[start - 1], b'<' | b':' | b'|');
+        let after = start + attr_name.len();
+        if boundary_ok && after < header.len() {
+            let rest = header[after..].trim_start();
+            if let Some(eq) = rest.strip_prefix('=') {
+                let v = eq.trim_start();
+                if let Some(q) = v.chars().next() {
+                    if q == '"' || q == '\'' {
+                        let inner = &v[q.len_utf8()..];
+                        if let Some(end) = inner.find(q) {
+                            return Some(&inner[..end]);
+                        }
+                    } else {
+                        let end = v
+                            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                            .unwrap_or(v.len());
+                        if end > 0 {
+                            return Some(&v[..end]);
+                        }
+                    }
+                }
+            }
+        }
+        pos = after;
+    }
+    None
+}
+
+/// True when `pos` sits inside the value of a URL-ish DSML parameter (`url`/`uri`/`endpoint`/
+/// `href`/`link`/`api`/`query`/`params`/`body`/`json`/`data`/`payload`), so relative URL paths
+/// such as `/api/items/page/2` keep paging context while `path`/`file`/`cmd` values stay rejected.
+fn enclosing_param_is_url_like(dsml: &str, pos: usize) -> bool {
+    let mut from = 0usize;
+    let mut last_ts: Option<usize> = None;
+    while let Some((ts, _)) = find_next_dsml_tag(dsml, from, false) {
+        if ts >= pos {
+            break;
+        }
+        last_ts = Some(ts);
+        from = ts + 1;
+    }
+    let Some(ts) = last_ts else { return false };
+    let rest = &dsml[ts..];
+    let pfx_len = DSML_OPEN_PREFIXES
+        .iter()
+        .find(|p| rest.starts_with(**p))
+        .map(|p| p.len())
+        .unwrap_or(0);
+    let Some(gt_rel) = rest[pfx_len..].find('>') else { return false };
+    let header = &rest[pfx_len..pfx_len + gt_rel];
+    let hw = header.trim_start();
+    let wend = hw.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(hw.len());
+    let word = &hw[..wend];
+    if !["parameter", "param", "arg"]
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(word))
+    {
+        return false;
+    }
+    let Some(name) = xml_attr_slice(header, "name") else { return false };
+    [
+        "url", "uri", "endpoint", "href", "link", "api", "query", "params", "body", "json",
+        "data", "payload",
+    ]
+    .iter()
+    .any(|u| u.eq_ignore_ascii_case(name))
+}
+
+/// True when a paging word sits inside a URL path segment (`https://.../page/2`, `/api/.../page/2`)
 /// or inside a DSML `name="..."` attribute (tool name `fetch_pages`, argument `target_page`).
 /// Rejects local file paths (`/tmp/page/1.png`) and command/label prose (`Page Down`, `move cursor`).
-fn paging_word_in_path_or_name(bytes: &[u8], pos: usize, klen: usize) -> bool {
+fn paging_word_in_path_or_name(dsml: &str, pos: usize, klen: usize) -> bool {
+    let bytes = dsml.as_bytes();
     let prev = pos.checked_sub(1).map(|i| bytes[i]);
     let next = bytes.get(pos + klen).copied();
     if prev == Some(b'/')
         && matches!(next, None | Some(b'/' | b'?' | b'#' | b'"' | b'\'' | b'>' | b'<'))
-        && bytes[pos.saturating_sub(128)..pos].windows(3).any(|w| w == b"://")
+        && (paging_url_scheme_before(bytes, pos) || enclosing_param_is_url_like(dsml, pos))
     {
         return true;
     }
@@ -6649,7 +6745,7 @@ fn has_paging_call_context(dsml: &str) -> bool {
                 && (pos + klen == bytes.len() || !bytes[pos + klen].is_ascii_alphanumeric())
                 && bytes[pos..pos + klen].eq_ignore_ascii_case(kw)
                 && (paging_key_context(bytes, pos, klen)
-                    || paging_word_in_path_or_name(bytes, pos, klen))
+                    || paging_word_in_path_or_name(dsml, pos, klen))
             {
                 return true;
             }
@@ -17915,6 +18011,9 @@ mod tests {
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items?page=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"query\" string=\"true\">items --page=2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch_pages\"><｜DSML｜ parameter name=\"id\" string=\"false\">2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            // #211: long absolute URL paths and relative URL paths in url-like params still qualify.
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/items/page/2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">/api/items/page/2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
         ] {
             assert!(has_paging_call_context(paging_call), "paging call must qualify: {paging_call}");
         }
@@ -17932,6 +18031,8 @@ mod tests {
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Click-Arrow -Title \"Page Down\" -Btn '[data-cursor]'</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"click\"><｜DSML｜ parameter name=\"target\" string=\"true\">Page Down (642,416)</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">read_image /tmp/page/1.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">/tmp/page/1.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">curl /tmp/page/1.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
         ] {
             assert!(!has_paging_call_context(non_paging), "GUI/command text must NOT qualify: {non_paging}");
         }
@@ -18012,6 +18113,8 @@ mod tests {
             ("<｜DSML｜ parameter name=\"pageToken\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "pageToken"),
             ("<｜DSML｜ parameter name=\"nextPageToken\" string=\"true\">tok-{page}</｜DSML｜ parameter>", "nextPageToken"),
             ("<｜DSML｜ parameter name=\"perPage\" string=\"false\">{page_x}</｜DSML｜ parameter>", "perPage"),
+            ("<｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/items/page/{page}</｜DSML｜ parameter>", "long url path"),
+            ("<｜DSML｜ parameter name=\"url\" string=\"true\">/api/items/page/{page}</｜DSML｜ parameter>", "relative url path"),
         ] {
             let mut paging = vec![ChatMessage::text("user", "Process the pages.")];
             for page in 1..=6usize {
