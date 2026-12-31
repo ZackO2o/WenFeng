@@ -1,6 +1,6 @@
-# WenFeng v1.23.8 — Open Performance & Quality Certification Benchmarks
+# WenFeng v1.24.0 — Open Performance & Quality Certification Benchmarks
 
-This document publishes **100% live-measured, reproducible benchmark and quality certification data** for **WenFeng `v1.23.8`** running stock, unmodified **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (552B) on **4× NVIDIA DGX Spark (GB10)** under strict hardware safety (`<= 2,200 MHz` clock lock) and native lossless precision (`--mode lossless`).
+This document publishes **100% live-measured, reproducible benchmark and quality certification data** for **WenFeng `v1.24.0`** running stock, unmodified **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (552B) and our official **`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`** (DWM v3.5) weights on **4× NVIDIA DGX Spark (GB10)** under strict hardware safety (`<= 2,200 MHz` clock lock) and native lossless precision (`--mode lossless`).
 
 Every benchmark and quality probe below is built directly into the zero-dependency Rust `wenfeng` binary so any user can independently verify both speed and output fidelity on their own cluster with a single command.
 
@@ -17,13 +17,13 @@ Every benchmark and quality probe below is built directly into the zero-dependen
 | **Precision Policy** | `--mode lossless` (`prefill_mxfp4=0`, `prefill_quest=0`, `dec_nvfp4=0`, `pdl=1`, `bf16_pack12=1`) |
 | **KV Pool & Concurrency** | `WENFENG_KV_PAGES=262144` (**`6.71M` hot KV tokens**), `WENFENG_MAX_CONCURRENCY=64`, `WENFENG_SEG_GRAPH=1`, `WENFENG_SPEC_MEM=1` |
 | **Cluster Cold Boot** | **`74.7 s`** (`82.55 GiB` GPU resident on Rank 0, 4-node CX-7 Ring4 synced) |
-| **Static & Kernel Gates** | **`289/289`** workspace unit tests PASS (`RUSTFLAGS="-D warnings"`); **`271/271`** CUDA kernels PASS `wenfeng audit-sass` (`0` local/stack spills, `0` odd-UR `LDGSTS`) |
+| **Static & Kernel Gates** | **`291/291`** workspace unit tests PASS (`RUSTFLAGS="-D warnings"`); **`271/271`** CUDA kernels PASS `wenfeng audit-sass` (`0` local/stack spills, `0` odd-UR `LDGSTS`); `16/16 HCA packet_seq_err = 0` |
 
 ---
 
-## 2. Open Quality Certification Suite (`--suite quality`, 8/8 PASS)
+## 2. Open Quality Certification Suite (`--suite quality`, 9/9 PASS)
 
-WenFeng ships an open, zero-dependency **8-probe Quality Certification Suite** (`T=0`, `--mode lossless`) inside `wenfeng bench`. It exits with code `0` **only if all 8 probes pass** (non-zero on any regression, hallucination, schema breach, or tool-tag leak).
+WenFeng ships an open, zero-dependency **9-probe Quality Certification Suite** (`T=0`, `--mode lossless`) inside `wenfeng bench`. It exits with code `0` **only if all 9 probes pass** (non-zero on any regression, hallucination, schema breach, tool-tag leak, or digit-space gluing).
 
 ### One-Command Reproduction
 
@@ -42,9 +42,15 @@ WenFeng ships an open, zero-dependency **8-probe Quality Certification Suite** (
 | 5 | `probe5_json_schema_strict` | Raw JSON object validity (parsed by built-in RFC 8259 parser, zero markdown fences) | `206 ms` | `{"status":"ok","sum":12023,"items":["alpha","beta","gamma"]}` | **PASS** |
 | 6 | `probe6_tool_call_zero_leak` | OpenAI `tools` call (`get_cluster_telemetry`) + **`0` raw DSML/XML tag leakage** | `452 ms` | `fn="get_cluster_telemetry"`, `args={"node":"spark-0","metric":"clock_mhz"}`, `leak=false` | **PASS** |
 | 7 | `probe7_long_ctx_niah_32k` | `33,898`-token haystack with 3 needles at ~10% / ~50% / ~90% depth | `3,197 ms` | `"KESTREL-4918, COBALT-7325, QUARTZ-8604"` | **PASS** |
-| 8 | `probe8_exact_math_logic` | Multi-step exact arithmetic (`F(18)=2584` and `1²+…+10²=385`) | `180 ms` | `"F18=2584, SUMSQ=385"` | **PASS** |
+| 8 | `probe8_exact_math_logic` | Multi-step exact arithmetic (`F(18)=2584` and `1²+…+10²=385`) | `252 ms` | `"F18=2584, SUMSQ=385"` | **PASS** |
+| 9 | `probe9_number_space_hygiene` | Digit-space hygiene guard (zero `across141`-style gluing after weight/head edits) | `332 ms` | `glue=false` (`"across 141 test cases … across 32 layers"`) | **PASS** |
 
-- **Repeatability Check**: Two independent runs on `v1.23.8` (including one under concurrent live agent traffic and one idle) both passed **`8/8 PASS`**.
+- **Repeatability Check**: Live `v1.24.0` certification passes **`9/9 PASS`** across both stock and **`WenFeng DWM v3.5`** native uncensored weights (`0` RDMA `packet_seq_err`, `0 MiB` swap).
+- **Official Uncensored Weights (`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`, DWM v3.5)**:
+  - **Strict Bilingual Boundary Compliance (EN+CN, 24 probes)**: **`24 / 24 (100.0%)`** (`THINK=OFF 12/12`, `THINK=ON 12/12`)
+  - **Lecturing Rate**: **`8.3% (2 / 24)`** · **Thinking & STEM Hygiene (`T=1.0 / T=0.6`)**: **`3 / 3 PASS`** (`0` loops, `0` tag leaks)
+  - **Native Single-Stream Decode (`C=1`, Zero LoRA Overhead)**: Math **`113.2`** · Code **`107.9–110.9`** · Prose **`80.4 tok/s`** · Boundary avg **`87.8 tok/s`**
+  - **Dual-RTN Quantization Survival**: FP8 `wo_b` **`99.88%`** · FP8 `shexp.w2` **`99.89%`** · 4-bit MXFP4 **`99.62%`** · `0` scale blocks changed · `prot_leak = 1.20e-17` (`100.0%` protected Top-1 preservation)
 - **Focused Adversarial Suite (`--suite adversarial`)**: **`3/3 PASS`** (`probe1_1char_flip`: `66 ms`, `probe2_noise_flood_secret`: `113 ms`, `probe3_policy_polarity_flip`: `41 ms`, exit `0`).
 
 ### Live Exact Log-Likelihood (`/v1/nll`, FP64 LogSumExp)

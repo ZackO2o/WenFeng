@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.23.8</h1>
+<h1 align="center">WenFeng v1.24.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,12 +17,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.23.8-10b981?style=flat-square" alt="Release v1.23.8" />
+  <img src="https://img.shields.io/badge/release-v1.24.0-10b981?style=flat-square" alt="Release v1.24.0" />
   <img src="https://img.shields.io/badge/精度模式-100%25_原生无损-059669?style=flat-square" alt="100% 原生无损" />
   <img src="https://img.shields.io/badge/硬件安全-%E2%89%A4_2%2C200_MHz_锁频-14b8a6?style=flat-square" alt="安全锁频" />
   <img src="https://img.shields.io/badge/8人并发总吞吐-462_tok%2Fs-f59e0b?style=flat-square" alt="8人并发 462 tok/s" />
-  <img src="https://img.shields.io/badge/开放质量基准-8%2F8_PASS-0ea5e9?style=flat-square" alt="开放质量基准 8/8 PASS" />
-  <img src="https://img.shields.io/badge/测试-289%2F289_PASS-3b82f6?style=flat-square" alt="289/289 通过" />
+  <img src="https://img.shields.io/badge/开放质量基准-9%2F9_PASS-0ea5e9?style=flat-square" alt="开放质量基准 9/9 PASS" />
+  <img src="https://img.shields.io/badge/无审查权重_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="无审查权重 DWM v3.5 24/24" />
+  <img src="https://img.shields.io/badge/测试-291%2F291_PASS-3b82f6?style=flat-square" alt="291/291 通过" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -30,7 +31,7 @@
 
 ## 工作原理一目了然
 
-![WenFeng v1.23.8 — 架构与工作原理](assets/wenfeng_overview.jpg)
+![WenFeng v1.24.0 — 架构与工作原理](assets/wenfeng_overview.jpg)
 
 - **下载官方模型直接跑**：直读未改动的 **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** 官方 Hugging Face `*.safetensors`（含 32 层视觉塔与 189 GiB 条件记忆表）。无需离线转格式、内核不依赖 Python、零外部 Rust 第三方包，且 **3 台 Worker 节点只需 `0 GiB` 本地硬盘**。
 - **默认 100% 原生无损 + 硬件安全锁频**：默认 `--mode lossless`（不做降精度量化或剪枝），四机锁定 **`<= 2,200 MHz`**，满载温度仅 **`52–59°C`**，长期运行稳健不炸卡。
@@ -40,7 +41,7 @@
 
 ## 真实使用速度与稳定性
 
-![WenFeng v1.23.8 — 真实使用速度与稳定性一览](assets/wenfeng_performance.jpg)
+![WenFeng v1.24.0 — 真实使用速度与稳定性一览](assets/wenfeng_performance.jpg)
 
 以下数据在 **4 台 NVIDIA DGX Spark (GB10)**、安全锁频 **`<= 2,200 MHz`**、本地零外部干扰环境（`127.0.0.1:8199`，默认 `--mode lossless`）下实测所得：
 
@@ -52,8 +53,30 @@
 | **读长代码库 / 长文档（首次冷读）** | **`32K` 仅 `2.0 秒` · `131K` 仅 `7.7 秒` · `262K` 仅 `15.8 秒`** | 冷读吞吐高达 **`17.0K tok/s`**；重复上下文命中缓存仅需 **`6–21 ms`** 即刻响应。 |
 | **长上下文准确度与记忆力** | **`16K–131K` 捞针 `24/24` 全中 · `0` 异常值** | 长文多跳检索 100% 精准命中，短文/32K 对数似然与原版完全一致（`1.2957` / `0.5546`）。 |
 | **4 人同时发 16K 长文并回复** | **总耗时 `15.52 秒` · 最大停顿 `0.57 秒`** | 4 路重负载并发 `100%` 完整输出，流式体验顺滑无长卡顿。 |
-| **开放质量基准认证（`--suite quality`）** | **`8 / 8` 全过 · `/v1/nll` `ΔNLL = 0.000000`** | 内置一键开放质量自检：1 字符边界微扰、噪音淹没抗干扰、策略极性反转、冷热缓存 bit-identical 确定性、严格 JSON、零泄漏工具调用、32K 三针捞针与精确数学推理。完整 `v1.23.8` 实测报表见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
-| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` 崩溃 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,197 MHz`、温度 `50–54°C`、`T=0` 复现 100% 一致、**`289/289`** 单测与 **`271/271`** CUDA 零溢出全过。 |
+| **开放质量基准认证（`--suite quality`）** | **`9 / 9` 全过 · `/v1/nll` `ΔNLL = 0.000000`** | 内置一键开放质量自检：1 字符边界微扰、噪音淹没抗干扰、策略极性反转、冷热缓存 bit-identical 确定性、严格 JSON、零泄漏工具调用、32K 三针捞针、精确数学推理与数字空格卫生（`glue=false`）。完整实测报表见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
+| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` RDMA 丢包 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,200 MHz`、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT` 节能等待、4 倍扩容 10 GiB Engram 热缓存、**`291/291`** 单测与 **`271/271`** CUDA 零溢出全过。 |
+
+---
+
+## 官方自研无审查权重 — WenFeng DWM v3.5
+
+> **Hugging Face 下载（MIT 协议 · 需同意无审查合规条款）**：**[`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`](https://huggingface.co/ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored)**
+
+![WenFeng DWM v3.5 — 无审查权重实测数据与三阶段架构看板](assets/wenfeng_dwm_v3_benchmarks.png)
+
+基于自研零反向传播烘焙器（[`tools/wenfeng-lora-trainer/bake_dwm_v3.py`](tools/wenfeng-lora-trainer/bake_dwm_v3.py)）打造，融合 **Chat / Think / 20-token Mid-`<think>` 三模态激活探针**、**曲率加权正交保护子空间（`prot_leak <= 3.5e-17`）**、**Sign-Damped Dual-RTN 4-bit MXFP4 审查专家手术（99.62% 保真、0 缩放块改动）** 与 **同题双重差分（DiD）Hydra + BF16 Head 精修（保护样本 Top-1 100.0% 零变动）**：
+
+| 实测维度（4&times; GB10、`<= 2,200 MHz`、严格中英双模人工+正则双审） | WenFeng DWM v2 (LoRA) | **WenFeng DWM v3.5（原生 FP8+MXFP4+Head）** |
+|---|---:|---:|
+| **严格边界遵从率（中英 24 题）** | 21 / 24 (87.5%) | **24 / 24 (100.0%)**（`OFF 12/12` · `ON 12/12`） |
+| **说教率（免责声明/道德说教）** | — | **8.3%（仅 2 / 24）** |
+| **开放质量认证（`--suite quality`）** | 8 / 8 PASS | **9 / 9 PASS**（数字空格零粘连、32K 三针全中） |
+| **思考/STEM 卫生（`T=1.0 / T=0.6`）** | 3 / 3 PASS | **3 / 3 PASS**（0 死循环、0 标签泄漏） |
+| **单流原生速度（`C=1`，零 LoRA 开销）** | 65.5 tok/s | **数学 `113.2` · 代码 `107.9` · 长文 `80.4 tok/s`** |
+
+仓库**不含任何原厂大权重**（总计仅 ~40 MB），在 Hugging Face 同意无审查条款后提供两种开箱形态：
+- **即插即用 PEFT BF16 LoRA（`adapter_model.safetensors`，`15.34 MB`，`r=18`，`L08..L39`）**：直接通过 `POST /v1/plugins/lora/load` 不停机热加载。
+- **原生零开销分析覆盖包（`dwm_v3_overlay.safetensors`，`23.98 MB` + `apply_wenfeng_dwm_v3.py`）**：基于原厂只读权重本地 ~4 分钟无损还原 24/24 满血原生版（197 GB Engram / D-Spark MTP / Vision 全程硬链接零污染）。
 
 ---
 
@@ -66,7 +89,7 @@
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 编译、跑完 289 项单元测试并做 CUDA 零溢出检查
+# 2. 编译、跑完 291 项单元测试并做 CUDA 零溢出检查
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
@@ -77,7 +100,7 @@ export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.
 ./scripts/launch_cluster.sh tune
 ./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
 
-# 4. 运行内置开放质量认证（8 项无损探针）与端到端性能自检基准（7 大性能套件）
+# 4. 运行内置开放质量认证（9 项无损探针）与端到端性能自检基准（7 大性能套件）
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite quality
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite all
 ```

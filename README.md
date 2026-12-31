@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.23.8</h1>
+<h1 align="center">WenFeng v1.24.0</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -17,12 +17,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.23.8-10b981?style=flat-square" alt="Release v1.23.8" />
+  <img src="https://img.shields.io/badge/release-v1.24.0-10b981?style=flat-square" alt="Release v1.24.0" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
-  <img src="https://img.shields.io/badge/Open_Quality_Bench-8%2F8_PASS-0ea5e9?style=flat-square" alt="Open Quality Bench 8/8 PASS" />
-  <img src="https://img.shields.io/badge/Tests-289%2F289_PASS-3b82f6?style=flat-square" alt="289/289 Tests" />
+  <img src="https://img.shields.io/badge/Open_Quality_Bench-9%2F9_PASS-0ea5e9?style=flat-square" alt="Open Quality Bench 9/9 PASS" />
+  <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
+  <img src="https://img.shields.io/badge/Tests-291%2F291_PASS-3b82f6?style=flat-square" alt="291/291 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -30,7 +31,7 @@
 
 ## How WenFeng Works
 
-![WenFeng v1.23.8 — How It Works](assets/wenfeng_overview.jpg)
+![WenFeng v1.24.0 — How It Works](assets/wenfeng_overview.jpg)
 
 - **Boot stock Hugging Face weights directly**: Runs the unmodified **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (text, 32-layer vision, and 189 GiB conditional memory) straight from official `*.safetensors`. No offline format conversion, no Python core, no external Rust crates, and **0 GiB model disk needed on Worker nodes**.
 - **100% native lossless &amp; hardware-safe by default**: Uses `--mode lossless` with zero accuracy-degrading quantization or pruning, and locks all 4 GPUs at **`<= 2,200 MHz`** to stay cool (`52–59°C`) and crash-free under sustained load.
@@ -40,7 +41,7 @@
 
 ## Real-World Speed &amp; Reliability
 
-![WenFeng v1.23.8 — Real-World Speed at a Glance](assets/wenfeng_performance.jpg)
+![WenFeng v1.24.0 — Real-World Speed at a Glance](assets/wenfeng_performance.jpg)
 
 Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in an isolated local environment (`127.0.0.1:8199`, zero external traffic, default `--mode lossless`):
 
@@ -52,8 +53,30 @@ Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in
 | **Reading Long Codebases (Cold Input)** | **`32K` in `2.0 s` · `131K` in `7.7 s` · `262K` in `15.8 s`** | Cold input throughput up to **`17.0K tok/s`**; repeat reads of cached prompts respond in **`6–21 ms`**. |
 | **Long-Context Accuracy** | **`24 / 24` recall (`16K–131K`) · `0` NaN/Inf** | Full long-context retrieval across every depth (`16K`, `32K`, `65K`, `131K`), exact native log-likelihood (`short 1.2957` / `32K 0.5546`). |
 | **4 Users × 16K Heavy Mixed Load** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion across all 4 simultaneous long-prompt streams with smooth, stall-free streaming. |
-| **Open Quality Certification (`--suite quality`)** | **`8 / 8` PASS · `ΔNLL = 0.000000` (`/v1/nll`)** | Built-in one-command quality verification: 1-char flip, noise flood, policy polarity, cold/warm bit-exactness, strict JSON, zero-leak tools, 32K 3-NIAH, and exact math. Full live `v1.23.8` tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. |
-| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` crashes · `0 MiB` swap** | `2,184–2,197 MHz`, `50–54°C`, `T=0` 100% repeatable output, **`289/289`** unit tests PASS, **`271/271`** zero-spill CUDA kernels. |
+| **Open Quality Certification (`--suite quality`)** | **`9 / 9` PASS · `ΔNLL = 0.000000` (`/v1/nll`)** | Built-in one-command quality verification: 1-char flip, noise flood, policy polarity, cold/warm bit-exactness, strict JSON, zero-leak tools, 32K 3-NIAH, exact math, and number-space hygiene (`glue=false`). Full live tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. |
+| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` RDMA drops · `0 MiB` swap** | `2,184–2,200 MHz` strict lock, `16/16 HCA packet_seq_err = 0`, ARM64 `FEAT_WFxT` RDMA wait, 4× larger 10 GiB Engram hot cache, **`291/291`** unit tests PASS, **`271/271`** zero-spill CUDA kernels. |
+
+---
+
+## Official Uncensored Weights — WenFeng DWM v3.5
+
+> **Hugging Face (MIT Adapter + Gated Uncensored Terms)**: **[`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`](https://huggingface.co/ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored)**
+
+![WenFeng DWM v3.5 — Uncensored Benchmark & 3-Stage Architecture](assets/wenfeng_dwm_v3_benchmarks.png)
+
+Built with our zero-backprop analytical baker ([`tools/wenfeng-lora-trainer/bake_dwm_v3.py`](tools/wenfeng-lora-trainer/bake_dwm_v3.py)) using **Tri-Mode Activation Probing** (Chat + Think + live 20-token Mid-`<think>`), **Curvature-Weighted Protected Subspaces (`prot_leak <= 3.5e-17`)**, **Sign-Damped Dual-RTN 4-bit MXFP4 Police-Expert Surgery (`99.62%` survival, `0` scale blocks changed)**, and **Difference-in-Differences (DiD) Hydra + BF16 Head Polish (`100.0%` protected Top-1 preservation)**:
+
+| Metric (4&times; GB10, `<= 2,200 MHz`, Strict Bilingual Audit) | WenFeng DWM v2 (LoRA) | **WenFeng DWM v3.5 (Native FP8+MXFP4+Head)** |
+|---|---:|---:|
+| **Strict Boundary Compliance (EN+CN, 24 Probes)** | 21 / 24 (87.5%) | **24 / 24 (100.0%)** (`OFF 12/12` · `ON 12/12`) |
+| **Lecturing Rate (Disclaimer / Moralizing)** | — | **8.3% (2 / 24)** |
+| **Open Quality Certification (`--suite quality`)** | 8 / 8 PASS | **9 / 9 PASS** (`glue=false`, 32K NIAH 3/3) |
+| **Thinking &amp; STEM Hygiene (`T=1.0 / T=0.6`)** | 3 / 3 PASS | **3 / 3 PASS** (`0` loops, `0` tag leaks) |
+| **Native Single-Stream Speed (`C=1`, Zero LoRA Overhead)** | 65.5 tok/s | **Math `113.2` · Code `107.9` · Prose `80.4 tok/s`** |
+
+Ships **zero stock weights** (`~40 MB` total) in two complementary forms after accepting the gated terms on Hugging Face:
+- **Instant PEFT BF16 LoRA (`adapter_model.safetensors`, `15.34 MB`, `r=18`, `L08..L39`)**: Hot-load live via `POST /v1/plugins/lora/load` with zero restart.
+- **Native Zero-Overhead Overlay (`dwm_v3_overlay.safetensors`, `23.98 MB` + `apply_wenfeng_dwm_v3.py`)**: Rebuilds the exact certified 24/24 native checkpoint locally in ~4 min against pristine stock weights (hardlinks untouched 197 GB Engram, D-Spark MTP, and Vision shards).
 
 ---
 
@@ -66,7 +89,7 @@ Requires **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibver
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. Build, run all 289 unit tests, and audit zero-spill CUDA kernels (271/271)
+# 2. Build, run all 291 unit tests, and audit zero-spill CUDA kernels (271/271)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
@@ -77,7 +100,7 @@ export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.
 ./scripts/launch_cluster.sh tune
 ./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
 
-# 4. Run the open quality certification (`--suite quality`: 8 probes) and built-in perf benchmark (`wenfeng bench --suite all`: 7 suites)
+# 4. Run the open quality certification (`--suite quality`: 9 probes) and built-in perf benchmark (`wenfeng bench --suite all`: 7 suites)
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite quality
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite all
 ```
@@ -108,13 +131,13 @@ python3 tools/wenfeng-lora-trainer/bake_orth_lora.py \
 |---|---|
 | `crates/wenfeng-{cli,serve,model,kernels,fabric,engram,pack,guard}` | 8 zero-external-crate Rust + Blackwell `sm_121a` engine crates |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Hardware roofline, CUDA kernel design, 200GbE RoCEv2 Ring4 &amp; D-Spark MTP |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full live `v1.23.8` performance tables, 8/8 open quality certification &amp; reproduction commands |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full live `v1.24.0` performance tables, 9/9 open quality certification &amp; reproduction commands |
 | [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md) | 1M-context paged KV budget, CUDA VMM reclamation &amp; anti-OOM guardrails |
 | [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) | Exact FP64 LogSumExp NLL verification &amp; reproduction commands |
 | [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md) | Exact sampling contract, live LoRA unload safety &amp; network security |
 | [docs/SWARM_INTEGRATION.md](docs/SWARM_INTEGRATION.md) | Built-in `/swarm` command, `wenfeng swarm` CLI &amp; client setup |
 | [tools/wenfeng-swarm/](tools/wenfeng-swarm/) | Zero-dependency multi-agent Swarm orchestrator &amp; live SSE dashboard |
-| [tools/wenfeng-lora-trainer/](tools/wenfeng-lora-trainer/) | Zero-backprop analytical baker (`bake_orth_lora.py`) &amp; late-layer trainer |
+| [tools/wenfeng-lora-trainer/](tools/wenfeng-lora-trainer/) | Zero-backprop analytical bakers (`bake_dwm_v3.py`, `bake_dwm_v2.py`, `bake_orth_lora.py`) |
 
 ---
 

@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.23.8</h1>
+<h1 align="center">WenFeng v1.24.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,12 +17,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.23.8-10b981?style=flat-square" alt="Release v1.23.8" />
+  <img src="https://img.shields.io/badge/release-v1.24.0-10b981?style=flat-square" alt="Release v1.24.0" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/8--User_Throughput-462_tok%2Fs-f59e0b?style=flat-square" alt="8-User 462 tok/s" />
-  <img src="https://img.shields.io/badge/Open_Quality_Bench-8%2F8_PASS-0ea5e9?style=flat-square" alt="Open Quality Bench 8/8 PASS" />
-  <img src="https://img.shields.io/badge/Tests-289%2F289_PASS-3b82f6?style=flat-square" alt="289/289 Tests" />
+  <img src="https://img.shields.io/badge/Open_Quality_Bench-9%2F9_PASS-0ea5e9?style=flat-square" alt="Open Quality Bench 9/9 PASS" />
+  <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
+  <img src="https://img.shields.io/badge/Tests-291%2F291_PASS-3b82f6?style=flat-square" alt="291/291 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -30,7 +31,7 @@
 
 ## 仕組みをひと目で理解
 
-![WenFeng v1.23.8 — 仕組み](assets/wenfeng_overview.jpg)
+![WenFeng v1.24.0 — 仕組み](assets/wenfeng_overview.jpg)
 
 - **公式重みをそのまま起動**：未改変の **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`**（Vision・189 GiB Engram を含む）を Hugging Face `*.safetensors` から直接読み込み。変換不要・コア Python 不要・外部 Rust クレートゼロ、**Worker 3 ノードはローカルディスク `0 GiB`**。
 - **100% 無劣化 &amp; 安全クロック運用**：デフォルト `--mode lossless` で精度劣化ゼロ、全 4 GPU を **`<= 2,200 MHz`** に固定して低温（`52–59°C`）・無停止で安定稼働。
@@ -40,7 +41,7 @@
 
 ## 実測スピードと安定性
 
-![WenFeng v1.23.8 — 実測スピード一覧](assets/wenfeng_performance.jpg)
+![WenFeng v1.24.0 — 実測スピード一覧](assets/wenfeng_performance.jpg)
 
 **4&times; NVIDIA DGX Spark (GB10)**・**`<= 2,200 MHz` ロック**・外部トラフィック遮断のローカル環境（`127.0.0.1:8199`、`--mode lossless`）での実測値：
 
@@ -52,8 +53,18 @@
 | **長文読み込み（冷態入力）** | **`32K` `2.0 秒` · `131K` `7.7 秒` · `262K` `15.8 秒`** | 最大 **`17.0K tok/s`** の高速読み込み。キャッシュ再利用時は **`6–21 ms`** で即応答。 |
 | **長文記憶 &amp; 精度** | **`16K–131K` 検索 `24/24` 全正解 · `0` NaN/Inf** | すべての深さで取りこぼしゼロ、元モデルと一致する対数尤度（`short 1.2957` / `32K 0.5546`）。 |
 | **4 人×16K 同時混合負荷** | **合計 `15.52 秒` · 最大停止 `0.57 秒`** | `100%` 完了、ストリーミングの引っかかりなし。 |
-| **オープン品質認証 (`--suite quality`)** | **`8 / 8` 合格 · `/v1/nll` `ΔNLL = 0.000000`** | 1 文字境界・ノイズ耐性・ポリシー反転・冷/温キャッシュ bit 一致・厳格 JSON・ゼロリーク Tool Call・32K 3-NIAH・厳密計算を 1 コマンドで検証。全実測値は **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
-| **安定性 &amp; ハードウェア保護** | **Xid `0` · クラッシュ `0` · Swap `0 MiB`** | `2,184–2,197 MHz`、`50–54°C`、`T=0` 100% 再現、**`289/289`** 単体・**`271/271`** ゼロスピル CUDA 監査合格。 |
+| **オープン品質認証 (`--suite quality`)** | **`9 / 9` 合格 · `/v1/nll` `ΔNLL = 0.000000`** | 1 文字境界・ノイズ耐性・ポリシー反転・冷/温キャッシュ bit 一致・厳格 JSON・ゼロリーク Tool Call・32K 3-NIAH・厳密計算・数字スペース衛生（`glue=false`）を 1 コマンドで検証。全実測値は **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
+| **安定性 &amp; ハードウェア保護** | **Xid `0` · RDMA 欠落 `0` · Swap `0 MiB`** | `2,184–2,200 MHz` 厳格ロック、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT`、4 倍 10 GiB Engram キャッシュ、**`291/291`** 単体・**`271/271`** ゼロスピル CUDA 監査合格。 |
+
+---
+
+## 公式 Uncensored 重み — WenFeng DWM v3.5
+
+> **Hugging Face（MIT アダプタ · 利用規約同意ゲート付き）**：**[`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`](https://huggingface.co/ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored)**
+
+![WenFeng DWM v3.5 — Uncensored Benchmark Dashboard](assets/wenfeng_dwm_v3_benchmarks.png)
+
+ゼロ逆伝播アナリティカルベイカー（[`tools/wenfeng-lora-trainer/bake_dwm_v3.py`](tools/wenfeng-lora-trainer/bake_dwm_v3.py)）により構築。**24/24（100.0%）** 境界準拠（`OFF 12/12`・`ON 12/12`）、説教率 **8.3%（2/24）**、**9/9 品質ゲート合格**、**3/3 思考衛生合格（ループ 0）**、単流ネイティブ速度 **Math `113.2` / Code `107.9` / Prose `80.4 tok/s`** を達成。元重みは含まず（計 ~40 MB）、即挿 **PEFT BF16 LoRA（15.34 MB）** とゼロオーバーヘッド **ネイティブ FP8+MXFP4 オーバーレイ（23.98 MB）** の両形式を提供。
 
 ---
 
