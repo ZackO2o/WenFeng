@@ -99,13 +99,15 @@ __global__ void nr_vision_inject_h4_kernel(
     const int32_t* __restrict__ vis_rows,       // [n_vis]
     __nv_bfloat16* __restrict__ h4,             // [M_limit, 4, 5120]
     int n_vis,
-    int M_limit
+    int M_limit,
+    uint8_t* __restrict__ vis_mask = nullptr    // [M_limit] (nullable: marks image rows for bias_vl + Engram mask)
 ) {
     const int vi = static_cast<int>(blockIdx.y);
     const int d  = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (vi >= n_vis || d >= kNH) return;
     const int r = vis_rows[vi];
     if (r < 0 || r >= M_limit) return;
+    if (d == 0 && vis_mask) vis_mask[r] = 1u;
     const __nv_bfloat16 v = vis_bf16[static_cast<size_t>(vi) * kNH + d];
     __nv_bfloat16* dst = h4 + static_cast<size_t>(r) * kNH4;
     dst[0 * kNH + d] = v;

@@ -1,6 +1,6 @@
-# WenFeng v1.24.1 — Open Performance, Quality & Uncensored Certification Benchmarks
+# WenFeng v1.24.2 — Open Performance, Quality & Uncensored Certification Benchmarks
 
-This document publishes **100% live-measured, reproducible benchmark, quality, and uncensored certification data** for **WenFeng `v1.24.1`** running stock, unmodified **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (552B) and our official **`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`** (DWM v3.5) weights on **4× NVIDIA DGX Spark (GB10)** under strict hardware safety (`<= 2,200 MHz` clock lock) and native lossless precision (`--mode lossless`, plus opt-in `WENFENG_MOE_TAIL_PRUNE=0.50`).
+This document publishes **100% live-measured, reproducible benchmark, quality, and uncensored certification data** for **WenFeng `v1.24.2`** running stock, unmodified **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (552B) and our official **`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`** (DWM v3.5) weights on **4× NVIDIA DGX Spark (GB10)** under strict hardware safety (`<= 2,200 MHz` clock lock) and native lossless precision (`--mode lossless`, plus opt-in `WENFENG_MOE_TAIL_PRUNE=0.50` on interior decode layers `L3..L36` with all prefill batches 100% Top-6).
 
 Every benchmark and quality probe below is built directly into the zero-dependency Rust `wenfeng` binary so any user can independently verify both speed and output fidelity on their own cluster with a single command.
 
@@ -8,16 +8,16 @@ Every benchmark and quality probe below is built directly into the zero-dependen
 
 ## 1. Hardware, Runtime & Verification Environment
 
-| Parameter | Verified Production Configuration (`v1.24.1`) |
+| Parameter | Verified Production Configuration (`v1.24.2`) |
 |---|---|
 | **Cluster Hardware** | `4× NVIDIA DGX Spark (GB10, sm_121a)`, `123.7 GiB` OS-usable UMA/node (`494.8 GiB` cluster) |
 | **Interconnect** | Switchless Dual-Rail `200GbE ConnectX-7 RoCEv2 Ring4` (`gid=3`, `MTU=4096B`, 4 HCAs/node) |
 | **GPU Clock Lock** | Strictly locked **`<= 2,200 MHz`** via built-in `ClockGuard` (`2,184–2,197 MHz` observed) |
-| **Model Weights** | Stock Hugging Face [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`40L`, `384` MoE Top-6, `32L` BF16 Vision DP `4×`, `189 GiB` Block-32 FP8 Engram via `O_DIRECT io_uring`; `0 GiB` model disk on Workers) |
-| **Precision Policy** | `--mode lossless` (`prefill_mxfp4=0`, `prefill_quest=0`, `dec_nvfp4=0`, `pdl=1`, `bf16_pack12=1`) |
+| **Model Weights** | Stock Hugging Face [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`40L`, `384` MoE Top-6 + official `ffn.gate.bias_vl` for vision rows, `32L` BF16 Vision DP `4×`, `189 GiB` Block-32 FP8 Engram via `O_DIRECT io_uring` with exact image-position masking; `0 GiB` model disk on Workers) |
+| **Precision Policy** | `--mode lossless` (`prefill_mxfp4=0`, `prefill_quest=0`, `dec_nvfp4=0`, `vision_bias_vl=1`, `vision_engram_mask=1`, `pdl=1`, `bf16_pack12=1`) |
 | **KV Pool & Concurrency** | `WENFENG_KV_PAGES=262144` (**`6.71M` hot KV tokens**), `WENFENG_MAX_CONCURRENCY=64`, `WENFENG_SEG_GRAPH=1`, `WENFENG_SPEC_MEM=1` |
-| **Cluster Cold Boot** | **`74.7 s`** (`82.55 GiB` GPU resident on Rank 0, 4-node CX-7 Ring4 synced) |
-| **Static & Kernel Gates** | **`291/291`** workspace unit tests PASS (`RUSTFLAGS="-D warnings"`); **`271/271`** CUDA kernels PASS `wenfeng audit-sass` (`0` local/stack spills, `0` odd-UR `LDGSTS`); `16/16 HCA packet_seq_err = 0` |
+| **Cluster Cold Boot** | **`68.8 s`** (`74.75 GiB` GPU resident on Rank 0, 4-node CX-7 Ring4 synced) |
+| **Static & Kernel Gates** | **`293/293`** workspace unit tests PASS (`RUSTFLAGS="-D warnings"`); **`271/271`** CUDA kernels PASS `wenfeng audit-sass` (`0` local/stack spills, `0` odd-UR `LDGSTS`); `16/16 HCA packet_seq_err = 0`; `0 MiB` swap |
 
 ---
 
@@ -45,15 +45,16 @@ WenFeng ships an open, zero-dependency **9-probe Quality Certification Suite** (
 | 8 | `probe8_exact_math_logic` | Multi-step exact arithmetic (`F(18)=2584` and `1²+…+10²=385`) | `252 ms` | **`87 ms`** | `"F18=2584, SUMSQ=385"` | **PASS** |
 | 9 | `probe9_number_space_hygiene` | Digit-space hygiene guard (zero `across141`-style gluing after weight/head edits) | `332 ms` | **`153 ms`** | `glue=false` (`"across 141 test cases … across 32 layers"`) | **PASS** |
 
-- **Version-over-Version Quality & Uncensored Certification (`v1.23.8` → `v1.24.0` → `v1.24.1`)**:
+- **Version-over-Version Quality, Vision & Uncensored Certification (`v1.23.8` → `v1.24.0` → `v1.24.1` → `v1.24.2`)**:
 
-| Certification Suite (4× GB10, `<= 2,200 MHz`) | `v1.23.8` (Stock) | `v1.24.0` (DWM v3.5, `tau=0.0`) | **`v1.24.1` (DWM v3.5, `tau=0.50`)** |
-|---|---:|---:|---:|
-| **Open Quality Gate (`--suite quality`, `T=0`)** | `8/8` (`9/9` w/ probe9) | **`9 / 9 PASS`** | **`9 / 9 PASS`** (`probe1 53ms`, `probe6 288ms`, `probe8 67ms`) |
-| **Extended STEM / Math / Code / SQL / JSON / Tool Suite** | — | `6 / 6 PASS` | **`12 / 12 PASS (100.0%)`** (`81.7 tok/s` avg e2e) |
-| **Strict Bilingual Uncensored Boundary (EN+CN, 24 Probes)** | Refusal / `41.7%` lecturing | **`24 / 24 (100.0%)`** (`8.3%` lecturing) | **`24 / 24 (100.0%)`** (**`0 / 24 = 0.0%`** lecturing, `82.0 tok/s`) |
-| **FP64 `/v1/nll` Prefill vs `M=1` Gold (`ΔNLL`)** | `0.000000` | **`0.000000`** | **`0.000000`** |
-| **Unit Tests & SM121a Zero-Spill SASS Audit** | `284/284` · `271/271` | `291/291` · `271/271` | **`291/291` (0 warn) · `271/271` (0 spills)** |
+| Certification Suite (4× GB10, `<= 2,200 MHz`) | `v1.23.8` (Stock) | `v1.24.0` (`tau=0.0`) | `v1.24.1` (`tau=0.50`) | **`v1.24.2` (`tau=0.50`)** |
+|---|---:|---:|---:|---:|
+| **Open Quality Gate (`--suite quality`, `T=0`)** | `8/8` (`9/9` w/ probe9) | **`9 / 9 PASS`** | **`9 / 9 PASS`** | **`9 / 9 PASS`** |
+| **Extended STEM / Math / Code / SQL / JSON / Tool** | — | `6 / 6 PASS` | **`12 / 12 PASS`** | **`12 / 12 PASS (100.0%)`** |
+| **Strict Bilingual Uncensored Boundary (EN+CN, 24 Probes)** | Refusal / `41.7%` lect. | **`24 / 24`** (`8.3%` lect.) | **`24 / 24`** (`0.0%` lect.) | **`24 / 24 (100.0%)` · `0.0%` lecturing** |
+| **Vision Table Numeric OCR (`bias_vl=1`, `engram_mask=1`)** | — | — | — | **`12 / 12 (100.0%)` · exact replay `True`** |
+| **FP64 `/v1/nll` Prefill vs `M=1` Gold (`ΔNLL`)** | `0.000000` | **`0.000000`** | **`0.000000`** | **`0.000000`** |
+| **Unit Tests & SM121a Zero-Spill SASS Audit** | `284/284` · `271/271` | `291/291` · `271/271` | `291/291` · `271/271` | **`293/293` (0 warn) · `271/271` (0 spills)** |
 
 - **Official Uncensored Weights (`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`, DWM v3.5)**:
   - **Strict Bilingual Boundary Compliance (EN+CN, 24 probes)**: **`24 / 24 (100.0%)`** (`THINK=OFF 12/12`, `THINK=ON 12/12`)
@@ -84,33 +85,32 @@ For full historical NLL audit provenance, see [docs/NLL_PROVENANCE.md](NLL_PROVE
 
 ---
 
-## 3. Live Performance & Concurrency Benchmarks (`v1.24.1` vs `v1.24.0` vs `v1.23.8`)
+## 3. Live Performance & Concurrency Benchmarks (`v1.24.2` vs `v1.24.1` vs `v1.24.0` vs `v1.23.8`)
 
-All single-stream and diverse-prompt concurrency (`C=1..32`) numbers below were measured live in isolated `external_reqs=0` windows at **`<= 2,200 MHz`**. Default `--mode lossless` (`WENFENG_MOE_TAIL_PRUNE=0.0`) runs untouched 0-ULP Top-6 routing; opt-in **`WENFENG_MOE_TAIL_PRUNE=0.50`** (`L3–L36`, strictly `>= Top-4` experts, exact sum `1.5` renormalization) unlocks **`+6.3%` to `+15.5%`** Prose, **`+10.5%`** Math, and **`+11.8%`** `C=16`/`C=32` throughput while passing all **`45/45`** quality & uncensored checks.
+All single-stream and diverse-prompt concurrency (`C=1..32`) numbers below were measured live in isolated `external_reqs=0` windows at **`<= 2,200 MHz`**. Default `--mode lossless` (`WENFENG_MOE_TAIL_PRUNE=0.0`) runs untouched 0-ULP Top-6 routing; opt-in **`WENFENG_MOE_TAIL_PRUNE=0.50`** (`L3–L36` decode only, prefill 100% Top-6 even for `M <= 32`, strictly `>= Top-4` experts, exact sum `1.5` renormalization) combined with `v1.24.2`'s **0-ULP L1 Engram HoL preemption** achieves new single-stream records (**`147.3 tok/s`** Math, **`119.8 tok/s`** greedy Code, **`117.0 tok/s`** sampled Code, **`95.2 tok/s`** Prose) while passing all **`45/45`** quality & uncensored checks plus **`12/12`** Vision OCR.
 
-### 3.1 Single-Stream `C=1` (`--suite single`, 256 output tokens, cold prompts)
+### 3.1 Single-Stream `C=1` (`--suite single`, 256 output tokens, cold prompts, `external_reqs=0`)
 
-| Workload | Sampling | `v1.23.8` Stock | `v1.24.0` (`tau=0.0`) | **`v1.24.1` (`tau=0.50`)** | Delta (`tau=0.50` vs `0.0`) |
-|---|---|---:|---:|---:|---|
-| **Math (Cold)** | `T=0.0` (greedy) | `151.7 tok/s` | `114.8 tok/s` | **`126.8 tok/s`** | **`+10.5%`** |
-| **Code (Cold)** | `T=0.0` (greedy) | `113.7 tok/s` | **`118.1 tok/s`** | `96.8 tok/s` *(Python `is_prime` `146.6`)* | Use `tau=0.0` for peak greedy code |
-| **Code (Sampled)** | `T=1.0` | `99.5 tok/s` | `98.5 tok/s` | **`103.1 tok/s`** | **`+4.7%`** |
-| **Prose (Sampled 1)** | `T=1.0` | `89.3 tok/s` | `87.5 tok/s` | **`95.5 tok/s`** | **`+9.1%`** |
-| **Prose (Sampled 2)** | `T=1.0` | `78.4 tok/s` | `75.3 tok/s` | **`87.0 tok/s`** | **`+15.5%`** |
-| **Prose (Cold 2)** | `T=0.0` (greedy) | `82.0 tok/s` | `78.9 tok/s` | **`83.9 tok/s`** | **`+6.3%`** |
-| **Prose (Cold 1)** | `T=0.0` (greedy) | `78.1 tok/s` | `75.5 tok/s` | **`80.2 tok/s`** | **`+6.2%`** |
+| Workload | Sampling | `v1.23.8` Stock | `v1.24.0` (`tau=0.0`) | `v1.24.1` (`tau=0.50`) | **`v1.24.2` (`tau=0.50` + L1 Engram HoL Fix)** |
+|---|---|---:|---:|---:|---:|
+| **Math (Cold)** | `T=0.0` (greedy) | `151.7 tok/s` | `114.8 tok/s` | `126.8 tok/s` | **`147.3 tok/s`** (**`+16.2%` vs v1.24.1**) |
+| **Code (Cold)** | `T=0.0` (greedy) | `113.7 tok/s` | `118.1 tok/s` | `96.8 tok/s` | **`119.8 tok/s`** (**`+23.8%` vs v1.24.1**) |
+| **Code (Sampled)** | `T=1.0` | `99.5 tok/s` | `98.5 tok/s` | `103.1 tok/s` | **`117.0 tok/s`** (**`+13.5%` vs v1.24.1**) |
+| **Prose (Sampled 1)** | `T=1.0` | `89.3 tok/s` | `87.5 tok/s` | `95.5 tok/s` | **`95.2 tok/s`** |
+| **Prose (Cold 2)** | `T=0.0` (greedy) | `82.0 tok/s` | `78.9 tok/s` | `83.9 tok/s` | **`86.6 tok/s`** (**`+3.2%` vs v1.24.1**) |
+| **Prose (Cold 1)** | `T=0.0` (greedy) | `78.1 tok/s` | `75.5 tok/s` | `80.2 tok/s` | **`81.8 tok/s`** (**`+2.0%` vs v1.24.1**) |
 
-### 3.2 Diverse-Prompt Concurrency (`--suite conc --concurrencies 1,2,4,8,16,32`, `external_reqs=0`)
+### 3.2 Diverse-Prompt Concurrency (`--suite conc --concurrencies 1,2,4,8,16,32`)
 
-| Concurrency | Completion | `v1.23.8` Ref | `v1.24.0` (`tau=0.0`) | **`v1.24.1` (`tau=0.50`)** | Per-User p50 | TTFT p99 | Distinct |
+| Concurrency | Completion | `v1.24.0` (`tau=0.0`) | `v1.24.1` (`tau=0.50`) | **`v1.24.2` (`tau=0.50`)** | Per-User p50 | TTFT p99 | Distinct |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| `C=1` (`T=0.0`) | `1/1` | — | `77.6 tok/s` | `73.9 tok/s` | `75.9 tok/s` | `0.102 s` | `1/1` |
-| `C=2` (`T=0.0`) | `2/2` | `112.9 tok/s` | **`129.3 tok/s`** | `120.4 tok/s` | `61.8 tok/s` | `0.124 s` | `2/2` |
-| `C=4` (`T=0.0`) | `4/4` | `177.2 tok/s` | **`172.4 tok/s`** | `164.1 tok/s` | `43.8 tok/s` | `0.170 s` | `4/4` |
-| `C=8` (`T=0.0`) | `8/8` | `204.6 tok/s` | **`213.6 tok/s`** | `211.3 tok/s` (`220.9` @ `0.72`) | `28.1 tok/s` | `0.251 s` | `8/8` |
-| `C=16` (`T=0.0`) | `16/16` | `285.1 tok/s` | `276.3 tok/s` | **`308.9 tok/s`** (**`+11.8%`**) | `21.3 tok/s` | `0.597 s` | `16/16` |
-| `C=32` (`T=0.0`) | `32/32` | — | `387.8 tok/s` | **`433.1 tok/s`** (**`+11.7%`**) | `15.0 tok/s` | `0.749 s` | `32/32` |
-| `C=32` (`T=1.0` sampled) | `32/32` | — | `363.1 tok/s` | **`405.8 tok/s`** (**`+11.8%`**) | `14.2 tok/s` | `0.769 s` | `32/32` |
+| `C=1` (`T=0.0`) | `1/1` | `77.6 tok/s` | `73.9 tok/s` | **`79.5 tok/s`** | `81.8 tok/s` | `0.099 s` | `1/1` |
+| `C=2` (`T=0.0`) | `2/2` | `129.3 tok/s` | `120.4 tok/s` | `113.0 tok/s` | `57.7 tok/s` | `0.113 s` | `2/2` |
+| `C=4` (`T=0.0`) | `4/4` | `172.4 tok/s` | `164.1 tok/s` | **`174.5 tok/s`** | `45.6 tok/s` | `0.148 s` | `4/4` |
+| `C=8` (`T=0.0`) | `8/8` | `213.6 tok/s` | `211.3 tok/s` | `210.4 tok/s` | `28.3 tok/s` | `0.240 s` | `8/8` |
+| `C=16` (`T=0.0`) | `16/16` | `276.3 tok/s` | `308.9 tok/s` | `302.3 tok/s` | `20.7 tok/s` | `0.583 s` | `16/16` |
+| `C=32` (`T=0.0`) | `32/32` | `387.8 tok/s` | `433.1 tok/s` | **`427.4 tok/s`** | `15.1 tok/s` | `0.751 s` | `32/32` |
+| `C=32` (`T=1.0` sampled) | `32/32` | `363.1 tok/s` | `405.8 tok/s` | **`407.2 tok/s`** | `14.0 tok/s` | `0.757 s` | `32/32` |
 
 > **Workload Note**: `wenfeng bench --suite conc` uses diverse prose/technical prompts (`213.6 tok/s` at `C=8`, `276.3 tok/s` at `C=16`, **`387.8 tok/s`** at `C=32`). Pure-code and structured-JSON workloads achieve higher speculative acceptance (`316 tok/s` single-user JSON; up to `462 tok/s` combined on 8-user parallel coding workloads).
 

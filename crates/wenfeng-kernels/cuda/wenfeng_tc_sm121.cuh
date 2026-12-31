@@ -3578,7 +3578,9 @@ __global__ void ntc_moe_router_act_top6_batch_kernel(
     const float* __restrict__ inv_rms_all = nullptr,
     int sk_parts = 1,
     int sys_flush = 0,
-    float tail_prune_tau = 0.0f
+    float tail_prune_tau = 0.0f,
+    const float* __restrict__ bias_vl = nullptr,
+    const uint8_t* __restrict__ vis_mask = nullptr
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -3586,6 +3588,7 @@ __global__ void ntc_moe_router_act_top6_batch_kernel(
     __shared__ float sm_raw[384], sm_bia[384];
     nr_pdl_wait();
     const float inv_r = inv_rms_all ? __ldg(inv_rms_all + m) : 1.0f;
+    const float* row_bias = (bias_vl && vis_mask && __ldg(vis_mask + m)) ? bias_vl : bias;
     const size_t part_stride = static_cast<size_t>(M) * 384ULL;
     for (int e = tid; e < 384; e += 128) {
         float d = dots[static_cast<size_t>(m) * 384ULL + e];
@@ -3598,7 +3601,7 @@ __global__ void ntc_moe_router_act_top6_batch_kernel(
         float sp = (d > 20.0f) ? d : log1pf(expf(d));
         float r = sqrtf(sp);
         sm_raw[e] = r;
-        sm_bia[e] = r + (bias ? bias[e] : 0.0f);
+        sm_bia[e] = r + (row_bias ? row_bias[e] : 0.0f);
     }
     __syncthreads();
     if (tid >= 32) return;

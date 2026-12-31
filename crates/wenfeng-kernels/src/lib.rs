@@ -58,6 +58,11 @@ extern "C" {
         h_idx_wqb_s: *const u8,
         h_idx_wproj: *const u8,
     ) -> i32;
+    pub fn nr_engine_load_layer_bias_vl(
+        handle: *mut std::ffi::c_void,
+        layer_id: i32,
+        h_gate_bias_vl: *const f32,
+    ) -> i32;
     pub fn nr_engine_load_layer_experts(
         handle: *mut std::ffi::c_void,
         layer_id: i32,

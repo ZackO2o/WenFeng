@@ -3151,11 +3151,19 @@ pub(crate) fn parse_json_tool_calls(content: &str, valid_tool_names: &[String]) 
         return None;
     }
     let lead_raw = &content[..first_span_start.unwrap_or(0)];
-    // Strip trailing markdown fence opener (` ```json ` / ` ``` `) or hallucinated Chinese invoke tags (`<｜调用｜>` / `<|调用|>`)
+    // Strip trailing markdown fence/backtick openers (` ```json ` / ` ``` ` / `` ` ``) and
+    // hallucinated Chinese invoke tags (`<｜调用｜>` / `<|调用|>`), repeating until stable so a
+    // fence opener preceding the tag (` ```json\n<｜调用｜> `) is removed as well (#231).
     let mut lead = lead_raw.trim();
-    for sfx in ["```json", "```", "<｜调用｜>", "<|调用|>", "<｜DSML｜ 调用>", "<｜DSML｜调用>"] {
-        if let Some(stripped) = lead.strip_suffix(sfx) {
-            lead = stripped.trim();
+    loop {
+        let before = lead;
+        for sfx in ["```json", "```", "`", "<｜调用｜>", "<|调用|>", "<｜DSML｜ 调用>", "<｜DSML｜调用>"] {
+            if let Some(stripped) = lead.strip_suffix(sfx) {
+                lead = stripped.trim();
+            }
+        }
+        if lead == before {
+            break;
         }
     }
     Some(ParsedToolOutput {
@@ -5628,22 +5636,34 @@ fn has_time_payload(text: &str) -> bool {
 /// Bare time-context prefixes (including Markdown heading / newline / bracketed context wrappers)
 /// are only treated as automated when followed by an actual timestamp (#138/#143).
 fn starts_with_timestamped_context(tr: &str) -> bool {
-    const PREFIXES: [&str; 5] = [
-        "Current time:",
+    if tr.contains('?') || tr.contains('？') {
+        return false;
+    }
+    let low = tr.to_ascii_lowercase();
+    const ASCII_PREFIXES: [&str; 8] = [
         "current time:",
-        "Current time ",
-        "当前时间:",
-        "当前时间：",
+        "current time ",
+        "current date:",
+        "current date ",
+        "local time:",
+        "system time:",
+        "current date/time:",
+        "current datetime:",
     ];
-    for prefix in PREFIXES {
+    for prefix in ASCII_PREFIXES {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            return has_time_payload(rest);
+        }
+    }
+    for prefix in ["当前时间:", "当前时间：", "当前系统时间", "系统时间:", "系统时间：", "时间上下文"] {
         if let Some(rest) = tr.strip_prefix(prefix) {
             return has_time_payload(rest);
         }
     }
-    let stripped_md = tr
+    let stripped_md = low
         .trim_start_matches(|c: char| matches!(c, '#' | '*' | '-' | ' ' | '\t'))
         .trim_start();
-    for tag in ["time-context", "time_context", "Time context"] {
+    for tag in ["time-context", "time_context", "time context"] {
         if let Some(rest) = stripped_md.strip_prefix(tag) {
             let sep = rest.chars().next();
             if matches!(sep, Some(':' | '：' | '\n' | '\r' | ' ' | '\t' | '·' | '-' | ']' | '>')) {
@@ -5661,8 +5681,10 @@ fn starts_with_timestamped_context(tr: &str) -> bool {
             || has_time_payload(r);
     }
     if let Some(rest) = tr.strip_prefix("[上下文注入]") {
-        return rest.contains("time-context")
-            || rest.contains("time_context")
+        let r_low = rest.to_ascii_lowercase();
+        return r_low.contains("time-context")
+            || r_low.contains("time_context")
+            || r_low.contains("time context")
             || has_time_payload(rest);
     }
     false
@@ -5699,18 +5721,28 @@ fn is_automated_context_injection(m: &ChatMessage) -> bool {
     {
         return true;
     }
-    tr.starts_with("<time-context")
-        || tr.starts_with("<time_context")
-        || tr.starts_with("[time-context")
-        || tr.starts_with("[time_context")
+    if tr.contains('?') || tr.contains('？') {
+        return false;
+    }
+    let low = tr.to_ascii_lowercase();
+    low.starts_with("<time-context")
+        || low.starts_with("<time_context")
+        || low.starts_with("<time>")
+        || low.starts_with("[time-context")
+        || low.starts_with("[time_context")
+        || low.starts_with("[time context")
         || starts_with_timestamped_context(tr)
         || tr.starts_with("[当前时间")
-        || ((tr.starts_with("<context")
-            || tr.starts_with("<injected")
-            || tr.starts_with("[context")
-            || tr.starts_with("[Context")
-            || tr.starts_with("<!--"))
-            && (tr.contains("time-context") || tr.contains("time_context")))
+        || tr.starts_with("[系统时间")
+        || ((low.starts_with("<context")
+            || low.starts_with("<injected")
+            || low.starts_with("[context")
+            || low.starts_with("<!--")
+            || low.starts_with("{\"type\":\"time-context")
+            || low.starts_with("{\"type\": \"time-context"))
+            && (low.contains("time-context")
+                || low.contains("time_context")
+                || low.contains("time context")))
 }
 
 /// Returns true only when ASCII digit run `bytes[start..end]` looks like a volatile timestamp,
@@ -5773,6 +5805,28 @@ fn loop_digit_run_is_volatile(bytes: &[u8], start: usize, end: usize) -> bool {
             || matches!(next, Some(b'_' | b'-' | b'T' | b't' | b'Z' | b'z')))
     {
         return true;
+    }
+    // Volatile timing durations (`125ms`, `45us`, `0.42s`, `12.34ms`) inside tool stdout/stderr
+    // so identical commands whose only output delta is elapsed latency stay recognized as unchanged.
+    let is_unit_after = |idx: usize| -> bool {
+        let b0 = bytes.get(idx).copied();
+        let b1 = bytes.get(idx + 1).copied();
+        let b2 = bytes.get(idx + 2).copied();
+        (matches!(b0, Some(b'm' | b'u' | b'n'))
+            && b1 == Some(b's')
+            && !b2.is_some_and(|c| c.is_ascii_alphanumeric()))
+            || (b0 == Some(b's') && !b1.is_some_and(|c| c.is_ascii_alphanumeric()))
+    };
+    if is_unit_after(end)
+        && (next != Some(b's') || (prev == Some(b'.') && start >= 2 && bytes[start - 2].is_ascii_digit()))
+    {
+        return true;
+    }
+    if next == Some(b'.') {
+        let frac_end = end + 1 + bytes[end + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if frac_end > end + 1 && is_unit_after(frac_end) {
+            return true;
+        }
     }
     // Rotating filename/stem counters (`rdp62061.png`, `shot-1234.png`, `file_20261229.log`, `tmp12345`).
     if len >= 4 {
@@ -6250,11 +6304,13 @@ fn timeout_head_is_prose(head: &str) -> bool {
         }
     }
     let sentence = &head[..end];
-    const DOC_CUES: [&str; 22] = [
-        " is the default", "default)", "by default", " should be ", " must be ", "retried",
-        "retries", "retry twice", "retry policy", "timeout policy", "configured timeout",
-        "expected timeout", "默认", "策略", "配置", "设置", "预期", "超时时间", "重试两次",
-        "重试策略", "重试次数", "说明",
+    const DOC_CUES: [&str; 31] = [
+        " is the default", "default)", "by default", "default is ", "default timeout is",
+        "default timeout of", "timeout defaults to", "defaults to", "default:",
+        "default retry count", "default limit is", "use the default",
+        " should be ", " must be ", "retried", "retries", "retry twice", "retry policy",
+        "timeout policy", "configured timeout", "expected timeout", "默认", "策略", "配置",
+        "设置", "预期", "超时时间", "重试两次", "重试策略", "重试次数", "说明",
     ];
     DOC_CUES.iter().any(|cue| sentence.contains(cue))
 }
@@ -6554,6 +6610,10 @@ fn has_numeric_progress_marker(text: &str) -> bool {
             if bytes.get(i) == Some(&b'%') {
                 return true;
             }
+            // `<digits> of <digits>` (e.g. `step 2 of 10`, `file 3 of 20`)
+            if bytes.get(i..i + 4) == Some(b" of ") && bytes.get(i + 4).is_some_and(|b| b.is_ascii_digit()) {
+                return true;
+            }
             if bytes.get(i) == Some(&b'/') && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) {
                 let mut j = i + 1;
                 while j < bytes.len() && bytes[j].is_ascii_digit() {
@@ -6572,8 +6632,8 @@ fn has_numeric_progress_marker(text: &str) -> bool {
     false
 }
 
-/// Single canonical pagination keyword list shared by identifier & value scanning (#217).
-const PAGING_WORDS: [&str; 43] = [
+/// Single canonical pagination keyword list shared by identifier & value scanning (#217/#228).
+const PAGING_WORDS: [&str; 83] = [
     "page", "pages", "pageno", "pagenum", "pageindex", "pagenumber", "pagesize", "perpage",
     "pagetoken", "nextpagetoken", "currentpage", "nextcursor", "startcursor", "endcursor",
     "continuationtoken", "starting_after", "ending_before", "since_id", "max_id", "offset",
@@ -6581,16 +6641,38 @@ const PAGING_WORDS: [&str; 43] = [
     "firstpage", "lastpage", "startpage", "endpage", "prevcursor", "previouscursor",
     "afterid", "beforeid", "after_id", "before_id", "pagelimit", "pagination", "paginate",
     "sinceid", "maxid", "nextpagenumber",
+    "aftercursor", "beforecursor", "nexttoken", "next_token", "startafter", "start_after",
+    "endbefore", "end_before", "lastid", "last_id", "firstid", "first_id", "minid", "min_id",
+    "untilid", "until_id", "nextkey", "next_key", "startkey", "start_key", "lastkey",
+    "last_key", "scrollid", "scroll_id", "searchafter", "search_after", "afterpage",
+    "beforepage", "nextoffset", "pageoffset", "startoffset", "aftertoken", "after_token",
+    "beforetoken", "before_token", "cursorafter", "cursorbefore", "startindex", "start_index",
+    "pageidx",
 ];
 const SHORT_PAGING_PARAMS: [&str; 9] = [
     "start", "limit", "skip", "after", "before", "next", "since", "until", "p",
 ];
 
-/// True when a DSML invoke/parameter identifier itself carries pagination intent (exact match or
-/// snake/kebab segment match against unambiguous pagination keys; rejects `webpage` and shell tools).
+/// Canonical paging key form: lowercase ASCII alphanumerics only, so camelCase / snake_case /
+/// kebab-case compare equal (`nextToken` / `next_token` / `next-token` -> `nexttoken`) (#228).
+fn canonical_paging_key(ident: &str) -> String {
+    ident
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// True when a DSML invoke/parameter identifier itself carries pagination intent (exact or
+/// canonical match against unambiguous pagination keys, or snake/kebab segment match; rejects
+/// `webpage`, `pageCount`/`totalPages`, and shell tools).
 fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
     let tr = ident.trim();
-    if PAGING_WORDS.iter().any(|w| tr.eq_ignore_ascii_case(w)) {
+    let canon = canonical_paging_key(tr);
+    if PAGING_WORDS
+        .iter()
+        .any(|w| tr.eq_ignore_ascii_case(w) || canonical_paging_key(w) == canon)
+    {
         return true;
     }
     if allow_short_param && SHORT_PAGING_PARAMS.iter().any(|w| tr.eq_ignore_ascii_case(w)) {
@@ -6601,27 +6683,43 @@ fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
 }
 
 /// True when a tool name denotes a GUI/input/screenshot action whose arguments like `cursor`,
-/// `page` (tab/screen name), or `batch` are NOT API pagination (#223).
+/// `page` (tab/screen name), or `batch` are NOT API pagination (#223/#226).
 fn is_gui_action_tool(tool_name: &str) -> bool {
-    const GUI_TOOLS: [&str; 18] = [
+    const GUI_TOOLS: [&str; 39] = [
         "click", "double_click", "right_click", "middle_click", "mouse", "mouse_move",
         "move_mouse", "drag", "scroll", "type", "type_text", "key", "hotkey", "press",
         "tap", "swipe", "screenshot", "read_image",
+        "press_key", "key_press", "send_keys", "send_key", "type_keys", "key_combo",
+        "keyboard", "browser_navigate", "browser_type", "browser_key", "browser_press",
+        "navigate", "browser_scroll", "browser_hover", "browser_select_option", "browser_goto",
+        "browser_open", "fill", "select_option", "key_tap", "type_into",
     ];
     let tr = tool_name.trim();
     GUI_TOOLS.iter().any(|g| tr.eq_ignore_ascii_case(g))
         || tr.split(['_', '-']).any(|seg| {
             matches!(
                 seg.to_ascii_lowercase().as_str(),
-                "click" | "mouse" | "screenshot" | "hotkey" | "keystroke"
+                "click"
+                    | "mouse"
+                    | "screenshot"
+                    | "hotkey"
+                    | "keystroke"
+                    | "press"
+                    | "keyboard"
+                    | "navigate"
+                    | "scroll"
+                    | "drag"
+                    | "hover"
+                    | "tap"
+                    | "swipe"
             )
         })
 }
 
 /// Scans ONLY URL/query/body-like parameter VALUES (never `cmd`/`command`/`target`/`selector`/`path`/
-/// `file`) for pagination query keys (`?k=`/`&k=`/`;k=`/bare first `k=`), URL path segments
-/// (`/page/2`, `/api/.../page/2`), JSON keys (`"k":`), or long CLI flags (`--k=` / `--k value`
-/// for `len >= 4`) (#217).
+/// `file`) for pagination query keys (`?k=`/`&k=`/`;k=`/bare or whitespace-led first `k=`), URL
+/// path segments (`/page/2`, `/api/.../page/2`), JSON keys (`"k":`), or long CLI flags (`--k=` /
+/// `--k value` for `len >= 4`) (#217/#228).
 fn value_has_paging_key(val: &str) -> bool {
     let bytes = val.as_bytes();
     for (is_word, list) in [(true, PAGING_WORDS.as_slice()), (false, SHORT_PAGING_PARAMS.as_slice())] {
@@ -6638,7 +6736,9 @@ fn value_has_paging_key(val: &str) -> bool {
                 {
                     let prev = pos.checked_sub(1).map(|i| bytes[i]);
                     let next = bytes.get(pos + klen).copied();
-                    let is_query = matches!(prev, None | Some(b'?' | b'&' | b';')) && next == Some(b'=');
+                    let leading_ws_only = bytes[..pos].iter().all(|b| b.is_ascii_whitespace());
+                    let is_query = (leading_ws_only || matches!(prev, Some(b'?' | b'&' | b';')))
+                        && next == Some(b'=');
                     let is_flag = klen >= 4
                         && prev == Some(b'-')
                         && pos >= 2
@@ -6672,13 +6772,17 @@ fn value_has_paging_key(val: &str) -> bool {
 /// `<parameter name="...">VALUE</parameter>` blocks directly, checking only non-GUI tool names,
 /// DSML parameter names, and values of URL/query/body-like parameters (`url`/`uri`/`endpoint`/
 /// `href`/`link`/`api`/`query`/`params`/`body`/`json`/`data`/`payload`/`args`/`filter`/`filters`/
-/// `search`/`options`). Skips GUI action tools (`click`/`mouse`/`screenshot`/`read_image`/...)
+/// `search`/`options`/`input`/`variables`/`form`/`formData`/`request`/`queryParams`/`requestParams`/
+/// `urlParams`/`searchParams`). Skips GUI action tools (`click`/`mouse`/`screenshot`/`read_image`/...)
 /// and `cmd`/`command`/`target`/`selector`/`path`/`file` values so GUI commands or GUI args named
-/// `cursor`/`page`/`batch` never mask p=2 GUI loop detection (#193/#200/#204/#207/#209/#211/#213/#217/#222/#223).
+/// `cursor`/`page`/`batch` never mask p=2 GUI loop detection (#193/#200/#204/#207/#209/#211/#213/#217/#222/#223/#226/#228/#229).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const VALUE_SCANNED_PARAMS: [&str; 17] = [
+    const VALUE_SCANNED_PARAMS: [&str; 31] = [
         "url", "uri", "endpoint", "href", "link", "api", "query", "params", "body", "json",
-        "data", "payload", "args", "filter", "filters", "search", "options",
+        "data", "payload", "args", "filter", "filters", "search", "options", "input",
+        "variables", "form", "formData", "form_data", "request", "queryParams", "query_params",
+        "requestParams", "request_params", "urlParams", "url_params", "searchParams",
+        "search_params",
     ];
     let mut pos = 0usize;
     let mut skip_gui_params = false;
@@ -6957,11 +7061,17 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             let b = &rev_sigs[n - 1 - p - k].5;
             a.is_empty() || b.is_empty() || a == b
         });
+        let all_same_out_skel = (0..matched).all(|k| {
+            let a = &rev_sigs[n - 1 - k].6;
+            let b = &rev_sigs[n - 1 - p - k].6;
+            a.is_empty() || b.is_empty() || a == b
+        });
+        let any_out_prog = rev_sigs[tail_start..n].iter().any(|t| t.7);
         let (min_matched, break_matched) = if p == 1 {
-            if tail_all_ok && !tail_any_fail && !all_same_out_sig {
-                (13usize, 17usize) // Explicit exit-0 with changing output: Pivot @ 14, Break @ 18
+            if tail_all_ok && !tail_any_fail && !all_same_out_sig && (!all_same_out_skel || any_out_prog) {
+                (13usize, 17usize) // Explicit exit-0 with genuinely changing text or numeric progress: Pivot @ 14, Break @ 18
             } else if tail_all_ok && !tail_any_fail {
-                (5usize, 8usize) // Explicit exit-0 steady polling: Pivot @ 6, Break @ 9
+                (5usize, 8usize) // Explicit exit-0 steady polling (or digit-only volatile stdout w/o progress): Pivot @ 6, Break @ 9
             } else {
                 (3usize, 5usize) // Failing/unchanged repeat: Micro-Think Pivot @ 4 & 5, Break @ 6
             }
@@ -7276,9 +7386,151 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                     }
                 };
             }
+            // Conservative Pivot-only safety net for >=260B identical-skeleton script loops whose
+            // stdout changes slightly each turn (e.g. live log tails / Get-Process) without any
+            // explicit numeric progress markers (catches 120-turn blind pwsh loops at turn 16
+            // while keeping tools enabled so legitimate long-running scripts are never aborted).
+            if p == 1 && all_substantial && !all_have_prog {
+                let mut raw_skel_cyc = 1usize;
+                while n >= raw_skel_cyc + 1 {
+                    let cur = &rev_sigs[n - 1 - raw_skel_cyc];
+                    if cur.0.starts_with("TXT:")
+                        || cur.1.len() < 260
+                        || cur.7
+                        || normalize_all_digits_sig(cur.1) != skels[0]
+                    {
+                        break;
+                    }
+                    raw_skel_cyc += 1;
+                }
+                if raw_skel_cyc >= 16 {
+                    let raw_tail: Vec<&str> = rev_sigs[n - 1..n].iter().map(|t| t.1).collect();
+                    let tools = summarize_dsml_tool_names(&raw_tail);
+                    return CrossTurnLoopAction::Pivot {
+                        period: 1,
+                        cycles: raw_skel_cyc,
+                        tools: format!("{tools} (unchanged polling)"),
+                    };
+                }
+            }
         }
     }
     CrossTurnLoopAction::None
+}
+
+/// Detects an incipient greedy copy-head lock (`thinking=false, T≈0.0`) right as a tool call
+/// starts repeating (turn #2 of an identical failing/unchanged call, or any exact repeat inside
+/// a session that already repeated within the last 10 turns). Returns true so
+/// `apply_cross_turn_tool_loop_guard` can silently activate bounded micro-thinking (`<=256 tok`,
+/// `T=0.45`, zero injected warning text, tools kept enabled, 99.999% KV cache hit) to break the
+/// copy lock before it burns 6-14 identical turns or ping-pong relapses after a Pivot!
+fn needs_greedy_copy_lock_stabilize(messages: &[ChatMessage]) -> bool {
+    let mut saw_tool_or_auto = false;
+    for idx in (0..messages.len()).rev() {
+        let m = &messages[idx];
+        if matches!(m.role.as_str(), "system" | "developer") {
+            continue;
+        }
+        if m.role == "tool"
+            || is_automated_context_injection(m)
+            || is_tool_image_followup(messages, idx)
+            || is_resume_or_interrupt_nudge(m)
+        {
+            saw_tool_or_auto = true;
+            continue;
+        }
+        if m.role == "assistant" {
+            break;
+        }
+        return false;
+    }
+    if !saw_tool_or_auto {
+        return false;
+    }
+    // (sig, failed, out_sig, out_skel, has_prog)
+    let mut rev: Vec<(String, bool, String, String, bool)> = Vec::with_capacity(12);
+    let mut p_fail = false;
+    let mut p_sig = String::new();
+    let mut p_skel = String::new();
+    let mut p_prog = false;
+    for idx in (0..messages.len()).rev() {
+        let m = &messages[idx];
+        match m.role.as_str() {
+            "system" | "developer" => continue,
+            "tool" => {
+                let (_, fail, to) = classify_tool_feedback(&m.content);
+                p_fail |= fail || to;
+                if !m.content.trim().is_empty() {
+                    if !p_sig.is_empty() {
+                        p_sig.push('|');
+                        p_skel.push('|');
+                    }
+                    p_sig.push_str(&fnv1a_hash8(&normalize_loop_sig(&m.content)));
+                    p_skel.push_str(&fnv1a_hash8(&normalize_all_digits_sig(&m.content)));
+                    p_prog |= !fail && !to && has_numeric_progress_marker(&m.content);
+                }
+            }
+            "user"
+                if is_automated_context_injection(m)
+                    || is_tool_image_followup(messages, idx)
+                    || is_resume_or_interrupt_nudge(m) =>
+            {
+                let tr = m.content.trim();
+                if tr.starts_with("<tool_result") || tr.starts_with("<tool_response") {
+                    let (_, fail, to) = classify_tool_feedback(tr);
+                    p_fail |= fail || to;
+                    if !p_sig.is_empty() {
+                        p_sig.push('|');
+                        p_skel.push('|');
+                    }
+                    p_sig.push_str(&fnv1a_hash8(&normalize_loop_sig(tr)));
+                    p_skel.push_str(&fnv1a_hash8(&normalize_all_digits_sig(tr)));
+                    p_prog |= !fail && !to && has_numeric_progress_marker(tr);
+                }
+            }
+            "assistant" => {
+                let fail = p_fail;
+                let osig = std::mem::take(&mut p_sig);
+                let oskel = std::mem::take(&mut p_skel);
+                let prog = p_prog && !fail;
+                p_fail = false;
+                p_prog = false;
+                let Some(dsml) = m.dsml_calls.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                    break;
+                };
+                rev.push((normalize_loop_sig(dsml), fail, osig, oskel, prog));
+                if rev.len() >= 10 {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    if rev.len() < 2 {
+        return false;
+    }
+    let last = &rev[0];
+    let prev = &rev[1];
+    // Immediate 2-in-a-row exact repeat on a failing or unchanged-output call.
+    if last.0 == prev.0 {
+        let same_out = last.2.is_empty()
+            || prev.2.is_empty()
+            || last.2 == prev.2
+            || (last.3 == prev.3 && !last.4 && !prev.4);
+        if last.1 || prev.1 || same_out {
+            return true;
+        }
+    }
+    // Relapse into a recent p=2..4 exact call when the last 10 turns already contain a repeat.
+    let tail_recurs = rev[1..rev.len().min(5)].iter().any(|t| t.0 == last.0);
+    if tail_recurs {
+        for i in 1..rev.len() {
+            if rev[i + 1..].iter().any(|t| t.0 == rev[i].0) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Two-stage cross-turn anti-stagnation guard (enabled by default; disable with
@@ -7299,30 +7551,57 @@ fn apply_cross_turn_tool_loop_guard(
     let action = detect_cross_turn_tool_loop(messages);
     match &action {
         CrossTurnLoopAction::None => {
-            LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.set("none"));
+            if !params.thinking
+                && params.temperature < 0.20
+                && params.max_tokens >= 128
+                && !params.json_strict
+                && needs_greedy_copy_lock_stabilize(messages)
+            {
+                for m in messages.iter_mut() {
+                    if m.role == "assistant" {
+                        m.reasoning_content = None;
+                    }
+                }
+                params.thinking = true;
+                params.explicit_think_budget = Some((params.max_tokens / 4).clamp(64, 256));
+                params.temperature = 0.45;
+                if params.top_p < 0.95 {
+                    params.top_p = 0.95;
+                }
+                if params.top_k == 1 {
+                    params.top_k = 0;
+                }
+                LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.set("stabilize"));
+                eprintln!(
+                    "[WenFeng CrossTurnLoopGuard] stage=stabilize micro_think=true budget={} temp=0.45",
+                    params.explicit_think_budget.unwrap_or(0)
+                );
+            } else {
+                LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.set("none"));
+            }
         }
         CrossTurnLoopAction::Pivot { period, cycles, tools } => {
             LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.set("pivot"));
             if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "tool" || m.role == "user") {
                 let notice = if tools.contains("(consecutive ") {
                     format!(
-                        "\n\n[WenFeng Loop Guard] Notice: {cycles} consecutive `{tools}` calls have failed or timed out without progress. Do NOT stop or abandon the task while remaining steps can still be progressed. Briefly diagnose why the previous command failed, then IMMEDIATELY invoke a materially DIFFERENT command, tool, or workaround to continue executing the task."
+                        "\n\n[WenFeng Loop Guard] Notice: {cycles} consecutive `{tools}` calls have failed or timed out without progress. Inside <think>, briefly identify the root cause and pick a materially DIFFERENT command, tool, or workaround. After </think>, do NOT stop, summarize, or narrate your next step in plain text — IMMEDIATELY emit ONLY a <｜DSML｜ calls> tool call to keep executing the remaining task steps."
                     )
                 } else if tools.contains("(unchanged polling)") {
                     format!(
-                        "\n\n[WenFeng Loop Guard] Notice: You have polled `{tools}` {cycles} consecutive times with only a step counter changing and identical unchanged state. Do NOT repeat the same poll blindly; verify whether the condition is already satisfied or switch to a materially DIFFERENT diagnostic/recovery command to continue finishing the task."
+                        "\n\n[WenFeng Loop Guard] Notice: You have polled `{tools}` {cycles} consecutive times with unchanged state. Inside <think>, verify whether the condition is already met or pick a materially DIFFERENT diagnostic/recovery command. After </think>, do NOT stop, summarize, or narrate your next step in plain text — IMMEDIATELY emit ONLY a <｜DSML｜ calls> tool call to keep executing the remaining task steps."
                     )
                 } else {
                     format!(
-                        "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times without resolving the issue. Do NOT emit the same command/arguments again, and do NOT stop the task while pending steps remain. Briefly diagnose what went wrong and IMMEDIATELY invoke a materially DIFFERENT command, tool, or workaround to continue executing the task."
+                        "\n\n[WenFeng Loop Guard] Notice: You have repeated the exact same tool-call sequence ({tools}) {cycles} consecutive times without resolving the issue. Do NOT emit the same command/arguments again. Inside <think>, briefly choose a materially DIFFERENT command, tool, or workaround; after </think>, do NOT stop, summarize, or narrate your next step in plain text — IMMEDIATELY emit ONLY a <｜DSML｜ calls> tool call to keep executing the remaining task steps."
                     )
                 };
                 last.content.push_str(&notice);
             }
             // Shatter non-thinking induction-head copy locks (`<|Assistant|></think><|DSML|...>`)
-            // by activating a bounded micro-thinking turn (<=320 tok) while keeping `*has_tools = true`
-            // so the model diagnoses the failure and immediately emits a DIFFERENT tool call without
-            // interrupting the autonomous task!
+            // by activating a bounded micro-thinking turn (<=512 tok; raised from 320 after live
+            // telemetry proved hitting the 319-tok cap raised premature fin=stop 5x: 18.3% vs 3.6%)
+            // while keeping `*has_tools = true` so the model immediately emits a DIFFERENT tool call!
             // Clear historical `reasoning_content` (already omitted by preceding `thinking=false`
             // turns in the hot KV cache) so flipping `params.thinking = true` ONLY changes the final
             // generation token `</think>` -> `<think>` (100% KV prefix hit, 0 re-prefill on 2nd+ Pivot!).
@@ -7333,7 +7612,7 @@ fn apply_cross_turn_tool_loop_guard(
                     }
                 }
                 params.thinking = true;
-                params.explicit_think_budget = Some((params.max_tokens / 3).clamp(48, 320));
+                params.explicit_think_budget = Some((params.max_tokens / 3).clamp(64, 512));
             } else if params.thinking && params.explicit_think_budget.is_none() && params.max_tokens >= 128 {
                 params.explicit_think_budget = Some((params.max_tokens / 2).clamp(128, 512));
             }
@@ -17422,7 +17701,7 @@ mod tests {
         assert!(matches!(p2_mt_act, CrossTurnLoopAction::Pivot { period: 2, cycles: 3, .. }));
         assert!(p2_mt_tools && p2_mt_params.has_tools, "Pivot must keep tools enabled for autonomous continuation");
         assert!(p2_mt_params.thinking, "Pivot must activate micro-thinking to break non-thinking copy-head locks");
-        assert_eq!(p2_mt_params.explicit_think_budget, Some(320));
+        assert_eq!(p2_mt_params.explicit_think_budget, Some(512));
         assert_eq!(p2_mt_params.temperature, 0.75);
         // Break also releases top_k=1 consistently.
         let mut brk_msgs = rdp_msgs.clone();
@@ -18519,5 +18798,187 @@ mod tests {
                 assert!(matches!(detect_cross_turn_tool_loop(&short_prog), CrossTurnLoopAction::Break { period: 1, cycles: 30, .. }));
             }
         }
+    }
+
+    #[test]
+    fn test_greedy_copy_lock_stabilize_and_case_insensitive_time_context() {
+        // 1. Case-insensitive & variant time-context wrappers must NOT reset a period-4 loop!
+        for injected in [
+            "[Time-Context] 2026-12-31 22:00:00",
+            "[Time Context] 2026-12-31 22:00:00",
+            "<TIME-CONTEXT>2026-12-31 22:00:00</TIME-CONTEXT>",
+            "Current date: 2026-12-31 22:00:00",
+            "系统时间：2026-12-31 22:00:00",
+            "时间上下文: 2026-12-31 22:00:00",
+        ] {
+            assert!(is_automated_context_injection(&ChatMessage::text("user", injected)), "must match: {injected}");
+        }
+        // Genuine human questions must still reset!
+        for human in [
+            "Current date: why did this fail?",
+            "系统时间：为什么超时？",
+            "[Time Context] how does this work?",
+        ] {
+            assert!(!is_automated_context_injection(&ChatMessage::text("user", human)), "must reset: {human}");
+        }
+
+        // 2. Volatile latency durations (`0.42s`, `125ms`) fold in `normalize_loop_sig`, while
+        //    coordinates, ports, ranges, and ratios stay distinct.
+        assert_eq!(
+            normalize_loop_sig("Exit code: 0\nfinished in 0.42s (125ms)"),
+            normalize_loop_sig("Exit code: 0\nfinished in 1.89s (342ms)")
+        );
+        assert_ne!(normalize_loop_sig("port 8080"), normalize_loop_sig("port 8081"));
+        assert_ne!(normalize_loop_sig("rows 1-10"), normalize_loop_sig("rows 1-12"));
+
+        // 3. Exact p=1 exit-0 repeat whose stdout differs ONLY by volatile duration/PID triggers
+        //    Pivot at 6 calls (NOT 14 calls!).
+        let dsml_cmd = "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">npm test</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        let mut dur_msgs = vec![ChatMessage::text("user", "run tests")];
+        for i in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(dsml_cmd.into());
+            dur_msgs.push(a);
+            dur_msgs.push(ChatMessage::text("tool", format!("Exit code: 0\npid={} took 0.{}s", 4100 + i, 20 + i)));
+        }
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&dur_msgs), CrossTurnLoopAction::Pivot { period: 1, cycles: 6, .. }),
+            "volatile-latency identical exit-0 loop must Pivot at 6 calls, not 14"
+        );
+
+        // 4. Anti-relapse silent micro-think stabilization on turn #2 of a greedy (thk=0, T=0.0)
+        //    identical repeat: activates bounded micro_think (<=256, T=0.45), keeps tools enabled,
+        //    injects ZERO warning text, and leaves thinking=true / non-repeating calls untouched!
+        let mut rep2 = vec![ChatMessage::text("user", "check env")];
+        for _ in 0..2 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(dsml_cmd.into());
+            rep2.push(a);
+            rep2.push(ChatMessage::text("tool", "Exit code: 0\nnot found"));
+        }
+        let orig_tool_len = rep2.last().unwrap().content.len();
+        let mut st_params = SamplingParams::normalized(
+            0.0, 0.9, 1, None, 4096, false, None, None, Vec::new(), &wenfeng_guard::ThinkingGuardConfig::default(),
+        );
+        st_params.has_tools = true;
+        let mut st_tools = true;
+        let act = apply_cross_turn_tool_loop_guard(
+            &mut rep2,
+            &mut st_tools,
+            &mut st_params,
+            &crate::scheduler::ServerMetrics::default(),
+        );
+        assert_eq!(act, CrossTurnLoopAction::None, "turn #2 stabilize must not escalate to Pivot/Break");
+        assert!(st_tools && st_params.has_tools, "stabilize must keep tools enabled");
+        assert!(st_params.thinking, "stabilize must wake up micro-thinking on greedy repeat #2");
+        assert_eq!(st_params.explicit_think_budget, Some(256));
+        assert_eq!(st_params.temperature, 0.45);
+        assert_eq!(st_params.top_k, 0);
+        assert_eq!(rep2.last().unwrap().content.len(), orig_tool_len, "stabilize must inject ZERO warning text");
+
+        // 5. >=260B substantial script repeating 16 times with drifting non-progress stdout triggers
+        //    Pivot-only (never Break) so 124-turn blind pwsh loops wake up cleanly!
+        let long_body = "x".repeat(220);
+        let mut pwsh_drift = vec![ChatMessage::text("user", "monitor cluster")];
+        for i in 1..=16 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">Write-Host 'step {i}'; {long_body}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            pwsh_drift.push(a);
+            pwsh_drift.push(ChatMessage::text("tool", format!("Exit code: 0\nworker_{i} status_{}_ok", if i % 2 == 0 { "alpha" } else { "beta" })));
+            if i == 15 {
+                assert_eq!(detect_cross_turn_tool_loop(&pwsh_drift), CrossTurnLoopAction::None);
+            }
+        }
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&pwsh_drift), CrossTurnLoopAction::Pivot { period: 1, cycles: 16, .. }),
+            "16 identical-skeleton >=260B scripts with drifting stdout must Pivot (never Break)"
+        );
+    }
+
+    #[test]
+    fn test_issues_85_226_228_229_230_231() {
+        // #85: Exact DeepSeek NgramHashState vision masking (image token 129264 stops n-gram lookback)
+        let hist = [10, 11, 129_264, 129_264, 20, 21, 22, 23];
+        let at = |p: usize| gpu_worker::build_engram_toks4(p as isize, true, |i| hist.get(i as usize).copied());
+        assert_eq!(at(1), [11, 10, 2, 2]);
+        assert_eq!(at(2), [2, 2, 2, 2], "image position itself must emit all PAD");
+        assert_eq!(at(3), [2, 2, 2, 2], "second image position must emit all PAD");
+        assert_eq!(at(4), [20, 2, 2, 2], "1st text token after image must not span image");
+        assert_eq!(at(5), [21, 20, 2, 2], "2nd text token after image must stop at image");
+        assert_eq!(at(6), [22, 21, 20, 2], "3rd text token after image must stop at image");
+        assert_eq!(at(7), [23, 22, 21, 20], "4th text token after image sees full 4-gram");
+
+        // #226: Keyboard / navigation / browser-automation GUI tools are recognized as GUI (not pagination)
+        for gui in [
+            "press_key", "key_press", "send_keys", "type_keys", "keyboard", "browser_navigate",
+            "browser_scroll", "browser_drag", "browser_hover", "browser_select_option",
+            "browser_goto", "browser_open", "fill", "select_option", "key_tap", "type_into",
+            "hover", "web_scroll", "long_press",
+        ] {
+            assert!(is_gui_action_tool(gui), "expected GUI tool: {gui}");
+        }
+        for non_gui in ["fetch", "run_command", "pwsh", "browser_fetch", "api_key_lookup"] {
+            assert!(!is_gui_action_tool(non_gui), "non-GUI tool misclassified: {non_gui}");
+        }
+
+        // #228 & #229: Cursor/token/keyset paging keys, whitespace-led bare query, and new containers
+        for dsml in [
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"afterCursor\">c2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"nextToken\">t2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"start-after\">id2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"scroll_id\">s2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\"> page=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">\npage=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"input\">{\"page\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"variables\">{\"afterCursor\":\"c2\"}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"queryParams\">page=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"formData\">page=2</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"request\">{\"scroll_id\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ] {
+            assert!(has_paging_call_context(dsml), "expected paging context: {dsml}");
+        }
+        assert!(!has_paging_call_context(
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"config\">{\"page\":2}</｜DSML｜ parameter></｜DSML｜ invoke>"
+        ));
+        assert!(!has_paging_call_context(
+            "<｜DSML｜ invoke name=\"browser_scroll\"><｜DSML｜ parameter name=\"page\">tab-1</｜DSML｜ parameter></｜DSML｜ invoke>"
+        ));
+
+        // #230: Default-config timeout doc cues stay neutral while operational timeouts stay real events
+        for doc in [
+            "timed out: default timeout is 30s.",
+            "timed out: the default is 30s.",
+            "timed out: default: 30s.",
+            "timed out: requests use the default 30s timeout.",
+            "timed out: timeout defaults to 30s.",
+            "timed out: default retry count is 3.",
+            "timed out: default limit is 20 items.",
+        ] {
+            assert!(timeout_head_is_prose(doc), "doc prose misclassified as event: {doc}");
+        }
+        for ev in [
+            "timed out: retrying",
+            "timed out: server is not responding",
+            "timed out: default gateway unreachable",
+            "timed out: default timeout exceeded",
+        ] {
+            assert!(!timeout_head_is_prose(ev), "real event misclassified as prose: {ev}");
+        }
+
+        // #231: Fence/backtick openers before hallucinated CN invoke tags are stripped cleanly
+        let offered = vec!["get_weather".to_string()];
+        let fenced = "Let me check.\n```json\n<｜调用｜>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}\n```";
+        let ToolParseOutcome::Parsed { output } = parse_model_tool_calls_ex(fenced, &offered) else {
+            panic!("expected fenced CN invoke parse");
+        };
+        assert_eq!(output.calls.len(), 1);
+        assert_eq!(output.residual_content.as_deref(), Some("Let me check."));
+        let inline_bt = "Checking now.\n`<｜调用｜>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}`";
+        let ToolParseOutcome::Parsed { output: out2 } = parse_model_tool_calls_ex(inline_bt, &offered) else {
+            panic!("expected backtick CN invoke parse");
+        };
+        assert_eq!(out2.residual_content.as_deref(), Some("Checking now."));
     }
 }

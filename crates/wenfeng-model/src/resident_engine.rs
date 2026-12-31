@@ -15,6 +15,7 @@ struct RuntimeEnvCfg {
     ced_replay_win: i32,
     prefill_mxfp4_env: Option<bool>,
     chain2_on: bool,
+    moe_tail_prune_active: bool,
 }
 
 fn rt_env() -> &'static RuntimeEnvCfg {
@@ -34,6 +35,10 @@ fn rt_env() -> &'static RuntimeEnvCfg {
             _ => None,
         },
         chain2_on: std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0"),
+        moe_tail_prune_active: std::env::var("WENFENG_MOE_TAIL_PRUNE")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .is_some_and(|v| v.is_finite() && v > 0.0),
     })
 }
 
@@ -540,12 +545,45 @@ impl PersistentEngramWorker {
             .spawn(move || {
                 let _ = wenfeng_fabric::pin_fast_cpu(19);
                 let mut rdr: Option<EngramUringReader> = Some(reader);
-                let mut warm_scratch = vec![0u8; ENGRAM_ROWS_PER_LAYER * 264];
-                while let Ok(cmd) = rx.recv() {
+                let mut warm_rids: Vec<u64> = Vec::with_capacity(12 * ENGRAM_ROWS_PER_LAYER);
+                let mut warm_scratch = vec![0u8; 12 * ENGRAM_ROWS_PER_LAYER * 264];
+                let mut pending_cmd: Option<EngramWorkerCmd> = None;
+                loop {
+                    let cmd = match pending_cmd.take() {
+                        Some(c) => c,
+                        None => match rx.recv() {
+                            Ok(c) => c,
+                            Err(_) => break,
+                        },
+                    };
                     match cmd {
                         EngramWorkerCmd::WarmAnchor { rids_l1 } => {
-                            if let Some(ref mut r) = rdr {
-                                let _ = r.fetch_batch_raw264(1, &rids_l1, 1, &mut warm_scratch);
+                            // Priority preemption + coalescing: if DecodePair (or control cmd) is already
+                            // queued, drop stale WarmAnchor(s) immediately to eliminate L1 HoL NVMe stalls!
+                            warm_rids.clear();
+                            warm_rids.extend_from_slice(&rids_l1);
+                            let mut preempted = false;
+                            while let Ok(nxt) = rx.try_recv() {
+                                match nxt {
+                                    EngramWorkerCmd::WarmAnchor { rids_l1: more } => {
+                                        if warm_rids.len() < 12 * ENGRAM_ROWS_PER_LAYER {
+                                            warm_rids.extend_from_slice(&more);
+                                        }
+                                    }
+                                    other => {
+                                        pending_cmd = Some(other);
+                                        preempted = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !preempted {
+                                if let Some(ref mut r) = rdr {
+                                    let nw = warm_rids.len() / ENGRAM_ROWS_PER_LAYER;
+                                    if nw > 0 {
+                                        let _ = r.fetch_batch_raw264(1, &warm_rids, nw, &mut warm_scratch[..nw * ENGRAM_ROWS_PER_LAYER * 264]);
+                                    }
+                                }
                             }
                         }
                         EngramWorkerCmd::DecodePair {
@@ -830,6 +868,7 @@ impl ResidentClusterEngine {
 
                 let gate_w = pack.read_replicated_bf16_exact(&mut ring, &format!("{p}.ffn.gate.weight"), 384 * 5120 * 2)?;
                 let gate_b = pack.read_replicated_f32_exact(&mut ring, &format!("{p}.ffn.gate.bias"), 384)?;
+                let gate_b_vl = pack.read_replicated_f32_optional_exact(&mut ring, &format!("{p}.ffn.gate.bias_vl"), 384)?;
                 let sh_w1 = pack.read_rank_contig_slice(&mut ring, &format!("{p}.ffn.shared_experts.w1.weight"), 576 * 5120)?;
                 let sh_s1 = pack.read_rank_row_shard_scale(&mut ring, &format!("{p}.ffn.shared_experts.w1.scale"), 18 * 160)?;
                 let sh_w3 = pack.read_rank_contig_slice(&mut ring, &format!("{p}.ffn.shared_experts.w3.weight"), 576 * 5120)?;
@@ -906,6 +945,15 @@ impl ResidentClusterEngine {
                 if rc != 0 {
                     unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
                     return Err(format!("load dense L{lid} failed rc={rc}"));
+                }
+                if let Some(ref b_vl) = gate_b_vl {
+                    let vrc = unsafe {
+                        wenfeng_kernels::nr_engine_load_layer_bias_vl(gpu, lid as i32, b_vl.as_ptr())
+                    };
+                    if vrc != 0 {
+                        unsafe { wenfeng_kernels::nr_engine_destroy(gpu); }
+                        return Err(format!("load gate.bias_vl L{lid} failed rc={vrc}"));
+                    }
                 }
 
                 // Upload all 384 TP4-sharded NVFP4 Routed Experts for layer `lid` over 200GbE Ring4 RDMA
@@ -4302,8 +4350,6 @@ impl ResidentClusterEngine {
             let chain2_on = rcfg.chain2_on;
             let chain2_cum_tau: f32 = if inv_temp > 0.0 { 0.30 } else { 0.24 };
             let chain2_r2_cum_tau: f32 = 0.14;
-            let anc_t4 = self.last_engram_t4.get();
-            let (anc_p1, anc_p2) = if anc_t4[0] == anchor_tok { (anc_t4[1], anc_t4[2]) } else { (2, 2) };
             let mut drafts = Vec::with_capacity(if blk == DSPARK_BLOCK_SIZE && chain2_on { 10 } else { blk });
             let mut prev_tok = anchor_tok;
             let mut cum_surv = 1.0f32;
@@ -4349,14 +4395,6 @@ impl ResidentClusterEngine {
                 cum_surv = next_surv;
                 drafts.push(best_id);
                 prev_tok = best_id;
-                let dl = drafts.len();
-                let w_t4 = match dl {
-                    1 => [drafts[0], anchor_tok, anc_p1, anc_p2],
-                    2 => [drafts[1], drafts[0], anchor_tok, anc_p1],
-                    3 => [drafts[2], drafts[1], drafts[0], anchor_tok],
-                    _ => [drafts[dl - 1], drafts[dl - 2], drafts[dl - 3], drafts[dl - 4]],
-                };
-                self.warm_engram_anchor_head(w_t4);
             }
             if chain2_on && full_rc == 0 && blk == DSPARK_BLOCK_SIZE && drafts.len() == DSPARK_BLOCK_SIZE
                 && cum_surv >= chain2_cum_tau && prev_tok != 1 && prev_tok != 2
@@ -4414,10 +4452,6 @@ impl ResidentClusterEngine {
                             }
                             drafts.push(best_id);
                             prev_tok = best_id;
-                            let dl = drafts.len();
-                            if dl >= 4 {
-                                self.warm_engram_anchor_head([drafts[dl - 1], drafts[dl - 2], drafts[dl - 3], drafts[dl - 4]]);
-                            }
                             if best_id == 1 || best_id == 2 { break; }
                         }
                     }
@@ -4878,9 +4912,14 @@ impl ResidentClusterEngine {
                     // Use CUDA-Graphed mailbox segments ONLY for decode & spec_verify (`spec_verify || m <= 32`)!
                     // One-shot cold prefills (`M = 33..512`, `!spec_verify`) run the deadlock-free per-layer
                     // fused-norm AG4 loop (no graph capture stall, no host-GPU mailbox queue deadlock!).
+                    // Also bypass seg_graph for vision batches (so per-row bias_vl + Engram mask stay exact, #85)
+                    // and for short prefill batches (`lm_head_mode != LM_HEAD_ALL`) when `WENFENG_MOE_TAIL_PRUNE>0`
+                    // so ALL prefill batches (M<=32 and M>=33) stay 100% untouched Top-6 (#232).
                     let seg_graph_on = use_bf16 == 2
                         && !self.active_batch_has_lora
                         && !self.hidden_probe_active
+                        && vis_rows_ref.is_empty()
+                        && !(rcfg.moe_tail_prune_active && lm_head_mode != LM_HEAD_ALL)
                         && m >= 1
                         && (spec_verify || m <= 32)
                         && m <= 512

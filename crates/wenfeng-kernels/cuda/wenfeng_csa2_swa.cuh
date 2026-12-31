@@ -8,10 +8,12 @@ __global__ void nr_engram_gate_add_batch_kernel(
     const __nv_bfloat16* __restrict__ kv_all, // [M, 25600]
     const __nv_bfloat16* __restrict__ q_w,    // [4, 5120]
     const __nv_bfloat16* __restrict__ k_w,    // [4, 5120]
-    int M
+    int M,
+    const uint8_t* __restrict__ vis_mask = nullptr // [M] (nullable: 1 = image row -> zero gate, pass through untouched)
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
+    if (vis_mask && __ldg(vis_mask + m)) return;
     const int tid = static_cast<int>(threadIdx.x); // 0..255
     const int s = tid >> 6;                        // 0..3 (64 threads = 2 warps per stream)
     const int st = tid & 63;                       // 0..63 -> 640 uint4s / 64 = exact 10 uint4s/thread
@@ -91,10 +93,12 @@ __global__ void nr_engram_gate_add_4slot_batch_kernel(
     const __nv_bfloat16* __restrict__ s3, // [M, 6400] rank 3
     const __nv_bfloat16* __restrict__ q_w,// [4, 5120]
     const __nv_bfloat16* __restrict__ k_w,// [4, 5120]
-    int M
+    int M,
+    const uint8_t* __restrict__ vis_mask = nullptr // [M] (nullable: 1 = image row -> zero gate, pass through untouched)
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
+    if (vis_mask && __ldg(vis_mask + m)) return;
     const int tid = static_cast<int>(threadIdx.x); // 0..255
     const int s = tid >> 6;                        // 0..3
     const int st = tid & 63;                       // 0..63

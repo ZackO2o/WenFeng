@@ -118,6 +118,38 @@ impl GlpShieldVocab {
 }
 
 const ENGRAM_PAD_TOK: i32 = 2;
+const ENGRAM_IMAGE_TOK: i32 = 129_264;
+
+#[inline]
+fn vision_engram_mask_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WENFENG_VISION_ENGRAM_MASK").as_deref() != Ok("0"))
+}
+
+/// Official DeepSeek-V4.1-Flash `NgramHashState` lookback rule (#85): stops n-gram lookback at
+/// start-of-sequence or any image token (`ENGRAM_IMAGE_TOK = 129264`), filling that shift and all
+/// further shifts with `ENGRAM_PAD_TOK` (`2`) so n-grams never span an image token.
+#[inline]
+pub(crate) fn build_engram_toks4<F: Fn(isize) -> Option<i32>>(
+    cur_pos: isize,
+    mask_images: bool,
+    fetch: F,
+) -> [i32; 4] {
+    let mut out = [ENGRAM_PAD_TOK; 4];
+    for shift in 0..4usize {
+        let p = cur_pos - shift as isize;
+        if p < 0 {
+            break;
+        }
+        match fetch(p) {
+            Some(tok) if !(mask_images && tok == ENGRAM_IMAGE_TOK) => {
+                out[shift] = tok;
+            }
+            _ => break,
+        }
+    }
+    out
+}
 const DEFAULT_PREFILL_CHUNK: usize = 32768;
 const INTERACTIVE_PREFILL_CHUNK: usize = 16384;
 const INTERACTIVE_DECODE_BURST: usize = 2;
@@ -2432,29 +2464,20 @@ impl ActiveJob {
         cfg
     }
     fn toks4_at(&self, pos: usize) -> [i32; 4] {
-        [
-            self.history[pos],
-            if pos >= 1 { self.history[pos - 1] } else { ENGRAM_PAD_TOK },
-            if pos >= 2 { self.history[pos - 2] } else { ENGRAM_PAD_TOK },
-            if pos >= 3 { self.history[pos - 3] } else { ENGRAM_PAD_TOK },
-        ]
+        build_engram_toks4(pos as isize, vision_engram_mask_enabled(), |p| {
+            self.history.get(p as usize).copied()
+        })
     }
 
     fn spec_toks4(&self, base_pos: usize, verify_toks: &[i32], k: usize) -> [i32; 4] {
-        let get = |p: isize| -> i32 {
-            if p < 0 {
-                ENGRAM_PAD_TOK
+        build_engram_toks4((base_pos + k) as isize, vision_engram_mask_enabled(), |p| {
+            let pu = p as usize;
+            if pu >= base_pos {
+                verify_toks.get(pu - base_pos).copied()
             } else {
-                let pu = p as usize;
-                if pu >= base_pos {
-                    verify_toks[pu - base_pos]
-                } else {
-                    self.history[pu]
-                }
+                self.history.get(pu).copied()
             }
-        };
-        let cur = (base_pos + k) as isize;
-        [get(cur), get(cur - 1), get(cur - 2), get(cur - 3)]
+        })
     }
 }
 
@@ -3549,7 +3572,8 @@ pub fn spawn_gpu_coordinator(
                     let _ = engine.set_inline_swa_snap_head(job.slot_id, INLINE_SWA_SNAP_SLOT, job.prefix_target as i32);
                 }
                 // Cross-Chunk L1 Engram Prefetch: overlap next chunk's L1 NVMe fetch with current chunk's L2..L19!
-                if !is_last_chunk && !has_ready_decode {
+                // Skip when vision spans are active so multi-chunk vision prefills always use exact `build_engram_toks4` masking (#85).
+                if !is_last_chunk && !has_ready_decode && job.vision_spans.is_empty() {
                     let n_start = end;
                     let mut n_end = (n_start + pchunk).min(job.prompt_len);
                     if job.fork_snap_pos > 0 && n_start < job.fork_snap_pos && n_end > job.fork_snap_pos {

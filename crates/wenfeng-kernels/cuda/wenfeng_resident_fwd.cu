@@ -199,6 +199,7 @@ struct NrLayerGpu {
     int8_t *gate_wi8;
     float *gate_wsc;
     float *gate_bias;
+    float *gate_bias_vl;
     uint8_t *sh_w1, *sh_s1, *sh_w3, *sh_s3, *sh_w2, *sh_s2;
     uint8_t *exp_w1, *exp_s1, *exp_w3, *exp_s3, *exp_w2, *exp_s2;
     uint32_t *exp_s1_pk, *exp_s3_pk; // Bit-Exact MXFP4-S2 2-bit packed UE8M0 for W1/W3 ([384, 576, 20], 0.00000 KL!)
@@ -506,6 +507,11 @@ struct NrEngineCtx {
     size_t         vis_rows_cap;
     __nv_bfloat16 *d_vis_bf16;
     size_t         vis_bf16_cap;
+    uint8_t       *d_vis_mask;       // [kNMaxBatch] per-row 0/1 image token mask (allocated lazily!)
+    int            has_vis_rows;     // 1 when current batch has injected vision rows (0 on text-only steps!)
+    int            saved_has_vis_rows;
+    int            vision_bias_vl;     // WENFENG_VISION_BIAS_VL (default 1): use ffn.gate.bias_vl on image rows
+    int            vision_engram_mask; // WENFENG_VISION_ENGRAM_MASK (default 1): zero Engram gate on image rows
     int                bf16_pack12;       // 12-bit 0-ULP exact lossless BF16 packing (-25% DRAM!)
     int                idx_kslab;         // Breakthrough #1: L2-resident K-slab size for 100% bit-exact 1M MXFP8 indexer (default 65536 = 8.25 MiB!)
     // WenFeng Hot-Plug PEFT LoRA + GLP v1-v4 State (0-ULP base isolation when inactive!)
@@ -1098,6 +1104,15 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     c->vis_rows_cap    = 0;
     c->d_vis_bf16      = nullptr;
     c->vis_bf16_cap    = 0;
+    c->d_vis_mask      = nullptr;
+    c->has_vis_rows    = 0;
+    c->saved_has_vis_rows = 0;
+    {
+        const char* vbv_env = std::getenv("WENFENG_VISION_BIAS_VL");
+        c->vision_bias_vl = (vbv_env && vbv_env[0] == '0') ? 0 : 1;
+        const char* vem_env = std::getenv("WENFENG_VISION_ENGRAM_MASK");
+        c->vision_engram_mask = (vem_env && vem_env[0] == '0') ? 0 : 1;
+    }
     {
         c->bf16_pack12 = 1;
         c->idx_kslab = 131072;
@@ -1109,10 +1124,11 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         }
         if (rank == 0) {
             std::fprintf(stderr,
-                "[WenFeng Engine] precision_policy: mode=%s prefill_mxfp4=%d prefill_quest=%d idx_2lvl=%d attn64_fp8=%d sp4_nvfp4=%d dec_nvfp4=%d moe_tail_prune=%.2f quest_pages=%d pdl=%d bf16_pack12=%d\n",
+                "[WenFeng Engine] precision_policy: mode=%s prefill_mxfp4=%d prefill_quest=%d idx_2lvl=%d attn64_fp8=%d sp4_nvfp4=%d dec_nvfp4=%d moe_tail_prune=%.2f vision_bias_vl=%d vision_engram_mask=%d quest_pages=%d pdl=%d bf16_pack12=%d\n",
                 turbo_mode ? "turbo" : "lossless",
                 c->prefill_mxfp4, c->prefill_quest, c->idx_2lvl, c->attn64_fp8,
                 c->sp4_nvfp4, c->dec_nvfp4, c->moe_tail_prune,
+                c->vision_bias_vl, c->vision_engram_mask,
                 c->quest_pages, c->pdl_enabled, c->bf16_pack12);
             std::fflush(stderr);
         }
@@ -2304,9 +2320,23 @@ extern "C" int nr_engine_copy_kv_pages(
     return 0;
 }
 
+extern "C" int nr_engine_load_layer_bias_vl(void* handle, int layer_id, const float* h_gate_bias_vl) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c || layer_id < 0 || layer_id >= kNLayers || !h_gate_bias_vl) return -1;
+    auto& L = c->layers[layer_id];
+    if (L.gate_bias_vl) {
+        cudaFree(L.gate_bias_vl);
+        L.gate_bias_vl = nullptr;
+    }
+    WENFENG_CHECK(cudaMalloc(&L.gate_bias_vl, static_cast<size_t>(kNExp) * sizeof(float)));
+    WENFENG_CHECK(cudaMemcpy(L.gate_bias_vl, h_gate_bias_vl, static_cast<size_t>(kNExp) * sizeof(float), cudaMemcpyHostToDevice));
+    return 0;
+}
+
 extern "C" int nr_engine_embed_batch(void* handle, const int32_t* h_tok_ids, const int32_t* h_slots, const int32_t* h_pos, int M) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || M <= 0 || M > kNMaxBatch) return -1;
+    c->has_vis_rows = 0;
     WENFENG_CHECK(cudaMemcpyAsync(c->d_tok_ids, h_tok_ids, M * 4, cudaMemcpyHostToDevice, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(c->d_slots,   h_slots,   M * 4, cudaMemcpyHostToDevice, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(c->d_pos,     h_pos,     M * 4, cudaMemcpyHostToDevice, c->stream));
@@ -2327,6 +2357,9 @@ extern "C" int nr_engine_inject_vision_h4(
     if (!h_rows || !h_embeds_bf16) return -2;
     const size_t need_rows = static_cast<size_t>(n_vis);
     const size_t need_bf16 = need_rows * static_cast<size_t>(kNH);
+    if (!c->d_vis_mask) {
+        WENFENG_CHECK(cudaMalloc(&c->d_vis_mask, static_cast<size_t>(kNMaxBatch)));
+    }
     if (need_rows > c->vis_rows_cap) {
         if (c->d_vis_rows) cudaFree(c->d_vis_rows);
         c->d_vis_rows = nullptr;
@@ -2341,10 +2374,12 @@ extern "C" int nr_engine_inject_vision_h4(
         WENFENG_CHECK(cudaMalloc(&c->d_vis_bf16, need_bf16 * sizeof(__nv_bfloat16)));
         c->vis_bf16_cap = need_bf16;
     }
+    WENFENG_CHECK(cudaMemsetAsync(c->d_vis_mask, 0, static_cast<size_t>(M_limit), c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(c->d_vis_rows, h_rows, need_rows * sizeof(int32_t), cudaMemcpyHostToDevice, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(c->d_vis_bf16, h_embeds_bf16, need_bf16 * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, c->stream));
     nr_vision_inject_h4_kernel<<<dim3((kNH + 255) / 256, n_vis), 256, 0, c->stream>>>(
-        c->d_vis_bf16, c->d_vis_rows, c->d_h4, n_vis, M_limit);
+        c->d_vis_bf16, c->d_vis_rows, c->d_h4, n_vis, M_limit, c->d_vis_mask);
+    c->has_vis_rows = 1;
     // Sync before returning because h_rows / h_embeds_bf16 are pageable caller buffers!
     WENFENG_CHECK(cudaStreamSynchronize(c->stream));
     return 0;
@@ -2511,7 +2546,8 @@ extern "C" int nr_engine_engram_batch_raw264(void* handle, int layer_id, const u
         nr_linear_mxfp8_m1_fast_kernel<<<(25600 + 15) / 16, 256, 0, c->stream>>>(
             c->d_eng_q, c->d_eng_s, reinterpret_cast<const __nv_fp8_e4m3*>(L.eng_wkv_w), L.eng_wkv_s, c->d_eng_kv, nullptr, 25600, 6144, 0);
     }
-    nr_engram_gate_add_batch_kernel<<<M, 256, 0, c->stream>>>(c->d_h4, c->d_eng_kv, L.eng_qw, L.eng_kw, M);
+    const uint8_t* eng_vis_mask = (c->has_vis_rows && c->vision_engram_mask) ? c->d_vis_mask : nullptr;
+    nr_engram_gate_add_batch_kernel<<<M, 256, 0, c->stream>>>(c->d_h4, c->d_eng_kv, L.eng_qw, L.eng_kw, M, eng_vis_mask);
     return 0;
 }
 
@@ -2542,13 +2578,14 @@ extern "C" int nr_engine_engram_gate_add_4slot(void* handle, int layer_id, int M
     if (!c || layer_id < 0 || layer_id >= kNLayers || M <= 0 || M > 512 || !c->d_rdma_mapped) return -1;
     const auto& L = c->layers[layer_id];
     if (!L.eng_qw || !L.eng_kw) return -2;
+    const uint8_t* eng_vis_mask = (c->has_vis_rows && c->vision_engram_mask) ? c->d_vis_mask : nullptr;
     nr_engram_gate_add_4slot_batch_kernel<<<M, 256, 0, c->stream>>>(
         c->d_h4,
         nr_ag4_slot(c->d_rdma_mapped, 0, 0, M),
         nr_ag4_slot(c->d_rdma_mapped, 0, 1, M),
         nr_ag4_slot(c->d_rdma_mapped, 0, 2, M),
         nr_ag4_slot(c->d_rdma_mapped, 0, 3, M),
-        L.eng_qw, L.eng_kw, M);
+        L.eng_qw, L.eng_kw, M, eng_vis_mask);
     return 0;
 }
 
@@ -3449,19 +3486,22 @@ extern "C" int nr_engine_layer_ffn_batch(
     }
 
     // 4. GPU Router -> Top-6 IDs + RW (Unified 0-ULP pack12 BF16 TC for M=1..40, cuBLASLt BF16 for M>=41 -> 100% lossless!)
+    // Multimodal image rows use official `ffn.gate.bias_vl` (Issue #85; 0-cost nullptr on text-only batches).
+    const float* rtr_bias_vl = (c->has_vis_rows && c->vision_bias_vl) ? L.gate_bias_vl : nullptr;
+    const uint8_t* rtr_vis_mask = rtr_bias_vl ? c->d_vis_mask : nullptr;
     if (M >= c->lt_min_m && M >= 41 && np4_cublaslt_bf16_f32(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.gate_w, c->d_x_bf16, c->d_r_raw, M, kNExp, kNH)) {
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M);
+        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, 0.0f, rtr_bias_vl, rtr_vis_mask);
     } else if (M >= 1 && M <= std::max(40, c->binv_max_m) && M <= 256 && c->bf16_pack12 && L.gate_p12_data != nullptr) {
         const int rtr_sk = nr_launch_router_pack12_binv(c->stream, false, c->d_x_bf16, L.gate_p12_data, L.gate_p12_meta, L.gate_w, c->d_r_raw, M, kNExp);
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, rtr_sk);
+        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, rtr_sk, 0, 0.0f, rtr_bias_vl, rtr_vis_mask);
     } else if (M >= 2 && M <= 16) {
         ntc_router_bf16_smallm_kernel<<<dim3((kNExp + 7) / 8, (M + 7) / 8), 256, 0, c->stream>>>(c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp);
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M);
+        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, 0.0f, rtr_bias_vl, rtr_vis_mask);
     } else if (M >= 2) {
         ntc_gemm_bf16_sm121_kernel<<<dim3((kNExp + 63) / 64, (M + 31) / 32), 256, 0, c->stream>>>(c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp, kNH);
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M);
+        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, 0.0f, rtr_bias_vl, rtr_vis_mask);
     } else {
-        nr_moe_router_scores_batch_kernel<<<dim3((kNExp + 7) / 8, M), 256, 0, c->stream>>>(L.gate_w, L.gate_bias, c->d_x_bf16, c->d_r_raw, c->d_r_biased, M);
+        nr_moe_router_scores_batch_kernel<<<dim3((kNExp + 7) / 8, M), 256, 0, c->stream>>>(L.gate_w, L.gate_bias, c->d_x_bf16, c->d_r_raw, c->d_r_biased, M, rtr_bias_vl, rtr_vis_mask);
         nr_moe_top6_select_batch_kernel<<<M, 1, 0, c->stream>>>(c->d_r_raw, c->d_r_biased, c->d_top6_ids, c->d_top6_rw, M);
     }
 
@@ -4475,16 +4515,16 @@ extern "C" int nr_engine_launch_segment_ag4(
             nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(256), 0, c->stream, ndsp_quant_x_i8_batch_kernel, c->d_x_bf16, c->d_xq_batch, c->d_xmeta_batch, M);
             nr_launch_maybe_pdl(use_pdl, dim3((kNExp + 7) / 8, (M + 7) / 8), dim3(256), 0, c->stream, ntc_router_i8_smallm_kernel,
                 c->d_xq_batch, c->d_xmeta_batch, L.gate_wi8, L.gate_wsc, c->d_r_raw, M, kNExp);
-            nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel, c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 1, 0, moe_tp);
+            nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel, c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 1, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr));
         } else if (M < c->lt_min_m && M <= 256 && c->bf16_pack12 && L.gate_p12_data != nullptr) {
             const int rtr_sk = nr_launch_router_pack12_binv(c->stream, use_pdl, c->d_x_bf16, L.gate_p12_data, L.gate_p12_meta, L.gate_w, c->d_r_raw, M, kNExp);
             nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel,
-                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), rtr_sk, 0, moe_tp);
+                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), rtr_sk, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr));
         } else if (M <= 16) {
             nr_launch_maybe_pdl(use_pdl, dim3((kNExp + 7) / 8, (M + 7) / 8), dim3(256), 0, c->stream, ntc_router_bf16_smallm_kernel,
                 c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp);
             nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel,
-                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 1, 0, moe_tp);
+                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 1, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr));
         } else {
             ntc_gemm_bf16_sm121_kernel<<<dim3((kNExp + 63) / 64, (M + 31) / 32), 256, 0, c->stream>>>(c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp, kNH);
             ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, moe_tp);
@@ -7347,6 +7387,7 @@ extern "C" int nr_engine_sp4_embed_batch(
     c->sp4_contig = contig;
     c->sp4_local_comp = 0;
     c->dev_band_zeroed_bytes = 0;
+    c->has_vis_rows = 0;
     if (M_full > 0 && h_pos_all[0] == 0) {
         nr_zero_dspark_win_for_slot(c, h_slots_all[0]);
     }
@@ -8242,6 +8283,8 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
         L.hc_ffn_fn_bf16, L.hc_ffn_sc, L.hc_ffn_bs,
         pm_p, hcp_p, hcc_p, xbf_p, c->d_hc_sq, M_sp);
     const int ffn_q_mode = L.sp4_nvfp4 ? 1 : 2;
+    const float* sp_rtr_bias_vl = (c->has_vis_rows && c->vision_bias_vl) ? L.gate_bias_vl : nullptr;
+    const uint8_t* sp_rtr_vis_mask = sp_rtr_bias_vl ? c->d_vis_mask : nullptr;
     if (do_split_moe_ag) {
         // Pack x_fp8+x_sc ONLY so CX-7 starts transferring 43.25 MiB immediately while GPU runs Router + Shared Expert!
         np4_rmsnorm_quant_fp8_and_fp4_rdma_kernel<<<(M_pad_sp * 160 + 63) / 64, 256, 0, c->stream>>>(
@@ -8256,7 +8299,7 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
         ntc_moe_router_act_top6_batch_kernel<<<M_sp, 128, 0, c->mhc_stream>>>(
             c->d_r_raw, L.gate_bias,
             reinterpret_cast<int32_t*>(dst + off_ids),
-            reinterpret_cast<float*>(dst + off_rw), M_sp, c->d_hc_sq, 1, 1);
+            reinterpret_cast<float*>(dst + off_rw), M_sp, c->d_hc_sq, 1, 1, 0.0f, sp_rtr_bias_vl, sp_rtr_vis_mask);
         cudaEventRecord(c->ev_mhc_done, c->mhc_stream);
         np4_rmsnorm_quant_fp8_and_fp4_rdma_kernel<<<(M_pad_sp * 160 + 63) / 64, 256, 0, c->stream>>>(
             xbf_p, c->d_hc_sq, L.ffn_norm, xf8_p, xsc_p, dst, M_sp, ffn_q_mode, /*write_xbf=*/0, pack_fp8_moe);
@@ -8271,7 +8314,7 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
         ntc_moe_router_act_top6_batch_kernel<<<M_sp, 128, 0, c->stream>>>(
             c->d_r_raw, L.gate_bias,
             reinterpret_cast<int32_t*>(dst + off_ids),
-            reinterpret_cast<float*>(dst + off_rw), M_sp, nullptr, 1, 1);
+            reinterpret_cast<float*>(dst + off_rw), M_sp, nullptr, 1, 1, 0.0f, sp_rtr_bias_vl, sp_rtr_vis_mask);
     }
 
     if (swa_commit_async) {
@@ -8309,10 +8352,12 @@ extern "C" int nr_engine_sp4_layer_shared_expert(void* handle, int layer_id, int
             ntc_gemm_bf16_sm121_kernel<<<dim3((kNExp + 63) / 64, (M_sp + 31) / 32), 256, 0, c->stream>>>(
                 xbf_p, L.gate_w_norm, c->d_r_raw, M_sp, kNExp, kNH);
         }
+        const float* sp_rtr_bias_vl = (c->has_vis_rows && c->vision_bias_vl) ? L.gate_bias_vl : nullptr;
+        const uint8_t* sp_rtr_vis_mask = sp_rtr_bias_vl ? c->d_vis_mask : nullptr;
         ntc_moe_router_act_top6_batch_kernel<<<M_sp, 128, 0, c->stream>>>(
             c->d_r_raw, L.gate_bias,
             reinterpret_cast<int32_t*>(meta_dst),
-            reinterpret_cast<float*>(meta_dst + static_cast<size_t>(M_sp) * 24ULL), M_sp, c->d_hc_sq, 1, 1);
+            reinterpret_cast<float*>(meta_dst + static_cast<size_t>(M_sp) * 24ULL), M_sp, c->d_hc_sq, 1, 1, 0.0f, sp_rtr_bias_vl, sp_rtr_vis_mask);
         WENFENG_CHECK(cudaEventRecord(c->ev_mhc_start, c->stream));
     }
 
@@ -8635,7 +8680,8 @@ extern "C" int nr_engine_sp4_engram_from_a2a(
             reinterpret_cast<const uint8_t*>(c->d_eng_q), c->d_eng_s, L.eng_wkv_w, L.eng_wkv_s,
             c->d_eng_kv, nullptr, M_sp, 25600, 6144, 0, 6144, 25600, 0, 0, 0);
     }
-    nr_engram_gate_add_batch_kernel<<<M_sp, 256, 0, c->stream>>>(c->d_h4, c->d_eng_kv, L.eng_qw, L.eng_kw, M_sp);
+    const uint8_t* eng_vis_mask = (c->has_vis_rows && c->vision_engram_mask) ? c->d_vis_mask : nullptr;
+    nr_engram_gate_add_batch_kernel<<<M_sp, 256, 0, c->stream>>>(c->d_h4, c->d_eng_kv, L.eng_qw, L.eng_kw, M_sp, eng_vis_mask);
     return 0;
 }
 
@@ -8675,10 +8721,12 @@ extern "C" int nr_engine_sp4_suspend_state(void* handle, int M_full) {
     }
     c->saved_ced_swa_min_pos = c->ced_swa_min_pos;
     c->saved_inline_snap_id  = c->inline_snap_id;
+    c->saved_has_vis_rows    = c->has_vis_rows;
     // P0 Fix: Clear SP4-only CED SWA lower bound & inline snap id while suspended so interleaved
     // decode / bypass-prefill steps NEVER inherit the suspended prefill's ced_swa_min_pos!
     c->ced_swa_min_pos = 0;
     c->inline_snap_id  = -1;
+    c->has_vis_rows    = 0;
     WENFENG_CHECK(cudaMemcpyAsync(c->d_h4_sp_save, c->d_h4, static_cast<size_t>(M_sp) * kNH4 * 2ULL, cudaMemcpyDeviceToDevice, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(c->d_pre_mix_sp_save, c->d_pre_mix, static_cast<size_t>(M_sp) * 16ULL, cudaMemcpyDeviceToDevice, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(c->d_slots_sp_save, c->d_slots, static_cast<size_t>(M_full) * 4ULL, cudaMemcpyDeviceToDevice, c->stream));
@@ -8695,6 +8743,7 @@ extern "C" int nr_engine_sp4_resume_state(void* handle, int M_full) {
     c->dev_band_zeroed_bytes = 0;
     c->ced_swa_min_pos = c->saved_ced_swa_min_pos;
     c->inline_snap_id  = c->saved_inline_snap_id;
+    c->has_vis_rows    = c->saved_has_vis_rows;
     WENFENG_CHECK(cudaMemcpyAsync(c->d_h4, c->d_h4_sp_save, static_cast<size_t>(M_sp) * kNH4 * 2ULL, cudaMemcpyDeviceToDevice, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(c->d_pre_mix, c->d_pre_mix_sp_save, static_cast<size_t>(M_sp) * 16ULL, cudaMemcpyDeviceToDevice, c->stream));
     WENFENG_CHECK(cudaMemcpyAsync(c->d_slots, c->d_slots_sp_save, static_cast<size_t>(M_full) * 4ULL, cudaMemcpyDeviceToDevice, c->stream));
@@ -9102,6 +9151,7 @@ extern "C" void nr_engine_destroy(void* handle) {
         cudaFree(L.dense_arena);
         cudaFree(L.expert_arena);
         cudaFree(L.dec_nvf4_arena);
+        cudaFree(L.gate_bias_vl);
         cudaFree(L.wqakv_nvf4_w); cudaFree(L.wqakv_nvf4_swz);
         cudaFree(L.eng_wkv_nvf4_w); cudaFree(L.eng_wkv_nvf4_swz);
         cudaFree(L.wqb_full_w); cudaFree(L.wqb_full_swz);
@@ -9143,7 +9193,7 @@ extern "C" void nr_engine_destroy(void* handle) {
     cudaFree(c->d_x_bf16); cudaFree(c->d_x_f16); cudaFree(c->d_x_fp8); cudaFree(c->d_x_sc);
     cudaFree(c->d_qakv); cudaFree(c->d_qa_f16); cudaFree(c->d_qa_fp8); cudaFree(c->d_qa_sc);
     cudaFree(c->d_qa_nvf4); cudaFree(c->d_qa_nvf4_sc);
-    cudaFree(c->d_vis_rows); cudaFree(c->d_vis_bf16);
+    cudaFree(c->d_vis_rows); cudaFree(c->d_vis_bf16); cudaFree(c->d_vis_mask);
     cudaFree(c->d_q_loc); cudaFree(c->d_kv_cur_fp8); cudaFree(c->d_kv_cur_sc); cudaFree(c->d_attn_o); cudaFree(c->d_o_f16);
     cudaFree(c->d_o_fp8); cudaFree(c->d_o_sc); cudaFree(c->d_o_mid); cudaFree(c->d_omid_f16);
     cudaFree(c->d_omid_fp8); cudaFree(c->d_omid_sc); cudaFree(c->d_sub_f32); cudaFree(c->d_sub_bf16);

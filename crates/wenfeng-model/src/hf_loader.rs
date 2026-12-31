@@ -242,6 +242,46 @@ impl WeightSource {
         Ok(v)
     }
 
+    /// Reads an optional replicated F32 vector (broadcasting empty if absent on rank 0 so all 4
+    /// ranks stay in lockstep on both VL and text-only checkpoints).
+    pub fn read_replicated_f32_optional_exact(
+        &mut self,
+        ring: &mut Ring4Session,
+        name: &str,
+        expected_elems: usize,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let r = self.rank();
+        let src = match self {
+            Self::HfHead { st } => match st.read_f32(name) {
+                Ok(v) => {
+                    let mut raw = Vec::with_capacity(v.len() * 4);
+                    for &x in &v {
+                        raw.extend_from_slice(&x.to_le_bytes());
+                    }
+                    Some(raw)
+                }
+                Err(_) => Some(Vec::new()),
+            },
+            Self::HfWorker { .. } => None,
+        };
+        let raw = ring4_bcast_blob(ring, r, src.as_deref())?;
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let v: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        if v.len() != expected_elems {
+            return Err(format!(
+                "F32 optional tensor {name} exact element-count mismatch: got {}, expected {}",
+                v.len(),
+                expected_elems
+            ));
+        }
+        Ok(Some(v))
+    }
+
     /// Reads a replicated UE8M0 scale tensor and asserts exact byte length.
     pub fn read_replicated_scale_exact(
         &mut self,
