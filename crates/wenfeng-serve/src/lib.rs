@@ -6230,11 +6230,13 @@ const TIMEOUT_HEAD_MARKERS: [&str; 18] = [
 /// Zero-allocation check whether the first sentence of a lowercased timeout-like header reads as
 /// documentation/policy prose (`Timed out after 30s is the default…`, `Timed out: requests are
 /// retried twice.`, `Deadline exceeded: retry twice.`, `Timed out: retry policy applies.`,
-/// `命令超时：默认 30 秒`). Inspects only the first sentence so multi-sentence events like
-/// `Connection timed out. The host is down.` stay matched, and uses explicit policy phrases rather
-/// than bare operational words or copulas (`retry later`, `configuration reload failed`,
-/// `server is not responding`, `connection was reset`, `default gateway unreachable` remain real
-/// timeouts) (#195/#199/#203/#212/#221).
+/// `命令超时：默认 30 秒`, `default timeout is 30s`, `the default is 30s`, `timeout defaults to
+/// 30s`, `default: 30s`, `default retry count is 3`). Inspects only the first sentence so
+/// multi-sentence events like `Connection timed out. The host is down.` stay matched, and uses
+/// explicit policy phrases rather than bare operational words or copulas (`retry later`,
+/// `configuration reload failed`, `server is not responding`, `connection was reset`,
+/// `default gateway unreachable`, `default timeout exceeded` remain real timeouts)
+/// (#195/#199/#203/#212/#221/#230).
 fn timeout_head_is_prose(head: &str) -> bool {
     let mut end = head.len();
     let mut chars = head.char_indices().peekable();
@@ -6250,11 +6252,13 @@ fn timeout_head_is_prose(head: &str) -> bool {
         }
     }
     let sentence = &head[..end];
-    const DOC_CUES: [&str; 22] = [
-        " is the default", "default)", "by default", " should be ", " must be ", "retried",
-        "retries", "retry twice", "retry policy", "timeout policy", "configured timeout",
-        "expected timeout", "默认", "策略", "配置", "设置", "预期", "超时时间", "重试两次",
-        "重试策略", "重试次数", "说明",
+    const DOC_CUES: [&str; 32] = [
+        " is the default", "default)", "by default", "default is ", "default timeout is",
+        "default timeout of", "timeout defaults to", "defaults to", "default:",
+        "default retry count", "default limit is", "use the default", "default 30s",
+        " should be ", " must be ", "retried", "retries", "retry twice", "retry policy",
+        "timeout policy", "configured timeout", "expected timeout", "默认", "策略", "配置",
+        "设置", "预期", "超时时间", "重试两次", "重试策略", "重试次数", "说明",
     ];
     DOC_CUES.iter().any(|cue| sentence.contains(cue))
 }
@@ -17032,6 +17036,49 @@ mod tests {
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":{}}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"function","function":null,"name":"x"}]}"#), false).unwrap_err().0, "tools");
         assert_eq!(validate_sampling_request(&v(r#"{"tools":[{"type":"custom"}]}"#), false).unwrap_err().0, "tools");
+    }
+
+    #[test]
+    fn test_guard_default_config_doc_cues() {
+        // #230: default-configuration documentation prose stays neutral.
+        for doc in [
+            "Config snapshot 1\nTimed out: default timeout is 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: the default is 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default: 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: requests use the default 30s timeout.\nStatus: OK",
+            "Config snapshot 1\nTimed out: timeout defaults to 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default retry count is 3.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default limit is 20 items.\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(doc), (false, false, false), "default-config doc must stay neutral: {doc}");
+        }
+        // Real timeout events with operational/network wording stay events.
+        for event in [
+            "Config snapshot 1\nTimed out: server is not responding\nStatus: OK",
+            "Config snapshot 1\nTimed out: connection was reset\nStatus: OK",
+            "Config snapshot 1\nTimed out: default gateway unreachable\nStatus: OK",
+            "Config snapshot 1\nTimed out: retrying\nStatus: OK",
+            "Config snapshot 1\nTimed out: default timeout exceeded\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(event), (false, true, true), "real timeout event must stay timed_out: {event}");
+        }
+        // Six doc-like reads stay None; six real events still Break.
+        let mut doc_loop = vec![ChatMessage::text("user", "Read the docs.")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            doc_loop.push(a);
+            doc_loop.push(ChatMessage::text("tool", "Config snapshot 1\nTimed out: default timeout is 30s.\nStatus: OK"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&doc_loop), CrossTurnLoopAction::None);
+        let mut ev_loop = vec![ChatMessage::text("user", "Read the docs.")];
+        for k in 1..=6 {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"));
+            ev_loop.push(a);
+            ev_loop.push(ChatMessage::text("tool", "Config snapshot 1\nTimed out: retrying\nStatus: OK"));
+        }
+        assert!(matches!(detect_cross_turn_tool_loop(&ev_loop), CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }));
     }
 
     #[test]
