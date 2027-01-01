@@ -3287,9 +3287,15 @@ fn responses_tool_error_body(f: &ToolParseFailure) -> String {
 /// Bounded 512-entry LRU recording the exact JSON object key order emitted by the model for each
 /// `tool_call_id`. When downstream OpenAI/Anthropic SDKs parse & re-serialize `tool_calls` with
 /// alphabetically sorted keys on Turn N+1, `format_dsml_assistant_calls` restores the model's
-/// original key order (keeping the client's exact values!) so the 100K–1M KV prefix cache stays
-/// 100% HIT instead of invalidating from the first tool call.
-static TOOL_CALL_KEY_ORDER_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<(String, Vec<String>)>>> =
+/// O(1) bounded ring-map remembering original emitted tool-call JSON key order (up to 1,024 calls)
+/// so client SDK key re-sorting never busts the 100K-1M KV prefix cache and historical lookups never
+/// linearly scan a VecDeque under lock.
+struct ToolCallKeyOrderCache {
+    map: std::collections::HashMap<String, Vec<String>>,
+    order: std::collections::VecDeque<String>,
+}
+
+static TOOL_CALL_KEY_ORDER_CACHE: std::sync::OnceLock<std::sync::Mutex<ToolCallKeyOrderCache>> =
     std::sync::OnceLock::new();
 
 fn remember_tool_call_key_order(call_id: &str, arguments_json: &str) {
@@ -3303,16 +3309,26 @@ fn remember_tool_call_key_order(call_id: &str, arguments_json: &str) {
         return;
     }
     let keys: Vec<String> = map.iter().map(|(k, _)| k.clone()).collect();
-    let cache = TOOL_CALL_KEY_ORDER_CACHE
-        .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(512)));
-    if let Ok(mut q) = cache.lock() {
-        if let Some(pos) = q.iter().position(|(id, _)| id == call_id) {
-            q.remove(pos);
+    let cache = TOOL_CALL_KEY_ORDER_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(ToolCallKeyOrderCache {
+            map: std::collections::HashMap::with_capacity(1024),
+            order: std::collections::VecDeque::with_capacity(1024),
+        })
+    });
+    if let Ok(mut st) = cache.lock() {
+        if let Some(slot) = st.map.get_mut(call_id) {
+            *slot = keys;
+            return;
         }
-        if q.len() >= 512 {
-            q.pop_front();
+        while st.map.len() >= 1024 {
+            let Some(ev) = st.order.pop_front() else {
+                break;
+            };
+            st.map.remove(&ev);
         }
-        q.push_back((call_id.to_string(), keys));
+        let owned = call_id.to_string();
+        st.order.push_back(owned.clone());
+        st.map.insert(owned, keys);
     }
 }
 
@@ -3321,8 +3337,8 @@ fn lookup_tool_call_key_order(call_id: &str) -> Option<Vec<String>> {
         return None;
     }
     let cache = TOOL_CALL_KEY_ORDER_CACHE.get()?;
-    let q = cache.lock().ok()?;
-    q.iter().rev().find(|(id, _)| id == call_id).map(|(_, ks)| ks.clone())
+    let st = cache.lock().ok()?;
+    st.map.get(call_id).cloned()
 }
 
 fn format_openai_tool_calls(calls: &[ParsedToolCall], call_prefix: &str, include_index: bool) -> String {
@@ -7809,7 +7825,21 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 }
             }
             if consec_fail >= 8 {
-                return CrossTurnLoopAction::Break {
+                let mut uniq_errs: Vec<&str> = Vec::new();
+                for t in rev_sigs.iter().rev().take(consec_fail) {
+                    let sig = if !t.5.is_empty() { t.5.as_str() } else { t.6.as_str() };
+                    if !uniq_errs.contains(&sig) {
+                        uniq_errs.push(sig);
+                    }
+                }
+                if consec_fail >= 14 || uniq_errs.len() <= 3 {
+                    return CrossTurnLoopAction::Break {
+                        period: 1,
+                        cycles: consec_fail,
+                        tools: format!("{last_tool} (consecutive errors)"),
+                    };
+                }
+                return CrossTurnLoopAction::Pivot {
                     period: 1,
                     cycles: consec_fail,
                     tools: format!("{last_tool} (consecutive errors)"),
@@ -8080,7 +8110,13 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 if !any_paging && !all_ok_prog && latest_cycle_stagnant {
                     let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|t| t.1).collect();
                     let tools = summarize_dsml_tool_names(&raw_tail);
-                    return if cycles >= break_cyc {
+                    // Only hard-Break intent-cycles when actual commands also repeated across
+                    // cycles; when every command is distinct (only short description labels match),
+                    // cap at Pivot so tools stay active and long troubleshooting never aborts!
+                    let any_cmd_repeat = (0..p).any(|j| {
+                        rev_sigs[n - p + j].0 == rev_sigs[n - 2 * p + j].0
+                    });
+                    return if cycles >= break_cyc && any_cmd_repeat {
                         CrossTurnLoopAction::Break { period: p, cycles, tools }
                     } else {
                         CrossTurnLoopAction::Pivot { period: p, cycles, tools }
@@ -8304,23 +8340,25 @@ fn greedy_copy_lock_stabilize_level(messages: &[ChatMessage]) -> u8 {
         }
     }
     // Post-pivot 2-turn cooldown: the latest call broke out (`rev[0] != rev[1]`), but 1–2 turns
-    // ago (`k in 1..=2`) there was a stagnant exact, digit-skeleton, or intent-cycle repeat.
-    // Keep mild temperature diversity + micro-thinking for 2 turns so greedy `T=0.0` / `thinking=false`
-    // induction-head attention does not immediately drag the model back into the old loop!
+    // ago (`k in 1..=2`) there was a genuine stagnant repeat (exact call, failing skeleton, or
+    // intent-cycle). Never trigger on two distinct *succeeding* calls (`!a.3 && !b.3 && a.0 != b.0`)
+    // that merely share a digit-stripped skeleton (e.g. normal `write_file`/`run_command` loops)!
     for k in 1..=2usize {
-        if k + 1 < rev.len()
-            && (rev[k].0 == rev[k + 1].0 || rev[k].2 == rev[k + 1].2)
-            && stagnant_pair(&rev[k], &rev[k + 1])
-        {
-            return 3;
+        if k + 1 < rev.len() {
+            let a = &rev[k];
+            let b = &rev[k + 1];
+            let exact_or_fail_skel = a.0 == b.0 || (a.2 == b.2 && (a.3 || b.3));
+            if exact_or_fail_skel && stagnant_pair(a, b) {
+                return 3;
+            }
         }
         for lag in 2..=4usize {
             if k + lag < rev.len() {
                 let a = &rev[k];
                 let b = &rev[k + lag];
-                let exact_or_skel = a.0 == b.0 || a.2 == b.2;
+                let exact_or_fail_skel = a.0 == b.0 || (a.2 == b.2 && (a.3 || b.3));
                 let intent_rep = !a.1.is_empty() && a.1 == b.1 && rev[k + 1..k + lag].iter().any(|t| t.1 != a.1);
-                if (exact_or_skel || intent_rep) && stagnant_pair(a, b) {
+                if (exact_or_fail_skel || intent_rep) && stagnant_pair(a, b) {
                     return 3;
                 }
             }
@@ -8527,7 +8565,7 @@ fn task_tool_status_summary(args_json: &str) -> Option<bool> {
                             *saw_status = true;
                             if matches!(
                                 s.to_ascii_lowercase().as_str(),
-                                "pending" | "in_progress" | "todo" | "进行中" | "待处理"
+                                "pending" | "in_progress" | "in-progress" | "todo" | "running" | "open" | "not_started" | "进行中" | "待处理"
                             ) {
                                 *unfinished = true;
                             }
@@ -8651,14 +8689,13 @@ fn detect_premature_handoff_prose(ans_prose: &str, has_unfinished_tasks: bool) -
         return false;
     }
     let low_full = trimmed.to_ascii_lowercase();
-    const USER_HANDOFF_CUES: &[&str] = &[
+    const STRICT_USER_HANDOFF_CUES: &[&str] = &[
         "请提供", "请确认", "请告知", "请告诉我", "请你", "需要你", "需要您",
-        "是否需要", "如需", "如果你", "如果希望", "建议你", "你可以", "等待你",
-        "手动", "无法继续",
+        "是否需要", "等待你",
         "please provide", "please confirm", "let me know", "would you like",
-        "do you want", "requires your", "manual intervention", "cannot proceed",
+        "do you want", "requires your",
     ];
-    if USER_HANDOFF_CUES.iter().any(|c| low_full.contains(c)) {
+    if STRICT_USER_HANDOFF_CUES.iter().any(|c| low_full.contains(c)) {
         return false;
     }
     const DONE_CUES: &[&str] = &[
@@ -8668,20 +8705,58 @@ fn detect_premature_handoff_prose(ans_prose: &str, has_unfinished_tasks: bool) -
     if contains_unnegated_done_cue(&low_full, DONE_CUES) {
         return false;
     }
-    if has_unfinished_tasks {
-        return true;
-    }
     let low_tail = tail.to_ascii_lowercase();
     const NEXT_STEP_CUES: &[&str] = &[
         "下一步需要", "下一步将", "下一步会", "下一步先", "下一步直接", "下一步改用",
-        "下一步我", "下一步计划", "下一步继续", "下一步要",
+        "下一步用", "下一步可以", "下一步我", "下一步计划", "下一步继续", "下一步要",
         "接下来将", "接下来需要", "接下来我", "接下来先", "接下来改用",
         "接下来继续", "接下来会", "接下来要",
         "下面我将", "下面先", "现在我将", "现在需要改用",
         "next step:", "next step is to", "next, i will", "next i will", "next i'll",
         "i will now", "i'll now", "now i will", "now let me", "proceeding to", "let me now",
     ];
-    NEXT_STEP_CUES.iter().any(|c| low_tail.contains(c))
+    let has_next_step = NEXT_STEP_CUES.iter().any(|c| low_tail.contains(c));
+    if has_next_step {
+        return true;
+    }
+    const SOFT_USER_HANDOFF_CUES: &[&str] = &[
+        "如需", "如果你", "如果希望", "建议你", "你可以", "手动", "无法继续",
+        "manual intervention", "cannot proceed",
+    ];
+    if SOFT_USER_HANDOFF_CUES.iter().any(|c| low_full.contains(c)) {
+        return false;
+    }
+    has_unfinished_tasks
+}
+
+/// True when the latest non-system conversational turn is a tool result (including Anthropic
+/// `<tool_result>` user blocks and OpenAI Chat/Responses turns followed by automated harness
+/// reminders, developer notes, or tool screenshots). Fresh human user prompts return `false`.
+fn is_mid_task_tool_continuation_turn(messages: &[ChatMessage]) -> bool {
+    for idx in (0..messages.len()).rev() {
+        let m = &messages[idx];
+        if matches!(m.role.as_str(), "system" | "developer") {
+            continue;
+        }
+        if m.role == "tool" {
+            return true;
+        }
+        if m.role == "user" {
+            let tr = m.content.trim();
+            if tr.starts_with("<tool_result") || tr.starts_with("<tool_response") {
+                return true;
+            }
+            if is_automated_context_injection(m)
+                || is_tool_image_followup(messages, idx)
+                || is_resume_or_interrupt_nudge(m)
+            {
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    false
 }
 
 /// Returns true iff WenFeng should perform a fail-safe, in-turn tool-call continuation
@@ -8692,12 +8767,7 @@ fn should_continue_premature_handoff(messages: &[ChatMessage], ans_prose: &str) 
     {
         return false;
     }
-    let last_non_sys_is_tool = messages
-        .iter()
-        .rev()
-        .find(|m| m.role != "system")
-        .is_some_and(|m| m.role == "tool");
-    if !last_non_sys_is_tool {
+    if !is_mid_task_tool_continuation_turn(messages) {
         return false;
     }
     detect_premature_handoff_prose(ans_prose, has_unfinished_task_list(messages))
@@ -9288,11 +9358,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             && vision_images.is_empty()
             && state.gpu_tx.is_some()
             && !matches!(loop_action, CrossTurnLoopAction::Break { .. })
-            && messages
-                .iter()
-                .rev()
-                .find(|m| m.role != "system")
-                .is_some_and(|m| m.role == "tool");
+            && is_mid_task_tool_continuation_turn(&messages);
         let saved_prompt_ids = if cont_eligible { prompt_ids.clone() } else { Vec::new() };
         let mut gen_toks_buf: Vec<i32> = if cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
         let mut prose_buf = String::new();
@@ -9572,11 +9638,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             && vision_images.is_empty()
             && state.gpu_tx.is_some()
             && !matches!(loop_action, CrossTurnLoopAction::Break { .. })
-            && messages
-                .iter()
-                .rev()
-                .find(|m| m.role != "system")
-                .is_some_and(|m| m.role == "tool");
+            && is_mid_task_tool_continuation_turn(&messages);
         let need_post_lp = want_audit || want_lp_obj;
         let prompt_ids_for_lp = if need_post_lp || cont_eligible { Some(prompt_ids.clone()) } else { None };
         let mut gen_tokens_for_lp: Vec<i32> = if need_post_lp || cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
@@ -10841,11 +10903,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             && vision_images.is_empty()
             && state.gpu_tx.is_some()
             && !matches!(loop_action, CrossTurnLoopAction::Break { .. })
-            && messages
-                .iter()
-                .rev()
-                .find(|m| m.role != "system")
-                .is_some_and(|m| m.role == "tool");
+            && is_mid_task_tool_continuation_turn(&messages);
         let saved_prompt_ids = if cont_eligible { prompt_ids.clone() } else { Vec::new() };
         let mut gen_toks_buf: Vec<i32> = if cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
         let mut prose_buf = String::new();
@@ -11177,11 +11235,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             && vision_images.is_empty()
             && state.gpu_tx.is_some()
             && !matches!(&loop_action, CrossTurnLoopAction::Break { .. })
-            && messages
-                .iter()
-                .rev()
-                .find(|m| m.role != "system")
-                .is_some_and(|m| m.role == "tool");
+            && is_mid_task_tool_continuation_turn(&messages);
         let saved_prompt_ids = if cont_eligible { prompt_ids.clone() } else { Vec::new() };
         let mut gen_toks_buf: Vec<i32> = if cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
         let (mut comp_toks, aborted) = run_generation(
@@ -11831,11 +11885,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         && vision_images.is_empty()
         && state.gpu_tx.is_some()
         && !matches!(&loop_action, CrossTurnLoopAction::Break { .. })
-        && messages
-            .iter()
-            .rev()
-            .find(|m| m.role != "system")
-            .is_some_and(|m| m.role == "tool");
+        && is_mid_task_tool_continuation_turn(&messages);
     let saved_prompt_ids = if cont_eligible { prompt_ids.clone() } else { Vec::new() };
 
     if is_stream {
@@ -20437,8 +20487,8 @@ mod tests {
             }
         }
         assert!(
-            matches!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::Break { period: 4, cycles: 3, .. }),
-            "3 full rephrased p=4 intent cycles must Break"
+            matches!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::Pivot { period: 4, cycles: 3, .. }),
+            "rephrased p=4 intent cycles with distinct commands must Pivot (keep tools active), never hard-Break"
         );
 
         // Turn 5 onset (`A -> B -> C -> D -> A`) triggers early stabilize for BOTH thinking=false
@@ -21159,7 +21209,64 @@ mod tests {
         msgs.push(ChatMessage::text("user", "请总结当前进展"));
         assert!(!should_continue_premature_handoff(&msgs, handoff_prose));
 
-        // 6. TCP listen backlog helper must succeed cleanly on a bound loopback listener.
+        // 6. Anthropic `<tool_result>` user blocks and trailing `<system-reminder>` harness
+        //    injections after a tool result must still qualify for PrematureStopGuard recovery,
+        //    and soft words ("无法继续"/"手动") in status prose must not cancel an explicit "下一步改用..." handoff!
+        let msgs_rem = vec![
+            ChatMessage::text("user", "完成 .61 环境配置"),
+            ChatMessage::text("tool", "Exit code: 1\npip missing"),
+            ChatMessage::text("user", "<system-reminder>Task 1 is still in_progress.</system-reminder>"),
+        ];
+        assert!(should_continue_premature_handoff(
+            &msgs_rem,
+            "当前 venv 无法继续使用，不需要手动重装，下一步改用全局 pip 直接安装到虚拟环境。"
+        ));
+        let msgs_anth = vec![
+            ChatMessage::text("user", "deploy workbench"),
+            ChatMessage::text("user", "<tool_result tool_use_id=\"t1\">venv created without pip</tool_result>"),
+        ];
+        assert!(should_continue_premature_handoff(&msgs_anth, handoff_prose));
+
+        // 7. Healthy distinct succeeding `write_file`/`run_command` turns with digit-only output
+        //    changes ("Wrote N bytes") must NEVER false-trigger `post_pivot_cooldown` (level 3)!
+        let mut healthy_coding = vec![ChatMessage::text("user", "implement module")];
+        for i in 1..=8usize {
+            let mut w = ChatMessage::text("assistant", "");
+            w.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"write_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">src/file_{i}.rs</｜DSML｜ parameter><｜DSML｜ parameter name=\"content\" string=\"true\">pub fn f{i}() -> usize {{ {i} }}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            healthy_coding.push(w);
+            healthy_coding.push(ChatMessage::text("tool", format!("Wrote {} bytes", i * 100)));
+            let mut r = ChatMessage::text("assistant", "");
+            r.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"run_command\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">cargo test test_{i}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            healthy_coding.push(r);
+            healthy_coding.push(ChatMessage::text("tool", format!("Exit code: 0\n{i} passed")));
+        }
+        assert_eq!(
+            greedy_copy_lock_stabilize_level(&healthy_coding),
+            0,
+            "healthy distinct succeeding write_file/run_command turns must stay level 0"
+        );
+
+        // 8. 8 consecutive distinct debugging errors with >=4 distinct error messages must Pivot
+        //    (keep tools enabled) rather than hard-Breaking mid-troubleshooting!
+        let mut debug_errs = vec![ChatMessage::text("user", "fix windows venv")];
+        for k in 1..=8usize {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Fix-Step{k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            debug_errs.push(a);
+            debug_errs.push(ChatMessage::text("tool", format!("Exit code: 1\ndistinct_err_kind_{k}: failure")));
+        }
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&debug_errs), CrossTurnLoopAction::Pivot { cycles: 8, .. }),
+            "distinct troubleshooting errors must Pivot, not hard-Break"
+        );
+
+        // 9. TCP listen backlog helper must succeed cleanly on a bound loopback listener.
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         set_tcp_listen_backlog(&listener, 512);
     }

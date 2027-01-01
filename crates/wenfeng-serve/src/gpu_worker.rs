@@ -5025,28 +5025,26 @@ pub fn spawn_gpu_coordinator(
             if !dec_indices.is_empty() {
                 // Partition normal slots from GPU-masked JSON grammar slots so a single structured-output
                 // tenant NEVER downgrades concurrent normal chat slots out of batched speculative decode.
-                // 0-ULP Grammar-Guided Speculative Decode: for single-slot greedy (`T=0` / `top_k=1`)
-                // JSON/schema requests, run full D-Spark + SpecMem + PLD verification unmasked and validate
+                // 0-ULP Grammar-Guided Speculative Decode (C=1 AND C>=2!): for any greedy (`T=0` / `top_k=1`)
+                // JSON/schema slot, run full batched D-Spark + SpecMem + PLD verification unmasked and validate
                 // every accepted token against `JsonGrammarFsm::try_step_token` (`argmax_{Valid} == argmax_V`
-                // whenever `argmax_V ∈ Valid` -> mathematically 100% 0-ULP bit-exact, 2.3x faster!), falling
+                // whenever `argmax_V ∈ Valid` -> mathematically 100% 0-ULP bit-exact, ~2x faster on C=4 JSON
+                // and zero 2x batch-split weight-read penalty when mixed with normal chat slots!), falling
                 // back to a 1-token GPU-masked step ONLY on the rare (<1%) token where unconstrained argmax
                 // leaves the JSON grammar!
-                let single_greedy_json_spec = dec_indices.len() == 1
-                    && engine.dspark_enabled()
-                    && {
-                        let j = &active[dec_indices[0]];
-                        should_attach_json_vocab_mask(j.prefill_only_state, j.json_fsm.as_ref())
-                            && j.pivot_mask.is_none()
-                            && (j.sample_cfg.temperature <= 0.0 || j.sample_cfg.top_k == 1)
-                            && !j.force_masked_next_step
-                            && j.history.len() >= 2
-                            && (j.decoded + 1 < j.max_tokens)
-                    };
                 let mut normal_dec = Vec::with_capacity(dec_indices.len());
                 let mut json_slot_ids: Vec<i32> = Vec::new();
                 for &idx in &dec_indices {
-                    if !single_greedy_json_spec && active[idx].needs_vocab_mask_now() {
-                        json_slot_ids.push(active[idx].slot_id);
+                    let j = &active[idx];
+                    let can_greedy_json_spec = engine.dspark_enabled()
+                        && should_attach_json_vocab_mask(j.prefill_only_state, j.json_fsm.as_ref())
+                        && j.pivot_mask.is_none()
+                        && (j.sample_cfg.temperature <= 0.0 || j.sample_cfg.top_k == 1)
+                        && !j.force_masked_next_step
+                        && j.history.len() >= 2
+                        && (j.decoded + 1 < j.max_tokens);
+                    if !can_greedy_json_spec && j.needs_vocab_mask_now() {
+                        json_slot_ids.push(j.slot_id);
                     } else {
                         normal_dec.push(idx);
                     }
@@ -5729,6 +5727,14 @@ pub fn spawn_gpu_coordinator(
                                 pre_drafts[bi] = Some(Vec::new());
                                 continue;
                             }
+                            if let Some(forced) = j
+                                .json_fsm
+                                .as_ref()
+                                .and_then(|f| f.propose_forced_draft(&tok, &json_vocab, sc))
+                            {
+                                pre_drafts[bi] = Some(forced);
+                                continue;
+                            }
                             // Multi-client 0-ULP copy/prediction width: confirmed verbatim or OpenAI
                             // `prediction` slots can safely take up to `multi_copy_cap` (<= 31) rows!
                             let pre_copy_cap = if j.verbatim_streak >= 1 || j.pld.has_prediction() {
@@ -6063,6 +6069,7 @@ pub fn spawn_gpu_coordinator(
                                         let mut per_slot_finished: Vec<bool> = Vec::with_capacity(b_dec);
                                         let mut per_slot_loop: Vec<bool> = Vec::with_capacity(b_dec);
                                         let mut per_slot_corrupt: Vec<Option<i32>> = Vec::with_capacity(b_dec);
+                                        let mut per_slot_masked_fallback: Vec<bool> = Vec::with_capacity(b_dec);
                                         let mut row_off = 0usize;
                                         for (bi, &idx) in dec_indices.iter().enumerate() {
                                             let vl = b_verify_len[bi] as usize;
@@ -6072,6 +6079,8 @@ pub fn spawn_gpu_coordinator(
                                             let mut finished = false;
                                             let mut loop_hit = false;
                                             let mut corrupt_raw: Option<i32> = None;
+                                            let mut fsm_sim = j.json_fsm.clone();
+                                            let mut need_masked_fallback = false;
                                             for k in 0..vl {
                                                 let raw_y = target_toks[row_off + k];
                                                 if !(0..VALID_VOCAB_LIMIT).contains(&raw_y) {
@@ -6080,12 +6089,45 @@ pub fn spawn_gpu_coordinator(
                                                     break;
                                                 }
                                                 let mut tok = raw_y;
+                                                let next_fsm_opt = if let Some(ref cur_fsm) = fsm_sim {
+                                                    if cur_fsm.is_active() {
+                                                        match cur_fsm.try_step_token(raw_y, &json_vocab) {
+                                                            Some(nxt) => Some(nxt),
+                                                            None => {
+                                                                if k == 0 {
+                                                                    need_masked_fallback = true;
+                                                                }
+                                                                break;
+                                                            }
+                                                        }
+                                                    } else if raw_y == TOKEN_EOS {
+                                                        if k == 0 {
+                                                            need_masked_fallback = true;
+                                                        }
+                                                        break;
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                };
                                                 let was_thinking = j.lease.in_thinking();
                                                 if j.should_rewrite_thinking_eos_to_think_end(was_thinking, tok) {
                                                     tok = wenfeng_guard::TOKEN_THINK_END;
                                                 }
                                                 let trig = j.lease.filter_committed_token(&mut tok, &metrics);
                                                 let _ = maybe_soft_pivot_reasoning_loop(j, &mut tok, &json_vocab, &metrics);
+                                                if let Some(ref cur_fsm) = fsm_sim {
+                                                    if let Some(nxt) = next_fsm_opt {
+                                                        if tok == raw_y {
+                                                            fsm_sim = Some(nxt);
+                                                        } else if let Some(nxt2) = cur_fsm.try_step_token(tok, &json_vocab) {
+                                                            fsm_sim = Some(nxt2);
+                                                        }
+                                                    } else if let Some(nxt) = cur_fsm.try_step_token(tok, &json_vocab) {
+                                                        fsm_sim = Some(nxt);
+                                                    }
+                                                }
                                                 if !j.ignore_eos && tok == TOKEN_EOS {
                                                     if j.loop_guard && trig == GuardTrigger::LoopDetected {
                                                         loop_hit = true;
@@ -6107,17 +6149,31 @@ pub fn spawn_gpu_coordinator(
                                                 }
                                             }
                                             row_off += vl;
-                                            b_n_keep.push(emitted.len().max(1) as i32);
+                                            if need_masked_fallback {
+                                                b_n_keep.push(0);
+                                            } else {
+                                                if j.json_fsm.is_some() {
+                                                    j.json_fsm = fsm_sim;
+                                                }
+                                                b_n_keep.push(emitted.len().max(1) as i32);
+                                            }
                                             per_slot_emitted.push(emitted);
                                             per_slot_finished.push(finished);
                                             per_slot_loop.push(loop_hit);
                                             per_slot_corrupt.push(corrupt_raw);
+                                            per_slot_masked_fallback.push(need_masked_fallback);
                                         }
                                         // Dispatch async GPU commit BEFORE CPU wakes HTTP SSE threads & updates SpecMem!
                                         let _ = engine.spec_commit_multi_head(&b_slots, &b_base_pos, &b_n_keep, &b_verify_len);
 
                                         let mut finished_indices = Vec::new();
                                         for (bi, &idx) in dec_indices.iter().enumerate() {
+                                            if per_slot_masked_fallback[bi] {
+                                                let j = &mut active[idx];
+                                                j.force_masked_next_step = true;
+                                                json_slot_ids.push(j.slot_id);
+                                                continue;
+                                            }
                                             let k_draft = all_drafts[bi].len();
                                             let emitted = &per_slot_emitted[bi];
                                             let mut finished = per_slot_finished[bi];

@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.30.1</h1>
+<h1 align="center">WenFeng v1.30.2</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.30.1-10b981?style=flat-square" alt="Release v1.30.1" />
+  <img src="https://img.shields.io/badge/release-v1.30.2-10b981?style=flat-square" alt="Release v1.30.1" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
@@ -31,7 +31,7 @@
 
 ## How WenFeng Works
 
-![WenFeng v1.30.1 — How It Works](assets/wenfeng_overview.jpg)
+![WenFeng v1.30.2 — How It Works](assets/wenfeng_overview.jpg)
 
 - **Boot stock Hugging Face weights directly**: Runs the unmodified **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (text, 32-layer vision, and 189 GiB conditional memory) straight from official `*.safetensors`. No offline format conversion, no Python core, no external Rust crates, and **0 GiB model disk needed on Worker nodes**.
 - **100% native lossless &amp; hardware-safe by default**: Uses `--mode lossless` with zero accuracy-degrading quantization or pruning, and locks all 4 GPUs at **`<= 2,200 MHz`** to stay cool (`52–59°C`) and crash-free under sustained load.
@@ -41,7 +41,7 @@
 
 ## Real-World Speed &amp; Reliability
 
-![WenFeng v1.30.1 — Verified Live Speed & Quality](assets/wenfeng_performance.jpg)
+![WenFeng v1.30.2 — Verified Live Speed & Quality](assets/wenfeng_performance.jpg)
 
 Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in an isolated local environment (`127.0.0.1:8199`, zero external traffic, default `--mode lossless`):
 
@@ -49,7 +49,7 @@ Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in
 |---|---:|---|
 | **Single-User Output (`C=1`, `<= 2,200 MHz`)** | **Pred `374.8` · Code `179.3` · Prose `110.4 tok/s`** | Instant `0-ULP` predicted edits (`369.8–374.8`), blazing code (`179.3` `T=0` / `129.1` `T=1.0`) and smooth prose (`104.4` mean / `110.4` peak, `97.6` Math). |
 | **Multi-User Concurrency (`ext_done=0`)** | **`C=4 211.5` · `C=8 223.1` · `C=16 309.1` · `C=32 423.7 tok/s`** | Clean zero-drop scaling up to 32 concurrent sessions (**`423.7 tok/s`** `T=0.0`, **`394.2 tok/s`** `T=1.0`, **`1,024.3 tok/s`** `C=4` predicted rewrite). |
-| **Mixed Long-Context Concurrency** | **`280K+64K+2×S`: `220.1 tok/s` · `C=4 <think>`: `203.3 tok/s`** | `v1.30.1` `binv_max_m=48` (eliminates `M_pad=128` cliff) + monotonic `C=8` survival + `15 ms` pack-wait + `0 ms` SSE pace (`280K` solo **`141.1`**, `64K <think>` **`105.0 tok/s`**, `360-msg` tool TTFT **`150.2 ms`**). |
+| **Mixed Long-Context & JSON Concurrency** | **`280K+64K+2×S`: `220.1` · `C=4 JSON`: `226.5` · `C=4 <think>`: `203.3 tok/s`** | `v1.30.2` extends `0-ULP` speculative decode to all `C>=1` `json_object` slots (`185.7 → 226.5 tok/s`, `+22.0%`, zero 2× batch-split), cuts 194K/30-tool warm CPU TTFT to **`11.2 ms`**, and hardens `PrematureStopGuard` + `CrossTurnLoopGuard` against mid-task false breaks/cooldowns (`280K` solo **`141.1`**, `64K <think>` **`105.0 tok/s`**). |
 | **Reading Long Codebases (Cold → Warm)** | **`32K` `2.0–2.3 s` → `5 ms` · `131K` `7.7 s` · `262K` `15.8 s`** | Cold input up to **`17.0K tok/s`** (`91K` **`15,773 tok/s`**); cached `32K` replays respond in **`5 ms`** (**`465×`** faster). |
 | **Long-Context Accuracy** | **`24 / 24` recall (`16K–131K`) · `0` NaN/Inf** | Full long-context retrieval across every depth (`16K`, `32K`, `65K`, `131K`), exact native log-likelihood (`ΔNLL = 0.000000`). |
 | **4 Users × 16K Heavy Mixed Load** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion across all 4 simultaneous long-prompt streams with smooth, stall-free streaming. |

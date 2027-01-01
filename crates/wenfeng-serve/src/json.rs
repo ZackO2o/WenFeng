@@ -142,7 +142,7 @@ impl JsonVal {
             }
             JsonVal::Str(s) => {
                 out.push('"');
-                out.push_str(&json_escape(s));
+                write_json_escaped(out, s);
                 out.push('"');
             }
             JsonVal::Arr(arr) => {
@@ -158,7 +158,7 @@ impl JsonVal {
                 for (i, (k, v)) in map.iter().enumerate() {
                     if i > 0 { out.push_str(sep_item); }
                     out.push('"');
-                    out.push_str(&json_escape(k));
+                    write_json_escaped(out, k);
                     out.push_str(sep_kv);
                     v.write_json(out, py_style);
                 }
@@ -447,22 +447,61 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Bulk-slice JSON string escaper: copies contiguous unescaped UTF-8 runs directly into `out`
+/// with zero intermediate heap allocations (identical RFC 8259 + JS line-separator semantics).
+pub fn write_json_escaped(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 0x20 && b != b'"' && b != b'\\' && b < 0x80 {
+            i += 1;
+            continue;
+        }
+        // Fast-pass ordinary non-ASCII UTF-8 bytes except U+0085 (C2 85), U+2028/U+2029 (E2 80 A8/A9).
+        if b >= 0x80 && b != 0xC2 && b != 0xE2 {
+            i += 1;
+            continue;
+        }
+        if b == 0xC2 && (i + 1 >= bytes.len() || bytes[i + 1] != 0x85) {
+            i += 1;
+            continue;
+        }
+        if b == 0xE2 && (i + 2 >= bytes.len() || bytes[i + 1] != 0x80 || (bytes[i + 2] != 0xA8 && bytes[i + 2] != 0xA9)) {
+            i += 1;
+            continue;
+        }
+        if i > start {
+            out.push_str(&s[start..i]);
+        }
+        match b {
+            b'"' => { out.push_str("\\\""); i += 1; }
+            b'\\' => { out.push_str("\\\\"); i += 1; }
+            b'\n' => { out.push_str("\\n"); i += 1; }
+            b'\r' => { out.push_str("\\r"); i += 1; }
+            b'\t' => { out.push_str("\\t"); i += 1; }
+            0xC2 => { out.push_str("\\u0085"); i += 2; }
+            0xE2 => {
+                if bytes[i + 2] == 0xA8 { out.push_str("\\u2028"); } else { out.push_str("\\u2029"); }
+                i += 3;
+            }
+            c => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+                i += 1;
+            }
+        }
+        start = i;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{0085}' => out.push_str("\\u0085"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
+    write_json_escaped(&mut out, s);
     out
 }
 
@@ -491,6 +530,7 @@ mod tests {
         let esc = json_escape("a\u{0085}b\u{2028}c\u{2029}d");
         assert_eq!(esc, r"a\u0085b\u2028c\u2029d");
         assert!(!esc.contains('\u{2028}') && !esc.contains('\u{2029}') && !esc.contains('\u{0085}'));
+        assert_eq!(json_escape("中文\"\\/\x08\x0c\n\r\t\x00end"), r#"中文\"\\/\u0008\u000c\n\r\t\u0000end"#);
     }
 
     #[test]

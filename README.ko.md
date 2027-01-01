@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.30.1</h1>
+<h1 align="center">WenFeng v1.30.2</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.30.1-10b981?style=flat-square" alt="Release v1.30.1" />
+  <img src="https://img.shields.io/badge/release-v1.30.2-10b981?style=flat-square" alt="Release v1.30.2" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
@@ -31,7 +31,7 @@
 
 ## 작동 방식 한눈에 보기
 
-![WenFeng v1.30.1 — 작동 방식](assets/wenfeng_overview.jpg)
+![WenFeng v1.30.2 — 작동 방식](assets/wenfeng_overview.jpg)
 
 - **공식 가중치 바로 실행**: 무개조 **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (비전 및 189 GiB 조건부 메모리 포함)를 공식 Hugging Face `*.safetensors` 에서 직접 로드합니다. 변환 불필요, Python 코어 없음, 외부 Rust 크레이트 0개, **Worker 3노드 로컬 디스크 `0 GiB`**.
 - **100% 네이티브 무손실 &amp; 안전한 클럭 보호**: 기본 `--mode lossless` 로 정확도 저하 없이 동작하며, 4대 GPU를 **`<= 2,200 MHz`** 로 고정해 저온(`52–59°C`)으로 안정 구동합니다.
@@ -41,7 +41,7 @@
 
 ## 실측 속도 및 안정성
 
-![WenFeng v1.30.1 — 실측 속도 한눈에 보기](assets/wenfeng_performance.jpg)
+![WenFeng v1.30.2 — 실측 속도 한눈에 보기](assets/wenfeng_performance.jpg)
 
 **4&times; NVIDIA DGX Spark (GB10)** · **`<= 2,200 MHz` 고정** · 외부 트래픽을 차단한 로컬 환경(`127.0.0.1:8199`, `--mode lossless`) 실측 결과:
 
@@ -49,7 +49,7 @@
 |---|---:|---|
 | **단일 사용자 출력 (`C=1`, `<= 2,200 MHz`)** | **Pred `374.8` · 코드 `179.3` · 장문 `110.4 tok/s`** | `0-ULP` 예측 편집, 고속 코드 생성(`179.3` `T=0` / `129.1` `T=1.0`), 매끄러운 장문 출력(평균 `104.4` / 최고 `110.4`). |
 | **멀티 유저 동시성 (`ext_done=0`)** | **`C=4 211.5` · `C=8 223.1` · `C=16 309.1` · `C=32 423.7 tok/s`** | 32 동시 세션까지 안정 확장(**`423.7 tok/s`** `T=0.0`, **`394.2 tok/s`** `T=1.0`, `C=4` 예측 리라이트 **`1,024.3 tok/s`**). |
-| **장·단문 혼합 동시 처리** | **`280K+64K+2×단` `220.1 tok/s` · `C=4 <think>` `203.3 tok/s`** | `v1.30.1` `binv_max_m=48` · `C=8` 이중 가지치기 해소 · `15 ms` 팩 대기 · `0 ms` SSE 페이싱 · 일반 ```` ```json ```` 즉시 스트리밍(`280K` 단독 **`141.1`**, `64K <think>` **`105.0 tok/s`**). |
+| **장·단문 혼합 동시 처리** | **`280K+64K+2×단` `220.1 tok/s` · `C=4 <think>` `203.3 tok/s`** | `v1.30.2` `binv_max_m=48` · `C=8` 이중 가지치기 해소 · `15 ms` 팩 대기 · `0 ms` SSE 페이싱 · 일반 ```` ```json ```` 즉시 스트리밍(`280K` 단독 **`141.1`**, `64K <think>` **`105.0 tok/s`**). |
 | **긴 코드/문서 읽기 (콜드 → 캐시)** | **`32K` `2.0–2.3초` → `5 ms` · `131K` `7.7초` · `262K` `15.8초`** | 최대 **`17.0K tok/s`** 콜드 입력, `32K` 캐시 재사용 시 **`5 ms`**(**`465×`**) 즉시 응답. |
 | **긴 문맥 정확도 &amp; 기억력** | **`16K–131K` 검색 `24/24` 통과 · `0` NaN/Inf** | 모든 깊이에서 100% 정확 회수, 원본과 일치하는 로그 우도 (`short 1.2957` / `32K 0.5546`). |
 | **4명 × 16K 동시 혼합 부하** | **총 `15.52초` · 최대 멈춤 `0.57초`** | `100%` 완료 및 끊김 없는 부드러운 스트리밍. |

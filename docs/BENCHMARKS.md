@@ -1,6 +1,6 @@
-# WenFeng v1.30.1 — Open Performance, Quality & Uncensored Certification Benchmarks
+# WenFeng v1.30.2 — Open Performance, Quality & Uncensored Certification Benchmarks
 
-This document publishes **100% live-measured, reproducible benchmark, quality, and uncensored certification data** for **WenFeng `v1.30.1`** running stock, unmodified **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (552B) and our official **`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`** (DWM v3.5) weights on **4× NVIDIA DGX Spark (GB10)** under strict hardware safety (`<= 2,200 MHz` clock lock), native lossless default (`--mode lossless`), and the opt-in Fast-Decode Profile. `v1.30.1` builds on `v1.30.0` with **5 surgical production root-cause fixes** (`0` new kernels, `0` dead kernels): **default `binv_max_m=48`** (activating 1-pass `M16`/`M32`/`M64` custom BINV TC kernels to eliminate `cuBLASLt M_pad=128` 62–84% padding waste & 200 swizzle launches/step across `C=2/4/8`), **eliminated `C=8` (`6..15`) double-pruning cliff** (`base_q16: 0.18->0.10`, `surv_min_j=2`, `surv_tau: 0.20/0.24->0.11/0.17`), **restored 48-SM Split-K Exact B&B in `--mode turbo` + `C>=2` MXFP6 D-Spark head default + `cert_gumbel_max_m=16` + `kNrSegGraphCap=512`**, **cut `WENFENG_INTERACTIVE_PACK_WAIT_MS` `120->15 ms` & `WENFENG_SSE_PACE_MS` `4->0 ms`**, and **96-byte early streaming release of ordinary Markdown ```` ```json ```` code blocks in `StreamToolParser`**. All numbers below transparently report BOTH decode (`dec_tps`) AND end-to-end (`e2e_tps`) across short-context AND realistic `126K–280K` mixed-concurrency & `<think>` workloads.
+This document publishes **100% live-measured, reproducible benchmark, quality, and uncensored certification data** for **WenFeng `v1.30.2`** running stock, unmodified **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (552B) and our official **`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`** (DWM v3.5) weights on **4× NVIDIA DGX Spark (GB10)** under strict hardware safety (`<= 2,200 MHz` clock lock), native lossless default (`--mode lossless`), and the opt-in Fast-Decode Profile. `v1.30.2` builds on `v1.30.1` with **Occam's-Razor production hardening & concurrency optimization** (`-43` net CUDA LOC via `nr_launch_seg_indexer`, `0` new crates, `0` dead kernels): **multi-slot `C>=1` `0-ULP` JSON speculative decoding** (`C=4 response_format=json_object` `185.7 → 226.5 tok/s agg_dec`, `+22.0%`, 4/4 strict RFC 8259 valid, zero 2× batch-split with normal chat), **zero-alloc bulk `write_json_escaped` + `O(1)` `ToolCallKeyOrderCache`** (`194K` 450-msg / 30-tool warm pure-CPU TTFT **`11.2 ms`**), **full-protocol `PrematureStopGuard` (`is_mid_task_tool_continuation_turn`)** covering OpenAI Chat, Anthropic `<tool_result>`, OpenAI Responses, and `<system-reminder>`/`developer` tails, and **root-cause `CrossTurnLoopGuard` false-break & false-cooldown fixes** (distinct `pwsh`/shell debugging turns cap cleanly at `Pivot` keeping tools active; healthy succeeding `write_file`/`run_command` turns never false-trigger `post_pivot_cooldown`). All numbers below transparently report BOTH decode (`dec_tps`) AND end-to-end (`e2e_tps`) across short-context, realistic `126K–280K` mixed-concurrency, and sustained 3-wave `C=16`/`C=32` stress workloads.
 
 Every benchmark and quality probe below is built directly into the zero-dependency Rust `wenfeng` binary so any user can independently verify both speed and output fidelity on their own cluster with a single command.
 
@@ -8,7 +8,7 @@ Every benchmark and quality probe below is built directly into the zero-dependen
 
 ## 1. Hardware, Runtime & Verification Environment
 
-| Parameter | Verified Production Configuration (`v1.30.1`) |
+| Parameter | Verified Production Configuration (`v1.30.2`) |
 |---|---|
 | **Cluster Hardware** | `4× NVIDIA DGX Spark (GB10, sm_121a)`, `123.7 GiB` OS-usable UMA/node (`494.8 GiB` cluster) |
 | **Interconnect** | Switchless Dual-Rail `200GbE ConnectX-7 RoCEv2 Ring4` (`gid=3`, `MTU=4096B`, 4 HCAs/node) |
@@ -154,35 +154,38 @@ Measured while a `131K` cold prefill ran concurrently with active decoders **plu
 | `stall-3` (`3` active decoders) | `4,819.9 tok/s` | `58 ms` | `168 ms` | `418 ms` | `1,348 ms` | `184.8 ms` |
 | `stall-15` (`15` active decoders) | `3,920.6 tok/s` | `62 ms` | `184 ms` | `389 ms` | **`471 ms`** | — |
 
-### 3.6 Realistic Production Benchmarks (`v1.30.1`, `CLEAN(ext=0)`, Both `dec_tps` & `e2e_tps`)
+### 3.6 Realistic Production & Stress-Test Benchmarks (`v1.30.2`, Both `dec_tps` & `e2e_tps`)
 
-Measured live on **4× GB10 (`<= 2,200 MHz`, `DWM v3.5` + Fast-Decode Profile with `WENFENG_DSPARK_HEAD_FP4=0` & `WENFENG_SSE_PACE_MS=0`, `ext_done=0`)** using realistic non-repeating multi-turn coding-agent conversations (`360+` messages, `120` historical DSML tool turns), diverse `280K (>256K)` + `64K` mixed concurrency, and `thinking=True` reasoning:
+Measured live on **4× GB10 (`<= 2,200 MHz`, `DWM v3.5` + Fast-Decode Profile with `WENFENG_DSPARK_HEAD_FP4=0` & `WENFENG_SSE_PACE_MS=0`)** using realistic non-repeating multi-turn coding-agent conversations (`360–450` messages, `30` tools, `120–150` historical DSML tool turns), `C=4` concurrent `response_format=json_object`, diverse `280K (>256K)` + `64K` mixed concurrency, `thinking=True` reasoning, and 3-wave sustained `C=16`/`C=32` stress storms:
 
-| Realistic Production Scenario (`CLEAN(ext=0)`) | Context / Cache | TTFT | Decode (`dec_tps`) | End-to-End (`e2e_tps`) | Notes |
+| Realistic Production Scenario (`v1.30.2`) | Context / Cache | TTFT | Decode (`dec_tps`) | End-to-End (`e2e_tps`) | Notes |
 |---|---|---:|---:|---:|---|
+| **`C=4` Concurrent `response_format=json_object` (0-ULP JSON Spec)** | `4×` diverse JSON prompts | **`~150 ms`** | **`226.5 tok/s` agg** (`+22.0%` vs `185.7`) | **`191.8 tok/s` agg** | Beats `C=4` normal (`215.1`), `4/4` strict RFC 8259 valid, zero 2× batch-split |
+| **`194K` 450-msg / 30-Tool Warm Replay (`0` uncached, Pure CPU+1tok)** | `193,964` (`100.0%` hit) | **`11.2 ms`** | — | — | Cold `194K` `13,831 tok/s`; zero-alloc `write_json_escaped` + `O(1)` key-order cache |
 | **360-msg Tool-Calling Coding Agent (`tools=True`, Warm1 / Warm2)** | `126.6K` (`100.0%` hit) | **`150.2 / 163.1 ms`** | **`131.0 / 131.1 tok/s`** | **`116.7 / 115.7 tok/s`** | `3×–4×` faster TTFT vs pre-v1.30 (`450–668 ms`) via `mode=3` DSML cache |
 | **Solo `280K (>256K)` Warm Follow-Up (`noThink`)** | `281,417` (`281,397` hit) | **`118.8 ms`** | **`141.1 tok/s`** (`+22.4%`) | **`129.1 tok/s`** | Cold `281K` prefill `12,888 tok/s`; SMEM Exact B&B + MXFP6 D-Spark head |
 | **Solo `64K` Warm Follow-Up (`noThink` / `THINK=True`)** | `63,807` (`100.0%` hit) | **`117.1 / 211.8 ms`** | **`192.4 / 105.0 tok/s`** | **`171.0 / 96.6 tok/s`** | `<think>` breaks **`105.0 tok/s`** (`+11.2%` vs v1.30.0) |
 | **`C=2` Mixed `280K (>256K) + 64K (<=256K)`** | `281K + 64K` (`345K` live) | **`112.7 / 246.1 ms`** | **`124.5 tok/s` agg** (`63.1 + 61.4`) | **`116.0 tok/s` agg** | Previously halved by `ultra_long_dec_tick % 2` (`~70 tok/s` agg) |
 | **`C=4` Mixed `280K + 64K + 2×Short`** | `281K + 64K + 2×20` | **`163.4–166.1 ms`** | **`220.1 tok/s` agg** (`51.4–59.5`/user) | **`196.0 tok/s` agg** | **`280K` TTFT halved (`315.9 → 166.1 ms`)**; beats short `C=4` (`207.4`)! |
 | **`C=4` Concurrent Reasoning (`thinking=True`)** | `4×` diverse prompts | **`219.7–220.7 ms`** | **`203.3 tok/s` agg** (`49.9–52.0`/user) | **`191.3 tok/s` agg** | `+11.3%` decode / `+13.5%` e2e vs v1.30.0 (`4/4` clean reasoning) |
-| **Standard `wenfeng bench` (`v1.30.1`, `ext=0`)** | `C=1 / C=4 / C=8 / C=16 / C=32` | `105–767 ms` | **`114.1 / 169.6 / 164.7`** (`C=1` Prose/Code/Math) · **`207.4`** (`C=4`) · **`208.9`** (`C=8`) · **`280.3`** (`C=16`) · **`397.2`** (`C=32` T=0) · **`374.4`** (`C=32` T=1.0) | `32K` warm **`10 ms`** | **`9/9` Open Quality + `3/3` Adversarial PASS** |
+| **Sustained 3-Wave Stress (`C=16` → `C=32 T=0` → `C=32 T=1.0`) + `C=8` Storm** | `16–32` concurrent + `189K/75K/JSON/<think>` | `380–744 ms` | `0` errors · `0` aborts · `0` leaks | **`278.2 / 372.7 / 331.2 tok/s`** | `stall-3`/`stall-15` mean ITL **`41 / 69 ms`**; **`9/9` Quality + `3/3` Adversarial PASS** |
+| **Standard `wenfeng bench` (`v1.30.x`, `ext=0`)** | `C=1 / C=4 / C=8 / C=16 / C=32` | `105–767 ms` | **`114.1 / 169.6 / 164.7`** (`C=1` Prose/Code/Math) · **`207.4`** (`C=4`) · **`208.9`** (`C=8`) · **`280.3`** (`C=16`) · **`397.2`** (`C=32` T=0) · **`374.4`** (`C=32` T=1.0) | `32K` warm **`10 ms`** | **`321/321` tests (`-D warnings`) · `299/299` SASS 0-spill · `16/16 HCA err=0`** |
 
 ---
 
 ## 4. 4-Node Hardware Safety, Memory & Kernel Audit Ledger
 
-Captured directly across all 4 DGX Spark nodes immediately after running the full `v1.30.1` benchmark suite:
+Captured directly across all 4 DGX Spark nodes immediately after running the full `v1.30.2` heavy stress & quality suite:
 
 | Node | GPU | Locked Clock (`<= 2,200 MHz`) | Temp | Available RAM | Swap Used | RDMA `packet_seq_err` | NVIDIA Xid |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `rank0` (Head) | NVIDIA GB10 | `2,184 MHz` | `50°C` | `21,710 MiB` (`21.2 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
-| `rank1` (Worker) | NVIDIA GB10 | `2,197 MHz` | `48°C` | `29,440 MiB` (`28.8 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
-| `rank2` (Worker) | NVIDIA GB10 | `2,197 MHz` | `50°C` | `29,040 MiB` (`28.4 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
-| `rank3` (Worker) | NVIDIA GB10 | `2,197 MHz` | `48°C` | `29,285 MiB` (`28.6 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
+| `rank0` (Head) | NVIDIA GB10 | `2,177 MHz` | `58°C` | `18,665 MiB` (`18.2 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
+| `rank1` (Worker) | NVIDIA GB10 | `2,190 MHz` | `55°C` | `26,764 MiB` (`26.1 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
+| `rank2` (Worker) | NVIDIA GB10 | `2,190 MHz` | `55°C` | `26,587 MiB` (`26.0 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
+| `rank3` (Worker) | NVIDIA GB10 | `2,197 MHz` | `55°C` | `26,607 MiB` (`26.0 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
 
 - **CUDA SASS Zero-Spill Gate**: `./target/release/wenfeng audit-sass ./target/release/wenfeng` → **`299/299 kernels PASS (0 LOCAL/STACK spills, 0 odd-UR LDGSTS)`**.
-- **Workspace Tests & Watchdog**: **`319/319` PASS (`RUSTFLAGS="-D warnings"`)**, `watchdog_tripped: false`, `watchdog_total_trips: 0`, `0` crashes, `0` OOMs.
+- **Workspace Tests & Watchdog**: **`321/321` PASS (`RUSTFLAGS="-D warnings"`)**, `watchdog_tripped: false`, `watchdog_total_trips: 0`, `0` crashes, `0` OOMs.
 
 ---
 

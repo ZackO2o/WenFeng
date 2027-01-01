@@ -4570,6 +4570,71 @@ extern "C" int nr_engine_stream_sync(void* handle) {
 // fused mHC post4way+pre_rmsnorm across 74 transitions -> 3 cudaGraphLaunch instead of 80!
 // Callers MUST invoke `wenfeng_ring4_mailbox_serve_ag4(2*(seg_end-seg_start))` + `nr_engine_stream_sync`
 // whenever this returns 0. Returns -99 to signal safe fallback to per-layer execution.
+static inline void nr_launch_seg_indexer(
+    NrEngineCtx* c, const NrLayerGpu& L, const float* freqs,
+    int M, int is_same_slot, int src_idx, int ratio, int eff_need_idx,
+    bool use_smallm_tc, bool use_smallm_gemv, bool allow_cublaslt, cudaStream_t st
+) {
+    if (allow_cublaslt && M >= c->lt_min_m && np4_cublaslt_mxfp8_bf16(
+            c->lt_handle, c->d_lt_ws, 64ULL << 20, st,
+            L.idx_wqb_w, L.idx_wqb_swz, reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, c->d_lt_a_swz,
+            c->d_iq, M, 4096, 1280, 1280, 4096, 0, 0.0f)) {
+    } else if (use_smallm_tc) {
+        nr_launch_mxfp8_binv(st, false,
+            reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0, 1);
+    } else if (use_smallm_gemv) {
+        ntc_gemv_mxfp8_fp8_multi_kernel<<<dim3((4096 + 3) / 4, (M + 11) / 12, 1), 128, 0, st>>>(
+            reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
+    } else {
+        ntc_gemm_mxfp8_sm121_kernel<<<dim3((4096 + 127) / 128, (M + 63) / 64, 1), 256, 0, st>>>(
+            reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
+    }
+    if (M <= 128) {
+        ntc_idx_wproj_bf16_m16_kernel<<<dim3(32, (M + 15) / 16), 256, 0, st>>>(c->d_x_bf16, L.idx_wproj, c->d_iw, M);
+    } else {
+        ntc_gemm_bf16_sm121_kernel<<<dim3(1, (M + 31) / 32), 256, 0, st>>>(c->d_x_bf16, L.idx_wproj, c->d_iw, M, 32, kNH);
+    }
+    nr_tail64_rope_batch_kernel<<<dim3(32, M), 32, 0, st>>>(c->d_iq, freqs, c->d_pos, M, 32, kNIdxDim);
+    if (eff_need_idx == 1 && M <= 256 && c->d_idx_grp_meta != nullptr) {
+        np4_idx_build_groups_kernel<<<1, 32, 0, st>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
+        np4_idx_paged_grouped_score_mxfp8_kernel<<<48, 256, sizeof(Np4IdxGrpScoreFp8Smem), st>>>(
+            c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
+            c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
+            c->d_idx_blk_scores, 65536, src_idx, ratio);
+        np4_idx_radix_top512_batch_kernel<<<M, 256, 0, st>>>(
+            c->d_idx_blk_scores, c->d_pos, c->d_topk, M, 65536, ratio);
+    } else if (eff_need_idx == 2 && is_same_slot && M <= 16) {
+        float*   part_v = c->d_idx_blk_scores;
+        int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
+        np4_idx_paged_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), st>>>(
+            c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
+            c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_cand_v, c->d_idx_cand_i,
+            part_v, part_i, M, src_idx, ratio,
+            c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
+        np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, st>>>(
+            part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
+    } else if (eff_need_idx == 2 && M <= 512 && c->d_idx_grp_meta != nullptr) {
+        float*   part_v = c->d_idx_blk_scores;
+        int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
+        np4_idx_build_groups_kernel<<<1, 32, 0, st>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
+        np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), st>>>(
+            c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
+            c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
+            c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio,
+            c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
+        np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, st>>>(
+            part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
+    } else if (!c->prefill_mxfp4) {
+        np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), st>>>(
+            c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
+            c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
+    } else {
+        np4_idx_paged_mxfp4_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedSmem), st>>>(
+            c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
+            c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
+    }
+}
+
 extern "C" int nr_engine_launch_segment_ag4(
     void* handle, int seg_id, int M, int is_same_slot, int spec_active, int need_idx
 ) {
@@ -4836,60 +4901,8 @@ extern "C" int nr_engine_launch_segment_ag4(
         if (fork_idx) {
             cudaEventRecord(c->ev_sh_start, c->stream);
             cudaStreamWaitEvent(c->copy_stream, c->ev_sh_start, 0);
-            if (use_smallm_tc) {
-                nr_launch_mxfp8_binv(c->copy_stream, false,
-                    reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0, 1);
-            } else if (use_smallm_gemv) {
-                ntc_gemv_mxfp8_fp8_multi_kernel<<<dim3((4096 + 3) / 4, (M + 11) / 12, 1), 128, 0, c->copy_stream>>>(
-                    reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
-            } else {
-                ntc_gemm_mxfp8_sm121_kernel<<<dim3((4096 + 127) / 128, (M + 63) / 64, 1), 256, 0, c->copy_stream>>>(
-                    reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
-            }
-            if (M <= 128) {
-                ntc_idx_wproj_bf16_m16_kernel<<<dim3(32, (M + 15) / 16), 256, 0, c->copy_stream>>>(c->d_x_bf16, L.idx_wproj, c->d_iw, M);
-            } else {
-                ntc_gemm_bf16_sm121_kernel<<<dim3(1, (M + 31) / 32), 256, 0, c->copy_stream>>>(c->d_x_bf16, L.idx_wproj, c->d_iw, M, 32, kNH);
-            }
-            nr_tail64_rope_batch_kernel<<<dim3(32, M), 32, 0, c->copy_stream>>>(c->d_iq, freqs, c->d_pos, M, 32, kNIdxDim);
-            if (eff_need_idx == 1 && M <= 256 && c->d_idx_grp_meta != nullptr) {
-                np4_idx_build_groups_kernel<<<1, 32, 0, c->copy_stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
-                np4_idx_paged_grouped_score_mxfp8_kernel<<<48, 256, sizeof(Np4IdxGrpScoreFp8Smem), c->copy_stream>>>(
-                    c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
-                    c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
-                    c->d_idx_blk_scores, 65536, src_idx, ratio);
-                np4_idx_radix_top512_batch_kernel<<<M, 256, 0, c->copy_stream>>>(
-                    c->d_idx_blk_scores, c->d_pos, c->d_topk, M, 65536, ratio);
-            } else if (eff_need_idx == 2 && is_same_slot && M <= 16) {
-                float*   part_v = c->d_idx_blk_scores;
-                int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
-                np4_idx_paged_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->copy_stream>>>(
-                    c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
-                    c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_cand_v, c->d_idx_cand_i,
-                    part_v, part_i, M, src_idx, ratio,
-                    c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
-                np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->copy_stream>>>(
-                    part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
-            } else if (eff_need_idx == 2 && M <= 512 && c->d_idx_grp_meta != nullptr) {
-                float*   part_v = c->d_idx_blk_scores;
-                int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
-                np4_idx_build_groups_kernel<<<1, 32, 0, c->copy_stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
-                np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->copy_stream>>>(
-                    c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
-                    c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
-                    c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio,
-                    c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
-                np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, c->copy_stream>>>(
-                    part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
-            } else if (!c->prefill_mxfp4) {
-                np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), c->copy_stream>>>(
-                    c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
-                    c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
-            } else {
-                np4_idx_paged_mxfp4_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedSmem), c->copy_stream>>>(
-                    c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
-                    c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
-            }
+            nr_launch_seg_indexer(c, L, freqs, M, is_same_slot, src_idx, ratio, eff_need_idx,
+                use_smallm_tc, use_smallm_gemv, false, c->copy_stream);
             cudaEventRecord(c->ev_sh_done, c->copy_stream);
         }
         bool wqb_rope_fused = false;
@@ -4981,64 +4994,8 @@ extern "C" int nr_engine_launch_segment_ag4(
         if (fork_idx) {
             cudaStreamWaitEvent(c->stream, c->ev_sh_done, 0);
         } else if (need_idx_layer && nr_is_idx_source_layer(lid) && L.idx_wqb_w) {
-            if (M >= c->lt_min_m && np4_cublaslt_mxfp8_bf16(
-                    c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream,
-                    L.idx_wqb_w, L.idx_wqb_swz, reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, c->d_lt_a_swz,
-                    c->d_iq, M, 4096, 1280, 1280, 4096, 0, 0.0f)) {
-            } else if (use_smallm_tc) {
-                nr_launch_mxfp8_binv(c->stream, false,
-                    reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0, 1);
-            } else if (use_smallm_gemv) {
-                ntc_gemv_mxfp8_fp8_multi_kernel<<<dim3((4096 + 3) / 4, (M + 11) / 12, 1), 128, 0, c->stream>>>(
-                    reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
-            } else {
-                ntc_gemm_mxfp8_sm121_kernel<<<dim3((4096 + 127) / 128, (M + 63) / 64, 1), 256, 0, c->stream>>>(
-                    reinterpret_cast<const uint8_t*>(c->d_qa_fp8), c->d_qa_sc, L.idx_wqb_w, L.idx_wqb_s, c->d_iq, nullptr, M, 4096, 1280, 0, 1280, 4096, 0, 0, 0);
-            }
-            if (M <= 128) {
-                ntc_idx_wproj_bf16_m16_kernel<<<dim3(32, (M + 15) / 16), 256, 0, c->stream>>>(c->d_x_bf16, L.idx_wproj, c->d_iw, M);
-            } else {
-                ntc_gemm_bf16_sm121_kernel<<<dim3(1, (M + 31) / 32), 256, 0, c->stream>>>(c->d_x_bf16, L.idx_wproj, c->d_iw, M, 32, kNH);
-            }
-            nr_tail64_rope_batch_kernel<<<dim3(32, M), 32, 0, c->stream>>>(c->d_iq, freqs, c->d_pos, M, 32, kNIdxDim);
-            if (eff_need_idx == 1 && M <= 256 && c->d_idx_grp_meta != nullptr) {
-                np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
-                np4_idx_paged_grouped_score_mxfp8_kernel<<<48, 256, sizeof(Np4IdxGrpScoreFp8Smem), c->stream>>>(
-                    c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
-                    c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
-                    c->d_idx_blk_scores, 65536, src_idx, ratio);
-                np4_idx_radix_top512_batch_kernel<<<M, 256, 0, c->stream>>>(
-                    c->d_idx_blk_scores, c->d_pos, c->d_topk, M, 65536, ratio);
-            } else if (eff_need_idx == 2 && is_same_slot && M <= 16) {
-                float*   part_v = c->d_idx_blk_scores;
-                int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
-                np4_idx_paged_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
-                    c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
-                    c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_cand_v, c->d_idx_cand_i,
-                    part_v, part_i, M, src_idx, ratio,
-                    c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
-                np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
-                    part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
-            } else if (eff_need_idx == 2 && M <= 512 && c->d_idx_grp_meta != nullptr) {
-                float*   part_v = c->d_idx_blk_scores;
-                int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
-                np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
-                np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
-                    c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
-                    c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
-                    c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio,
-                    c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
-                np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
-                    part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
-            } else if (!c->prefill_mxfp4) {
-                np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), c->stream>>>(
-                    c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
-                    c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
-            } else {
-                np4_idx_paged_mxfp4_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedSmem), c->stream>>>(
-                    c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
-                    c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
-            }
+            nr_launch_seg_indexer(c, L, freqs, M, is_same_slot, src_idx, ratio, eff_need_idx,
+                use_smallm_tc, use_smallm_gemv, true, c->stream);
         }
         // 5. Attention:
         prof_mark(lid, 3);
