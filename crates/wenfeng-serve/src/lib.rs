@@ -6460,6 +6460,63 @@ fn timeout_head_is_prose(head: &str) -> bool {
             from += rel + key.len();
         }
     }
+    // Qualified default-policy statements (`default request timeout is 30s`,
+    // `default connect timeout: 5s`, `default retry limit is 3`, `default request limit: 20`,
+    // `default request retry limit: 3`, ...) are config documentation; events such as
+    // `default request timeout exceeded` stay real events (#257).
+    const QUALIFIER_WORDS: [&str; 15] = [
+        "request", "connect", "connection", "read", "write", "idle", "max", "response",
+        "socket", "http", "api", "rpc", "network", "retry", "retries",
+    ];
+    const POLICY_NOUNS: [&str; 13] = [
+        "timeout", "limit", "window", "delay", "interval", "backoff", "ttl", "cap", "budget",
+        "retry", "retries", "attempts", "count",
+    ];
+    let mut scan_q = sentence;
+    while let Some(pos) = scan_q.find("default ") {
+        let mut rest = scan_q[pos + "default ".len()..].trim_start();
+        let mut matched = false;
+        for _ in 0..4 {
+            let wlen = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            if wlen == 0 {
+                break;
+            }
+            let word = &rest[..wlen];
+            let after_word = rest[wlen..].trim_start();
+            if POLICY_NOUNS.contains(&word) {
+                let mut r = after_word;
+                if let Some(x) = r.strip_prefix(':').or_else(|| r.strip_prefix('=')) {
+                    r = x.trim_start();
+                } else {
+                    for sep in ["is ", "of ", "to ", "at "] {
+                        if let Some(x) = r.strip_prefix(sep) {
+                            r = x.trim_start();
+                            break;
+                        }
+                    }
+                }
+                if r.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                    matched = true;
+                    break;
+                }
+                // `retry`/`retries` may qualify another noun (`retry limit is 3`).
+                if QUALIFIER_WORDS.contains(&word) {
+                    rest = after_word;
+                    continue;
+                }
+                break;
+            }
+            if QUALIFIER_WORDS.contains(&word) {
+                rest = after_word;
+                continue;
+            }
+            break;
+        }
+        if matched {
+            return true;
+        }
+        scan_q = &scan_q[pos + "default ".len()..];
+    }
     let mut scan = sentence;
     while let Some(pos) = scan.find("default ") {
         let mut after = scan[pos + "default ".len()..].trim_start();
@@ -6471,7 +6528,23 @@ fn timeout_head_is_prose(head: &str) -> bool {
             let unit_rest = after[digits..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-');
             let unit_len = unit_rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
             let unit = &unit_rest[..unit_len];
-            let tail = unit_rest[unit_len..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-');
+            let mut tail = unit_rest[unit_len..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-');
+            for _ in 0..3 {
+                let stripped = [
+                    "request", "connect", "connection", "read", "write", "idle", "max",
+                    "response", "socket", "http", "api", "rpc", "network", "retry", "retries",
+                ]
+                .iter()
+                .find_map(|q| {
+                    tail.strip_prefix(q)
+                        .and_then(|r| r.strip_prefix(' ').or_else(|| r.strip_prefix('-')))
+                });
+                if let Some(rest) = stripped {
+                    tail = rest.trim_start();
+                } else {
+                    break;
+                }
+            }
             if matches!(
                 unit,
                 "ms" | "msec" | "msecs" | "millisecond" | "milliseconds"
@@ -20160,5 +20233,84 @@ mod tests {
         let anth_dsml = format_dsml_parsed_calls_with_ids(&calls, &[aid.to_string()]);
         assert!(anth_dsml.find("name=\"z_key\"").unwrap() < anth_dsml.find("name=\"a_key\"").unwrap());
         assert!(anth_dsml.contains(">a2<") && anth_dsml.contains(">b2<"));
+    }
+
+    #[test]
+    fn test_guard_qualified_default_policy_docs() {
+        // #257: subject-qualified default-policy statements are config documentation.
+        for doc in [
+            "timed out: default request timeout is 30s.",
+            "timed out: default connect timeout: 5s.",
+            "timed out: default connection timeout = 60s.",
+            "timed out: default idle timeout: 60s.",
+            "timed out: default read timeout = 10s.",
+            "timed out: default write timeout: 15s.",
+            "timed out: default 30s request timeout.",
+            "timed out: default 5s connect timeout.",
+            "timed out: default retry limit is 3.",
+            "timed out: default retry attempts: 3.",
+            "timed out: default request limit: 20.",
+            "timed out: default idle limit = 20.",
+            "timed out: default max timeout: 30s.",
+            "timed out: default request retry limit: 3.",
+            "timed out: default connect retry count is 3.",
+            // existing controls
+            "timed out: default timeout is 30s.",
+            "timed out: default timeout: 30s.",
+            "timed out: default value: 30s.",
+            "timed out: default 30 seconds timeout.",
+            "timed out: default 2-minute timeout.",
+            "timed out: default 500 milliseconds delay.",
+        ] {
+            assert_eq!(
+                classify_tool_feedback(doc),
+                (false, false, false),
+                "qualified default doc must stay neutral: {doc}"
+            );
+            assert!(timeout_head_is_prose(doc.lines().next().unwrap()), "doc misclassified: {doc}");
+        }
+        for ev in [
+            "timed out: default timeout exceeded",
+            "timed out: default request timeout exceeded",
+            "timed out: default connect timeout: connection refused",
+            "timed out: default gateway unreachable",
+            "timed out: retrying",
+        ] {
+            assert_eq!(classify_tool_feedback(ev), (false, true, true), "real timeout event must stay timed_out: {ev}");
+            assert!(!timeout_head_is_prose(ev.lines().next().unwrap()), "real timeout event misclassified as prose: {ev}");
+        }
+        // 6-turn doc read loop stays None for qualified docs; event loops still Break p1 c6.
+        for mid in [
+            "Timed out: default request timeout is 30s.",
+            "Timed out: default retry limit is 3.",
+            "Timed out: default 30s request timeout.",
+            "Timed out: default request retry limit: 3.",
+        ] {
+            let mut msgs = vec![ChatMessage::text("user", "Read the docs.")];
+            for k in 1..=6usize {
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                msgs.push(a);
+                msgs.push(ChatMessage::text("tool", format!("Config snapshot {k}\n{mid}\nStatus: OK")));
+            }
+            assert_eq!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::None, "doc loop must stay None: {mid}");
+        }
+        for mid in ["Timed out: default request timeout exceeded", "Timed out: retrying"] {
+            let mut msgs = vec![ChatMessage::text("user", "Read the docs.")];
+            for k in 1..=6usize {
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                msgs.push(a);
+                msgs.push(ChatMessage::text("tool", format!("Config snapshot {k}\n{mid}\nStatus: OK")));
+            }
+            assert!(
+                matches!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }),
+                "event loop must Break: {mid}"
+            );
+        }
     }
 }
