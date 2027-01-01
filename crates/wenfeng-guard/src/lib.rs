@@ -235,7 +235,15 @@ impl RequestThinkingGuard {
             }
             return GuardTrigger::None;
         }
-        if *tok == TOKEN_THINK_END || *tok == TOKEN_EOS {
+        if *tok == TOKEN_THINK_END {
+            self.in_thinking = false;
+            self.hist.clear();
+            return GuardTrigger::None;
+        }
+        if *tok == TOKEN_EOS {
+            // Never allow bare EOS inside `<think>` to terminate a response with 0 visible output
+            // and 0 tool calls: close `</think>` cleanly so the model immediately emits its reply.
+            *tok = TOKEN_THINK_END;
             self.in_thinking = false;
             self.hist.clear();
             return GuardTrigger::None;
@@ -613,5 +621,24 @@ mod tests {
                 "non-monotonic budgets at max_tokens={mt}: min={b_min} low={b_low} med={b_med} hi={b_hi} max={b_max}"
             );
         }
+    }
+
+    #[test]
+    fn test_premature_eos_inside_think_rewrites_to_think_end() {
+        let cfg = ThinkingGuardConfig::default();
+        let mut g = RequestThinkingGuard::new(true, 1024, 50, Some(256), &cfg);
+        for step in 0..72i32 {
+            let mut tok = 1000 + step;
+            assert_eq!(g.filter_token(&mut tok), GuardTrigger::None);
+        }
+        assert!(g.in_thinking());
+        let mut eos = TOKEN_EOS;
+        assert_eq!(g.filter_token(&mut eos), GuardTrigger::None);
+        assert_eq!(eos, TOKEN_THINK_END, "premature EOS inside <think> must rewrite to </think>");
+        assert!(!g.in_thinking());
+        // Once outside <think>, normal EOS is preserved.
+        let mut eos2 = TOKEN_EOS;
+        assert_eq!(g.filter_token(&mut eos2), GuardTrigger::None);
+        assert_eq!(eos2, TOKEN_EOS);
     }
 }

@@ -7895,11 +7895,15 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
 
 /// Detects an incipient greedy copy-head lock (`thinking=false, T≈0.0`) right as a tool call
 /// starts repeating (turn #2 of an identical failing/unchanged call, or any exact repeat inside
-/// a session that already repeated within the last 10 turns). Returns true so
-/// `apply_cross_turn_tool_loop_guard` can silently activate bounded micro-thinking (`<=256 tok`,
-/// `T=0.45`, zero injected warning text, tools kept enabled, 99.999% KV cache hit) to break the
-/// copy lock before it burns 6-14 identical turns or ping-pong relapses after a Pivot!
-fn needs_greedy_copy_lock_stabilize(messages: &[ChatMessage]) -> bool {
+/// Detects early greedy copy-head / tool-loop onset BEFORE the full Pivot threshold (`cycles=4`)
+/// and 2-turn post-Pivot relapse windows so `apply_cross_turn_tool_loop_guard` can silently
+/// diversify sampling without invalidating KV prefix cache:
+/// - `0`: no stabilization needed
+/// - `1`: mild stabilize (`temp=0.45`: 2-in-a-row repeat, p=2..4 cycle onset, or tail recurrence)
+/// - `2`: escalated stabilize (`temp=0.70`, `budget<=512`: `>= 3` consecutive identical stagnant calls)
+/// - `3`: post-pivot 2-turn cooldown (`temp=0.55`, `budget<=512`: new call right after an adjacent
+///        stagnant repeat 1–2 turns ago, preventing immediate `T=0.0` relapse)
+fn greedy_copy_lock_stabilize_level(messages: &[ChatMessage]) -> u8 {
     let mut saw_tool_or_auto = false;
     for idx in (0..messages.len()).rev() {
         let m = &messages[idx];
@@ -7917,10 +7921,10 @@ fn needs_greedy_copy_lock_stabilize(messages: &[ChatMessage]) -> bool {
         if m.role == "assistant" {
             break;
         }
-        return false;
+        return 0;
     }
     if !saw_tool_or_auto {
-        return false;
+        return 0;
     }
     // (sig, intent_sig, failed, out_sig, out_skel, has_prog)
     let mut rev: Vec<(String, String, bool, String, String, bool)> = Vec::with_capacity(12);
@@ -7982,19 +7986,22 @@ fn needs_greedy_copy_lock_stabilize(messages: &[ChatMessage]) -> bool {
         }
     }
     if rev.len() < 2 {
-        return false;
+        return 0;
     }
+    let stagnant_pair = |a: &(String, String, bool, String, String, bool),
+                         b: &(String, String, bool, String, String, bool)| {
+        let same_out = a.3.is_empty()
+            || b.3.is_empty()
+            || a.3 == b.3
+            || (a.4 == b.4 && !a.5 && !b.5);
+        a.2 || b.2 || same_out
+    };
     let last = &rev[0];
     let prev = &rev[1];
-    // Immediate 2-in-a-row exact repeat on a failing or unchanged-output call.
-    if last.0 == prev.0 {
-        let same_out = last.3.is_empty()
-            || prev.3.is_empty()
-            || last.3 == prev.3
-            || (last.4 == prev.4 && !last.5 && !prev.5);
-        if last.2 || prev.2 || same_out {
-            return true;
-        }
+    // Immediate 2+ in-a-row exact repeat on a failing or unchanged-output call.
+    if last.0 == prev.0 && stagnant_pair(last, prev) {
+        let consec = rev.iter().take_while(|t| t.0 == last.0).count();
+        return if consec >= 3 { 2 } else { 1 };
     }
     // Immediate onset of a p=2..4 cycle (`A -> B -> C -> D -> A` by exact call OR non-empty
     // intent label) on failing or unchanged output — breaks the cycle before Cycle 2 finishes!
@@ -8003,14 +8010,8 @@ fn needs_greedy_copy_lock_stabilize(messages: &[ChatMessage]) -> bool {
             let prior = &rev[lag];
             let exact_hit = last.0 == prior.0;
             let intent_hit = !last.1.is_empty() && last.1 == prior.1 && rev[1..lag].iter().any(|t| t.1 != last.1);
-            if exact_hit || intent_hit {
-                let same_out = last.3.is_empty()
-                    || prior.3.is_empty()
-                    || last.3 == prior.3
-                    || (last.4 == prior.4 && !last.5 && !prior.5);
-                if last.2 || prior.2 || same_out {
-                    return true;
-                }
+            if (exact_hit || intent_hit) && stagnant_pair(last, prior) {
+                return 1;
             }
         }
     }
@@ -8019,11 +8020,20 @@ fn needs_greedy_copy_lock_stabilize(messages: &[ChatMessage]) -> bool {
     if tail_recurs {
         for i in 1..rev.len() {
             if rev[i + 1..].iter().any(|t| t.0 == rev[i].0) {
-                return true;
+                return 1;
             }
         }
     }
-    false
+    // Post-pivot 2-turn cooldown: the latest call broke out (`rev[0] != rev[1]`), but 1–2 turns
+    // ago (`k in 1..=2`) there was an adjacent stagnant repeat (`[NEW, OLD, OLD]` or
+    // `[NEW2, NEW, OLD, OLD]`). Keep mild temperature diversity for 2 turns so greedy `T=0.0`
+    // induction-head attention does not immediately drag the model back into `OLD`.
+    for k in 1..=2usize {
+        if k + 1 < rev.len() && rev[k].0 == rev[k + 1].0 && stagnant_pair(&rev[k], &rev[k + 1]) {
+            return 3;
+        }
+    }
+    0
 }
 
 /// Two-stage cross-turn anti-stagnation guard (enabled by default; disable with
@@ -8044,11 +8054,17 @@ fn apply_cross_turn_tool_loop_guard(
     let action = detect_cross_turn_tool_loop(messages);
     match &action {
         CrossTurnLoopAction::None => {
-            if params.temperature < 0.20
-                && params.max_tokens >= 128
-                && !params.json_strict
-                && needs_greedy_copy_lock_stabilize(messages)
-            {
+            let stab_lvl = if params.temperature < 0.20 && params.max_tokens >= 128 && !params.json_strict {
+                greedy_copy_lock_stabilize_level(messages)
+            } else {
+                0
+            };
+            if stab_lvl > 0 {
+                let (stab_temp, think_cap, stage_tag) = match stab_lvl {
+                    2 => (0.70f32, 512u32, "stabilize_escalated"),
+                    3 => (0.55f32, 512u32, "post_pivot_cooldown"),
+                    _ => (0.45f32, 1024u32, "stabilize"),
+                };
                 if !params.thinking {
                     for m in messages.iter_mut() {
                         if m.role == "assistant" {
@@ -8059,20 +8075,20 @@ fn apply_cross_turn_tool_loop_guard(
                     params.min_think_tokens = 16;
                     params.explicit_think_budget = Some((params.max_tokens / 4).clamp(64, 256));
                 } else if params.explicit_think_budget.is_none() {
-                    // Greedy thinking copy-lock (`thinking=true, T=0.0` burning 6143 tok x 6 identical
-                    // tool calls): diversify temperature and bound thinking before it spirals.
-                    params.explicit_think_budget = Some((params.max_tokens / 3).clamp(128, 1024));
+                    // Greedy thinking copy-lock (`thinking=true, T=0.0`): diversify temperature
+                    // and bound thinking before it spirals into repeated tool calls.
+                    params.explicit_think_budget = Some((params.max_tokens / 3).clamp(128, think_cap));
                 }
-                params.temperature = 0.45;
+                params.temperature = stab_temp;
                 if params.top_p < 0.95 {
                     params.top_p = 0.95;
                 }
                 if params.top_k == 1 {
                     params.top_k = 0;
                 }
-                LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.set("stabilize"));
+                LAST_GEN_LOOP_GUARD_STAGE.with(|c| c.set(stage_tag));
                 eprintln!(
-                    "[WenFeng CrossTurnLoopGuard] stage=stabilize micro_think=true min_think={} budget={} temp=0.45",
+                    "[WenFeng CrossTurnLoopGuard] stage={stage_tag} micro_think=true min_think={} budget={} temp={stab_temp:.2}",
                     params.min_think_tokens,
                     params.explicit_think_budget.unwrap_or(0)
                 );
@@ -19825,5 +19841,68 @@ mod tests {
         }
         assert!(is_gui_action_tool("browser_download"));
         assert!(is_gui_action_tool("browser_download_file"));
+    }
+
+    #[test]
+    fn test_guard_stabilize_escalation_and_post_pivot_cooldown() {
+        let mk_call = |cmd: &str| -> ChatMessage {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"execute_code\"><｜DSML｜ parameter name=\"code\" string=\"true\">{cmd}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            a
+        };
+        let mut msgs = vec![ChatMessage::text("user", "Fix deployment.")];
+        for _ in 0..2 {
+            msgs.push(mk_call("run_old_script()"));
+            msgs.push(ChatMessage::text("tool", "Exit code: 1\nerr"));
+        }
+        // 2 consecutive identical failing calls -> level 1 mild stabilize (temp=0.45, budget=1024).
+        let mut p1 = SamplingParams::normalized(0.0, 1.0, 0, None, 4096, true, None, None, Vec::new(), &wenfeng_guard::ThinkingGuardConfig::default());
+        p1.has_tools = true;
+        let mut ht1 = true;
+        let mut m1 = msgs.clone();
+        assert_eq!(apply_cross_turn_tool_loop_guard(&mut m1, &mut ht1, &mut p1, &crate::scheduler::ServerMetrics::default()), CrossTurnLoopAction::None);
+        assert!((p1.temperature - 0.45).abs() < 1e-5 && p1.explicit_think_budget == Some(1024));
+
+        // 3 consecutive identical failing calls -> level 2 escalated stabilize (temp=0.70, budget=512).
+        msgs.push(mk_call("run_old_script()"));
+        msgs.push(ChatMessage::text("tool", "Exit code: 1\nerr"));
+        let mut p2 = SamplingParams::normalized(0.0, 1.0, 0, None, 4096, true, None, None, Vec::new(), &wenfeng_guard::ThinkingGuardConfig::default());
+        p2.has_tools = true;
+        let mut ht2 = true;
+        let mut m2 = msgs.clone();
+        assert_eq!(apply_cross_turn_tool_loop_guard(&mut m2, &mut ht2, &mut p2, &crate::scheduler::ServerMetrics::default()), CrossTurnLoopAction::None);
+        assert!((p2.temperature - 0.70).abs() < 1e-5 && p2.explicit_think_budget == Some(512));
+
+        // Post-pivot Turn +1 (`[NEW, OLD, OLD, OLD]`) -> level 3 post-pivot cooldown (temp=0.55, budget=512), NOT T=0.0!
+        msgs.push(mk_call("try_new_approach()"));
+        msgs.push(ChatMessage::text("tool", "Exit code: 0\npartial progress"));
+        let mut p3 = SamplingParams::normalized(0.0, 1.0, 0, None, 4096, true, None, None, Vec::new(), &wenfeng_guard::ThinkingGuardConfig::default());
+        p3.has_tools = true;
+        let mut ht3 = true;
+        let mut m3 = msgs.clone();
+        assert_eq!(apply_cross_turn_tool_loop_guard(&mut m3, &mut ht3, &mut p3, &crate::scheduler::ServerMetrics::default()), CrossTurnLoopAction::None);
+        assert!((p3.temperature - 0.55).abs() < 1e-5 && p3.explicit_think_budget == Some(512));
+
+        // Post-pivot Turn +2 (`[NEW2, NEW, OLD, OLD, OLD]`) -> still in 2-turn cooldown!
+        msgs.push(mk_call("verify_new_approach()"));
+        msgs.push(ChatMessage::text("tool", "Exit code: 0\nstep 2 ok"));
+        let mut p4 = SamplingParams::normalized(0.0, 1.0, 0, None, 4096, true, None, None, Vec::new(), &wenfeng_guard::ThinkingGuardConfig::default());
+        p4.has_tools = true;
+        let mut ht4 = true;
+        let mut m4 = msgs.clone();
+        assert_eq!(apply_cross_turn_tool_loop_guard(&mut m4, &mut ht4, &mut p4, &crate::scheduler::ServerMetrics::default()), CrossTurnLoopAction::None);
+        assert!((p4.temperature - 0.55).abs() < 1e-5);
+
+        // Turn +3 (`[NEW3, NEW2, NEW, OLD, OLD]`) -> cleanly back to greedy T=0.0!
+        msgs.push(mk_call("finish_task()"));
+        msgs.push(ChatMessage::text("tool", "Exit code: 0\nall done"));
+        let mut p5 = SamplingParams::normalized(0.0, 1.0, 0, None, 4096, true, None, None, Vec::new(), &wenfeng_guard::ThinkingGuardConfig::default());
+        p5.has_tools = true;
+        let mut ht5 = true;
+        let mut m5 = msgs.clone();
+        assert_eq!(apply_cross_turn_tool_loop_guard(&mut m5, &mut ht5, &mut p5, &crate::scheduler::ServerMetrics::default()), CrossTurnLoopAction::None);
+        assert!((p5.temperature - 0.0).abs() < 1e-5);
     }
 }
