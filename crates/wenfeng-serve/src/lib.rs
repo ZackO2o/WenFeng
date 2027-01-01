@@ -6813,12 +6813,18 @@ fn is_gui_action_tool(tool_name: &str) -> bool {
     if GUI_TOOLS.iter().any(|g| tr.eq_ignore_ascii_case(g)) {
         return true;
     }
-    // Any `browser_*` / `browser-*` automation tool is GUI unless its action is a pure data-fetch
-    // verb (`browser_fetch`, `browser_search`, `browser_query`, `browser_api`, `browser_request`).
+    // Any `browser_*` / `browser-*` automation tool is GUI unless its action is a data verb
+    // (`browser_fetch`, `browser_search`, `browser_query`, `browser_api`, `browser_request`,
+    // `browser_get`, `browser_list`, `browser_read`, `browser_scrape`, `browser_extract`,
+    // `browser_http`). GUI actions such as `browser_download_file` stay GUI (#242/#252).
     let low = tr.to_ascii_lowercase();
     if let Some(rest) = low.strip_prefix("browser_").or_else(|| low.strip_prefix("browser-")) {
         let is_data_verb = rest.split(['_', '-']).any(|seg| {
-            matches!(seg, "fetch" | "search" | "query" | "api" | "request" | "graphql")
+            matches!(
+                seg,
+                "fetch" | "search" | "query" | "api" | "request" | "graphql"
+                    | "get" | "list" | "read" | "scrape" | "extract" | "http"
+            )
         });
         return !rest.is_empty() && !is_data_verb;
     }
@@ -19585,5 +19591,53 @@ mod tests {
         for non_gui in ["browser_fetch", "browser_search", "browser_query", "browser_api", "browser_request"] {
             assert!(!is_gui_action_tool(non_gui), "data tool misclassified as GUI: {non_gui}");
         }
+    }
+
+    #[test]
+    fn test_guard_browser_data_verbs() {
+        // #252: browser_* data verbs are data tools, so paging args inside them stay visible.
+        for tool in [
+            "browser_get", "browser_list", "browser_read", "browser_scrape", "browser_extract",
+            "browser_http", "browser_http_get", "browser_get_page", "browser_fetch",
+            "browser_search", "browser_query", "browser_api", "browser_request",
+            "browser_graphql", "browser-list", "browser-get-page",
+        ] {
+            assert!(!is_gui_action_tool(tool), "data tool misclassified as GUI: {tool}");
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\" string=\"false\">2</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "data tool paging arg masked: {tool}");
+        }
+        // GUI automation tools stay GUI, including browser_download_file.
+        for tool in [
+            "browser_back", "browser_forward", "browser_reload", "browser_close", "browser_wait",
+            "browser_evaluate", "browser_snapshot", "browser_fill_form", "browser_check",
+            "browser_uncheck", "browser_upload_file", "browser_download_file", "browser_new_tab",
+            "browser_switch_tab", "browser_close_tab", "browser_tab", "browser_open_tab",
+            "browser_send_keys", "browser_type_text", "browser_wheel", "browser_scroll",
+            "browser_drag", "browser_hover", "browser_select_option", "browser_goto",
+            "browser_open", "browser_navigate", "click", "press_key", "type_text", "read_image",
+        ] {
+            assert!(is_gui_action_tool(tool), "expected GUI tool: {tool}");
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\">tab-1</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(!has_paging_call_context(&dsml), "GUI tool masked by page arg: {tool}");
+        }
+        // A p2 loop calling browser_scrape(page=k) + read_image with per-page output stays None.
+        let mut msgs = vec![ChatMessage::text("user", "Scrape the pages.")];
+        for k in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"browser_scrape\"><｜DSML｜ parameter name=\"page\" string=\"false\">{k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            msgs.push(a1);
+            msgs.push(ChatMessage::text("tool", format!("Page {k}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            msgs.push(a2);
+            msgs.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::None);
     }
 }
