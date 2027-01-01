@@ -2397,6 +2397,9 @@ impl StepCostCalibrator {
     }
 
     pub(crate) fn recommended_min_marginal_q16(&self, b_dec: usize, slot_k_cap: usize) -> u32 {
+        // Calibrated per-tier marginal yield floors separating low-acceptance Prose (p~0.55: stops
+        // at K=2..3 before hitting steep M=16->34 cold-MoE cliff) from high-acceptance Code
+        // (p~0.80: p^7=0.21 > 0.18, keeping full blk=7/9 chains!).
         let base_q16: u32 = if b_dec >= 16 {
             6_554  // ~0.10
         } else if b_dec >= 6 {
@@ -2424,9 +2427,29 @@ impl StepCostCalibrator {
         let prior_rel = ((p_hi - p_lo) / p_lo).max(0.05);
         let meas_rel = (c_hi - c_lo) / c_lo;
         // Compare against this bucket pair's OWN prior relative slope (not a fixed 0.09/step),
-        // keeping `C=4/16/32` immune to cross-bucket draft-width starvation!
+        // keeping `C=4/8/16/32` immune to cross-bucket draft-width starvation!
         let scale = (meas_rel / prior_rel).clamp(0.80, 1.15);
         ((base_q16 as f32) * scale).round().clamp(4_096.0, 16_384.0) as u32
+    }
+}
+
+/// Bounds wide multi-slot copy/prediction verify width (`K <= 31`) when a freshly prefilled short
+/// interactive sibling (`decoded <= 8`, non-copy) shares the batch, preventing head-of-line stalls.
+#[inline]
+pub(crate) fn adaptive_multi_copy_cap(
+    max_verify_rows: usize,
+    b_dec: usize,
+    has_short_interactive_sibling: bool,
+) -> usize {
+    let b = b_dec.max(1);
+    let raw = (max_verify_rows / b)
+        .saturating_sub(1)
+        .clamp(1, MAX_SPEC_MULTI_COPY_K);
+    if has_short_interactive_sibling {
+        let hol_cap = (192 / b).clamp(4, 15);
+        raw.min(hol_cap)
+    } else {
+        raw
     }
 }
 
@@ -5261,9 +5284,16 @@ pub fn spawn_gpu_coordinator(
                     let any_multi_copy = dec_indices.iter().any(|&idx| {
                         active[idx].verbatim_streak >= 1 || active[idx].pld.has_prediction()
                     });
-                    let multi_copy_cap = (max_verify_rows / b_dec)
-                        .saturating_sub(1)
-                        .clamp(1, MAX_SPEC_MULTI_COPY_K);
+                    let has_short_interactive_sibling = any_multi_copy
+                        && dec_indices.iter().any(|&idx| {
+                            let j = &active[idx];
+                            j.decoded <= 8 && !j.pld.has_prediction() && j.verbatim_streak == 0
+                        });
+                    let multi_copy_cap = adaptive_multi_copy_cap(
+                        max_verify_rows,
+                        b_dec,
+                        has_short_interactive_sibling,
+                    );
                     let est_k_cap = (max_verify_rows / b_dec).saturating_sub(1).clamp(1, multi_max_k);
                     let max_verify_len = if any_multi_copy {
                         (multi_copy_cap + 1).min(MAX_SPEC_MULTI_COPY_K + 1)
@@ -5329,9 +5359,15 @@ pub fn spawn_gpu_coordinator(
                         } else {
                             avg_acc_ema >= 2.8 || max_acc_ema >= 3.4
                         };
-                        let def_blk = if high_acc_batch { 7usize } else { DSPARK_BLOCK_SIZE };
+                        let def_blk = if b_dec <= 8 && avg_acc_ema >= 4.3 && slot_k_cap >= 9 {
+                            9usize
+                        } else if high_acc_batch && slot_k_cap >= 7 {
+                            7usize
+                        } else {
+                            DSPARK_BLOCK_SIZE
+                        };
                         let (eff_blk, eff_k) = (def_blk, def_blk);
-                        let want_multi_blk = if slot_k_cap >= 7 {
+                        let want_multi_blk = if slot_k_cap >= def_blk {
                             eff_blk
                         } else {
                             DSPARK_BLOCK_SIZE
@@ -5460,12 +5496,16 @@ pub fn spawn_gpu_coordinator(
                         } else {
                             neural_k_cap
                         };
-                        // Tight D-Spark multi-slot block selection (`blk in {2, 3, 5, 7}`): avoids running
-                        // a 5-row D-Spark pass when every slot only needs <= 2 or <= 3 draft steps!
+                        // Tight D-Spark multi-slot block selection (`blk in {2, 3, 5, 7, 9}`): avoids running
+                        // wider D-Spark passes than the maximum width requested by active slots!
                         let tight_multi_blk = if eff_neural_k <= 2 && neural_bi.len() >= 2 {
                             2usize
                         } else if eff_neural_k <= 3 && neural_bi.len() >= 2 {
                             3usize
+                        } else if eff_neural_k <= DSPARK_BLOCK_SIZE {
+                            DSPARK_BLOCK_SIZE
+                        } else if eff_neural_k <= 7 {
+                            7usize.min(want_multi_blk)
                         } else {
                             want_multi_blk
                         };
@@ -8501,5 +8541,11 @@ mod fatal_tests {
         assert_eq!(c4_q16, 5_243, "C=4 must not be penalized by M<=16 FP4 -> M=17..32 MXFP8 regime jump");
         assert!(c16_q16 <= 7_200, "C=16 prior-relative slope must not starve drafts (got {c16_q16})");
         assert!(c32_q16 <= 7_200, "C=32 prior-relative slope must not starve drafts (got {c32_q16})");
+
+        // 4. Adaptive wide-verify HoL cap when a copy/prediction slot shares a step with a short interactive sibling
+        assert_eq!(super::adaptive_multi_copy_cap(512, 4, false), 31);
+        assert_eq!(super::adaptive_multi_copy_cap(512, 4, true), 15);
+        assert_eq!(super::adaptive_multi_copy_cap(512, 16, true), 12);
+        assert_eq!(super::adaptive_multi_copy_cap(512, 32, true), 6);
     }
 }

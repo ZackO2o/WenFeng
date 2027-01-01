@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.27.1</h1>
+<h1 align="center">WenFeng v1.28.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,13 +17,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.27.1-10b981?style=flat-square" alt="Release v1.27.1" />
+  <img src="https://img.shields.io/badge/release-v1.28.0-10b981?style=flat-square" alt="Release v1.28.0" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
-  <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C015.7_%C2%B7_C32_417.7_%C2%B7_C16_309.1_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1015.7 / C32 417.7 / C16 309.1 tok/s" />
+  <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_417.7_%C2%B7_C16_309.1_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 417.7 / C16 309.1 tok/s" />
   <img src="https://img.shields.io/badge/Open_Quality_Bench-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="Quality 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/Tests-311%2F311_PASS-3b82f6?style=flat-square" alt="311/311 Tests" />
+  <img src="https://img.shields.io/badge/Tests-315%2F315_PASS-3b82f6?style=flat-square" alt="315/315 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -31,7 +31,7 @@
 
 ## 仕組みをひと目で理解
 
-![WenFeng v1.27.1 — 仕組み](assets/wenfeng_overview.jpg)
+![WenFeng v1.28.0 — 仕組み](assets/wenfeng_overview.jpg)
 
 - **公式重みをそのまま起動**：未改変の **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`**（Vision・189 GiB Engram を含む）を Hugging Face `*.safetensors` から直接読み込み。変換不要・コア Python 不要・外部 Rust クレートゼロ、**Worker 3 ノードはローカルディスク `0 GiB`**。
 - **100% 無劣化 &amp; 安全クロック運用**：デフォルト `--mode lossless` で精度劣化ゼロ、全 4 GPU を **`<= 2,200 MHz`** に固定して低温（`52–59°C`）・無停止で安定稼働。
@@ -41,7 +41,7 @@
 
 ## 実測スピードと安定性
 
-![WenFeng v1.27.1 — 実測スピード一覧](assets/wenfeng_performance.jpg)
+![WenFeng v1.28.0 — 実測スピード一覧](assets/wenfeng_performance.jpg)
 
 **4&times; NVIDIA DGX Spark (GB10)**・**`<= 2,200 MHz` ロック**・外部トラフィック遮断のローカル環境（`127.0.0.1:8199`、`--mode lossless`）での実測値：
 
@@ -54,7 +54,7 @@
 | **長文記憶 &amp; 精度** | **`16K–131K` 検索 `24/24` 全正解 · `0` NaN/Inf** | すべての深さで取りこぼしゼロ、元モデルと一致する対数尤度（`short 1.2957` / `32K 0.5546`）。 |
 | **4 人×16K 同時混合負荷** | **合計 `15.52 秒` · 最大停止 `0.57 秒`** | `100%` 完了、ストリーミングの引っかかりなし。 |
 | **オープン品質認証 (`--suite quality`)** | **`9 / 9` 合格 · `/v1/nll` `ΔNLL = 0.000000`** | 1 文字境界・ノイズ耐性・ポリシー反転・冷/温キャッシュ bit 一致・厳格 JSON・ゼロリーク Tool Call・32K 3-NIAH・厳密計算・数字スペース衛生（`glue=false`）を 1 コマンドで検証。全実測値は **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
-| **安定性 &amp; ハードウェア保護** | **Xid `0` · RDMA 欠落 `0` · Swap `0 MiB`** | `2,177–2,197 MHz` 厳格ロック、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT`、L1 Engram ストリーミング先読み、**`311/311`** 単体・**`297/297`** ゼロスピル CUDA 監査合格。 |
+| **安定性 &amp; ハードウェア保護** | **Xid `0` · RDMA 欠落 `0` · Swap `0 MiB`** | `2,177–2,197 MHz` 厳格ロック、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT`、L1 Engram ストリーミング先読み、`PrematureStopGuard` + 強化 `CrossTurnLoopGuard`、**`315/315`** 単体・**`297/297`** ゼロスピル CUDA 監査合格。 |
 
 ---
 
@@ -76,7 +76,7 @@
 # 1. 公式重みを Node 0 のみにダウンロード（Worker は 0 GiB）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. ビルド・単体テスト (311/311)・SASS 監査 (297/297)
+# 2. ビルド・単体テスト (315/315)・SASS 監査 (297/297)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

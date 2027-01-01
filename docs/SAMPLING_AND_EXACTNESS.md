@@ -1,6 +1,6 @@
-# WenFeng v1.27.1 — Sampling, Numerical Exactness, Plugin Isolation & Security Contract
+# WenFeng v1.28.0 — Sampling, Numerical Exactness, Plugin Isolation & Security Contract
 
-This document states the exact engineering contracts, boundaries, and verification posture of **WenFeng v1.27.1** across sampling, Cert-INT8 LM Head exactness, strict `logprobs`, hot-plug plugin lifecycle, and network security.
+This document states the exact engineering contracts, boundaries, and verification posture of **WenFeng v1.28.0** across sampling, Cert-INT8 LM Head exactness, strict `logprobs`, hot-plug plugin lifecycle, and network security.
 
 ---
 
@@ -47,6 +47,7 @@ This document states the exact engineering contracts, boundaries, and verificati
   - `logprobs` must be a boolean; `top_logprobs` must be an integer in `0..=20` with `logprobs=true`. Unsupported combinations (`top_logprobs > 0`, `stream=true`, `/swarm`, or multimodal image/video inputs) fail closed with HTTP `400` rather than silently omitting or truncating logprobs.
   - Emitted `logprobs.content` tokens are byte-aligned strictly to the final `message.content` so matched `stop` sequences and scrubbed DSML tags never appear in `logprobs.content`.
 - **Live 4× GB10 Production Certification**:
-  - `271/271` active `sm_121a` CUDA kernels pass the dual SASS gate (`0 LOCAL/STACK` spills and `0` odd-UR `LDGSTS`).
-  - All workspace unit tests (`291/291`) pass with `RUSTFLAGS="-D warnings"`.
+  - `297/297` active `sm_121a` CUDA kernels pass the dual SASS gate (`0 LOCAL/STACK` spills and `0` odd-UR `LDGSTS`).
+  - All workspace unit tests (`315/315`) pass with `RUSTFLAGS="-D warnings"`.
+  - Opt-in `WENFENG_NON_BOS_GUARD=1` (default OFF) masks the 22 BOS-sink MoE experts strictly on `pos != 0` while preserving `pos == 0` and default `--mode lossless` 100% bit-exact unmasked.
   - Real-silicon metrics reported in `README.md` are measured directly on a 4× NVIDIA DGX Spark (GB10) cluster (`ClockGuard <= 2,200 MHz`, `0` new Xids, `0 B` swap growth); reproducibility harnesses (`wenfeng bench --suite all`, `wenfeng audit-sass`, `POST /v1/nll`, `docs/NLL_PROVENANCE.md`) are included directly in this repository.

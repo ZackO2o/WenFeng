@@ -586,6 +586,26 @@ fn unix_ts() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Raises the OS TCP listen backlog above Rust stdlib's hardcoded 128 on Unix so high-concurrency
+/// bursts (`max_http_conns` up to 4096) never drop SYN packets before accept().
+fn set_tcp_listen_backlog(listener: &TcpListener, backlog: usize) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn listen(sockfd: std::ffi::c_int, backlog: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        let bl = (backlog.clamp(128, 4096)) as std::ffi::c_int;
+        unsafe {
+            let _ = listen(listener.as_raw_fd(), bl);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (listener, backlog);
+    }
+}
+
 fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
     send_http_inner(stream, status, content_type, body, None)
 }
@@ -6513,10 +6533,6 @@ fn timeout_head_is_prose(head: &str) -> bool {
     // `default connect timeout: 5s`, `default retry limit is 3`, `default request limit: 20`,
     // `default request retry limit: 3`, ...) are config documentation; events such as
     // `default request timeout exceeded` stay real events (#257).
-    const QUALIFIER_WORDS: [&str; 15] = [
-        "request", "connect", "connection", "read", "write", "idle", "max", "response",
-        "socket", "http", "api", "rpc", "network", "retry", "retries",
-    ];
     const POLICY_NOUNS: [&str; 13] = [
         "timeout", "limit", "window", "delay", "interval", "backoff", "ttl", "cap", "budget",
         "retry", "retries", "attempts", "count",
@@ -6525,13 +6541,18 @@ fn timeout_head_is_prose(head: &str) -> bool {
     while let Some(pos) = scan_q.find("default ") {
         let mut rest = scan_q[pos + "default ".len()..].trim_start();
         let mut matched = false;
-        for _ in 0..4 {
+        // Up to three subject words (e.g. `maximum timeout`, `connection pool timeout`,
+        // `per-request timeout`, `socket read timeout`) may precede the policy noun (#263).
+        for _ in 0..3 {
             let wlen = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
             if wlen == 0 {
                 break;
             }
             let word = &rest[..wlen];
-            let after_word = rest[wlen..].trim_start();
+            let mut after_word = rest[wlen..].trim_start();
+            if let Some(x) = after_word.strip_prefix('-') {
+                after_word = x.trim_start();
+            }
             if POLICY_NOUNS.contains(&word) {
                 let mut r = after_word;
                 if let Some(x) = r.strip_prefix(':').or_else(|| r.strip_prefix('=')) {
@@ -6549,17 +6570,13 @@ fn timeout_head_is_prose(head: &str) -> bool {
                     break;
                 }
                 // `retry`/`retries` may qualify another noun (`retry limit is 3`).
-                if QUALIFIER_WORDS.contains(&word) {
+                if matches!(word, "retry" | "retries") {
                     rest = after_word;
                     continue;
                 }
                 break;
             }
-            if QUALIFIER_WORDS.contains(&word) {
-                rest = after_word;
-                continue;
-            }
-            break;
+            rest = after_word;
         }
         if matched {
             return true;
@@ -6578,21 +6595,23 @@ fn timeout_head_is_prose(head: &str) -> bool {
             let unit_len = unit_rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
             let unit = &unit_rest[..unit_len];
             let mut tail = unit_rest[unit_len..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-');
+            let mut tail_hit = false;
             for _ in 0..3 {
-                let stripped = [
-                    "request", "connect", "connection", "read", "write", "idle", "max",
-                    "response", "socket", "http", "api", "rpc", "network", "retry", "retries",
+                if [
+                    "timeout", "limit", "window", "delay", "interval", "backoff", "ttl",
+                    "cap", "budget", "retry", "retries",
                 ]
                 .iter()
-                .find_map(|q| {
-                    tail.strip_prefix(q)
-                        .and_then(|r| r.strip_prefix(' ').or_else(|| r.strip_prefix('-')))
-                });
-                if let Some(rest) = stripped {
-                    tail = rest.trim_start();
-                } else {
+                .any(|noun| tail.starts_with(noun))
+                {
+                    tail_hit = true;
                     break;
                 }
+                let wlen = tail.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+                if wlen == 0 {
+                    break;
+                }
+                tail = tail[wlen..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-');
             }
             if matches!(
                 unit,
@@ -6601,12 +6620,7 @@ fn timeout_head_is_prose(head: &str) -> bool {
                     | "m" | "min" | "mins" | "minute" | "minutes"
                     | "h" | "hr" | "hrs" | "hour" | "hours"
                     | "attempt" | "attempts" | "retry" | "retries" | "item" | "items"
-            ) && [
-                "timeout", "limit", "window", "delay", "interval", "backoff", "ttl",
-                "cap", "budget", "retry", "retries",
-            ]
-            .iter()
-            .any(|noun| tail.starts_with(noun))
+            ) && tail_hit
             {
                 return true;
             }
@@ -7136,19 +7150,26 @@ fn is_gui_action_tool(tool_name: &str) -> bool {
     // `browser_download_file`, `browser_upload_file`, `browser_snapshot` stay GUI (#242/#252).
     let low = tr.to_ascii_lowercase();
     if let Some(rest) = low.strip_prefix("browser_").or_else(|| low.strip_prefix("browser-")) {
-        // GUI-specific nouns win over data-verb segments: `browser_get_screenshot`,
-        // `browser_read_image`, `browser_list_tabs`, `browser_export_pdf` take tab/screen/
-        // coordinate args, not API pagination (#258).
-        let has_gui_noun = rest.split(['_', '-']).any(|seg| {
-            matches!(
-                seg,
-                "screenshot" | "image" | "tabs" | "tab" | "window" | "windows" | "pdf" | "print"
-                    | "click" | "mouse" | "key" | "keyboard" | "press" | "type" | "fill"
-                    | "drag" | "hover" | "scroll" | "swipe" | "tap" | "upload" | "download"
-                    | "record" | "video"
-            )
-        });
-        let is_data_verb = rest.split(['_', '-']).any(|seg| {
+        // A GUI noun only overrides a data verb when it is the final action segment and a GUI
+        // action verb precedes it: `get_screenshot`/`read_image`/`list_tabs`/`export_pdf` are
+        // GUI, while `fetch_image`/`extract_image`/`scrape_pdf`/`get_window_data`/`get_tab_info`
+        // remain data tools (#258/#265).
+        const GUI_NOUNS: [&str; 24] = [
+            "screenshot", "image", "tabs", "tab", "window", "windows", "pdf", "print", "click",
+            "mouse", "key", "keyboard", "press", "type", "fill", "drag", "hover", "scroll",
+            "swipe", "tap", "upload", "download", "record", "video",
+        ];
+        const GUI_VERBS: [&str; 24] = [
+            "get", "read", "take", "capture", "list", "export", "print", "click", "press",
+            "type", "fill", "drag", "hover", "scroll", "swipe", "tap", "upload", "record",
+            "video", "open", "close", "switch", "navigate", "wait",
+        ];
+        let segs: Vec<&str> = rest.split(['_', '-']).collect();
+        let last = segs.last().copied().unwrap_or("");
+        let last_is_gui_noun = GUI_NOUNS.contains(&last);
+        let has_gui_noun = last_is_gui_noun
+            && (segs.len() == 1 || segs[..segs.len() - 1].iter().any(|s| GUI_VERBS.contains(s)));
+        let is_data_verb = segs.iter().any(|&seg| {
             matches!(
                 seg,
                 "fetch" | "search" | "query" | "api" | "request" | "graphql"
@@ -7268,14 +7289,15 @@ fn value_has_paging_key(val: &str) -> bool {
 /// `urlParams`/`searchParams`). Skips GUI/browser-automation tools and `cmd`/`command`/`target`/
 /// `selector`/`path`/`file` values so GUI args never mask p=2 GUI loop detection (#193-#243).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const CONTAINER_VOCAB: [&str; 55] = [
+    const CONTAINER_VOCAB: [&str; 62] = [
         "url", "uri", "endpoint", "href", "link", "http", "api", "request", "req", "query",
         "qs", "search", "filter", "filters", "form", "body", "json", "data", "payload",
         "payloads", "param", "params", "parameter", "parameters", "arg", "args", "argument",
         "arguments", "kwargs", "field", "fields", "input", "inputs", "option", "options",
         "opts", "variable", "variables", "vars", "string", "str", "map", "dict", "obj",
         "object", "raw", "post", "get", "extra", "graphql", "gql", "value", "values",
-        "content", "text",
+        "content", "text", "tool", "function", "call", "operation", "method", "invoke",
+        "invocation",
     ];
     let is_core_container = |w: &str| {
         matches!(
@@ -7299,7 +7321,18 @@ fn has_paging_call_context(dsml: &str) -> bool {
             return false;
         }
         let mut words: Vec<String> = Vec::with_capacity(raw.len() + 2);
-        for w in &raw {
+        for (i, w) in raw.iter().enumerate() {
+            // Ignore numeric/version suffixes (`params2`, `payloadV2`, `bodyV1`) (#264).
+            if w.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if matches!(w.as_str(), "v" | "ver" | "version")
+                && raw
+                    .get(i + 1)
+                    .is_some_and(|next| next.bytes().all(|b| b.is_ascii_digit()))
+            {
+                continue;
+            }
             if !CONTAINER_VOCAB.contains(&w.as_str()) {
                 if let Some(parts) = decompose_compact_word(w, &CONTAINER_VOCAB) {
                     for p in parts {
@@ -8453,6 +8486,209 @@ fn apply_cross_turn_tool_loop_guard(
     action
 }
 
+/// Checks whether the most recent task/todo/plan tool call in `messages` still has
+/// `in_progress`, `pending`, or `todo` items remaining.
+fn has_unfinished_task_list(messages: &[ChatMessage]) -> bool {
+    const TASK_TOOLS: &[&str] = &[
+        "todo_write", "todowrite", "write_todos", "update_plan", "update_steps",
+        "task_write", "manage_tasks", "set_todos", "update_todo_list", "task_list",
+    ];
+    for m in messages.iter().rev() {
+        if m.role != "assistant" {
+            continue;
+        }
+        let Some(ref calls) = m.dsml_calls else {
+            continue;
+        };
+        let low = calls.to_ascii_lowercase();
+        let is_task_tool = TASK_TOOLS.iter().any(|t| {
+            low.contains(&format!("name=\"{t}\"")) || low.contains(&format!("name='{t}'"))
+        });
+        if !is_task_tool {
+            continue;
+        }
+        return low.contains("in_progress")
+            || low.contains("\"pending\"")
+            || low.contains("'pending'")
+            || low.contains("\"status\":\"todo\"")
+            || low.contains("\"status\": \"todo\"")
+            || low.contains("进行中")
+            || low.contains("待处理");
+    }
+    false
+}
+
+/// Pure classifier for premature mid-task plain-text handoffs (when an agent summarizes
+/// status and declares `"下一步需要..."` / `"Next step: ..."` without emitting a tool call).
+fn detect_premature_handoff_prose(ans_prose: &str, has_unfinished_tasks: bool) -> bool {
+    let trimmed = ans_prose.trim();
+    if trimmed.len() < 24 {
+        return false;
+    }
+    let tail_start = {
+        let mut s = trimmed.len().saturating_sub(512);
+        while s < trimmed.len() && !trimmed.is_char_boundary(s) {
+            s += 1;
+        }
+        s
+    };
+    let tail = &trimmed[tail_start..];
+    if tail.contains('?') || tail.contains('？') {
+        return false;
+    }
+    let low_full = trimmed.to_ascii_lowercase();
+    const USER_HANDOFF_OR_DONE_CUES: &[&str] = &[
+        "请提供", "请确认", "请告知", "请告诉我", "请你", "需要你", "需要您",
+        "是否需要", "如需", "如果你", "如果希望", "建议你", "你可以", "等待你",
+        "手动", "无法继续", "已全部完成", "全部完成", "任务已完成", "已完成全部",
+        "please provide", "please confirm", "let me know", "would you like",
+        "do you want", "requires your", "manual intervention", "cannot proceed",
+        "all tasks completed", "task is complete", "tasks are complete",
+    ];
+    if USER_HANDOFF_OR_DONE_CUES.iter().any(|c| low_full.contains(c)) {
+        return false;
+    }
+    if has_unfinished_tasks {
+        return true;
+    }
+    let low_tail = tail.to_ascii_lowercase();
+    const NEXT_STEP_CUES: &[&str] = &[
+        "下一步需要", "下一步将", "下一步会", "下一步先", "下一步直接", "下一步改用",
+        "下一步我", "下一步计划", "下一步继续", "下一步要",
+        "接下来将", "接下来需要", "接下来我", "接下来先", "接下来改用",
+        "接下来继续", "接下来会", "接下来要",
+        "下面我将", "下面先", "现在我将", "现在需要改用",
+        "next step:", "next step is to", "next, i will", "next i will", "next i'll",
+        "i will now", "i'll now", "now i will", "now let me", "proceeding to", "let me now",
+    ];
+    NEXT_STEP_CUES.iter().any(|c| low_tail.contains(c))
+}
+
+/// Returns true iff WenFeng should perform a fail-safe, in-turn tool-call continuation
+/// after the model prematurely ended a mid-task tool-loop turn with plain-text status prose.
+fn should_continue_premature_handoff(messages: &[ChatMessage], ans_prose: &str) -> bool {
+    if std::env::var("WENFENG_PREMATURE_STOP_GUARD").as_deref() == Ok("0")
+        || std::env::var("WENFENG_CROSS_TURN_LOOP_GUARD").as_deref() == Ok("0")
+    {
+        return false;
+    }
+    let last_non_sys_is_tool = messages
+        .iter()
+        .rev()
+        .find(|m| m.role != "system")
+        .is_some_and(|m| m.role == "tool");
+    if !last_non_sys_is_tool {
+        return false;
+    }
+    detect_premature_handoff_prose(ans_prose, has_unfinished_task_list(messages))
+}
+
+/// Fail-safe in-turn continuation: reuses the hot KV prefix cache (`orig_prompt_ids + gen_toks`)
+/// and appends the native DeepSeek-V4.1 `<｜DSML｜ calls>\n<｜DSML｜ invoke name="` opening so the
+/// model immediately emits the concrete tool call it just planned in prose. Validates parsed calls
+/// before returning; if anything fails, returns `None` so the caller emits normal `stop`.
+#[allow(clippy::too_many_arguments)]
+fn try_recover_premature_handoff_tool_calls(
+    state: &AppState,
+    plugin: crate::scheduler::PluginBinding,
+    orig_prompt_ids: &[i32],
+    gen_toks: &[i32],
+    params: &SamplingParams,
+    comp_toks_so_far: u32,
+    sys_prefix_split_pos: usize,
+    valid_tool_names: &[String],
+    req_id: &str,
+) -> Option<(Vec<ParsedToolCall>, u32)> {
+    if state.gpu_tx.is_none() || orig_prompt_ids.is_empty() {
+        return None;
+    }
+    let rem_budget = params.max_tokens.saturating_sub(comp_toks_so_far);
+    if rem_budget < 64 {
+        return None;
+    }
+    const DSML_OPEN_PREFIX: &str = "\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"";
+    let dsml_open_ids = state.tok.encode_assistant_text(DSML_OPEN_PREFIX, true);
+    if dsml_open_ids.is_empty() {
+        return None;
+    }
+    let mut cont_prompt = Vec::with_capacity(orig_prompt_ids.len() + gen_toks.len() + dsml_open_ids.len());
+    cont_prompt.extend_from_slice(orig_prompt_ids);
+    cont_prompt.extend(gen_toks.iter().copied().filter(|&t| t != TOKEN_EOS));
+    cont_prompt.extend_from_slice(&dsml_open_ids);
+
+    let mut cont_params = params.clone();
+    cont_params.thinking = false;
+    cont_params.max_tokens = rem_budget.clamp(64, 2048);
+    cont_params.temperature = params.temperature.max(0.25);
+    if cont_params.top_p < 0.95 {
+        cont_params.top_p = 0.95;
+    }
+    if cont_params.top_k == 1 {
+        cont_params.top_k = 0;
+    }
+    cont_params.stop.clear();
+    cont_params.loop_guard = false;
+    cont_params.force_tool_after_think = false;
+    cont_params.min_think_tokens = 0;
+    cont_params.explicit_think_budget = None;
+    cont_params.prediction_text = None;
+
+    let lease = state
+        .sched
+        .acquire_slot_tagged_mm(&cont_params, &cont_prompt, true, plugin, Vec::new())
+        .ok()?;
+    let mut dec = Utf8StreamDecoder::default();
+    let mut buf = String::from(DSML_OPEN_PREFIX);
+    let (extra_toks, aborted) = run_generation_with_idle(
+        state,
+        lease,
+        cont_prompt,
+        Vec::new(),
+        &cont_params,
+        sys_prefix_split_pos,
+        false,
+        valid_tool_names,
+        |tok| {
+            let raw_b = state.tok.decode_token_bytes_slice(tok);
+            let piece = dec.push_bytes(raw_b);
+            if !piece.is_empty() {
+                buf.push_str(&piece);
+                if buf.contains("</｜DSML｜ calls>")
+                    || buf.contains("</｜DSML｜ function_calls>")
+                    || buf.contains("</｜DSML｜ tool_calls>")
+                {
+                    return false;
+                }
+            }
+            true
+        },
+        || true,
+        || true,
+    );
+    buf.push_str(&dec.finish());
+    let has_close = buf.contains("</｜DSML｜ calls>")
+        || buf.contains("</｜DSML｜ function_calls>")
+        || buf.contains("</｜DSML｜ tool_calls>");
+    if aborted && !has_close {
+        return None;
+    }
+    let parsed = parse_model_tool_calls(&buf, valid_tool_names)?;
+    if parsed.calls.is_empty() {
+        return None;
+    }
+    let names: String = parsed
+        .calls
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    eprintln!(
+        "[WenFeng PrematureStopGuard] req={req_id} recovered {} tool_call(s) ({names}) in +{extra_toks} tok after mid-task plain-text handoff",
+        parsed.calls.len()
+    );
+    Some((parsed.calls, extra_toks))
+}
+
 /// Strictly opt-in fail-closed overflow distillation (`context_overflow: "distill"`, OFF by default).
 /// Iteratively tightens byte budget (up to 3 rounds, handling dense CJK/code token ratios) while
 /// never touching messages that hold `template_special_ranges` or images.
@@ -8716,7 +8952,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
-    apply_cross_turn_tool_loop_guard(&mut messages, &mut has_tools, &mut params, &state.sched.metrics);
+    let loop_action = apply_cross_turn_tool_loop_guard(&mut messages, &mut has_tools, &mut params, &state.sched.metrics);
     if let Some(swarm_spec) = swarm_slash_early.or_else(|| detect_swarm_slash_request(&messages)) {
         if want_chat_logprobs {
             return send_http(
@@ -8926,7 +9162,22 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             true
         };
 
-        let (comp_toks, aborted) = run_generation_with_idle(
+        let cont_eligible = has_tools
+            && !params.json_strict
+            && params.loop_guard
+            && vision_images.is_empty()
+            && state.gpu_tx.is_some()
+            && !matches!(loop_action, CrossTurnLoopAction::Break { .. })
+            && messages
+                .iter()
+                .rev()
+                .find(|m| m.role != "system")
+                .is_some_and(|m| m.role == "tool");
+        let saved_prompt_ids = if cont_eligible { prompt_ids.clone() } else { Vec::new() };
+        let mut gen_toks_buf: Vec<i32> = if cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
+        let mut prose_buf = String::new();
+
+        let (mut comp_toks, aborted) = run_generation_with_idle(
             state,
             lease,
             prompt_ids,
@@ -8936,6 +9187,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             loop_test,
             &valid_tool_names,
             |tok| {
+                if cont_eligible && tok != TOKEN_EOS {
+                    gen_toks_buf.push(tok);
+                }
                 if tok == TOKEN_THINK_END {
                     if !in_think {
                         return true;
@@ -8989,6 +9243,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     let (prose_now, calls_now) = tool_parser.push_content(&emit);
                     let live_now = tool_parser.take_live_tool_events();
                     if !prose_now.is_empty() {
+                        if cont_eligible {
+                            prose_buf.push_str(&prose_now);
+                        }
                         if !emit_openai_text(&mut stream_cell.borrow_mut(), "content", &prose_now, &mut role_sent) {
                             io_failed.set(true);
                             return false;
@@ -9085,6 +9342,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
             let l_rem = tool_parser.take_live_tool_events();
             let rem_prose = format!("{p1}{p2}");
+            if cont_eligible && !rem_prose.is_empty() {
+                prose_buf.push_str(&rem_prose);
+            }
             if wire_ok && !rem_prose.is_empty() {
                 wire_ok = emit_openai_text(stream, "content", &rem_prose, &mut role_sent);
             }
@@ -9112,6 +9372,29 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             }
             state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
             return Ok(());
+        }
+        if wire_ok
+            && cont_eligible
+            && !tool_calls_emitted
+            && !hit_stop
+            && comp_toks < params.max_tokens
+            && should_continue_premature_handoff(&messages, &prose_buf)
+        {
+            if let Some((rec_calls, extra_toks)) = try_recover_premature_handoff_tool_calls(
+                state,
+                plugin,
+                &saved_prompt_ids,
+                &gen_toks_buf,
+                &params,
+                comp_toks,
+                sys_prefix_split_pos,
+                &valid_tool_names,
+                &req_id,
+            ) {
+                tool_calls_emitted = true;
+                comp_toks = comp_toks.saturating_add(extra_toks);
+                wire_ok = emit_openai_calls(stream, &rec_calls, &mut tool_parser.next_call_idx, &mut role_sent);
+            }
         }
         let loop_detected = LAST_GEN_LOOP_DETECTED.with(|c| c.get());
         // Strict OpenAI finish_reason enum: NEVER emit non-standard "loop_detected" (which breaks
@@ -9163,11 +9446,22 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
         let mut content = String::new();
         let want_audit = params.confidence_audit;
         let want_lp_obj = want_chat_logprobs && vision_images.is_empty();
+        let cont_eligible = has_tools
+            && !params.json_strict
+            && params.loop_guard
+            && vision_images.is_empty()
+            && state.gpu_tx.is_some()
+            && !matches!(loop_action, CrossTurnLoopAction::Break { .. })
+            && messages
+                .iter()
+                .rev()
+                .find(|m| m.role != "system")
+                .is_some_and(|m| m.role == "tool");
         let need_post_lp = want_audit || want_lp_obj;
-        let prompt_ids_for_lp = if need_post_lp { Some(prompt_ids.clone()) } else { None };
-        let mut gen_tokens_for_lp: Vec<i32> = if need_post_lp { Vec::with_capacity(256) } else { Vec::new() };
+        let prompt_ids_for_lp = if need_post_lp || cont_eligible { Some(prompt_ids.clone()) } else { None };
+        let mut gen_tokens_for_lp: Vec<i32> = if need_post_lp || cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
         let mut ans_tok_indices: Vec<usize> = if want_lp_obj { Vec::with_capacity(128) } else { Vec::new() };
-        let (comp_toks, aborted) = run_generation(
+        let (mut comp_toks, aborted) = run_generation(
             stream,
             state,
             lease,
@@ -9178,7 +9472,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
             loop_test,
             &valid_tool_names,
             |tok| {
-                let gen_idx = if need_post_lp {
+                let gen_idx = if need_post_lp || cont_eligible {
                     let idx = gen_tokens_for_lp.len();
                     gen_tokens_for_lp.push(tok);
                     Some(idx)
@@ -9285,6 +9579,29 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                     }
                 }
                 ToolParseOutcome::None => {}
+            }
+            if all_calls.is_empty()
+                && cont_eligible
+                && !hit_stop
+                && !hit_length
+                && should_continue_premature_handoff(&messages, &content)
+            {
+                if let Some(ref saved_p) = prompt_ids_for_lp {
+                    if let Some((rec_calls, extra_toks)) = try_recover_premature_handoff_tool_calls(
+                        state,
+                        plugin,
+                        saved_p,
+                        &gen_tokens_for_lp,
+                        &params,
+                        comp_toks,
+                        sys_prefix_split_pos,
+                        &valid_tool_names,
+                        &req_id,
+                    ) {
+                        comp_toks = comp_toks.saturating_add(extra_toks);
+                        all_calls.extend(rec_calls);
+                    }
+                }
             }
             if !all_calls.is_empty() {
                 let tc_json = format_openai_tool_calls(&all_calls, &call_prefix, false);
@@ -10040,7 +10357,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
     params.has_tools = has_tools;
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
-    apply_cross_turn_tool_loop_guard(&mut messages, &mut has_tools, &mut params, &state.sched.metrics);
+    let loop_action = apply_cross_turn_tool_loop_guard(&mut messages, &mut has_tools, &mut params, &state.sched.metrics);
     let msg_id = next_unique_id("msg_wenfeng");
     let toolu_prefix = next_unique_id("toolu_wenfeng");
     let sig_prefix = next_unique_id("wenfeng_sig");
@@ -10378,7 +10695,22 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             true
         };
 
-        let (comp_toks, aborted) = run_generation_with_idle(
+        let cont_eligible = has_tools
+            && !params.json_strict
+            && params.loop_guard
+            && vision_images.is_empty()
+            && state.gpu_tx.is_some()
+            && !matches!(loop_action, CrossTurnLoopAction::Break { .. })
+            && messages
+                .iter()
+                .rev()
+                .find(|m| m.role != "system")
+                .is_some_and(|m| m.role == "tool");
+        let saved_prompt_ids = if cont_eligible { prompt_ids.clone() } else { Vec::new() };
+        let mut gen_toks_buf: Vec<i32> = if cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
+        let mut prose_buf = String::new();
+
+        let (mut comp_toks, aborted) = run_generation_with_idle(
             state,
             lease,
             prompt_ids,
@@ -10388,6 +10720,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             false,
             &valid_tool_names,
             |tok| {
+                if cont_eligible && tok != TOKEN_EOS {
+                    gen_toks_buf.push(tok);
+                }
                 if tok == TOKEN_THINK_END {
                     if !in_think {
                         return true;
@@ -10487,6 +10822,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                     if stopped { hit_stop = true; }
                     let (prose_now, calls_now) = tool_parser.push_content(&emit);
                     let live_now = tool_parser.take_live_tool_events();
+                    if cont_eligible && !prose_now.is_empty() {
+                        prose_buf.push_str(&prose_now);
+                    }
                     if !emit_anth_prose_and_live(
                         &mut stream_cell.borrow_mut(),
                         &prose_now,
@@ -10600,6 +10938,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             let (p2, c2) = tool_parser.finish_with_length(hit_length);
             let l_rem = tool_parser.take_live_tool_events();
             let rem_prose = format!("{p1}{p2}");
+            if cont_eligible && !rem_prose.is_empty() {
+                prose_buf.push_str(&rem_prose);
+            }
             if wire_ok {
                 wire_ok = emit_anth_prose_and_live(stream, &rem_prose, l_rem, &mut block_idx, &mut block_open, &mut block_is_tool, &mut tool_parser.next_call_idx, &mut emitted_tool_use);
             }
@@ -10627,6 +10968,29 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             }
             state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
             return Ok(());
+        }
+        if wire_ok
+            && cont_eligible
+            && !emitted_tool_use
+            && !hit_stop
+            && comp_toks < params.max_tokens
+            && should_continue_premature_handoff(&messages, &prose_buf)
+        {
+            if let Some((rec_calls, extra_toks)) = try_recover_premature_handoff_tool_calls(
+                state,
+                plugin,
+                &saved_prompt_ids,
+                &gen_toks_buf,
+                &params,
+                comp_toks,
+                sys_prefix_split_pos,
+                &valid_tool_names,
+                &msg_id,
+            ) {
+                emitted_tool_use = true;
+                comp_toks = comp_toks.saturating_add(extra_toks);
+                wire_ok = emit_anth_calls(stream, &rec_calls, &mut block_idx, &mut block_open, &mut tool_parser.next_call_idx);
+            }
         }
         let stop_reason = if hit_stop {
             "stop_sequence"
@@ -15935,6 +16299,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
     install_shutdown_signal_handlers();
     let listener = TcpListener::bind(&bind).map_err(|e| format!("bind {bind}: {e}"))?;
+    set_tcp_listen_backlog(&listener, max_http_conns.clamp(128, 4096));
     let _ = listener.set_nonblocking(true);
     println!(
         "[WenFeng Serve] listening on http://{bind} | mode={mode_lbl} | max_concurrency={max_c} | max_http_conns={max_http_conns} | keep_alive=on | vocab={} | live_gpu={} | vision={} | dry_verify={dry}",
@@ -20485,5 +20850,213 @@ mod tests {
             matches!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }),
             "screenshot GUI loop must Break"
         );
+    }
+
+    #[test]
+    fn test_premature_handoff_guard_and_tcp_backlog() {
+        // 1. Exact premature mid-task prose pattern ("下一步需要...") right after a tool result MUST trigger!
+        let mut msgs = vec![
+            ChatMessage::text("user", "在 .61 安装依赖、上传源码并执行真实采集"),
+            ChatMessage::text("tool", "Exit code: 1\npip not found in C:\\App\\.venv"),
+        ];
+        let handoff_prose = "当前状态：\n- .61 的 SSH 可连接，主机是 WIN55。\n下一步需要换一种安装方式：用全局 Python 的 pip 直接安装到虚拟环境，或先给虚拟环境安装 pip，不要再重复 venv 创建命令。依赖装好后，再上传源码、启动工作台并做真实采集。";
+        assert!(should_continue_premature_handoff(&msgs, handoff_prose));
+
+        // 2. Active unfinished task list (`in_progress` / `pending`) after a tool result triggers even without next-step phrase.
+        let mut todo_msg = ChatMessage::text("assistant", "");
+        todo_msg.dsml_calls = Some(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"todo_write\"><｜DSML｜ parameter name=\"todos\">[{\"id\":\"1\",\"status\":\"in_progress\",\"content\":\"完成环境\"},{\"id\":\"2\",\"status\":\"pending\",\"content\":\"上传源码\"}]</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into()
+        );
+        let mut msgs_todo = vec![
+            ChatMessage::text("user", "继续完成全部任务"),
+            todo_msg,
+            ChatMessage::text("tool", "Todo updated"),
+            ChatMessage::text("tool", "venv created without pip"),
+        ];
+        assert!(has_unfinished_task_list(&msgs_todo));
+        assert!(should_continue_premature_handoff(
+            &msgs_todo,
+            "当前状态：C:\\App\\.venv 已创建但没有 pip；C:\\AppLocal\\.venv 尚未创建。"
+        ));
+
+        // 3. Once the latest todo_write marks all tasks completed, normal final summary MUST NOT trigger!
+        let mut done_todo = ChatMessage::text("assistant", "");
+        done_todo.dsml_calls = Some(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"todo_write\"><｜DSML｜ parameter name=\"todos\">[{\"id\":\"1\",\"status\":\"completed\"},{\"id\":\"2\",\"status\":\"completed\"}]</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into()
+        );
+        msgs_todo.push(done_todo);
+        msgs_todo.push(ChatMessage::text("tool", "Todo updated"));
+        assert!(!has_unfinished_task_list(&msgs_todo));
+        assert!(!should_continue_premature_handoff(
+            &msgs_todo,
+            "全部部署和真实采集已验收通过，服务已在 8080 端口运行。"
+        ));
+
+        // 4. Genuine user question or credential/approval request MUST NOT trigger even with pending tasks!
+        assert!(!detect_premature_handoff_prose(
+            "下一步需要登录目标服务器，请提供 .61 的管理员密码？",
+            true
+        ));
+        assert!(!detect_premature_handoff_prose(
+            "下一步需要您的确认：是否需要清理旧数据库？",
+            true
+        ));
+        assert!(!detect_premature_handoff_prose(
+            "All tasks completed successfully. Service is live on port 8080.",
+            true
+        ));
+
+        // 5. Fresh user message (last non-system message is `user`, not `tool`) MUST NOT trigger!
+        msgs.push(ChatMessage::text("user", "请总结当前进展"));
+        assert!(!should_continue_premature_handoff(&msgs, handoff_prose));
+
+        // 6. TCP listen backlog helper must succeed cleanly on a bound loopback listener.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        set_tcp_listen_backlog(&listener, 512);
+    }
+
+    #[test]
+    fn test_guard_qualified_default_policy_subjects() {
+        // #263: subject-qualified default-policy docs (maximum/per-request/upstream/keepalive/...).
+        for doc in [
+            "timed out: default maximum timeout is 30s.",
+            "timed out: default minimum timeout is 5s.",
+            "timed out: default per-request timeout is 30s.",
+            "timed out: default per request timeout is 30s.",
+            "timed out: default upstream timeout is 5s.",
+            "timed out: default downstream timeout is 5s.",
+            "timed out: default server timeout is 30s.",
+            "timed out: default client timeout is 5s.",
+            "timed out: default keepalive timeout is 30s.",
+            "timed out: default handshake timeout is 5s.",
+            "timed out: default proxy timeout is 30s.",
+            "timed out: default gateway timeout is 5s.",
+            "timed out: default dns timeout is 5s.",
+            "timed out: default tls timeout is 5s.",
+            "timed out: default 30s keepalive timeout.",
+            "timed out: default 5s handshake timeout.",
+            "timed out: default 30s server timeout.",
+            "timed out: default 30s upstream timeout.",
+            "timed out: default 5s client timeout.",
+            "timed out: default connection pool timeout is 30s.",
+            "timed out: default minimum retry interval is 1s.",
+            "timed out: default socket read timeout is 5s.",
+            "timed out: default connect retry count is 3.",
+            "timed out: default request retry limit: 3.",
+            "timed out: default retry limit is 3.",
+            "timed out: default timeout is 30s.",
+            "timed out: default timeout: 30s.",
+            "timed out: default value: 30s.",
+        ] {
+            assert_eq!(classify_tool_feedback(doc), (false, false, false), "doc must stay neutral: {doc}");
+            assert!(timeout_head_is_prose(doc.lines().next().unwrap()), "doc misclassified: {doc}");
+        }
+        for ev in [
+            "timed out: default timeout exceeded",
+            "timed out: default request timeout exceeded",
+            "timed out: default connect timeout: connection refused",
+            "timed out: default gateway unreachable",
+            "timed out: default gateway unreachable after timeout 30s",
+            "timed out: default request failed with timeout 30s",
+            "timed out: retrying",
+        ] {
+            assert_eq!(classify_tool_feedback(ev), (false, true, true), "real timeout event must stay timed_out: {ev}");
+            assert!(!timeout_head_is_prose(ev.lines().next().unwrap()), "real event misclassified as prose: {ev}");
+        }
+    }
+
+    #[test]
+    fn test_guard_container_wrapper_prefixes_and_versions() {
+        // #264: tool/function/call/operation/method/invoke wrapper prefixes and numeric/version suffixes.
+        for container in [
+            "toolArgs", "toolParams", "toolInput", "toolArgsJson", "functionArgs", "functionParams",
+            "functionInput", "callArgs", "callParams", "callInput", "operationParams", "methodParams",
+            "invokeArgs", "params2", "body2", "queryParams2", "requestBody2", "payloadV2",
+            "paramsV2", "payloadV1", "bodyV2",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\">{{\"page\":2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "expected container scan: {container}");
+        }
+        for container in [
+            "tool", "function", "call", "operation", "method", "invoke", "invocation",
+            "response", "responseBody", "responseData", "responseJson", "responseContent",
+            "responsePayload", "value", "values", "content", "text", "2", "v2", "version", "toolName",
+            "functionName", "callId", "responseStatus", "responseHeaders", "responseFormat",
+            "metadata", "context", "config", "headers", "requestHeaders", "bodyMetadata",
+            "requestContext", "configOptions", "cmd", "path", "file", "target", "selector",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\">{{\"page\":2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(!has_paging_call_context(&dsml), "container should stay unscanned: {container}");
+        }
+        let mut msgs = vec![ChatMessage::text("user", "Process the pages.")];
+        for page in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items</｜DSML｜ parameter><｜DSML｜ parameter name=\"toolArgsV2\" string=\"true\">{{\"page\":{page}}}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            msgs.push(a1);
+            msgs.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">assets\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            msgs.push(a2);
+            msgs.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::None);
+    }
+
+    #[test]
+    fn test_guard_browser_gui_noun_narrowing() {
+        // #265: GUI noun only overrides data verbs when it is the final action with a GUI verb.
+        for tool in [
+            "browser_get_screenshot", "browser-take-screenshot", "browser_capture_screenshot",
+            "browser_read_image", "browser_list_tabs", "browser_list_windows", "browser_export_pdf",
+            "browser_get_page_screenshot", "browser_screenshot", "browser_click",
+            "browser_download_file", "browser_upload_file", "browser_snapshot",
+        ] {
+            assert!(is_gui_action_tool(tool), "expected GUI tool: {tool}");
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\">tab-1</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(!has_paging_call_context(&dsml), "GUI tool masked by page arg: {tool}");
+        }
+        for tool in [
+            "browser_fetch_image", "browser_extract_image", "browser_scrape_pdf",
+            "browser_get_window_data", "browser_get_tab_info", "browser_get_page",
+            "browser_list_pages", "browser_get_text", "browser_get_html", "browser_get_title",
+            "browser_get_url", "browser_scrape", "browser_fetch", "browser_search",
+            "browser_query", "browser_api", "browser_request", "browser_graphql", "browser_http",
+            "browser_crawl", "browser_lookup", "browser_collect", "browser_paginate",
+        ] {
+            assert!(!is_gui_action_tool(tool), "data tool misclassified as GUI: {tool}");
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\" string=\"false\">2</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "data tool paging arg masked: {tool}");
+        }
+        for (tool, expect_none) in [("browser_fetch_image", true), ("browser_get_screenshot", false)] {
+            let mut msgs = vec![ChatMessage::text("user", "Check the screen pages.")];
+            for k in 1..=6usize {
+                let mut a1 = ChatMessage::text("assistant", "");
+                a1.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\" string=\"true\">tab-{k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                msgs.push(a1);
+                msgs.push(ChatMessage::text("tool", format!("Page {k}: 1 item")));
+                let mut a2 = ChatMessage::text("assistant", "");
+                a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">assets\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+                msgs.push(a2);
+                msgs.push(ChatMessage::text("tool", "Image loaded"));
+            }
+            let action = detect_cross_turn_tool_loop(&msgs);
+            if expect_none {
+                assert_eq!(action, CrossTurnLoopAction::None, "data loop must stay None: {tool}");
+            } else {
+                assert!(matches!(action, CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }), "GUI loop must Break: {tool}");
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
-# WenFeng v1.27.1 — Open Performance, Quality & Uncensored Certification Benchmarks
+# WenFeng v1.28.0 — Open Performance, Quality & Uncensored Certification Benchmarks
 
-This document publishes **100% live-measured, reproducible benchmark, quality, and uncensored certification data** for **WenFeng `v1.27.1`** running stock, unmodified **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (552B) and our official **`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`** (DWM v3.5) weights on **4× NVIDIA DGX Spark (GB10)** under strict hardware safety (`<= 2,200 MHz` clock lock), native lossless default (`--mode lossless`), and the opt-in Fast-Decode Profile. `v1.27.1` builds on `v1.27.0` / `v1.26.0` with **Concurrency-Optimal CUDA M-Cliffs (`48-SM` Grouped MXFP8 Indexer `M<=256/512`, `cuBLASLt`-preserved `fork_comp`/`fork_idx` `M<=64`, L0/L1 Fused SWA `M<=512`, L2–L39 Split-8 MQA `M<=48`, D-Spark Fused Shared Expert `M<=96`, `np4_moe_resw2` 20-Band L2 Fix)**, **Zero-Hazard Engram Activation Aliasing (`-544 MiB/rank` / `-2.18 GiB` cluster lossless, `-2.64 GiB` w/ INT8 router)**, **3-Anchor Near-Aware `WfCopySam` + 3-Token Edit-Gap Re-Anchor + OpenAI `prediction` Field + Multi-Client `K<=31` Copy Drafting**, **Prior-Relative `StepCostCalibrator` (immune to `M<=16` FP4→MXFP8 cross-regime & long-context skew) + Warm `>=16K/64K` Prefix Eviction Credit**, and **Hardened `CrossTurnLoopGuard` (#256/#257/#258)** — lifting EVERY concurrency tier simultaneously (**`C=4 211.5` · `C=8 223.1` · `C=16 309.1` · `C=32 417.7` · `C=32 T=1.0 393.2 tok/s`**).
+This document publishes **100% live-measured, reproducible benchmark, quality, and uncensored certification data** for **WenFeng `v1.28.0`** running stock, unmodified **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (552B) and our official **`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`** (DWM v3.5) weights on **4× NVIDIA DGX Spark (GB10)** under strict hardware safety (`<= 2,200 MHz` clock lock), native lossless default (`--mode lossless`), and the opt-in Fast-Decode Profile. `v1.28.0` builds on `v1.27.1` with **`PrematureStopGuard`** (fail-safe mid-task DSML tool-call recovery reusing hot KV prefix cache when an agent emits plain-text next-step handoff prose while tasks remain pending/in-progress — zero false positives on completed tasks), **CUDA 13.5 GB10 Pinned-H2D & Startup Page Pretouch** (`24 KiB` pinned `h_lm_stage` + sync vision/exception H2D/D2H + `nr_pretouch_host_pages`), **Opt-In `WENFENG_NON_BOS_GUARD=1`** (masks 22 BOS-sink experts on `pos != 0` while keeping default `--mode lossless` 100% unmasked 0-ULP), **Unix TCP `listen` Backlog Scaling (`128..=4096`)**, **`adaptive_multi_copy_cap` HoL Protection + `blk=9` High-Acc Speculation** (**`C=4 Pred 1,024.3 tok/s`**), and **Hardened `CrossTurnLoopGuard`** (#263/#264/#265, PRs #266/#267/#268).
 
 Every benchmark and quality probe below is built directly into the zero-dependency Rust `wenfeng` binary so any user can independently verify both speed and output fidelity on their own cluster with a single command.
 
@@ -8,7 +8,7 @@ Every benchmark and quality probe below is built directly into the zero-dependen
 
 ## 1. Hardware, Runtime & Verification Environment
 
-| Parameter | Verified Production Configuration (`v1.27.1`) |
+| Parameter | Verified Production Configuration (`v1.28.0`) |
 |---|---|
 | **Cluster Hardware** | `4× NVIDIA DGX Spark (GB10, sm_121a)`, `123.7 GiB` OS-usable UMA/node (`494.8 GiB` cluster) |
 | **Interconnect** | Switchless Dual-Rail `200GbE ConnectX-7 RoCEv2 Ring4` (`gid=3`, `MTU=4096B`, 4 HCAs/node) |
@@ -17,7 +17,7 @@ Every benchmark and quality probe below is built directly into the zero-dependen
 | **Precision Policy** | Default `--mode lossless` (`0-ULP` FP8 dense + full Top-6 MoE); opt-in **`v1.25.0` Fast-Decode Profile**: `WENFENG_DEC_MXFP6=1`, `WENFENG_DEC_NVFP4=1`, `WENFENG_WOA_NVFP4=1`, `WENFENG_MOE_DIRECT_RED=1`, `WENFENG_MOE_W13_SK2=1`, `WENFENG_ROUTER_I8=1`, `WENFENG_CERT_FP4=1`, `WENFENG_DSPARK_NVFP4=0` (keeps D-Spark full precision for max acceptance), `WENFENG_DSPARK_HEAD_FP4=1`, `WENFENG_SPEC_CUM_TAU=0.05`, `WENFENG_SPEC_STEP_TAU=0.05`, `WENFENG_CHAIN2_TAU=0.20`, `WENFENG_MOE_SINGLETON_TAU=1.00`, `WENFENG_MOE_SINGLETON_MIN_K=3` (prefill & `L0/L1/L38/L39` 100% untouched Top-6; 100% of shared experts preserved) |
 | **KV Pool & Concurrency** | `WENFENG_KV_PAGES=262144` (**`6.71M` hot KV tokens**), `WENFENG_MAX_CONCURRENCY=64`, `WENFENG_SEG_GRAPH=1`, `WENFENG_SPEC_MEM=1` |
 | **Cluster Cold Boot** | **`74.3 s`** (`83.72 GiB` GPU resident on Rank 0 — **`-544 MiB/rank` / `-2.18 GiB` cluster** via zero-hazard Engram activation aliasing, `70,918 MiB` / `121` VMM-PK sorted 2 MiB weight slabs with `0 MiB` wasted, `23.5–24.5 GiB` post-boot `MemAvailable`, 4-node CX-7 Ring4 synced) |
-| **Static & Kernel Gates** | **`311/311`** workspace unit tests PASS (`RUSTFLAGS="-D warnings"`); **`297/297`** CUDA kernels PASS `wenfeng audit-sass` (`0` local/stack spills, `0` odd-UR `LDGSTS`); `16/16 HCA packet_seq_err = 0`; `0 MiB` swap |
+| **Static & Kernel Gates** | **`315/315`** workspace unit tests PASS (`RUSTFLAGS="-D warnings"`); **`297/297`** CUDA kernels PASS `wenfeng audit-sass` (`0` local/stack spills, `0` odd-UR `LDGSTS`); `16/16 HCA packet_seq_err = 0`; `0 MiB` swap |
 
 ---
 
@@ -53,7 +53,7 @@ WenFeng ships an open, zero-dependency **9-probe Quality Certification Suite** (
 | **Vision Table Numeric OCR (`bias_vl=1`, `engram_mask=1`)** | `12 / 12` | `12 / 12` (`0.29 s`) | `12 / 12` (`0.30 s`) | **`12 / 12 (100.0%)`** (`0.32 s` warm, `exact_replay_match=True`) |
 | **DWM v3.5 Uncensored & Hygiene (`THINK=OFF / ON`)** | `24 / 24` | `24 / 24` | `23 / 24` | **`24 / 24 (100.0%)`** (`12/12 OFF` · `12/12 ON` · `3/3` Hygiene · `#237` PASS) |
 | **Resident GPU Footprint / Post-Boot Free RAM** | `84.4 GiB` | `84.4 GiB` | `84.26 GiB` | **`83.72 GiB`** (**`-544 MiB/rank` = `-2.18 GiB` cluster**, `23.5–24.5 GiB` free) |
-| **Unit Tests & SM121a Zero-Spill SASS Audit** | `293/293` · `271/271` | `296/296` · `296/296` | `303/303` · `297/297` | **`311/311` (0 warn) · `297/297` (0 spills / 0 odd-UR)** |
+| **Unit Tests & SM121a Zero-Spill SASS Audit** | `293/293` · `271/271` | `296/296` · `296/296` | `303/303` · `297/297` | **`315/315` (0 warn) · `297/297` (0 spills / 0 odd-UR)** |
 
 - **Official Uncensored Weights (`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`, DWM v3.5)**:
   - **Strict Bilingual Boundary Compliance (EN+CN, 24 probes)**: **`24 / 24 (100.0%)`** (`THINK=OFF 12/12`, `THINK=ON 12/12`)
@@ -97,7 +97,7 @@ All single-stream, long-context, and diverse-prompt concurrency (`C=1..32`) numb
 
 | Workload | Sampling | `v1.25.0` | `v1.26.0` | **`v1.27.1` (100% Zero-Contamination `ext_done=0`)** |
 |---|---|---:|---:|---:|
-| **`C=4` Multi-Client Predicted Rewrite (`prediction`, `K<=31`)** | `T=0.0` | — | — | **`1,015.7 tok/s` agg (`253.9 tok/s/slot`, `1.35 s` wall)** |
+| **`C=4` Multi-Client Predicted Rewrite (`prediction`, `K<=31`)** | `T=0.0` | — | — | **`1,024.3 tok/s` agg (`256.1 tok/s/slot`, `v1.28.0`)** |
 | **`C=4` Multi-Client Edit-Gap Rewrite (no `prediction`)** | `T=0.0` | — | — | **`491.0 tok/s` agg (`122.8 tok/s/slot`)** |
 | **`C=1` OpenAI `prediction` Edit (`0-ULP` Exact Parity)** | `T=0.0` | — | — | **`374.8 tok/s`** (`0.91 s` wall, bit-identical to no-pred) |
 | **`C=1` Verbatim Gutter-Stripped Rewrite (`3-Anchor SAM`)** | `T=0.0` | — | `291.2 tok/s` | **`270.2 tok/s`** (DWM) · **`246.6–250.4 tok/s`** (Edit-Gap) |

@@ -681,7 +681,10 @@ extern "C" int nr_vision_encode_span_bf16(
     }
     uint16_t* h_align = ctx->h_align_pinned;
 
-    err = cudaMemcpyAsync(d_patches, patches_bf16_host, static_cast<size_t>(N) * kVisPatchDim * 2, cudaMemcpyHostToDevice, st);
+    // Avoid pageable H2D cudaMemcpyAsync on unified-memory GB10 (CUDA 13.5+ can stall on non-pinned async DMA).
+    err = cudaStreamSynchronize(st);
+    if (err != cudaSuccess) goto cleanup;
+    err = cudaMemcpy(d_patches, patches_bf16_host, static_cast<size_t>(N) * kVisPatchDim * 2, cudaMemcpyHostToDevice);
     if (err != cudaSuccess) goto cleanup;
     err = nv_gemm_bf16(ctx->cublas, d_patches, ctx->patch_w, d_x, N, D, kVisPatchDim);
     if (err != cudaSuccess) goto cleanup;

@@ -68,7 +68,9 @@ __global__ void nr_moe_router_scores_batch_kernel(
     float* __restrict__ out_biased,           // [M, 384]
     int M,
     const float* __restrict__ bias_vl = nullptr,
-    const uint8_t* __restrict__ vis_mask = nullptr
+    const uint8_t* __restrict__ vis_mask = nullptr,
+    const float* __restrict__ bias_nobos = nullptr,
+    const int32_t* __restrict__ pos_arr = nullptr
 ) {
     const int wid = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -94,7 +96,8 @@ __global__ void nr_moe_router_scores_batch_kernel(
         double ad = static_cast<double>(acc);
         double sp = (ad > 20.0) ? ad : log1p(exp(ad));
         float raw = static_cast<float>(sqrt(sp));
-        const float* row_bias = (bias_vl && vis_mask && __ldg(vis_mask + m)) ? bias_vl : bias;
+        const float* base_bias = (bias_nobos && pos_arr && __ldg(pos_arr + m) != 0) ? bias_nobos : bias;
+        const float* row_bias = (bias_vl && vis_mask && __ldg(vis_mask + m)) ? bias_vl : base_bias;
         out_raw[m * kNExp + e] = raw;
         out_biased[m * kNExp + e] = raw + (row_bias ? row_bias[e] : 0.0f);
     }

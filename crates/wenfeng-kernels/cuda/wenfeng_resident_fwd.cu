@@ -213,6 +213,7 @@ struct NrLayerGpu {
     float *gate_wsc;
     float *gate_bias;
     float *gate_bias_vl;
+    float *gate_bias_nobos;
     uint8_t *sh_w1, *sh_s1, *sh_w3, *sh_s3, *sh_w2, *sh_s2;
     uint8_t *exp_w1, *exp_s1, *exp_w3, *exp_s3, *exp_w2, *exp_s2;
     uint32_t *exp_s1_pk, *exp_s3_pk; // Bit-Exact MXFP4-S2 2-bit packed UE8M0 for W1/W3 ([384, 576, 20], 0.00000 KL!)
@@ -447,6 +448,8 @@ struct NrEngineCtx {
     unsigned long long *d_blb, *d_sv, *d_bpk, *d_blb_batch, *d_sv_batch;
     int32_t       *d_surv, *d_nsurv, *d_surv_batch, *d_nsurv_batch, *d_gather_idx, *d_dspark_meta;
     int32_t       *h_dspark_stage;       // 16 KiB pinned H2D/D2H staging for zero-copy D-Spark embed & Markov!
+    uint8_t       *h_lm_stage;           // 24 KiB pinned H2D/D2H staging for LM Head bpk/row_idx/inv_temps/seeds!
+    int            non_bos_guard;        // Opt-in WENFENG_NON_BOS_GUARD=1: masks 22 BOS experts on pos != 0!
     // Pinned Ping-Pong H2D staging for zero-sync 1-Step CPU-GPU Async Overlap + GPU Vocab Bitmask
     int32_t       *h_spec_pp[2];         // [2][4 * max_slots] pinned ping-pong rollback params
     int32_t       *h_seed_pp[2];         // [2][3 * kNDsparkTapCap] pinned ping-pong tap seed params
@@ -786,7 +789,19 @@ static void nr_compute_rope_freqs(float out[2][32]) {
     }
 }
 
+static void nr_pretouch_host_pages(const void* h, size_t n) {
+    if (!h || n < (1ULL << 20)) return;
+    const volatile uint8_t* p = reinterpret_cast<const volatile uint8_t*>(h);
+    uint8_t acc = 0;
+    for (size_t off = 0; off < n; off += 4096ULL) {
+        acc ^= p[off];
+    }
+    acc ^= p[n - 1];
+    (void)acc;
+}
+
 static uint8_t* nr_gpu_upload(const void* h, size_t n, uint64_t* tot) {
+    nr_pretouch_host_pages(h, n);
     uint8_t* d = nullptr;
     if (cudaMalloc(&d, n) != cudaSuccess) return nullptr;
     if (cudaMemcpy(d, h, n, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(d); return nullptr; }
@@ -1646,6 +1661,11 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         c->h_dspark_stage = nullptr;
         cudaGetLastError();
     }
+    if (cudaHostAlloc(&c->h_lm_stage, 24576, cudaHostAllocDefault) != cudaSuccess) {
+        c->h_lm_stage = nullptr;
+        cudaGetLastError();
+    }
+    c->non_bos_guard = (std::getenv("WENFENG_NON_BOS_GUARD") != nullptr && std::getenv("WENFENG_NON_BOS_GUARD")[0] == '1') ? 1 : 0;
     for (int p = 0; p < 2; ++p) {
         if (cudaHostAlloc(&c->h_spec_pp[p], static_cast<size_t>(max_slots) * 4ULL * 4ULL, cudaHostAllocDefault) != cudaSuccess) {
             c->h_spec_pp[p] = nullptr;
@@ -1933,6 +1953,7 @@ extern "C" int nr_engine_load_layer_dense(
     if (nr_vmm_alloc_weight_slab(c, arena.total_bytes, &L.dense_arena, true, &L.dense_is_vmm) != cudaSuccess) return -2;
     uint8_t* base = L.dense_arena;
     auto h2d = [&](void* dst, const void* src, size_t nbytes) -> bool {
+        nr_pretouch_host_pages(src, nbytes);
         return cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, c->stream) == cudaSuccess;
     };
     auto h2d_f32_bf16 = [&](__nv_bfloat16* dst, const float* src, size_t count) -> bool {
@@ -2057,6 +2078,31 @@ extern "C" int nr_engine_load_layer_dense(
     if (!h2d(L.gate_w, h_gate_w, static_cast<size_t>(kNExp) * kNH * 2) ||
         !h2d(L.gate_bias, h_gate_bias, static_cast<size_t>(kNExp) * 4))
         return -3;
+    if (c->non_bos_guard) {
+        // Opt-in non-BOS expert guard (WENFENG_NON_BOS_GUARD=1): masks the 22 BOS-sink experts
+        // on pos != 0 while keeping pos == 0 bit-exact with unmasked L.gate_bias.
+        static constexpr int kBosPairs[][2] = {
+            {15, 355}, {16, 3},   {18, 147}, {20, 180}, {21, 320}, {22, 121},
+            {23, 268}, {24, 339}, {25, 244}, {26, 170}, {27, 223}, {28, 7},
+            {29, 18},  {29, 243}, {30, 50},  {31, 370}, {33, 332}, {34, 344},
+            {35, 282}, {35, 316}, {35, 364}, {37, 290},
+        };
+        bool layer_has_bos = false;
+        for (const auto& p : kBosPairs) {
+            if (p[0] == layer_id) { layer_has_bos = true; break; }
+        }
+        if (layer_has_bos) {
+            std::vector<float> nb(h_gate_bias, h_gate_bias + kNExp);
+            for (const auto& p : kBosPairs) {
+                if (p[0] == layer_id && p[1] >= 0 && p[1] < kNExp) {
+                    nb[p[1]] = -10000.0f;
+                }
+            }
+            L.gate_bias_nobos = reinterpret_cast<float*>(
+                nr_gpu_upload(nb.data(), static_cast<size_t>(kNExp) * 4ULL, &c->total_gpu_bytes));
+            if (!L.gate_bias_nobos) return -3;
+        }
+    }
     if (L.gate_p12_data && L.gate_p12_meta) {
         const int gnb = kNExp * (kNH / 32);
         nr_pack12_bf16_n8_kernel<<<(gnb + 255) / 256, 256, 0, c->stream>>>(
@@ -2415,6 +2461,9 @@ extern "C" int nr_engine_load_layer_experts(
         uint8_t* tmp_s1 = c->d_tmp_exp_scales;
         uint8_t* tmp_s3 = tmp_s1 + s1z;
         uint8_t* tmp_s2 = tmp_s3 + s1z;
+        nr_pretouch_host_pages(s1_384, s1z);
+        nr_pretouch_host_pages(s3_384, s1z);
+        nr_pretouch_host_pages(s2_384, s2z);
         WENFENG_CHECK(cudaMemcpyAsync(tmp_s1, s1_384, s1z, cudaMemcpyHostToDevice, c->stream));
         WENFENG_CHECK(cudaMemcpyAsync(tmp_s3, s3_384, s1z, cudaMemcpyHostToDevice, c->stream));
         WENFENG_CHECK(cudaMemcpyAsync(tmp_s2, s2_384, s2z, cudaMemcpyHostToDevice, c->stream));
@@ -2423,8 +2472,8 @@ extern "C" int nr_engine_load_layer_experts(
         nr_count_s8_mxfp4_s2_kernel<<<(n_grp13 + 255) / 256, 256, 0, c->stream>>>(tmp_s3, c->d_tmp_exc_ctr + 1, n_grp13);
         nr_count_s2_mxfp4_s2_kernel<<<(n_rows2 + 255) / 256, 256, 0, c->stream>>>(tmp_s2, c->d_tmp_exc_ctr + 2, n_rows2);
         uint32_t h_exc_cnt[4] = {0, 0, 0, 0};
-        WENFENG_CHECK(cudaMemcpyAsync(h_exc_cnt, c->d_tmp_exc_ctr, 16ULL, cudaMemcpyDeviceToHost, c->stream));
         WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        WENFENG_CHECK(cudaMemcpy(h_exc_cnt, c->d_tmp_exc_ctr, 16ULL, cudaMemcpyDeviceToHost));
 
         const size_t s1_exc_z = std::max<size_t>(16ULL, static_cast<size_t>(h_exc_cnt[0]) * 8ULL);
         const size_t s3_exc_z = std::max<size_t>(16ULL, static_cast<size_t>(h_exc_cnt[1]) * 8ULL);
@@ -2445,6 +2494,9 @@ extern "C" int nr_engine_load_layer_experts(
         L.exp_s1_pk = nr_slab_ptr<uint32_t>(eb, os1_pk);
         L.exp_s3_pk = nr_slab_ptr<uint32_t>(eb, os3_pk);
         L.exp_s2_pk = nr_slab_ptr<uint64_t>(eb, os2_pk);
+        nr_pretouch_host_pages(w1_384, w1z);
+        nr_pretouch_host_pages(w3_384, w1z);
+        nr_pretouch_host_pages(w2_384, w2z);
         WENFENG_CHECK(cudaMemcpyAsync(L.exp_w1, w1_384, w1z, cudaMemcpyHostToDevice, c->stream));
         WENFENG_CHECK(cudaMemcpyAsync(L.exp_w3, w3_384, w1z, cudaMemcpyHostToDevice, c->stream));
         WENFENG_CHECK(cudaMemcpyAsync(L.exp_w2, w2_384, w2z, cudaMemcpyHostToDevice, c->stream));
@@ -3891,19 +3943,21 @@ extern "C" int nr_engine_layer_ffn_batch(
     // Multimodal image rows use official `ffn.gate.bias_vl` (Issue #85; 0-cost nullptr on text-only batches).
     const float* rtr_bias_vl = (c->has_vis_rows && c->vision_bias_vl) ? L.gate_bias_vl : nullptr;
     const uint8_t* rtr_vis_mask = rtr_bias_vl ? c->d_vis_mask : nullptr;
+    const float* rtr_bias_nobos = c->non_bos_guard ? L.gate_bias_nobos : nullptr;
+    const int32_t* rtr_pos = rtr_bias_nobos ? c->d_pos : nullptr;
     if (M >= c->lt_min_m && M >= 41 && np4_cublaslt_bf16_f32(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.gate_w, c->d_x_bf16, c->d_r_raw, M, kNExp, kNH)) {
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, 0.0f, rtr_bias_vl, rtr_vis_mask);
+        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, 0.0f, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
     } else if (M >= 1 && M <= std::max(40, c->binv_max_m) && M <= 256 && c->bf16_pack12 && L.gate_p12_data != nullptr) {
         const int rtr_sk = nr_launch_router_pack12_binv(c->stream, false, c->d_x_bf16, L.gate_p12_data, L.gate_p12_meta, L.gate_w, c->d_r_raw, M, kNExp);
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, rtr_sk, 0, 0.0f, rtr_bias_vl, rtr_vis_mask);
+        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, rtr_sk, 0, 0.0f, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
     } else if (M >= 2 && M <= 16) {
         ntc_router_bf16_smallm_kernel<<<dim3((kNExp + 7) / 8, (M + 7) / 8), 256, 0, c->stream>>>(c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp);
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, 0.0f, rtr_bias_vl, rtr_vis_mask);
+        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, 0.0f, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
     } else if (M >= 2) {
         ntc_gemm_bf16_sm121_kernel<<<dim3((kNExp + 63) / 64, (M + 31) / 32), 256, 0, c->stream>>>(c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp, kNH);
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, 0.0f, rtr_bias_vl, rtr_vis_mask);
+        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, 0.0f, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
     } else {
-        nr_moe_router_scores_batch_kernel<<<dim3((kNExp + 7) / 8, M), 256, 0, c->stream>>>(L.gate_w, L.gate_bias, c->d_x_bf16, c->d_r_raw, c->d_r_biased, M, rtr_bias_vl, rtr_vis_mask);
+        nr_moe_router_scores_batch_kernel<<<dim3((kNExp + 7) / 8, M), 256, 0, c->stream>>>(L.gate_w, L.gate_bias, c->d_x_bf16, c->d_r_raw, c->d_r_biased, M, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
         nr_moe_top6_select_batch_kernel<<<M, 1, 0, c->stream>>>(c->d_r_raw, c->d_r_biased, c->d_top6_ids, c->d_top6_rw, M);
     }
 
@@ -5071,38 +5125,40 @@ extern "C" int nr_engine_launch_segment_ag4(
             cudaEventRecord(c->ev_mhc_done, c->mhc_stream);
         }
         const float moe_tp = (lid >= 3 && lid <= 36) ? c->moe_tail_prune : 0.0f;
+        const float* rtr_bias_nobos = c->non_bos_guard ? L.gate_bias_nobos : nullptr;
+        const int32_t* rtr_pos = rtr_bias_nobos ? c->d_pos : nullptr;
         prof_mark(lid, 8);
         if (M >= c->lt_min_m && np4_cublaslt_bf16_f32(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.gate_w, c->d_x_bf16, c->d_r_raw, M, kNExp, kNH)) {
-            ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, moe_tp);
+            ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, moe_tp, nullptr, nullptr, rtr_bias_nobos, rtr_pos);
         } else if (M <= 16 && L.gate_fp6_lo != nullptr) {
             nr_launch_maybe_pdl(use_pdl, dim3(kNExp / 32, 4), dim3(128), 0, c->stream, ntc_router_mxfp6_m16_sk4_tc_kernel,
                 reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
                 L.gate_fp6_lo, L.gate_fp6_hi, L.gate_fp6_sc, c->d_r_raw, M, kNExp);
             nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel,
-                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 4, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr));
+                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 4, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr), rtr_bias_nobos, rtr_pos);
         } else if (L.gate_wi8 != nullptr) {
             nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(256), 0, c->stream, ndsp_quant_x_i8_batch_kernel, c->d_x_bf16, c->d_xq_batch, c->d_xmeta_batch, M);
             if (M <= 16) {
                 nr_launch_maybe_pdl(use_pdl, dim3((kNExp + 7) / 8, 5), dim3(256), 0, c->stream, ntc_router_i8_m16_sk4_kernel,
                     c->d_xq_batch, c->d_xmeta_batch, L.gate_wi8, L.gate_wsc, c->d_r_raw, M, kNExp);
-                nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel, c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 5, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr));
+                nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel, c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 5, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr), rtr_bias_nobos, rtr_pos);
             } else {
                 nr_launch_maybe_pdl(use_pdl, dim3((kNExp + 7) / 8, (M + 7) / 8), dim3(256), 0, c->stream, ntc_router_i8_smallm_kernel,
                     c->d_xq_batch, c->d_xmeta_batch, L.gate_wi8, L.gate_wsc, c->d_r_raw, M, kNExp);
-                nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel, c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 1, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr));
+                nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel, c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 1, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr), rtr_bias_nobos, rtr_pos);
             }
         } else if (M < c->lt_min_m && M <= 256 && c->bf16_pack12 && L.gate_p12_data != nullptr) {
             const int rtr_sk = nr_launch_router_pack12_binv(c->stream, use_pdl, c->d_x_bf16, L.gate_p12_data, L.gate_p12_meta, L.gate_w, c->d_r_raw, M, kNExp);
             nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel,
-                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), rtr_sk, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr));
+                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), rtr_sk, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr), rtr_bias_nobos, rtr_pos);
         } else if (M <= 16) {
             nr_launch_maybe_pdl(use_pdl, dim3((kNExp + 7) / 8, (M + 7) / 8), dim3(256), 0, c->stream, ntc_router_bf16_smallm_kernel,
                 c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp);
             nr_launch_maybe_pdl(use_pdl, dim3(M), dim3(128), 0, c->stream, ntc_moe_router_act_top6_batch_kernel,
-                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 1, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr));
+                c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, static_cast<const float*>(nullptr), 1, 0, moe_tp, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(nullptr), rtr_bias_nobos, rtr_pos);
         } else {
             ntc_gemm_bf16_sm121_kernel<<<dim3((kNExp + 63) / 64, (M + 31) / 32), 256, 0, c->stream>>>(c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp, kNH);
-            ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, moe_tp);
+            ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, moe_tp, nullptr, nullptr, rtr_bias_nobos, rtr_pos);
         }
 
         // 10. Routed MoE + Fused Shared Expert -> directly into ag4 slot 1!
@@ -5408,9 +5464,18 @@ static int nr_engine_lm_head_from_x_bf16(
             c->d_x_bf16, c->head_bf16, c->d_bpk, out_m);
     }
 
-    std::vector<unsigned long long> h_pk(out_m);
-    WENFENG_CHECK(cudaMemcpyAsync(h_pk.data(), c->d_bpk, static_cast<size_t>(out_m) * 8, cudaMemcpyDeviceToHost, c->stream));
-    WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    std::vector<unsigned long long> h_pk_fb;
+    unsigned long long* h_pk = nullptr;
+    if (c->h_lm_stage && out_m <= kNMaxSmallBatch) {
+        h_pk = reinterpret_cast<unsigned long long*>(c->h_lm_stage);
+        WENFENG_CHECK(cudaMemcpyAsync(h_pk, c->d_bpk, static_cast<size_t>(out_m) * 8, cudaMemcpyDeviceToHost, c->stream));
+        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    } else {
+        h_pk_fb.resize(out_m);
+        h_pk = h_pk_fb.data();
+        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        WENFENG_CHECK(cudaMemcpy(h_pk, c->d_bpk, static_cast<size_t>(out_m) * 8, cudaMemcpyDeviceToHost));
+    }
     for (int m = 0; m < out_m; ++m) {
         uint32_t ord_f = static_cast<uint32_t>(h_pk[m] >> 32);
         uint32_t raw_f = (ord_f & 0x80000000u) ? (ord_f ^ 0x80000000u) : (~ord_f);
@@ -5449,7 +5514,14 @@ extern "C" int nr_engine_lm_head_gather_batch(
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || out_m <= 0 || out_m > kNMaxSmallBatch || !h_row_idx) return -1;
-    WENFENG_CHECK(cudaMemcpyAsync(c->d_gather_idx, h_row_idx, static_cast<size_t>(out_m) * 4, cudaMemcpyHostToDevice, c->stream));
+    if (c->h_lm_stage) {
+        int32_t* h_idx_p = reinterpret_cast<int32_t*>(c->h_lm_stage + 8192ULL);
+        std::memcpy(h_idx_p, h_row_idx, static_cast<size_t>(out_m) * 4ULL);
+        WENFENG_CHECK(cudaMemcpyAsync(c->d_gather_idx, h_idx_p, static_cast<size_t>(out_m) * 4ULL, cudaMemcpyHostToDevice, c->stream));
+    } else {
+        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        WENFENG_CHECK(cudaMemcpy(c->d_gather_idx, h_row_idx, static_cast<size_t>(out_m) * 4ULL, cudaMemcpyHostToDevice));
+    }
     nr_gather_h4_pre_kernel<<<out_m, 256, 0, c->stream>>>(
         c->d_h4, c->d_pre_mix, c->d_gather_idx, c->final_norm, c->d_x_bf16, out_m);
     return nr_engine_lm_head_from_x_bf16(c, out_m, h_out_top1_ids, h_out_top1_logits);
@@ -5609,7 +5681,14 @@ extern "C" int nr_engine_lm_head_top64_gather_batch(
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || out_m <= 0 || out_m > kNMaxSmallBatch || !h_row_idx) return -1;
-    WENFENG_CHECK(cudaMemcpyAsync(c->d_gather_idx, h_row_idx, static_cast<size_t>(out_m) * 4, cudaMemcpyHostToDevice, c->stream));
+    if (c->h_lm_stage) {
+        int32_t* h_idx_p = reinterpret_cast<int32_t*>(c->h_lm_stage + 8192ULL);
+        std::memcpy(h_idx_p, h_row_idx, static_cast<size_t>(out_m) * 4ULL);
+        WENFENG_CHECK(cudaMemcpyAsync(c->d_gather_idx, h_idx_p, static_cast<size_t>(out_m) * 4ULL, cudaMemcpyHostToDevice, c->stream));
+    } else {
+        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        WENFENG_CHECK(cudaMemcpy(c->d_gather_idx, h_row_idx, static_cast<size_t>(out_m) * 4ULL, cudaMemcpyHostToDevice));
+    }
     nr_gather_h4_pre_kernel<<<out_m, 256, 0, c->stream>>>(
         c->d_h4, c->d_pre_mix, c->d_gather_idx, c->final_norm, c->d_x_bf16, out_m);
     return nr_engine_lm_head_top64_from_x_bf16(c, out_m, h_out_ids_64, h_out_logits_64);
@@ -5623,8 +5702,18 @@ static int nr_engine_lm_head_gumbel_from_x_bf16(
     const uint32_t* vmask = (c->vocab_mask_active && c->d_vocab_mask) ? c->d_vocab_mask : nullptr;
     float* d_it = c->d_top64_vals;
     uint64_t* d_sd = reinterpret_cast<uint64_t*>(c->d_top64_ids);
-    WENFENG_CHECK(cudaMemcpyAsync(d_it, h_inv_temps, static_cast<size_t>(out_m) * 4ULL, cudaMemcpyHostToDevice, c->stream));
-    WENFENG_CHECK(cudaMemcpyAsync(d_sd, h_seeds, static_cast<size_t>(out_m) * 8ULL, cudaMemcpyHostToDevice, c->stream));
+    if (c->h_lm_stage) {
+        float* h_it_p = reinterpret_cast<float*>(c->h_lm_stage + 12288ULL);
+        uint64_t* h_sd_p = reinterpret_cast<uint64_t*>(c->h_lm_stage + 16384ULL);
+        std::memcpy(h_it_p, h_inv_temps, static_cast<size_t>(out_m) * 4ULL);
+        std::memcpy(h_sd_p, h_seeds, static_cast<size_t>(out_m) * 8ULL);
+        WENFENG_CHECK(cudaMemcpyAsync(d_it, h_it_p, static_cast<size_t>(out_m) * 4ULL, cudaMemcpyHostToDevice, c->stream));
+        WENFENG_CHECK(cudaMemcpyAsync(d_sd, h_sd_p, static_cast<size_t>(out_m) * 8ULL, cudaMemcpyHostToDevice, c->stream));
+    } else {
+        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        WENFENG_CHECK(cudaMemcpy(d_it, h_inv_temps, static_cast<size_t>(out_m) * 4ULL, cudaMemcpyHostToDevice));
+        WENFENG_CHECK(cudaMemcpy(d_sd, h_seeds, static_cast<size_t>(out_m) * 8ULL, cudaMemcpyHostToDevice));
+    }
     constexpr bool cert_gumbel_on = true;
     static const bool cert_fp6_gumbel_on = (std::getenv("WENFENG_CERT_FP4") == nullptr || std::getenv("WENFENG_CERT_FP4")[0] != '1');
     const int vocab_off = c->rank * kNVocabL;
@@ -5687,9 +5776,18 @@ static int nr_engine_lm_head_gumbel_from_x_bf16(
         nr_argmax_rows_f32_gumbel_kernel<<<out_m, 256, 0, c->stream>>>(
             c->d_sub_f32, d_it, d_sd, c->d_bpk, out_m, kNVocabL, vmask, vmask_stride, vocab_off);
     }
-    std::vector<unsigned long long> h_pk(out_m);
-    WENFENG_CHECK(cudaMemcpyAsync(h_pk.data(), c->d_bpk, static_cast<size_t>(out_m) * 8ULL, cudaMemcpyDeviceToHost, c->stream));
-    WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    std::vector<unsigned long long> h_pk_fb;
+    unsigned long long* h_pk = nullptr;
+    if (c->h_lm_stage && out_m <= kNMaxSmallBatch) {
+        h_pk = reinterpret_cast<unsigned long long*>(c->h_lm_stage);
+        WENFENG_CHECK(cudaMemcpyAsync(h_pk, c->d_bpk, static_cast<size_t>(out_m) * 8ULL, cudaMemcpyDeviceToHost, c->stream));
+        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    } else {
+        h_pk_fb.resize(out_m);
+        h_pk = h_pk_fb.data();
+        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        WENFENG_CHECK(cudaMemcpy(h_pk, c->d_bpk, static_cast<size_t>(out_m) * 8ULL, cudaMemcpyDeviceToHost));
+    }
     for (int m = 0; m < out_m; ++m) {
         uint32_t ord_f = static_cast<uint32_t>(h_pk[m] >> 32);
         uint32_t raw_f = (ord_f & 0x80000000u) ? (ord_f ^ 0x80000000u) : (~ord_f);
@@ -5757,7 +5855,14 @@ extern "C" int nr_engine_lm_head_gumbel_gather_batch(
 ) {
     auto* c = static_cast<NrEngineCtx*>(handle);
     if (!c || out_m <= 0 || out_m > kNMaxSmallBatch || !h_row_idx) return -1;
-    WENFENG_CHECK(cudaMemcpyAsync(c->d_gather_idx, h_row_idx, static_cast<size_t>(out_m) * 4ULL, cudaMemcpyHostToDevice, c->stream));
+    if (c->h_lm_stage) {
+        int32_t* h_idx_p = reinterpret_cast<int32_t*>(c->h_lm_stage + 8192ULL);
+        std::memcpy(h_idx_p, h_row_idx, static_cast<size_t>(out_m) * 4ULL);
+        WENFENG_CHECK(cudaMemcpyAsync(c->d_gather_idx, h_idx_p, static_cast<size_t>(out_m) * 4ULL, cudaMemcpyHostToDevice, c->stream));
+    } else {
+        WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+        WENFENG_CHECK(cudaMemcpy(c->d_gather_idx, h_row_idx, static_cast<size_t>(out_m) * 4ULL, cudaMemcpyHostToDevice));
+    }
     nr_gather_h4_pre_kernel<<<out_m, 256, 0, c->stream>>>(
         c->d_h4, c->d_pre_mix, c->d_gather_idx, c->final_norm, c->d_x_bf16, out_m);
     return nr_engine_lm_head_gumbel_from_x_bf16(c, out_m, h_inv_temps, h_seeds, h_out_top1_ids, h_out_top1_scores);
@@ -9162,6 +9267,8 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
     const int ffn_q_mode = L.sp4_nvfp4 ? 1 : 2;
     const float* sp_rtr_bias_vl = (c->has_vis_rows && c->vision_bias_vl) ? L.gate_bias_vl : nullptr;
     const uint8_t* sp_rtr_vis_mask = sp_rtr_bias_vl ? c->d_vis_mask : nullptr;
+    const float* sp_rtr_bias_nobos = c->non_bos_guard ? L.gate_bias_nobos : nullptr;
+    const int32_t* sp_rtr_pos = sp_rtr_bias_nobos ? (c->d_pos + c->ab_tok_off + static_cast<size_t>(c->rank) * M_sp) : nullptr;
     if (do_split_moe_ag) {
         // Pack x_fp8+x_sc ONLY so CX-7 starts transferring 43.25 MiB immediately while GPU runs Router + Shared Expert!
         np4_rmsnorm_quant_fp8_and_fp4_rdma_kernel<<<(M_pad_sp * 160 + 63) / 64, 256, 0, c->stream>>>(
@@ -9176,7 +9283,7 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
         ntc_moe_router_act_top6_batch_kernel<<<M_sp, 128, 0, c->mhc_stream>>>(
             c->d_r_raw, L.gate_bias,
             reinterpret_cast<int32_t*>(dst + off_ids),
-            reinterpret_cast<float*>(dst + off_rw), M_sp, c->d_hc_sq, 1, 1, 0.0f, sp_rtr_bias_vl, sp_rtr_vis_mask);
+            reinterpret_cast<float*>(dst + off_rw), M_sp, c->d_hc_sq, 1, 1, 0.0f, sp_rtr_bias_vl, sp_rtr_vis_mask, sp_rtr_bias_nobos, sp_rtr_pos);
         cudaEventRecord(c->ev_mhc_done, c->mhc_stream);
         np4_rmsnorm_quant_fp8_and_fp4_rdma_kernel<<<(M_pad_sp * 160 + 63) / 64, 256, 0, c->stream>>>(
             xbf_p, c->d_hc_sq, L.ffn_norm, xf8_p, xsc_p, dst, M_sp, ffn_q_mode, /*write_xbf=*/0, pack_fp8_moe);
@@ -9191,7 +9298,7 @@ extern "C" int nr_engine_sp4_layer_attn_to_moe_in(
         ntc_moe_router_act_top6_batch_kernel<<<M_sp, 128, 0, c->stream>>>(
             c->d_r_raw, L.gate_bias,
             reinterpret_cast<int32_t*>(dst + off_ids),
-            reinterpret_cast<float*>(dst + off_rw), M_sp, nullptr, 1, 1, 0.0f, sp_rtr_bias_vl, sp_rtr_vis_mask);
+            reinterpret_cast<float*>(dst + off_rw), M_sp, nullptr, 1, 1, 0.0f, sp_rtr_bias_vl, sp_rtr_vis_mask, sp_rtr_bias_nobos, sp_rtr_pos);
     }
 
     if (swa_commit_async) {
@@ -9231,10 +9338,12 @@ extern "C" int nr_engine_sp4_layer_shared_expert(void* handle, int layer_id, int
         }
         const float* sp_rtr_bias_vl = (c->has_vis_rows && c->vision_bias_vl) ? L.gate_bias_vl : nullptr;
         const uint8_t* sp_rtr_vis_mask = sp_rtr_bias_vl ? c->d_vis_mask : nullptr;
+        const float* sp_rtr_bias_nobos = c->non_bos_guard ? L.gate_bias_nobos : nullptr;
+        const int32_t* sp_rtr_pos = sp_rtr_bias_nobos ? (c->d_pos + c->ab_tok_off + static_cast<size_t>(c->rank) * M_sp) : nullptr;
         ntc_moe_router_act_top6_batch_kernel<<<M_sp, 128, 0, c->stream>>>(
             c->d_r_raw, L.gate_bias,
             reinterpret_cast<int32_t*>(meta_dst),
-            reinterpret_cast<float*>(meta_dst + static_cast<size_t>(M_sp) * 24ULL), M_sp, c->d_hc_sq, 1, 1, 0.0f, sp_rtr_bias_vl, sp_rtr_vis_mask);
+            reinterpret_cast<float*>(meta_dst + static_cast<size_t>(M_sp) * 24ULL), M_sp, c->d_hc_sq, 1, 1, 0.0f, sp_rtr_bias_vl, sp_rtr_vis_mask, sp_rtr_bias_nobos, sp_rtr_pos);
         WENFENG_CHECK(cudaEventRecord(c->ev_mhc_start, c->stream));
     }
 
@@ -10032,6 +10141,7 @@ extern "C" void nr_engine_destroy(void* handle) {
         if (!L.nvf4_is_vmm)   cudaFree(L.dec_nvf4_arena);
         if (!L.mxfp6_is_vmm)  cudaFree(L.dec_mxfp6_arena);
         cudaFree(L.gate_bias_vl);
+        cudaFree(L.gate_bias_nobos);
         cudaFree(L.wqakv_nvf4_w); cudaFree(L.wqakv_nvf4_swz);
         cudaFree(L.eng_wkv_nvf4_w); cudaFree(L.eng_wkv_nvf4_swz);
         cudaFree(L.wqb_full_w); cudaFree(L.wqb_full_swz);
@@ -10126,6 +10236,7 @@ extern "C" void nr_engine_destroy(void* handle) {
     cudaFree(c->d_surv); cudaFree(c->d_nsurv); cudaFree(c->d_surv_batch); cudaFree(c->d_nsurv_batch);
     cudaFree(c->d_gather_idx); cudaFree(c->d_dspark_meta);
     if (c->h_dspark_stage) cudaFreeHost(c->h_dspark_stage);
+    if (c->h_lm_stage) cudaFreeHost(c->h_lm_stage);
     cudaFree(c->d_dspark_prev_toks); cudaFree(c->d_dspark_inv_temps); cudaFree(c->d_dspark_seeds);
     cudaFree(c->d_dspark_conf_out); cudaFree(c->d_spec_base_pos_tbl);
     cudaFree(c->d_h4_sp_save); cudaFree(c->d_pre_mix_sp_save);

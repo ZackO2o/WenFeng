@@ -3591,7 +3591,9 @@ __global__ void ntc_moe_router_act_top6_batch_kernel(
     int sys_flush = 0,
     float tail_prune_tau = 0.0f,
     const float* __restrict__ bias_vl = nullptr,
-    const uint8_t* __restrict__ vis_mask = nullptr
+    const uint8_t* __restrict__ vis_mask = nullptr,
+    const float* __restrict__ bias_nobos = nullptr,
+    const int32_t* __restrict__ pos_arr = nullptr
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -3599,7 +3601,8 @@ __global__ void ntc_moe_router_act_top6_batch_kernel(
     __shared__ float sm_raw[384], sm_bia[384];
     nr_pdl_wait();
     const float inv_r = inv_rms_all ? __ldg(inv_rms_all + m) : 1.0f;
-    const float* row_bias = (bias_vl && vis_mask && __ldg(vis_mask + m)) ? bias_vl : bias;
+    const float* base_bias = (bias_nobos && pos_arr && __ldg(pos_arr + m) != 0) ? bias_nobos : bias;
+    const float* row_bias = (bias_vl && vis_mask && __ldg(vis_mask + m)) ? bias_vl : base_bias;
     const size_t part_stride = static_cast<size_t>(M) * 384ULL;
     for (int e = tid; e < 384; e += 128) {
         float d = dots[static_cast<size_t>(m) * 384ULL + e];
