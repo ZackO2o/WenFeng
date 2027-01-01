@@ -7268,14 +7268,15 @@ fn value_has_paging_key(val: &str) -> bool {
 /// `urlParams`/`searchParams`). Skips GUI/browser-automation tools and `cmd`/`command`/`target`/
 /// `selector`/`path`/`file` values so GUI args never mask p=2 GUI loop detection (#193-#243).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const CONTAINER_VOCAB: [&str; 55] = [
+    const CONTAINER_VOCAB: [&str; 62] = [
         "url", "uri", "endpoint", "href", "link", "http", "api", "request", "req", "query",
         "qs", "search", "filter", "filters", "form", "body", "json", "data", "payload",
         "payloads", "param", "params", "parameter", "parameters", "arg", "args", "argument",
         "arguments", "kwargs", "field", "fields", "input", "inputs", "option", "options",
         "opts", "variable", "variables", "vars", "string", "str", "map", "dict", "obj",
         "object", "raw", "post", "get", "extra", "graphql", "gql", "value", "values",
-        "content", "text",
+        "content", "text", "tool", "function", "call", "operation", "method", "invoke",
+        "invocation",
     ];
     let is_core_container = |w: &str| {
         matches!(
@@ -7299,7 +7300,18 @@ fn has_paging_call_context(dsml: &str) -> bool {
             return false;
         }
         let mut words: Vec<String> = Vec::with_capacity(raw.len() + 2);
-        for w in &raw {
+        for (i, w) in raw.iter().enumerate() {
+            // Ignore numeric/version suffixes (`params2`, `payloadV2`, `bodyV1`).
+            if w.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if matches!(w.as_str(), "v" | "ver" | "version")
+                && raw
+                    .get(i + 1)
+                    .is_some_and(|next| next.bytes().all(|b| b.is_ascii_digit()))
+            {
+                continue;
+            }
             if !CONTAINER_VOCAB.contains(&w.as_str()) {
                 if let Some(parts) = decompose_compact_word(w, &CONTAINER_VOCAB) {
                     for p in parts {
@@ -20485,5 +20497,49 @@ mod tests {
             matches!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }),
             "screenshot GUI loop must Break"
         );
+    }
+
+    #[test]
+    fn test_guard_container_wrapper_prefixes_and_versions() {
+        // #264: tool/function/call/operation/method/invoke/response wrapper prefixes and numeric/version suffixes.
+        for container in [
+            "toolArgs", "toolParams", "toolInput", "toolArgsJson", "functionArgs", "functionParams",
+            "functionInput", "callArgs", "callParams", "callInput", "operationParams", "methodParams",
+            "invokeArgs", "params2", "body2", "queryParams2", "requestBody2", "payloadV2",
+            "paramsV2", "payloadV1", "bodyV2",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\">{{\"page\":2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "expected container scan: {container}");
+        }
+        for container in [
+            "tool", "function", "call", "operation", "method", "invoke", "invocation",
+            "response", "responseBody", "responseData", "responseJson", "responseContent",
+            "responsePayload", "value", "values", "content", "text", "2", "v2", "version", "toolName",
+            "functionName", "callId", "responseStatus", "responseHeaders", "responseFormat",
+            "metadata", "context", "config", "headers", "requestHeaders", "bodyMetadata",
+            "requestContext", "configOptions", "cmd", "path", "file", "target", "selector",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\">{{\"page\":2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(!has_paging_call_context(&dsml), "container should stay unscanned: {container}");
+        }
+        // A p2 loop through a wrapper prefix + numeric suffix stays None.
+        let mut msgs = vec![ChatMessage::text("user", "Process the pages.")];
+        for page in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items</｜DSML｜ parameter><｜DSML｜ parameter name=\"toolArgsV2\" string=\"true\">{{\"page\":{page}}}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            msgs.push(a1);
+            msgs.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            msgs.push(a2);
+            msgs.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::None);
     }
 }
