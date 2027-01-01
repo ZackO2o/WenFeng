@@ -6725,6 +6725,21 @@ fn split_ident_words(ident: &str) -> Vec<String> {
     words
 }
 
+/// All-lowercase concatenated paging spellings that `split_ident_words()` cannot decompose
+/// (`pagesize`, `pagetoken`, `currentpage`, `nextpage`, `perpage`, `afterid`, `startcursor`, ...).
+/// They were matched by the pre-v1.25 keyword table and must keep matching for query/JSON keys
+/// and parameter names (#248). CamelCase/snake_case/kebab forms are handled structurally.
+const COMPACT_PAGING_WORDS: [&str; 77] = [
+    "pageno", "pagenum", "pageindex", "pagenumber", "pagesize", "perpage", "pagetoken", "nextpagetoken", "currentpage", "nextcursor",
+    "startcursor", "endcursor", "continuationtoken", "nextpage", "prevpage", "previouspage", "firstpage", "lastpage", "startpage", "endpage",
+    "prevcursor", "previouscursor", "afterid", "beforeid", "pagelimit", "sinceid", "maxid", "nextpagenumber", "aftercursor", "beforecursor",
+    "nexttoken", "startafter", "endbefore", "lastid", "firstid", "minid", "untilid", "nextkey", "startkey", "lastkey",
+    "scrollid", "searchafter", "afterpage", "beforepage", "nextoffset", "pageoffset", "startoffset", "aftertoken", "beforetoken", "cursorafter",
+    "cursorbefore", "startindex", "prevpagetoken", "lastpagetoken", "firstpagetoken", "pagecursor", "nextpagecursor", "prevpagecursor", "itemoffset", "recordoffset",
+    "endoffset", "minoffset", "maxoffset", "byteoffset", "lastoffset", "pagestart", "pageend", "pagefrom", "pageto", "cursorfrom",
+    "cursorto", "afterkey", "beforekey", "firstkey", "fromkey", "tokey", "prevtoken",
+];
+
 /// True when a DSML invoke/parameter identifier or extracted value key carries pagination intent.
 /// Uses structural camelCase/snake_case/kebab-case word decomposition instead of an unbounded
 /// hardcoded table: matches unambiguous paging roots, `page` compounds, and directional keyset
@@ -6739,13 +6754,20 @@ fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
     if words.iter().any(|w| matches!(w.as_str(), "count" | "counts" | "total" | "totals")) {
         return false;
     }
+    // `page1`/`page2`/`page0`/`page10` / `page_1` / `nextPage1` digit-suffixed page keys (#248).
+    let is_page_word = |w: &str| {
+        matches!(w, "page" | "pages" | "pageno" | "pagenum" | "pageidx")
+            || w.strip_prefix("page")
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    };
     if words.len() == 1 {
         let w = words[0].as_str();
-        if matches!(
-            w,
-            "page" | "pages" | "pageno" | "pagenum" | "pageidx" | "cursor" | "offset"
-                | "batch" | "chunk" | "paging" | "pagination" | "paginate"
-        ) {
+        if is_page_word(w)
+            || matches!(w, "cursor" | "offset" | "batch" | "chunk" | "paging" | "pagination" | "paginate")
+        {
+            return true;
+        }
+        if COMPACT_PAGING_WORDS.contains(&w) {
             return true;
         }
         return allow_short_param
@@ -6759,18 +6781,19 @@ fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
         return true;
     }
     // `page`/`pages` compounds where every other word is a paging modifier/noun (rejects `pageId`/`pageUrl`).
-    if words.iter().any(|w| matches!(w.as_str(), "page" | "pages" | "pageno" | "pagenum" | "pageidx")) {
+    if words.iter().any(|w| is_page_word(w)) {
         return words.iter().all(|w| {
-            matches!(
-                w.as_str(),
-                "page" | "pages" | "pageno" | "pagenum" | "pageidx"
-                    | "next" | "prev" | "previous" | "first" | "last" | "current" | "curr"
-                    | "start" | "end" | "from" | "to" | "after" | "before" | "per"
-                    | "size" | "limit" | "num" | "number" | "no" | "index" | "idx"
-                    | "token" | "max" | "min" | "step" | "range"
-                    | "item" | "items" | "record" | "records" | "result" | "results"
-                    | "list" | "get" | "fetch" | "load" | "read"
-            )
+            is_page_word(w)
+                || (!w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()))
+                || matches!(
+                    w.as_str(),
+                    "next" | "prev" | "previous" | "first" | "last" | "current" | "curr"
+                        | "start" | "end" | "from" | "to" | "after" | "before" | "per"
+                        | "size" | "limit" | "num" | "number" | "no" | "index" | "idx"
+                        | "token" | "max" | "min" | "step" | "range"
+                        | "item" | "items" | "record" | "records" | "result" | "results"
+                        | "list" | "get" | "fetch" | "load" | "read"
+                )
         });
     }
     // Directional keyset / token / id / index compounds (`afterKey`, `prevToken`, `sinceId`, `startIndex`).
@@ -19585,5 +19608,77 @@ mod tests {
         for non_gui in ["browser_fetch", "browser_search", "browser_query", "browser_api", "browser_request"] {
             assert!(!is_gui_action_tool(non_gui), "data tool misclassified as GUI: {non_gui}");
         }
+    }
+
+    #[test]
+    fn test_guard_compact_paging_words() {
+        // #248: all-lowercase concatenated paging spellings keep matching after the structural rewrite.
+        for key in [
+            "pageno", "pagenum", "pageindex", "pagenumber", "pagesize", "perpage", "pagetoken",
+            "nextpagetoken", "currentpage", "nextcursor", "startcursor", "endcursor",
+            "continuationtoken", "nextpage", "prevpage", "previouspage", "firstpage", "lastpage",
+            "startpage", "endpage", "prevcursor", "previouscursor", "afterid", "beforeid",
+            "pagelimit", "sinceid", "maxid", "nextpagenumber", "aftercursor", "beforecursor",
+            "nexttoken", "startafter", "endbefore", "lastid", "firstid", "minid", "untilid",
+            "nextkey", "startkey", "lastkey", "scrollid", "searchafter", "afterpage", "beforepage",
+            "nextoffset", "pageoffset", "startoffset", "aftertoken", "beforetoken", "cursorafter",
+            "cursorbefore", "startindex", "prevpagetoken", "lastpagetoken", "firstpagetoken",
+            "pagecursor", "nextpagecursor", "prevpagecursor", "itemoffset", "recordoffset",
+            "endoffset", "minoffset", "maxoffset", "byteoffset", "lastoffset", "pagestart",
+            "pageend", "pagefrom", "pageto", "cursorfrom", "cursorto", "afterkey", "beforekey",
+            "firstkey", "fromkey", "tokey", "prevtoken",
+            // digit-suffixed page keys
+            "page1", "page2", "page0", "page10", "page_1", "page_2", "page_10", "nextPage1",
+            "prevPage2", "page_10_size",
+        ] {
+            assert!(is_paging_identifier(key, true), "compact paging key must match: {key}");
+        }
+        // Metadata and metadata-like names stay non-paging.
+        for key in [
+            "pageCount", "totalPages", "pagecount", "totalpages", "web_page", "page_url",
+            "pageTitle", "pageInfo", "startAt", "endAt", "pageId", "fromId", "nextFrom",
+            "last", "first", "top", "webpage", "api_key", "pageX", "page_1x",
+        ] {
+            assert!(!is_paging_identifier(key, true), "non-paging key must stay excluded: {key}");
+        }
+        // Values: lowercase concatenated keys in query / JSON forms.
+        for value in [
+            "pagesize=10", "pagetoken=t2", "currentpage=2", "nextpage=2", "prevpage=2",
+            "perpage=20", "pageindex=2", "pagenumber=2", "afterid=1", "sinceid=1", "maxid=1",
+            "startcursor=c2", "nextcursor=c2", "endcursor=c2", "continuationtoken=t2",
+            "nextpagecursor=c2", "itemoffset=2", "afterkey=id2", "prevtoken=t2",
+            "searchafter=2", "nextpagenumber=2", "starting_after=t2",
+            "page1=2", "page10=2", "page_1=2", "page_10=2", "nextPage1=2",
+            "{\"page_1\":2}", "{\"nextPage1\":2}", "{\"page2\":2}",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\">{value}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "expected paging context for params={value:?}");
+        }
+        for value in [
+            "{\"pagesize\":10}", "{\"pagetoken\":\"t2\"}", "{\"currentpage\":2}",
+            "{\"continuationtoken\":\"t2\"}", "{\"afterid\":1}",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"body\">{value}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "expected paging context for body={value:?}");
+        }
+        // A p2 loop using compact `pagesize` / `pagetoken` stays exempt.
+        let mut loop_msgs = vec![ChatMessage::text("user", "Process the pages.")];
+        for page in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"params\" string=\"true\">pagesize=10&pagetoken=t{page}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            loop_msgs.push(a1);
+            loop_msgs.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            loop_msgs.push(a2);
+            loop_msgs.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&loop_msgs), CrossTurnLoopAction::None);
     }
 }
