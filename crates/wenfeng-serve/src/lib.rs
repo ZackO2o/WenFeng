@@ -8518,6 +8518,44 @@ fn has_unfinished_task_list(messages: &[ChatMessage]) -> bool {
     false
 }
 
+/// True when the words immediately before a completion cue negate it (`尚未全部完成`,
+/// `没有全部完成`, `不能算全部完成`, `not all tasks completed`). Only the suffix right before
+/// the cue is inspected so unrelated earlier negation (`不同阶段已全部完成`, `no doubt all tasks
+/// completed`) does not suppress a genuine done declaration.
+fn done_cue_prefix_is_negated(prefix: &str) -> bool {
+    let p = prefix.trim_end();
+    const CJK_NEG_SUFFIXES: &[&str] = &[
+        "未", "没", "不", "非", "不能", "未能", "没有", "无法", "不能算", "不算", "不是", "并非",
+        "并未", "尚未", "还没", "并不", "不再",
+    ];
+    if CJK_NEG_SUFFIXES.iter().any(|n| p.ends_with(n)) {
+        return true;
+    }
+    p.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .take(3)
+        .any(|w| matches!(w, "not" | "never" | "cannot") || w.ends_with("n't"))
+}
+
+/// True iff at least one completion cue occurs without a negation directly before it.
+fn contains_unnegated_done_cue(low_full: &str, cues: &[&str]) -> bool {
+    for cue in cues {
+        let mut from = 0usize;
+        while let Some(rel) = low_full[from..].find(cue) {
+            let idx = from + rel;
+            let mut w = idx.saturating_sub(24);
+            while w < idx && !low_full.is_char_boundary(w) {
+                w += 1;
+            }
+            if !done_cue_prefix_is_negated(&low_full[w..idx]) {
+                return true;
+            }
+            from = idx + cue.len();
+        }
+    }
+    false
+}
+
 /// Pure classifier for premature mid-task plain-text handoffs (when an agent summarizes
 /// status and declares `"下一步需要..."` / `"Next step: ..."` without emitting a tool call).
 fn detect_premature_handoff_prose(ans_prose: &str, has_unfinished_tasks: bool) -> bool {
@@ -8537,15 +8575,23 @@ fn detect_premature_handoff_prose(ans_prose: &str, has_unfinished_tasks: bool) -
         return false;
     }
     let low_full = trimmed.to_ascii_lowercase();
-    const USER_HANDOFF_OR_DONE_CUES: &[&str] = &[
+    const USER_HANDOFF_CUES: &[&str] = &[
         "请提供", "请确认", "请告知", "请告诉我", "请你", "需要你", "需要您",
         "是否需要", "如需", "如果你", "如果希望", "建议你", "你可以", "等待你",
-        "手动", "无法继续", "已全部完成", "全部完成", "任务已完成", "已完成全部",
+        "手动", "无法继续",
         "please provide", "please confirm", "let me know", "would you like",
         "do you want", "requires your", "manual intervention", "cannot proceed",
+    ];
+    if USER_HANDOFF_CUES.iter().any(|c| low_full.contains(c)) {
+        return false;
+    }
+    // Completion cues only suppress the guard when they are genuine: `尚未全部完成`,
+    // `没有全部完成`, `not all tasks completed` are mid-task status, not done declarations.
+    const DONE_CUES: &[&str] = &[
+        "已全部完成", "全部完成", "任务已完成", "已完成全部",
         "all tasks completed", "task is complete", "tasks are complete",
     ];
-    if USER_HANDOFF_OR_DONE_CUES.iter().any(|c| low_full.contains(c)) {
+    if contains_unnegated_done_cue(&low_full, DONE_CUES) {
         return false;
     }
     if has_unfinished_tasks {
@@ -21058,5 +21104,50 @@ mod tests {
                 assert!(matches!(action, CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }), "GUI loop must Break: {tool}");
             }
         }
+    }
+
+    #[test]
+    fn test_guard_negated_done_cues_still_trigger() {
+        // 1. Negated completion phrases are mid-task status, not done declarations.
+        for prose in [
+            "当前状态：依赖安装尚未全部完成，pip 缺失；下一步需要重新引导 pip。",
+            "当前状态：依赖安装没有全部完成，pip 缺失；下一步需要重新引导 pip。",
+            "当前状态：依赖安装并不能全部完成，pip 缺失；下一步需要重新引导 pip。",
+            "Current state: not all tasks completed yet; next step: re-bootstrap pip.",
+            "Current state: we have not yet all tasks completed; next step: re-bootstrap pip.",
+        ] {
+            assert!(
+                detect_premature_handoff_prose(prose, true),
+                "negated done cue must not suppress guard: {prose}"
+            );
+        }
+        // 2. Genuine done declarations still suppress the guard.
+        for prose in [
+            "已全部完成，服务已在 8080 端口运行。",
+            "全部部署和真实采集已全部完成，服务正在运行。",
+            "All tasks completed successfully. Service is live on port 8080.",
+            "全部完成。",
+        ] {
+            assert!(
+                !detect_premature_handoff_prose(prose, true),
+                "genuine done cue must suppress guard: {prose}"
+            );
+        }
+        // 3. Unrelated earlier negation must not turn a genuine done declaration into negation.
+        for prose in [
+            "各阶段不同部分已全部完成，服务运行中。",
+            "No doubt all tasks completed successfully on all four nodes.",
+            "没有遗留问题，任务已完成。",
+        ] {
+            assert!(
+                !detect_premature_handoff_prose(prose, true),
+                "distant negation must not suppress done recognition: {prose}"
+            );
+        }
+        // 4. Existing handoff/question safety unchanged.
+        assert!(!detect_premature_handoff_prose(
+            "下一步需要登录目标服务器，请提供 .61 的管理员密码？",
+            true
+        ));
     }
 }
