@@ -2513,10 +2513,12 @@ impl BatchScheduler {
             return Err(AcquireError::MemoryUnavailable(e));
         }
         let is_ultra_long = prompt_tokens.len() > ULTRA_LONG_CTX_TOKENS;
+        // Default 0 (disabled): let real paged KV pool capacity & slot_cv backpressure govern
+        // >256K concurrency so multiple coding agents sharing cached prefixes never serialize!
         let max_ultra_long: usize = std::env::var("WENFENG_MAX_ULTRA_LONG_SLOTS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
+            .unwrap_or(0);
         let q_secs: u64 = std::env::var("WENFENG_QUEUE_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.parse().ok())

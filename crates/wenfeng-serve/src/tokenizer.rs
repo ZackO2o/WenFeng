@@ -1,7 +1,7 @@
 //! Pure-Rust Zero-Dependency Byte-Level BPE Tokenizer for DeepSeek-V4.1-Flash (`tokenizer.json`).
 //! Loads `vocab`, `added_tokens`, and `merges` cleanly with exact GPT-2 byte-to-unicode mapping.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -132,10 +132,19 @@ impl ChatMessage {
 
 const PREFIX_CACHE_MAX_ENTRIES: usize = 24;
 const PREFIX_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const EXACT_TOK_CACHE_MAX_ENTRIES: usize = 4096;
+const EXACT_TOK_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
+const EXACT_TOK_CACHE_MIN_LEN: usize = 64;
 const GLOBAL_CHUNK_CACHE_MAX: usize = 262_144;
 
+struct ExactTokEntry {
+    mode: u8,
+    text: Arc<str>,
+    tokens: Arc<Vec<i32>>,
+}
+
 struct PrefixTokEntry {
-    mode: u8, // 0 = literal, 1 = added_tokens
+    mode: u8, // 0 = literal
     text: Arc<str>,
     tokens: Arc<Vec<i32>>,
     /// Verified `(byte_end, tok_end)` split boundaries where `text[byte_end - 1] == b'\n'`
@@ -148,10 +157,71 @@ struct PrefixTokEntry {
 struct PrefixTokCache {
     entries: Vec<PrefixTokEntry>,
     total_bytes: usize,
+    exact_map: HashMap<(u8, u64, usize), ExactTokEntry>,
+    exact_order: VecDeque<(u8, u64, usize)>,
+    exact_bytes: usize,
     tick: u64,
 }
 
 impl PrefixTokCache {
+    #[inline]
+    fn fnv1a_hash(s: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in s {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3u64);
+        }
+        h
+    }
+
+    /// O(1) lock-minimal lookup: returns `(Arc<str>, Arc<Vec<i32>>)` so both hashing,
+    /// full byte verification, and token cloning happen completely OUTSIDE the Mutex!
+    #[inline]
+    fn lookup_exact_arc(&self, mode: u8, hash: u64, len: usize) -> Option<(Arc<str>, Arc<Vec<i32>>)> {
+        if len < EXACT_TOK_CACHE_MIN_LEN || self.exact_map.is_empty() {
+            return None;
+        }
+        let ent = self.exact_map.get(&(mode, hash, len))?;
+        if ent.mode == mode {
+            Some((Arc::clone(&ent.text), Arc::clone(&ent.tokens)))
+        } else {
+            None
+        }
+    }
+
+    /// O(1) amortized FIFO-ring insertion: pre-allocated `Arc<str>` + `Arc<Vec<i32>>` and
+    /// pre-computed hash eliminate allocation, hashing, and O(4096) linear scans under the Mutex!
+    fn insert_exact_arc(&mut self, mode: u8, hash: u64, text: Arc<str>, tokens: Arc<Vec<i32>>) {
+        let len = text.len();
+        let sz = len.saturating_add(tokens.len().saturating_mul(std::mem::size_of::<i32>()));
+        if len < EXACT_TOK_CACHE_MIN_LEN || sz > EXACT_TOK_CACHE_MAX_BYTES / 4 {
+            return;
+        }
+        let key = (mode, hash, len);
+        if let Some(old) = self.exact_map.get_mut(&key) {
+            let old_sz = old.text.len().saturating_add(old.tokens.len().saturating_mul(std::mem::size_of::<i32>()));
+            self.exact_bytes = self.exact_bytes.saturating_sub(old_sz).saturating_add(sz);
+            old.mode = mode;
+            old.text = text;
+            old.tokens = tokens;
+            return;
+        }
+        while (self.exact_map.len() >= EXACT_TOK_CACHE_MAX_ENTRIES
+            || self.exact_bytes.saturating_add(sz) > EXACT_TOK_CACHE_MAX_BYTES)
+            && !self.exact_map.is_empty()
+        {
+            let Some(ev_key) = self.exact_order.pop_front() else {
+                break;
+            };
+            if let Some(rem) = self.exact_map.remove(&ev_key) {
+                let rsz = rem.text.len().saturating_add(rem.tokens.len().saturating_mul(std::mem::size_of::<i32>()));
+                self.exact_bytes = self.exact_bytes.saturating_sub(rsz);
+            }
+        }
+        self.exact_bytes = self.exact_bytes.saturating_add(sz);
+        self.exact_order.push_back(key);
+        self.exact_map.insert(key, ExactTokEntry { mode, text, tokens });
+    }
     #[inline]
     fn longest_common_prefix(a: &[u8], b: &[u8]) -> usize {
         let lim = a.len().min(b.len());
@@ -1273,30 +1343,54 @@ impl BpeTokenizer {
         (out, all_cuts)
     }
 
+    #[inline]
+    fn lookup_exact_cached(&self, mode: u8, text: &str) -> Option<Arc<Vec<i32>>> {
+        let len = text.len();
+        if len < EXACT_TOK_CACHE_MIN_LEN {
+            return None;
+        }
+        let hash = PrefixTokCache::fnv1a_hash(text.as_bytes());
+        let pair = self
+            .prefix_cache
+            .lock()
+            .ok()
+            .and_then(|pc| pc.lookup_exact_arc(mode, hash, len))?;
+        if pair.0.as_bytes() == text.as_bytes() {
+            Some(pair.1)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert_exact_cached(&self, mode: u8, text: &str, tokens: &[i32]) {
+        let len = text.len();
+        let sz = len.saturating_add(tokens.len().saturating_mul(std::mem::size_of::<i32>()));
+        if len < EXACT_TOK_CACHE_MIN_LEN || sz > EXACT_TOK_CACHE_MAX_BYTES / 4 {
+            return;
+        }
+        let hash = PrefixTokCache::fnv1a_hash(text.as_bytes());
+        let text_arc: Arc<str> = Arc::from(text);
+        let toks_arc = Arc::new(tokens.to_vec());
+        if let Ok(mut pc) = self.prefix_cache.lock() {
+            pc.insert_exact_arc(mode, hash, text_arc, toks_arc);
+        }
+    }
+
     /// 100% Bit-Identical Multi-Core Parallel BPE Encoder with full HF `added_tokens` recognition
     /// and zero-retokenize raw-text memoization. Used by `/tokenize` and raw completion prompts.
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<i32> {
-        if text.len() >= 1024 {
-            if let Ok(mut pc) = self.prefix_cache.lock() {
-                if let Some((toks, matched_len)) = pc.lookup(1, text) {
-                    if matched_len == text.len() {
-                        if add_bos {
-                            let mut with_bos = Vec::with_capacity(toks.len() + 1);
-                            with_bos.push(TOK_BOS);
-                            with_bos.extend_from_slice(&toks);
-                            return with_bos;
-                        }
-                        return toks;
-                    }
-                }
+        if let Some(toks) = self.lookup_exact_cached(1, text) {
+            if add_bos {
+                let mut with_bos = Vec::with_capacity(toks.len() + 1);
+                with_bos.push(TOK_BOS);
+                with_bos.extend_from_slice(&toks);
+                return with_bos;
             }
+            return toks.as_ref().clone();
         }
         let body = self.parallel_encode_with(text, false, Self::encode_slice_seq_added);
-        if text.len() >= 1024 {
-            if let Ok(mut pc) = self.prefix_cache.lock() {
-                pc.insert(1, text, &body, Vec::new());
-            }
-        }
+        self.insert_exact_cached(1, text, &body);
         if add_bos {
             let mut out = Vec::with_capacity(body.len() + 1);
             out.push(TOK_BOS);
@@ -1308,12 +1402,20 @@ impl BpeTokenizer {
     }
 
     /// Pure literal BPE encoder (NEVER converts user text `<think>` / `｜DSML｜` / added tokens into special IDs).
-    /// Zero-retokenize prefix memoization + multi-core parallel BPE (100% bit-exact with scalar BPE).
+    /// Zero-retokenize O(1) exact-turn + prefix memoization + multi-core parallel BPE (100% bit-exact with scalar BPE).
     pub fn encode_literal(&self, text: &str) -> Vec<i32> {
+        if let Some(toks) = self.lookup_exact_cached(0, text) {
+            return toks.as_ref().clone();
+        }
         if text.len() >= 1024 {
-            let hit = self.prefix_cache.lock().ok().and_then(|mut pc| pc.lookup(0, text));
-            if let Some((mut prefix_toks, matched_len)) = hit {
+            let pfx_hit = self
+                .prefix_cache
+                .lock()
+                .ok()
+                .and_then(|mut pc| pc.lookup(0, text));
+            if let Some((mut prefix_toks, matched_len)) = pfx_hit {
                 if matched_len == text.len() {
+                    self.insert_exact_cached(0, text, &prefix_toks);
                     return prefix_toks;
                 }
                 let tail = &text[matched_len..];
@@ -1324,10 +1426,10 @@ impl BpeTokenizer {
                     *b += matched_len;
                     *t += tok_base;
                 }
-                // Record the exact stitch point too so subsequent turns grow cleanly.
                 let mut combined_cuts = Vec::with_capacity(tail_cuts.len() + 1);
                 combined_cuts.push((matched_len, tok_base));
                 combined_cuts.extend_from_slice(&tail_cuts);
+                self.insert_exact_cached(0, text, &prefix_toks);
                 if let Ok(mut pc) = self.prefix_cache.lock() {
                     pc.insert(0, text, &prefix_toks, combined_cuts);
                 }
@@ -1335,6 +1437,7 @@ impl BpeTokenizer {
             }
         }
         let (toks, cuts) = self.encode_literal_uncached(text);
+        self.insert_exact_cached(0, text, &toks);
         if text.len() >= 1024 {
             if let Ok(mut pc) = self.prefix_cache.lock() {
                 pc.insert(0, text, &toks, cuts);
@@ -1347,6 +1450,10 @@ impl BpeTokenizer {
     pub fn encode_assistant_text(&self, text: &str, include_dsml: bool) -> Vec<i32> {
         if !text.contains('<') && !text.contains('｜') {
             return self.encode_literal(text);
+        }
+        let cache_mode = if include_dsml { 5u8 } else { 4u8 };
+        if let Some(toks) = self.lookup_exact_cached(cache_mode, text) {
+            return toks.as_ref().clone();
         }
         let mut specs: Vec<(&str, i32)> = self
             .grounding_tokens
@@ -1361,19 +1468,26 @@ impl BpeTokenizer {
             return self.encode_literal(text);
         }
         specs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        self.encode_slice_with_specials(text, &specs)
+        let toks = self.encode_slice_with_specials(text, &specs);
+        self.insert_exact_cached(cache_mode, text, &toks);
+        toks
     }
 
     fn encode_system_text(&self, text: &str, allow_template_specials: bool) -> Vec<i32> {
         if !allow_template_specials {
             return self.encode_literal(text);
         }
+        if let Some(toks) = self.lookup_exact_cached(2, text) {
+            return toks.as_ref().clone();
+        }
         const SYS_SPECS: &[(&str, i32)] = &[
             ("｜DSML｜", TOK_DSML),
             ("</think>", TOK_THINK_END),
             ("<think>", TOK_THINK_START),
         ];
-        self.encode_slice_with_specials(text, SYS_SPECS)
+        let toks = self.encode_slice_with_specials(text, SYS_SPECS);
+        self.insert_exact_cached(2, text, &toks);
+        toks
     }
 
     /// Decodes a single token ID into raw UTF-8 byte sequence (may be a partial multi-byte CJK/Emoji prefix!).
@@ -1678,20 +1792,28 @@ impl BpeTokenizer {
                     });
                     if let Some(ref dsml) = am.dsml_calls {
                         if !dsml.is_empty() {
-                            // Depth-aware encoding (shares `scan_dsml_block`'s R2 rules
-                            // via `dsml_token_regions`): structural DSML tags encode
-                            // with `TOK_DSML`, while EVERYTHING inside parameter
-                            // values — including look-alike literals such as quoted
-                            // `"｜DSML｜"` or balanced examples — encodes as literal
-                            // BPE and never re-tokenizes as a control token.
-                            // Non-convergent input degrades the remainder to literal.
-                            for (rs, re, is_struct) in crate::dsml_token_regions(dsml) {
-                                let span = &dsml[rs..re];
-                                if is_struct {
-                                    ids.extend(self.encode_assistant_text(span, true));
-                                } else {
-                                    ids.extend(self.encode_literal(span));
+                            // O(1) whole-DSML memoization (`mode = 3`): historical coding-agent
+                            // tool calls skip `dsml_token_regions` + per-tag trie rebuilds cleanly!
+                            if let Some(cached) = self.lookup_exact_cached(3, dsml) {
+                                ids.extend_from_slice(&cached);
+                            } else {
+                                // Depth-aware encoding (shares `scan_dsml_block`'s R2 rules
+                                // via `dsml_token_regions`): structural DSML tags encode
+                                // with `TOK_DSML`, while EVERYTHING inside parameter
+                                // values — including look-alike literals such as quoted
+                                // `"｜DSML｜"` or balanced examples — encodes as literal
+                                // BPE and never re-tokenizes as a control token.
+                                // Non-convergent input degrades the remainder to literal.
+                                let dsml_start = ids.len();
+                                for (rs, re, is_struct) in crate::dsml_token_regions(dsml) {
+                                    let span = &dsml[rs..re];
+                                    if is_struct {
+                                        ids.extend(self.encode_assistant_text(span, true));
+                                    } else {
+                                        ids.extend(self.encode_literal(span));
+                                    }
                                 }
+                                self.insert_exact_cached(3, dsml, &ids[dsml_start..]);
                             }
                         }
                     }
@@ -2333,5 +2455,39 @@ mod tests {
         let ids_two_nl = tok.apply_chat_template(&[ChatMessage::text("user", "hi"), make_msg("Done.\n\n")], false);
         assert_eq!(ids_plain, ids_one_nl, "single trailing newline must normalize to exact blank separator");
         assert_eq!(ids_plain, ids_two_nl, "streamed prose ending with \\n\\n must not double to \\n\\n\\n\\n");
+    }
+
+    #[test]
+    fn test_prefix_tok_cache_400_turn_agent_no_lru_thrash() {
+        let tok = build_byte_level_tokenizer();
+        // Simulate a 400-message multi-turn coding-agent conversation (previously 24-entry LRU
+        // thrashed 100% on every turn; O(1) exact map must retain all 400 turns with bit-exact tokens).
+        let mut msgs: Vec<String> = Vec::with_capacity(400);
+        let mut ref_toks: Vec<Vec<i32>> = Vec::with_capacity(400);
+        for i in 0..400 {
+            let s = format!(
+                "<tool_result>turn={i:04} status=ok payload=alpha_beta_gamma_delta_epsilon_zeta_{i:04}</tool_result>\n"
+            );
+            let t = tok.encode_literal(&s);
+            assert_eq!(t, tok.encode_slice_literal_seq(&s));
+            msgs.push(s);
+            ref_toks.push(t);
+        }
+        {
+            let pc = tok.prefix_cache.lock().unwrap();
+            assert_eq!(pc.exact_map.len(), 400, "all 400 agent turns must remain resident in O(1) exact cache");
+        }
+        for (s, expected) in msgs.iter().zip(ref_toks.iter()) {
+            let hit = tok.lookup_exact_cached(0, s).expect("every historical turn must hit O(1) exact cache");
+            assert_eq!(hit.as_ref(), expected);
+        }
+        // Verify whole-DSML memoization (`mode = 3`) is 100% bit-exact across repeated tool turns.
+        let mut tool_turn = ChatMessage::text("assistant", "Inspecting file.");
+        let dsml_body = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">crates/wenfeng-serve/src/tokenizer.rs</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        tool_turn.dsml_calls = Some(dsml_body.to_string());
+        let first = tok.apply_chat_template(&[ChatMessage::text("user", "check"), tool_turn.clone()], false);
+        assert!(tok.lookup_exact_cached(3, dsml_body).is_some(), "rendered DSML turn must populate mode=3 cache");
+        let second = tok.apply_chat_template(&[ChatMessage::text("user", "check"), tool_turn], false);
+        assert_eq!(first, second, "cached mode=3 DSML tokenization must be 100% bit-exact");
     }
 }

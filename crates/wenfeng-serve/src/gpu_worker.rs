@@ -3598,7 +3598,6 @@ pub fn spawn_gpu_coordinator(
         let sm_ext_min_ord: usize = 5;
         let spec_stats_on: bool = std::env::var("WENFENG_SPEC_STATS").as_deref() == Ok("1");
         let mut short_prefill_streak = 0usize;
-        let mut ultra_long_dec_tick: u32 = 0;
         let base_prefill_chunk = prefill_chunk_size();
         let interactive_chunk = interactive_prefill_chunk_size();
         let interactive_burst = interactive_decode_burst_size();
@@ -5055,25 +5054,15 @@ pub fn spawn_gpu_coordinator(
                         normal_dec.push(idx);
                     }
                 }
-                // Isolate >256K ultra-long decode slots from <=256K batches so one 1M session's
-                // 832 MB indexer scan never drags concurrent short-context users into slow batches,
-                // while keeping the ultra-long slot's own `is_same_slot` K-read amortization intact.
+                // Track >256K admissions cleanly while batching <=256K and >256K decode slots
+                // together in one pass: `np4_idx_paged_grouped_splitk_mxfp8_kernel` already splits
+                // all 48 SMs proportionally by page count with Exact B&B pruning, so alternating
+                // `tick % 2` only doubled 552B model weight reads and halved concurrent TPS!
                 for &i in &normal_dec {
                     let hlen = active[i].history.len();
                     active[i].lease.mark_ultra_long_if_crossed(hlen);
                 }
-                let has_short_normal = normal_dec.iter().any(|&i| active[i].history.len() <= crate::scheduler::ULTRA_LONG_CTX_TOKENS);
-                let has_ultra_normal = normal_dec.iter().any(|&i| active[i].history.len() > crate::scheduler::ULTRA_LONG_CTX_TOKENS);
-                let dec_indices = if has_short_normal && has_ultra_normal {
-                    ultra_long_dec_tick = ultra_long_dec_tick.wrapping_add(1);
-                    if ultra_long_dec_tick % 2 == 0 {
-                        normal_dec.into_iter().filter(|&i| active[i].history.len() > crate::scheduler::ULTRA_LONG_CTX_TOKENS).collect()
-                    } else {
-                        normal_dec.into_iter().filter(|&i| active[i].history.len() <= crate::scheduler::ULTRA_LONG_CTX_TOKENS).collect()
-                    }
-                } else {
-                    normal_dec
-                };
+                let dec_indices = normal_dec;
                 let mut ran_spec = false;
                 if !dec_indices.is_empty() {
                 // 100% Lossless 3-Layer D-Spark MTP Speculative Decode for BOTH T=0.0 (Argmax)
@@ -6740,10 +6729,10 @@ fn run_interleave_boundary_step(
             kv_oom_indices.push(idx);
             continue;
         }
-        let pt = j.lease.snapshot_page_tables();
-        let cur_lens = [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()];
+        let cur_lens = j.lease.page_table_lens();
         if cur_lens != j.synced_pt_lens {
-            if engine.sync_slot_page_tables_head(j.slot_id, &pt).is_err() {
+            let pt = j.lease.snapshot_page_tables();
+            if engine.sync_slot_page_tables_delta_head(j.slot_id, j.synced_pt_lens, &pt).is_err() {
                 kv_oom_indices.push(idx);
                 continue;
             }

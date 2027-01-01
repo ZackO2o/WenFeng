@@ -1,6 +1,6 @@
-# WenFeng v1.29.0 — Open Performance, Quality & Uncensored Certification Benchmarks
+# WenFeng v1.30.0 — Open Performance, Quality & Uncensored Certification Benchmarks
 
-This document publishes **100% live-measured, reproducible benchmark, quality, and uncensored certification data** for **WenFeng `v1.29.0`** running stock, unmodified **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (552B) and our official **`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`** (DWM v3.5) weights on **4× NVIDIA DGX Spark (GB10)** under strict hardware safety (`<= 2,200 MHz` clock lock), native lossless default (`--mode lossless`), and the opt-in Fast-Decode Profile. `v1.29.0` builds on `v1.28.0` with **Static Liveness Activation Arena Coloring** (`-432 MiB/rank` extra = **`-976 MiB/rank` / `-3.90 GiB` cluster total** across Phase 0/2/3 buffers, 0-ULP, 0 ns overhead), **`CacheSlide` In-Place FP4 CSA2 + FP8 Indexer 64-Dim RoPE Shift Kernel** (`nr_kv_copy_and_rope_shift_fp4_kernel` + O(N) Rabin-Karp even-delta matcher + 4-node `CMD_OP_KV_COPY_ROPE_SHIFT`), **Opt-In SM121 Swap-AB MoE (`WENFENG_MOE_SWAP_AB=1`) & Gumbel `M>=9` cuBLASLt Fast Path**, **3-Sample Median + Page-Hinkley Drift `StepCostCalibrator` + 8-Bin Monotonic PAV `ConfidenceCalibrator` + 32K Cross-Session Fleet Suffix Automaton (`SharedBatchPld`)**, **Anthropic Rotating `x-anthropic-billing-header` KV Anti-Busting** (`1024/1112` block-aligned warm cache hits across rotating billing headers), and **Complete `PrematureStopGuard` Hardening** (structured `status` parsing, read-only `task_list` skipping, negation-aware done cues, and full coverage across OpenAI Chat, Anthropic `/v1/messages` stream/non-stream, and `/v1/responses` stream/non-stream; fixes #269–#272, PRs #273–#275).
+This document publishes **100% live-measured, reproducible benchmark, quality, and uncensored certification data** for **WenFeng `v1.30.0`** running stock, unmodified **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (552B) and our official **`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`** (DWM v3.5) weights on **4× NVIDIA DGX Spark (GB10)** under strict hardware safety (`<= 2,200 MHz` clock lock), native lossless default (`--mode lossless`), and the opt-in Fast-Decode Profile. `v1.30.0` eliminates real-world multi-turn & `>256K` concurrency bottlenecks uncovered by a 14,341-request production forensic audit while keeping code minimal (**`-13` net LOC in `wenfeng_resident_fwd.cu`**, `0` new kernels, `0` dead kernels): **deleted `ultra_long_dec_tick % 2` `>256K`/`<=256K` forced serialization**, **default `WENFENG_MAX_ULTRA_LONG_SLOTS=0`** (KV-pool-governed concurrency), **lock-minimal O(1) 4,096-entry exact-message + whole-DSML (`mode=3`) tokenization cache** (`360-msg` 120-tool-turn warm TTFT **`150.2–163.0 ms`**, `3×–4×` faster), **SMEM-quantized Exact B&B Indexer** (eliminating 6.25% BF16-vs-MXFP8 pruning error + global `iq_all` reads, fixing `M=1` 7/8-warp starvation & `C=49..64` `n_slot_grps<=128`), and **delta page-table sync on interleave boundaries**. All numbers below transparently report BOTH decode (`dec_tps`) AND end-to-end (`e2e_tps`) across short-context AND realistic `126K–280K` mixed-concurrency & `<think>` workloads.
 
 Every benchmark and quality probe below is built directly into the zero-dependency Rust `wenfeng` binary so any user can independently verify both speed and output fidelity on their own cluster with a single command.
 
@@ -8,7 +8,7 @@ Every benchmark and quality probe below is built directly into the zero-dependen
 
 ## 1. Hardware, Runtime & Verification Environment
 
-| Parameter | Verified Production Configuration (`v1.29.0`) |
+| Parameter | Verified Production Configuration (`v1.30.0`) |
 |---|---|
 | **Cluster Hardware** | `4× NVIDIA DGX Spark (GB10, sm_121a)`, `123.7 GiB` OS-usable UMA/node (`494.8 GiB` cluster) |
 | **Interconnect** | Switchless Dual-Rail `200GbE ConnectX-7 RoCEv2 Ring4` (`gid=3`, `MTU=4096B`, 4 HCAs/node) |
@@ -17,7 +17,7 @@ Every benchmark and quality probe below is built directly into the zero-dependen
 | **Precision Policy** | Default `--mode lossless` (`0-ULP` FP8 dense + full Top-6 MoE); opt-in **`v1.25.0` Fast-Decode Profile**: `WENFENG_DEC_MXFP6=1`, `WENFENG_DEC_NVFP4=1`, `WENFENG_WOA_NVFP4=1`, `WENFENG_MOE_DIRECT_RED=1`, `WENFENG_MOE_W13_SK2=1`, `WENFENG_ROUTER_I8=1`, `WENFENG_CERT_FP4=1`, `WENFENG_DSPARK_NVFP4=0` (keeps D-Spark full precision for max acceptance), `WENFENG_DSPARK_HEAD_FP4=1`, `WENFENG_SPEC_CUM_TAU=0.05`, `WENFENG_SPEC_STEP_TAU=0.05`, `WENFENG_CHAIN2_TAU=0.20`, `WENFENG_MOE_SINGLETON_TAU=1.00`, `WENFENG_MOE_SINGLETON_MIN_K=3` (prefill & `L0/L1/L38/L39` 100% untouched Top-6; 100% of shared experts preserved) |
 | **KV Pool & Concurrency** | `WENFENG_KV_PAGES=262144` (**`6.71M` hot KV tokens**), `WENFENG_MAX_CONCURRENCY=64`, `WENFENG_SEG_GRAPH=1`, `WENFENG_SPEC_MEM=1` |
 | **Cluster Cold Boot** | **`74.3 s`** (`83.29 GiB` GPU resident on Rank 0 — **`-976 MiB/rank` / `-3.90 GiB` cluster total** via Phase 0/2/3 Static Liveness Activation Arena Coloring, `70,918 MiB` / `121` VMM-PK sorted 2 MiB weight slabs with `0 MiB` wasted, `24.1 GiB` post-boot `MemAvailable`, 4-node CX-7 Ring4 synced) |
-| **Static & Kernel Gates** | **`319/319`** workspace unit tests PASS (`RUSTFLAGS="-D warnings"`); **`299/299`** CUDA kernels PASS `wenfeng audit-sass` (`0` local/stack spills, `0` odd-UR `LDGSTS`); `16/16 HCA packet_seq_err = 0`; `0 MiB` swap |
+| **Static & Kernel Gates** | **`320/320`** workspace unit tests PASS (`RUSTFLAGS="-D warnings"`); **`299/299`** CUDA kernels PASS `wenfeng audit-sass` (`0` local/stack spills, `0` odd-UR `LDGSTS`, `0` dead kernels); `16/16 HCA packet_seq_err = 0`; `0 MiB` swap |
 
 ---
 
@@ -154,11 +154,26 @@ Measured while a `131K` cold prefill ran concurrently with active decoders **plu
 | `stall-3` (`3` active decoders) | `4,819.9 tok/s` | `58 ms` | `168 ms` | `418 ms` | `1,348 ms` | `184.8 ms` |
 | `stall-15` (`15` active decoders) | `3,920.6 tok/s` | `62 ms` | `184 ms` | `389 ms` | **`471 ms`** | — |
 
+### 3.6 Realistic Production Benchmarks (`v1.30.0`, `CLEAN(ext=0)`, Both `dec_tps` & `e2e_tps`)
+
+Measured live on **4× GB10 (`<= 2,200 MHz`, `DWM v3.5` + Fast-Decode Profile, `ext_done=0`)** using realistic non-repeating multi-turn coding-agent conversations (`360+` messages, `120` historical DSML tool turns), diverse `280K (>256K)` + `64K` mixed concurrency, and `thinking=True` reasoning:
+
+| Realistic Production Scenario (`CLEAN(ext=0)`) | Context / Cache | TTFT | Decode (`dec_tps`) | End-to-End (`e2e_tps`) | Notes |
+|---|---|---:|---:|---:|---|
+| **360-msg Tool-Calling Coding Agent (`tools=True`, Warm1)** | `126,770` (`100.0%` hit) | **`150.2 ms`** | **`144.9 tok/s`** | **`127.6 tok/s`** | `3×–4×` faster TTFT vs pre-v1.30 (`450–668 ms`) via `mode=3` DSML cache |
+| **364-msg Tool-Calling Coding Agent (`tools=True`, Warm2)** | `126,790` (`100.0%` hit) | **`163.0 ms`** | **`130.4 tok/s`** | **`115.1 tok/s`** | Zero LRU thrashing across 120 historical DSML tool invocations |
+| **Solo `280K (>256K)` Warm Follow-Up (`noThink`)** | `281,056` (`281,036` hit) | **`120.8 ms`** | **`115.3 tok/s`** | **`107.1 tok/s`** | Cold `281K` prefill `12,795 tok/s`; SMEM Exact B&B lossless pruning |
+| **Solo `64K` Warm Follow-Up (`noThink` / `THINK=True`)** | `64,000` (`100.0%` hit) | **`117.2 / 131.1 ms`** | **`181.7 / 94.4 tok/s`** | **`162.5 / 90.0 tok/s`** | Clean reasoning + answer split (`r_ch=847`, `c_ch=375`) |
+| **`C=2` Mixed `280K (>256K) + 64K (<=256K)`** | `281K + 64K` (`345K` live) | **`112.8 / 248.5 ms`** | **`118.9 tok/s` agg** (`57.4 + 61.5`) | **`106.2 tok/s` agg** | Previously halved by `ultra_long_dec_tick % 2` (`~70 tok/s` agg) |
+| **`C=4` Mixed `280K + 64K + 2×Short`** | `281K + 64K + 2×20` | **`133.4–315.9 ms`** | **`203.2 tok/s` agg** (`49.0–54.6`/user) | **`182.5 tok/s` agg** | **100% parity with short-context `C=4`** (`195.3 tok/s`, zero `>256K` tax!) |
+| **`C=4` Concurrent Reasoning (`thinking=True`)** | `4×` diverse prompts | **`217.8–218.7 ms`** | **`182.7 tok/s` agg** (`43.7–47.9`/user) | **`168.6 tok/s` agg** | `4/4` clean reasoning + final answer |
+| **Standard `wenfeng bench` Verification (`v1.30.0`, `ext=0`)** | `C=1 / C=2 / C=4 / C=16 / C=32` | `105–753 ms` | `100–166.6` (`C=1`) · `155.7` (`C=2`) · `195.3` (`C=4`) · `275.5` (`C=16`) · **`394.9–402.6`** (`C=32` T=0) · **`372.3–378.9`** (`C=32` T=1.0) | — | **`9/9` Open Quality + `3/3` Adversarial PASS**, `32K` warm `11–13 ms` |
+
 ---
 
 ## 4. 4-Node Hardware Safety, Memory & Kernel Audit Ledger
 
-Captured directly across all 4 DGX Spark nodes immediately after running the full `v1.29.0` benchmark suite:
+Captured directly across all 4 DGX Spark nodes immediately after running the full `v1.30.0` benchmark suite:
 
 | Node | GPU | Locked Clock (`<= 2,200 MHz`) | Temp | Available RAM | Swap Used | RDMA `packet_seq_err` | NVIDIA Xid |
 |---|---|---:|---:|---:|---:|---:|---:|

@@ -5013,7 +5013,7 @@ impl ResidentClusterEngine {
                     }
 
                     let max_pos = positions.iter().copied().max().unwrap_or(0);
-                    let is_same_slot_dec = m > 1
+                    let is_same_slot_dec = m >= 1
                         && slots.iter().all(|&s| s == slots[0])
                         && positions.windows(2).all(|w| w[1] == w[0] + 1);
                     let n_slot_grps = if is_same_slot_dec {
@@ -5032,7 +5032,7 @@ impl ResidentClusterEngine {
                         }
                         g
                     };
-                    let need_idx = if max_pos >= 65_536 && m <= 512 && n_slot_grps <= 48 {
+                    let need_idx = if max_pos >= 65_536 && m <= 512 && n_slot_grps <= 128 {
                         2i32 // 64K..1M: 48-SM Grouped Split-K Exact MXFP8 Indexer inside SEG_GRAPH
                     } else if max_pos >= 2_048 && m <= 256 && n_slot_grps <= 48 {
                         1i32 // 2K..64K: 48-SM Grouped Radix Top-512 (L2-hot idx_k_fp8 for <=32K!)
