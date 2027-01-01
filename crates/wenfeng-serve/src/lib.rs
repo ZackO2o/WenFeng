@@ -5346,7 +5346,7 @@ where
         let pace_ms: u64 = std::env::var("WENFENG_SSE_PACE_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(4)
+            .unwrap_or(0)
             .min(50);
         let mut pending_burst: std::collections::VecDeque<GpuTokenEvent> = std::collections::VecDeque::new();
         let mut last_alive_chk = Instant::now();

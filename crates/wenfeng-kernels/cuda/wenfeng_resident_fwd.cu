@@ -361,7 +361,7 @@ struct NrEngineCtx {
     cudaGraphExec_t dspark_multi_full_graph[5][65];       // [gidx: 0=blk2..4=blk9][B=2..64] 1-graph multi-slot D-Spark + base_logits!
     cudaGraphExec_t ffn_post_m1_graph;
     // 3-Segment Multi-Layer In-Graph RDMA Mailbox Cache (L0, L1..L13, L14..L39, 1M-ready + GLP-aware!)
-    static constexpr int kNrSegGraphCap = 256;
+    static constexpr int kNrSegGraphCap = 512;
     struct NrSegGraphEntry {
         int seg_id;
         int M;
@@ -1319,10 +1319,11 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     const char* i2l_env = std::getenv("WENFENG_IDX_2LVL");
     c->idx_2lvl = (i2l_env && i2l_env[0] == '1') ? 1 : 0;
     c->idx_cand_valid = 0;
-    // Strict 100% Batch-Invariant (BINV=1) M range (default 16: 100% bit-exact C=1..C=4 small-M + full-speed C=8..16 cuBLASLt!).
+    // Strict 100% Batch-Invariant (BINV=1) M range (default 48: uses 1-pass M16/M32/M64 BINV TC
+    // across C=1..C=8 without cuBLASLt's M_pad=128 62-84% padding waste & 200 swizzle launches/step!).
     const char* binv_env = std::getenv("WENFENG_BINV_MAX_M");
-    c->binv_max_m = (binv_env && binv_env[0]) ? std::max(0, std::min(256, std::atoi(binv_env))) : 16;
-    c->lt_min_m = (c->binv_max_m > 0) ? (c->binv_max_m + 1) : 17;
+    c->binv_max_m = (binv_env && binv_env[0]) ? std::max(0, std::min(256, std::atoi(binv_env))) : 48;
+    c->lt_min_m = (c->binv_max_m > 0) ? (c->binv_max_m + 1) : 49;
     c->smallm_tc = 1;
     c->moe_tc_min_m = (c->binv_max_m > 0) ? 1 : 2;
     c->w13_ctas = 192;
@@ -4851,41 +4852,39 @@ extern "C" int nr_engine_launch_segment_ag4(
                 ntc_gemm_bf16_sm121_kernel<<<dim3(1, (M + 31) / 32), 256, 0, c->copy_stream>>>(c->d_x_bf16, L.idx_wproj, c->d_iw, M, 32, kNH);
             }
             nr_tail64_rope_batch_kernel<<<dim3(32, M), 32, 0, c->copy_stream>>>(c->d_iq, freqs, c->d_pos, M, 32, kNIdxDim);
-            if (!c->prefill_mxfp4) {
-                if (eff_need_idx == 1 && M <= 256 && c->d_idx_grp_meta != nullptr) {
-                    np4_idx_build_groups_kernel<<<1, 32, 0, c->copy_stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
-                    np4_idx_paged_grouped_score_mxfp8_kernel<<<48, 256, sizeof(Np4IdxGrpScoreFp8Smem), c->copy_stream>>>(
-                        c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
-                        c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
-                        c->d_idx_blk_scores, 65536, src_idx, ratio);
-                    np4_idx_radix_top512_batch_kernel<<<M, 256, 0, c->copy_stream>>>(
-                        c->d_idx_blk_scores, c->d_pos, c->d_topk, M, 65536, ratio);
-                } else if (eff_need_idx == 2 && is_same_slot && M <= 16) {
-                    float*   part_v = c->d_idx_blk_scores;
-                    int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
-                    np4_idx_paged_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->copy_stream>>>(
-                        c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
-                        c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_cand_v, c->d_idx_cand_i,
-                        part_v, part_i, M, src_idx, ratio,
-                        c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
-                    np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->copy_stream>>>(
-                        part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
-                } else if (eff_need_idx == 2 && M <= 512 && c->d_idx_grp_meta != nullptr) {
-                    float*   part_v = c->d_idx_blk_scores;
-                    int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
-                    np4_idx_build_groups_kernel<<<1, 32, 0, c->copy_stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
-                    np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->copy_stream>>>(
-                        c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
-                        c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
-                        c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio,
-                        c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
-                    np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, c->copy_stream>>>(
-                        part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
-                } else {
-                    np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), c->copy_stream>>>(
-                        c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
-                        c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
-                }
+            if (eff_need_idx == 1 && M <= 256 && c->d_idx_grp_meta != nullptr) {
+                np4_idx_build_groups_kernel<<<1, 32, 0, c->copy_stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
+                np4_idx_paged_grouped_score_mxfp8_kernel<<<48, 256, sizeof(Np4IdxGrpScoreFp8Smem), c->copy_stream>>>(
+                    c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
+                    c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
+                    c->d_idx_blk_scores, 65536, src_idx, ratio);
+                np4_idx_radix_top512_batch_kernel<<<M, 256, 0, c->copy_stream>>>(
+                    c->d_idx_blk_scores, c->d_pos, c->d_topk, M, 65536, ratio);
+            } else if (eff_need_idx == 2 && is_same_slot && M <= 16) {
+                float*   part_v = c->d_idx_blk_scores;
+                int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
+                np4_idx_paged_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->copy_stream>>>(
+                    c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
+                    c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_cand_v, c->d_idx_cand_i,
+                    part_v, part_i, M, src_idx, ratio,
+                    c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
+                np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->copy_stream>>>(
+                    part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
+            } else if (eff_need_idx == 2 && M <= 512 && c->d_idx_grp_meta != nullptr) {
+                float*   part_v = c->d_idx_blk_scores;
+                int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
+                np4_idx_build_groups_kernel<<<1, 32, 0, c->copy_stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
+                np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->copy_stream>>>(
+                    c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
+                    c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
+                    c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio,
+                    c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
+                np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, c->copy_stream>>>(
+                    part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
+            } else if (!c->prefill_mxfp4) {
+                np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), c->copy_stream>>>(
+                    c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
+                    c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
             } else {
                 np4_idx_paged_mxfp4_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedSmem), c->copy_stream>>>(
                     c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
@@ -5002,41 +5001,39 @@ extern "C" int nr_engine_launch_segment_ag4(
                 ntc_gemm_bf16_sm121_kernel<<<dim3(1, (M + 31) / 32), 256, 0, c->stream>>>(c->d_x_bf16, L.idx_wproj, c->d_iw, M, 32, kNH);
             }
             nr_tail64_rope_batch_kernel<<<dim3(32, M), 32, 0, c->stream>>>(c->d_iq, freqs, c->d_pos, M, 32, kNIdxDim);
-            if (!c->prefill_mxfp4) {
-                if (eff_need_idx == 1 && M <= 256 && c->d_idx_grp_meta != nullptr) {
-                    np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
-                    np4_idx_paged_grouped_score_mxfp8_kernel<<<48, 256, sizeof(Np4IdxGrpScoreFp8Smem), c->stream>>>(
-                        c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
-                        c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
-                        c->d_idx_blk_scores, 65536, src_idx, ratio);
-                    np4_idx_radix_top512_batch_kernel<<<M, 256, 0, c->stream>>>(
-                        c->d_idx_blk_scores, c->d_pos, c->d_topk, M, 65536, ratio);
-                } else if (eff_need_idx == 2 && is_same_slot && M <= 16) {
-                    float*   part_v = c->d_idx_blk_scores;
-                    int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
-                    np4_idx_paged_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
-                        c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
-                        c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_cand_v, c->d_idx_cand_i,
-                        part_v, part_i, M, src_idx, ratio,
-                        c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
-                    np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
-                        part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
-                } else if (eff_need_idx == 2 && M <= 512 && c->d_idx_grp_meta != nullptr) {
-                    float*   part_v = c->d_idx_blk_scores;
-                    int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
-                    np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
-                    np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
-                        c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
-                        c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
-                        c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio,
-                        c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
-                    np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
-                        part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
-                } else {
-                    np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), c->stream>>>(
-                        c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
-                        c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
-                }
+            if (eff_need_idx == 1 && M <= 256 && c->d_idx_grp_meta != nullptr) {
+                np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
+                np4_idx_paged_grouped_score_mxfp8_kernel<<<48, 256, sizeof(Np4IdxGrpScoreFp8Smem), c->stream>>>(
+                    c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
+                    c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
+                    c->d_idx_blk_scores, 65536, src_idx, ratio);
+                np4_idx_radix_top512_batch_kernel<<<M, 256, 0, c->stream>>>(
+                    c->d_idx_blk_scores, c->d_pos, c->d_topk, M, 65536, ratio);
+            } else if (eff_need_idx == 2 && is_same_slot && M <= 16) {
+                float*   part_v = c->d_idx_blk_scores;
+                int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
+                np4_idx_paged_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
+                    c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
+                    c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_cand_v, c->d_idx_cand_i,
+                    part_v, part_i, M, src_idx, ratio,
+                    c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
+                np4_idx_splitk_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
+                    part_v, part_i, c->d_pos, c->d_topk, M, ratio, 48);
+            } else if (eff_need_idx == 2 && M <= 512 && c->d_idx_grp_meta != nullptr) {
+                float*   part_v = c->d_idx_blk_scores;
+                int32_t* part_i = reinterpret_cast<int32_t*>(c->d_idx_blk_scores + 8ULL * 1024ULL * 1024ULL);
+                np4_idx_build_groups_kernel<<<1, 32, 0, c->stream>>>(c->d_slots, c->d_pos, M, ratio, c->d_idx_grp_meta);
+                np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
+                    c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
+                    c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
+                    c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio,
+                    c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
+                np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
+                    part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
+            } else if (!c->prefill_mxfp4) {
+                np4_idx_paged_mxfp8_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedFp8Smem), c->stream>>>(
+                    c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
+                    c->d_idxk_fp8, c->d_idxk_sc, c->d_topk, M, src_idx, ratio);
             } else {
                 np4_idx_paged_mxfp4_top512_batch_kernel<<<M, 256, sizeof(Np4IdxPagedSmem), c->stream>>>(
                     c->d_iq, c->d_iw, c->d_slots, c->d_pos, c->d_page_tbl,
@@ -5915,9 +5912,8 @@ static int nr_engine_lm_head_gumbel_from_x_bf16(
     constexpr bool cert_gumbel_on = true;
     static const bool cert_fp6_gumbel_on = (std::getenv("WENFENG_CERT_FP4") == nullptr || std::getenv("WENFENG_CERT_FP4")[0] != '1');
     const int vocab_off = c->rank * kNVocabL;
-    // For out_m <= 8, 0-ULP Certified MXFP6/FP4 Coupled Gumbel beats BF16 GEMV;
-    // for out_m >= 9 (C=4/8/16/32 T>0), exact cuBLASLt BF16 TC is ~0.6 ms faster (matching T=0 & Top-64!).
-    const int cert_gumbel_max_m = 8;
+    // Match T=0 cert_2stage_max_m=16 so C=1 CHAIN2 and C=2 T>0 stay on fast 0-ULP Certified MXFP6/FP4 Gumbel!
+    const int cert_gumbel_max_m = 16;
     if (cert_gumbel_on && vmask == nullptr && out_m >= 1 && out_m <= cert_gumbel_max_m
         && c->dspark_head_fp4 != nullptr && c->cert_fp4_bd != nullptr && c->cert_wi8 != nullptr) {
         // Wave F-2d: 0-ULP Certified MXFP4/MXFP6 Coupled Gumbel-Max LM Head tiled in 16-row chunks for M <= binv_max_m!
@@ -8083,7 +8079,7 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
         if (!e || !e[0]) return -1;
         return (e[0] == '0') ? 0 : 1;
     }();
-    const bool prefer_fp6_gm = (dsp_head_fp4_m_env == 0);
+    const bool prefer_fp6_gm = (dsp_head_fp4_m_env != 1);
     if (c->dspark_head_fp6_lo != nullptr && prefer_fp6_gm) {
         if (M <= 16) {
             np4_dspark_lm_head_mxfp8_fp6_tc_m16_kernel<<<(kNVocabL + 63) / 64, 256, 0, c->stream>>>(

@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.30.0</h1>
+<h1 align="center">WenFeng v1.30.1</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -17,13 +17,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.30.0-10b981?style=flat-square" alt="Release v1.30.0" />
+  <img src="https://img.shields.io/badge/release-v1.30.1-10b981?style=flat-square" alt="Release v1.30.1" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
   <img src="https://img.shields.io/badge/Quality_Battery-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="Quality 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/Tests-320%2F320_PASS-3b82f6?style=flat-square" alt="320/320 Tests" />
+  <img src="https://img.shields.io/badge/Tests-321%2F321_PASS-3b82f6?style=flat-square" alt="321/321 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -31,7 +31,7 @@
 
 ## How WenFeng Works
 
-![WenFeng v1.30.0 — How It Works](assets/wenfeng_overview.jpg)
+![WenFeng v1.30.1 — How It Works](assets/wenfeng_overview.jpg)
 
 - **Boot stock Hugging Face weights directly**: Runs the unmodified **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (text, 32-layer vision, and 189 GiB conditional memory) straight from official `*.safetensors`. No offline format conversion, no Python core, no external Rust crates, and **0 GiB model disk needed on Worker nodes**.
 - **100% native lossless &amp; hardware-safe by default**: Uses `--mode lossless` with zero accuracy-degrading quantization or pruning, and locks all 4 GPUs at **`<= 2,200 MHz`** to stay cool (`52–59°C`) and crash-free under sustained load.
@@ -41,7 +41,7 @@
 
 ## Real-World Speed &amp; Reliability
 
-![WenFeng v1.30.0 — Verified Live Speed & Quality](assets/wenfeng_performance.jpg)
+![WenFeng v1.30.1 — Verified Live Speed & Quality](assets/wenfeng_performance.jpg)
 
 Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in an isolated local environment (`127.0.0.1:8199`, zero external traffic, default `--mode lossless`):
 
@@ -49,12 +49,12 @@ Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in
 |---|---:|---|
 | **Single-User Output (`C=1`, `<= 2,200 MHz`)** | **Pred `374.8` · Code `179.3` · Prose `110.4 tok/s`** | Instant `0-ULP` predicted edits (`369.8–374.8`), blazing code (`179.3` `T=0` / `129.1` `T=1.0`) and smooth prose (`104.4` mean / `110.4` peak, `97.6` Math). |
 | **Multi-User Concurrency (`ext_done=0`)** | **`C=4 211.5` · `C=8 223.1` · `C=16 309.1` · `C=32 423.7 tok/s`** | Clean zero-drop scaling up to 32 concurrent sessions (**`423.7 tok/s`** `T=0.0`, **`394.2 tok/s`** `T=1.0`, **`1,024.3 tok/s`** `C=4` predicted rewrite). |
-| **Mixed Long-Context Concurrency** | **`280K+64K+2×S`: `203.2 tok/s` · `280K+64K`: `118.9 tok/s`** | Zero `>256K` serialization (`ultra_long_dec_tick % 2` removed, `WENFENG_MAX_ULTRA_LONG_SLOTS=0` default); `360-msg` tool-agent warm TTFT **`150.2–163.0 ms`** (`144.9` dec / `127.6` e2e). |
+| **Mixed Long-Context Concurrency** | **`280K+64K+2×S`: `220.1 tok/s` · `C=4 <think>`: `203.3 tok/s`** | `v1.30.1` `binv_max_m=48` (eliminates `M_pad=128` cliff) + monotonic `C=8` survival + `15 ms` pack-wait + `0 ms` SSE pace (`280K` solo **`141.1`**, `64K <think>` **`105.0 tok/s`**, `360-msg` tool TTFT **`150.2 ms`**). |
 | **Reading Long Codebases (Cold → Warm)** | **`32K` `2.0–2.3 s` → `5 ms` · `131K` `7.7 s` · `262K` `15.8 s`** | Cold input up to **`17.0K tok/s`** (`91K` **`15,773 tok/s`**); cached `32K` replays respond in **`5 ms`** (**`465×`** faster). |
 | **Long-Context Accuracy** | **`24 / 24` recall (`16K–131K`) · `0` NaN/Inf** | Full long-context retrieval across every depth (`16K`, `32K`, `65K`, `131K`), exact native log-likelihood (`ΔNLL = 0.000000`). |
 | **4 Users × 16K Heavy Mixed Load** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion across all 4 simultaneous long-prompt streams with smooth, stall-free streaming. |
 | **Open Quality Certification (`--suite quality`)** | **`9 / 9` PASS · `3 / 3` Adversarial · `12 / 12` OCR · `-3.90 GiB` Arena** | Built-in one-command quality verification (`9/9 PASS` + `3/3` adversarial) + **`v1.30.0` Production Reality & Occam's-Razor Fixes**: **deleted `ultra_long_dec_tick % 2`** forced `>256K`/`<=256K` serialization & defaulted **`WENFENG_MAX_ULTRA_LONG_SLOTS=0`** (KV-pool-governed concurrency), **lock-minimal O(1) 4,096-entry exact-message + whole-DSML (`mode=3`) tokenization cache** (`360-msg` 120-tool-turn warm TTFT **`150.2–163.0 ms`**, `3×–4×` faster, zero mutex contention), **SMEM-quantized Exact B&B Indexer** (eliminating 6.25% BF16-vs-MXFP8 pruning error + global `iq_all` reads, fixing `M=1` 7/8-warp starvation & `C=49..64` `n_slot_grps<=128`, net **`-13` CUDA LOC**, `0` dead kernels), and **delta page-table sync on interleave boundaries**, building on `v1.29.0`'s Static Liveness Arena (`-3.90 GiB`), `CacheSlide` FP4 RoPE shift, Anthropic billing-header anti-busting, and full-endpoint `PrematureStopGuard`. Full honest `dec_tps` + `e2e_tps` production tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. |
-| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` RDMA drops · `0 MiB` swap** | `2,184–2,197 MHz` strict lock, `16/16 HCA packet_seq_err = 0`, ARM64 `FEAT_WFxT` RDMA wait, streaming L1 Engram warm-ahead + HoL preemption, `PrematureStopGuard` + hardened `CrossTurnLoopGuard` + `RunawayGuard` think-pivot, **`320/320`** unit tests PASS, **`299/299`** zero-spill CUDA kernels. |
+| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` RDMA drops · `0 MiB` swap** | `2,184–2,197 MHz` strict lock, `16/16 HCA packet_seq_err = 0`, ARM64 `FEAT_WFxT` RDMA wait, streaming L1 Engram warm-ahead + HoL preemption, `PrematureStopGuard` + hardened `CrossTurnLoopGuard` + `RunawayGuard` think-pivot, **`321/321`** unit tests PASS, **`299/299`** zero-spill CUDA kernels. |
 
 ---
 

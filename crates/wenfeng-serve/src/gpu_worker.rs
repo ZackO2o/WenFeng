@@ -2584,13 +2584,10 @@ impl StepCostCalibrator {
     }
 
     pub(crate) fn recommended_min_marginal_q16(&self, b_dec: usize, slot_k_cap: usize) -> u32 {
-        // Calibrated per-tier marginal yield floors separating low-acceptance Prose (p~0.55: stops
-        // at K=2..3 before hitting steep M=16->34 cold-MoE cliff) from high-acceptance Code
-        // (p~0.80: p^7=0.21 > 0.18, keeping full blk=7/9 chains!).
-        let base_q16: u32 = if b_dec >= 16 {
+        // Monotonic per-tier marginal yield floor: avoids the legacy C=6..15 (0.18) double-pruning
+        // cliff that starved C=8 down to K=1..2 and made C=8 slower than C=4!
+        let base_q16: u32 = if b_dec >= 6 {
             6_554  // ~0.10
-        } else if b_dec >= 6 {
-            11_796 // ~0.18
         } else {
             5_243  // ~0.08
         };
@@ -3609,7 +3606,7 @@ pub fn spawn_gpu_coordinator(
         let interactive_pack_wait_ms: u64 = std::env::var("WENFENG_INTERACTIVE_PACK_WAIT_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(120)
+            .unwrap_or(15)
             .clamp(0, 500);
         let c1_max_k: usize = 11;
         let chain2_enabled: bool = std::env::var("WENFENG_CHAIN2").as_deref() != Ok("0");
@@ -8854,7 +8851,7 @@ mod fatal_tests {
         // 3. StepCostCalibrator outlier rejection + prior-relative slope scaling + long-ctx guard
         let mut cal = StepCostCalibrator::new();
         let cold = cal.recommended_min_marginal_q16(8, 5);
-        assert_eq!(cold, 11_796);
+        assert_eq!(cold, 6_554);
         for _ in 0..8 {
             cal.observe(8, 15_000, 256);   // M=8 bucket (~15 ms)
             cal.observe(48, 16_500, 256);  // M=48 bucket (~16.5 ms -> very flat cost slope!)

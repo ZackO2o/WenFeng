@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.30.0</h1>
+<h1 align="center">WenFeng v1.30.1</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,13 +17,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.30.0-10b981?style=flat-square" alt="Release v1.30.0" />
+  <img src="https://img.shields.io/badge/release-v1.30.1-10b981?style=flat-square" alt="Release v1.30.1" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
   <img src="https://img.shields.io/badge/Open_Quality_Bench-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="Quality 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/Tests-320%2F320_PASS-3b82f6?style=flat-square" alt="320/320 Tests" />
+  <img src="https://img.shields.io/badge/Tests-321%2F321_PASS-3b82f6?style=flat-square" alt="321/321 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -31,7 +31,7 @@
 
 ## 仕組みをひと目で理解
 
-![WenFeng v1.30.0 — 仕組み](assets/wenfeng_overview.jpg)
+![WenFeng v1.30.1 — 仕組み](assets/wenfeng_overview.jpg)
 
 - **公式重みをそのまま起動**：未改変の **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`**（Vision・189 GiB Engram を含む）を Hugging Face `*.safetensors` から直接読み込み。変換不要・コア Python 不要・外部 Rust クレートゼロ、**Worker 3 ノードはローカルディスク `0 GiB`**。
 - **100% 無劣化 &amp; 安全クロック運用**：デフォルト `--mode lossless` で精度劣化ゼロ、全 4 GPU を **`<= 2,200 MHz`** に固定して低温（`52–59°C`）・無停止で安定稼働。
@@ -41,7 +41,7 @@
 
 ## 実測スピードと安定性
 
-![WenFeng v1.30.0 — 実測スピード一覧](assets/wenfeng_performance.jpg)
+![WenFeng v1.30.1 — 実測スピード一覧](assets/wenfeng_performance.jpg)
 
 **4&times; NVIDIA DGX Spark (GB10)**・**`<= 2,200 MHz` ロック**・外部トラフィック遮断のローカル環境（`127.0.0.1:8199`、`--mode lossless`）での実測値：
 
@@ -49,12 +49,12 @@
 |---|---:|---|
 | **単一ユーザー出力 (`C=1`, `<= 2,200 MHz`)** | **Pred `374.8` · Code `179.3` · Prose `110.4 tok/s`** | `0-ULP` 予測編集・高速コード生成（`179.3` `T=0` / `129.1` `T=1.0`）・滑らかな長文生成（平均 `104.4` / ピーク `110.4`）。 |
 | **マルチユーザー並列 (`ext_done=0`)** | **`C=4 211.5` · `C=8 223.1` · `C=16 309.1` · `C=32 423.7 tok/s`** | 32 並列まで安定スケール（**`423.7 tok/s`** `T=0.0`、**`394.2 tok/s`** `T=1.0`、`C=4` 予測書き換え **`1,024.3 tok/s`**）。 |
-| **長短コンテキスト混在並列** | **`280K+64K+2×短` `203.2 tok/s` · `280K+64K` `118.9 tok/s`** | `>256K` 強制直列化を撤廃（`WENFENG_MAX_ULTRA_LONG_SLOTS=0` 標準化）+ 4,096 件 O(1) DSML トークンキャッシュで `360-msg` ツール代理温 TTFT **`150.2–163.0 ms`**。 |
+| **長短コンテキスト混在並列** | **`280K+64K+2×短` `220.1 tok/s` · `C=4 <think>` `203.3 tok/s`** | `v1.30.1` `binv_max_m=48`・`C=8` 二重枝刈り解消・`15 ms` パック待機・`0 ms` SSE ペース・通常 ```` ```json ```` 即時配信（`280K` 単流 **`141.1`**、`64K <think>` **`105.0 tok/s`**）。 |
 | **長文読み込み（冷態 → キャッシュ）** | **`32K` `2.0–2.3 秒` → `5 ms` · `131K` `7.7 秒` · `262K` `15.8 秒`** | 最大 **`17.0K tok/s`** の高速読み込み。`32K` キャッシュ再利用時は **`5 ms`**（**`465×`**）で即応答。 |
 | **長文記憶 &amp; 精度** | **`16K–131K` 検索 `24/24` 全正解 · `0` NaN/Inf** | すべての深さで取りこぼしゼロ、元モデルと一致する対数尤度（`short 1.2957` / `32K 0.5546`）。 |
 | **4 人×16K 同時混合負荷** | **合計 `15.52 秒` · 最大停止 `0.57 秒`** | `100%` 完了、ストリーミングの引っかかりなし。 |
 | **オープン品質認証 (`--suite quality`)** | **`9 / 9` 合格 · `/v1/nll` `ΔNLL = 0.000000`** | 1 文字境界・ノイズ耐性・ポリシー反転・冷/温キャッシュ bit 一致・厳格 JSON・ゼロリーク Tool Call・32K 3-NIAH・厳密計算・数字スペース衛生（`glue=false`）を 1 コマンドで検証。全実測値は **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
-| **安定性 &amp; ハードウェア保護** | **Xid `0` · RDMA 欠落 `0` · Swap `0 MiB`** | `2,177–2,197 MHz` 厳格ロック、`16/16 HCA packet_seq_err = 0`、静的ライフタイムメモリ共有（クラスタ `-3.90 GiB`）、`CacheSlide` 原位 FP4 RoPE シフト、PAV 信頼度校正 + 32K Fleet SAM、Anthropic 課金ヘッダ KV 保活、全エンドポイント `PrematureStopGuard`、**`320/320`** 単体・**`299/299`** ゼロスピル CUDA 監査合格。 |
+| **安定性 &amp; ハードウェア保護** | **Xid `0` · RDMA 欠落 `0` · Swap `0 MiB`** | `2,177–2,197 MHz` 厳格ロック、`16/16 HCA packet_seq_err = 0`、静的ライフタイムメモリ共有（クラスタ `-3.90 GiB`）、`CacheSlide` 原位 FP4 RoPE シフト、PAV 信頼度校正 + 32K Fleet SAM、Anthropic 課金ヘッダ KV 保活、全エンドポイント `PrematureStopGuard`、**`321/321`** 単体・**`299/299`** ゼロスピル CUDA 監査合格。 |
 
 ---
 

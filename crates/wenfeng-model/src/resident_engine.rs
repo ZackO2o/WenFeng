@@ -4700,14 +4700,14 @@ impl ResidentClusterEngine {
             }
 
             // Analytical MoE Marginal-Cost Survival Pruning across C=2..C=32:
-            // Keeps `j >= 2` floor and gentler `0.10` threshold for C=2..C=5 (avoids double-pruning C4
-            // down to K=1.4..1.9!) while cutting dead tail rows at C>=6 (0-ULP lossless!).
+            // Keeps `j >= 2` floor through C=12 and gentle monotonic thresholds so C=8 (b=6..15)
+            // never gets double-pruned down to K=1..2 (0-ULP lossless!).
             let is_sampled = inv_temps.map(|its| its.iter().any(|&v| v > 0.0)).unwrap_or(false);
-            let surv_min_j: usize = if b <= 5 { 2 } else { 1 };
+            let surv_min_j: usize = if b <= 12 { 2 } else { 1 };
             let surv_tau: f32 = if b >= 16 {
-                if is_sampled { 0.22 } else { 0.11 }
+                if is_sampled { 0.18 } else { 0.11 }
             } else if b >= 6 {
-                if is_sampled { 0.24 } else { 0.20 }
+                if is_sampled { 0.17 } else { 0.11 }
             } else {
                 if is_sampled { 0.16 } else { 0.10 }
             };

@@ -1143,16 +1143,45 @@ impl StreamToolParser {
                                 self.push_non_buffering(&rest, watch_json, emit_text, emit_calls);
                             }
                             return;
-                        } else if jpos > 0 {
-                            // Unclosed JSON block after leading prose: flush the prefix immediately
-                            // and realign the JSON block at offset 0 so buffering stays bounded.
-                            let pre = strip_leading_dsml_closing_wrappers(&self.tool_buf[..jpos]);
-                            if !pre.is_empty() {
-                                emit_text.push_str(pre);
+                        } else {
+                            // Early-release ordinary Markdown ```json code blocks so streaming never
+                            // freezes for 3-10s waiting for closing ``` when the first >=96 body bytes
+                            // contain none of the tool-call schema keys!
+                            let early_non_tool_fence = if jslice.starts_with("```json") {
+                                if let Some(nl) = jslice.find('\n') {
+                                    let body = &jslice[nl + 1..];
+                                    body.len() >= 96
+                                        && !body.contains("\"tool_calls\"")
+                                        && !body.contains("\"name\"")
+                                        && !body.contains("\"function\"")
+                                        && !body.contains("\"arguments\"")
+                                        && !body.contains("\"parameters\"")
+                                        && !body.contains("\"calls\"")
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if early_non_tool_fence {
+                                let all = std::mem::take(&mut self.tool_buf);
+                                emit_text.push_str(strip_leading_dsml_closing_wrappers(&all));
+                                self.scan_pos = 0;
+                                self.dsml_gate = 0;
+                                self.buffering_tools = false;
+                                return;
                             }
-                            self.tool_buf.drain(..jpos);
-                            self.scan_pos = 0;
-                            self.dsml_gate = 0;
+                            if jpos > 0 {
+                                // Unclosed JSON block after leading prose: flush the prefix immediately
+                                // and realign the JSON block at offset 0 so buffering stays bounded.
+                                let pre = strip_leading_dsml_closing_wrappers(&self.tool_buf[..jpos]);
+                                if !pre.is_empty() {
+                                    emit_text.push_str(pre);
+                                }
+                                self.tool_buf.drain(..jpos);
+                                self.scan_pos = 0;
+                                self.dsml_gate = 0;
+                            }
                         }
                     }
                 }
@@ -1955,6 +1984,30 @@ mod tests {
         let (tf, cf) = p.finish();
         assert!(tf.is_empty());
         assert!(cf.is_empty());
+    }
+
+    #[test]
+    fn test_stream_tool_parser_large_non_tool_json_fence_streams_before_close() {
+        let mut p = StreamToolParser::new(true, vec!["get_weather".into()]);
+        let mut emitted = String::new();
+        let (t0, c0) = p.push_content("Example:\n```json\n");
+        emitted.push_str(&t0);
+        assert!(c0.is_empty());
+        let body = "{\"status\":\"ok\",\"cluster_nodes\":4,\"memory_available_mib\":29000,\"throughput_tps\":402.6,\"cache_hit_pct\":99.4}\n";
+        let (t1, c1) = p.push_content(body);
+        emitted.push_str(&t1);
+        assert!(c1.is_empty());
+        assert!(
+            emitted.contains("\"memory_available_mib\":29000"),
+            "ordinary ```json code blocks must release immediately once >=96 non-tool bytes arrive, without waiting for closing ```"
+        );
+        let (t2, c2) = p.push_content("```");
+        emitted.push_str(&t2);
+        assert!(c2.is_empty());
+        let (tf, cf) = p.finish();
+        emitted.push_str(&tf);
+        assert!(cf.is_empty());
+        assert_eq!(emitted, format!("Example:\n```json\n{body}```"));
     }
 
     #[test]

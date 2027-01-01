@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.30.0</h1>
+<h1 align="center">WenFeng v1.30.1</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,13 +17,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.30.0-10b981?style=flat-square" alt="Release v1.30.0" />
+  <img src="https://img.shields.io/badge/release-v1.30.1-10b981?style=flat-square" alt="Release v1.30.1" />
   <img src="https://img.shields.io/badge/精度模式-100%25_原生无损-059669?style=flat-square" alt="100% 原生无损" />
   <img src="https://img.shields.io/badge/硬件安全-%E2%89%A4_2%2C200_MHz_锁频-14b8a6?style=flat-square" alt="安全锁频" />
   <img src="https://img.shields.io/badge/实测解码-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
   <img src="https://img.shields.io/badge/开放质量与视觉-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="质量 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/无审查_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="无审查权重 DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/测试-320%2F320_PASS-3b82f6?style=flat-square" alt="320/320 通过" />
+  <img src="https://img.shields.io/badge/测试-321%2F321_PASS-3b82f6?style=flat-square" alt="321/321 通过" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -31,7 +31,7 @@
 
 ## 工作原理一目了然
 
-![WenFeng v1.30.0 — 架构与工作原理](assets/wenfeng_overview.jpg)
+![WenFeng v1.30.1 — 架构与工作原理](assets/wenfeng_overview.jpg)
 
 - **下载官方模型直接跑**：直读未改动的 **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** 官方 Hugging Face `*.safetensors`（含 32 层视觉塔与 189 GiB 条件记忆表）。无需离线转格式、内核不依赖 Python、零外部 Rust 第三方包，且 **3 台 Worker 节点只需 `0 GiB` 本地硬盘**。
 - **默认 100% 原生无损 + 硬件安全锁频**：默认 `--mode lossless`（不做降精度量化或剪枝），四机锁定 **`<= 2,200 MHz`**，满载温度仅 **`52–59°C`**，长期运行稳健不炸卡。
@@ -41,7 +41,7 @@
 
 ## 真实使用速度与稳定性
 
-![WenFeng v1.30.0 — 实测速度与质量一览](assets/wenfeng_performance.jpg)
+![WenFeng v1.30.1 — 实测速度与质量一览](assets/wenfeng_performance.jpg)
 
 以下数据在 **4 台 NVIDIA DGX Spark (GB10)**、安全锁频 **`<= 2,200 MHz`**、本地零外部干扰环境（`127.0.0.1:8199`，默认 `--mode lossless`）下实测所得：
 
@@ -49,12 +49,12 @@
 |---|---:|---|
 | **单人打字输出（`C=1`，`<= 2,200 MHz`）** | **预测 `374.8` · 代码 `179.3` · 长文 `110.4 tok/s`** | `0-ULP` 预测改写秒出（`369.8–374.8`），代码极速输出（`179.3` `T=0` / `129.1` `T=1.0`），长文流畅（均 `104.4` / 峰 `110.4`，数学 `97.6`）。 |
 | **团队多人并发（`ext_done=0` 零干扰）** | **`C=4 211.5` · `C=8 223.1` · `C=16 309.1` · `C=32 423.7 tok/s`** | 32 路并发无掉线高吞吐（**`423.7 tok/s`** `T=0.0`、**`394.2 tok/s`** `T=1.0`，`C=4` 预测重写达 **`1,024.3 tok/s`**）。 |
-| **长短上下文混合并发** | **`280K+64K+2×短`: `203.2 tok/s` · `280K+64K`: `118.9 tok/s`** | 删除 `ultra_long_dec_tick % 2` 强制串行并默认 `WENFENG_MAX_ULTRA_LONG_SLOTS=0`；`360-msg` 120 轮工具代理热 TTFT 仅 **`150.2–163.0 ms`**（Decode `144.9` / E2E `127.6`）。 |
+| **长短上下文混合并发** | **`280K+64K+2×短`: `220.1 tok/s` · `C=4 <think>`: `203.3 tok/s`** | `v1.30.1` `binv_max_m=48` 消除 `M_pad=128` 悬崖 + 解除 `C=8` 误杀 + `15 ms` 打包与 `0 ms` 限速 + 普通 ```` ```json ```` 即时吐流（`280K` 单流 **`141.1`**、`64K <think>` **`105.0 tok/s`**、`360-msg` 工具 TTFT **`150.2 ms`**）。 |
 | **读长代码库 / 长文档（冷 → 热）** | **`32K` `2.0–2.3 秒` → `5 ms` · `131K` `7.7 秒` · `262K` `15.8 秒`** | 冷读高达 **`17.0K tok/s`**（`91K` **`15,773 tok/s`**）；`32K` 缓存命中仅 **`5 ms`**（**`465×`** 加速）。 |
 | **长上下文准确度与记忆力** | **`16K–131K` 捞针 `24/24` 全中 · `0` 异常值** | 长文多跳检索 100% 精准命中，短文/32K 对数似然与原版完全一致（`ΔNLL = 0.000000`）。 |
 | **4 人同时发 16K 长文并回复** | **总耗时 `15.52 秒` · 最大停顿 `0.57 秒`** | 4 路重负载并发 `100%` 完整输出，流式体验顺滑无长卡顿。 |
 | **开放质量基准认证（`--suite quality`）** | **`9 / 9` 全过 · `3 / 3` 对抗 · `12 / 12` OCR · `-3.90 GiB` 显存复用** | 内置一键 9 项开放质量自检 + 3 项对抗测试 + **`v1.30.0` 生产真实负载治本修复与去臃肿精简**：**删除 `ultra_long_dec_tick % 2` 强制分时串行**、**默认 `WENFENG_MAX_ULTRA_LONG_SLOTS=0`**（由 KV 池真实水位调控 `>256K` 并发）、**锁外哈希 + `Arc` 零锁克隆 + `O(1)` 环形淘汰的 4,096 条精确消息与整段 DSML（`mode=3`）分词缓存**（`360-msg` 工具调用代理热 TTFT 从 `450–668 ms` 降至 **`150.2–163.0 ms`**，提速 `3×–4×`）、**SMEM 量化 Exact B&B 索引器**（直接复用 `S.smQ`/`S.smSFQ` 彻底消除 BF16-vs-MXFP8 6.25% 剪枝偏差与全局 `iq_all` 读取，修复 `M=1` 长文 7/8 Warp 闲置与 `C=49..64` `n_slot_grps<=128`，CUDA 净减 `13` 行、0 死内核），以及**交织边界增量页表同步**。完整透明的 `dec_tps` + `e2e_tps` 真实生产实测表见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
-| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` RDMA 丢包 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,197 MHz`、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT` 节能等待、流式 L1 Engram 预取与队头抢占、`PrematureStopGuard` + 长任务防误杀 `CrossTurnLoopGuard` + `RunawayGuard` 思考软收束、**`320/320`** 单测与 **`299/299`** CUDA 零溢出全过。 |
+| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` RDMA 丢包 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,197 MHz`、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT` 节能等待、流式 L1 Engram 预取与队头抢占、`PrematureStopGuard` + 长任务防误杀 `CrossTurnLoopGuard` + `RunawayGuard` 思考软收束、**`321/321`** 单测与 **`299/299`** CUDA 零溢出全过。 |
 
 ---
 
