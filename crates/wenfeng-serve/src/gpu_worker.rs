@@ -2316,6 +2316,14 @@ fn maybe_soft_pivot_reasoning_loop(
     json_vocab: &JsonVocabTable,
     metrics: &ServerMetrics,
 ) -> bool {
+    if j.force_close_think_next {
+        j.force_close_think_next = false;
+        if j.lease.in_thinking() {
+            *tok = wenfeng_guard::TOKEN_THINK_END;
+            j.lease.force_exit_thinking(metrics);
+            return true;
+        }
+    }
     if !j.loop_guard || !j.lease.in_thinking() || *tok == wenfeng_guard::TOKEN_THINK_END || *tok == TOKEN_EOS {
         return false;
     }
@@ -2345,6 +2353,38 @@ fn maybe_soft_pivot_reasoning_loop(
         return true;
     }
     false
+}
+
+/// Handles a `RunawayDetector` hit without abruptly killing a request that is still inside `<think>`:
+/// - If still in `<think>` (first time per request, with remaining token budget), schedules an immediate
+///   in-place `</think>` soft-pivot on the next token and resets `RunawayDetector` so the model exits
+///   thinking cleanly and emits its answer / tool call instead of an empty `out=0, tc=0` abort.
+/// - If already in the answer phase (or after a thinking pivot already occurred), terminates cleanly.
+/// Returns `true` iff the request must be terminated now (`LoopDetected`).
+fn handle_runaway_or_pivot_think(j: &mut ActiveJob, metrics: &ServerMetrics, phase: &str) -> bool {
+    if j.lease.in_thinking()
+        && !j.runaway_pivoted_think
+        && !j.ignore_eos
+        && j.decoded + 4 < j.max_tokens
+    {
+        j.runaway_pivoted_think = true;
+        j.force_close_think_next = true;
+        j.runaway = RunawayDetector::default();
+        eprintln!(
+            "[WenFeng RunawayGuard] slot={} pos={}: thinking-phase loop ({phase}) -> soft-pivoting to </think> instead of empty abort",
+            j.slot_id,
+            j.history.len()
+        );
+        return false;
+    }
+    metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
+    metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
+    eprintln!(
+        "[WenFeng RunawayGuard] slot={} pos={}: terminating looping {phase}",
+        j.slot_id,
+        j.history.len()
+    );
+    true
 }
 
 /// Surgical per-request numerical fault isolation: if any decode/prefill/spec path emits an out-of-range
@@ -2607,6 +2647,9 @@ struct ActiveJob {
     pivot_mask: Option<ToolPivotMask>,
     force_masked_next_step: bool,
     need_nonempty_after_think: bool,
+    post_think_ws_steps: u8,
+    force_close_think_next: bool,
+    runaway_pivoted_think: bool,
     prefill_only_state: bool,
     exact_replay_snap_id: Option<i32>,
     ready_to_decode: bool,
@@ -2757,9 +2800,32 @@ impl ActiveJob {
             && self.decoded + 2 < self.max_tokens
         {
             self.need_nonempty_after_think = true;
+            self.post_think_ws_steps = 0;
             return true;
         }
         false
+    }
+
+    #[inline]
+    fn should_rewrite_thinking_eos_to_think_end(&self, was_thinking: bool, tok: i32) -> bool {
+        was_thinking && tok == TOKEN_EOS && !self.ignore_eos && self.decoded + 2 < self.max_tokens
+    }
+
+    #[inline]
+    fn consume_post_think_token(&mut self, was_thinking: bool, tok: i32, json_vocab: &JsonVocabTable) {
+        if !was_thinking && tok != TOKEN_EOS && self.need_nonempty_after_think {
+            let has_non_ws = json_vocab
+                .tok_bytes
+                .get(tok as usize)
+                .map(|b| b.iter().any(|c| !c.is_ascii_whitespace()))
+                .unwrap_or(true);
+            if has_non_ws || self.post_think_ws_steps >= 3 {
+                self.need_nonempty_after_think = false;
+                self.post_think_ws_steps = 0;
+            } else {
+                self.post_think_ws_steps = self.post_think_ws_steps.saturating_add(1);
+            }
+        }
     }
 
     #[inline]
@@ -4709,7 +4775,7 @@ pub fn spawn_gpu_coordinator(
                                                     None
                                                 };
                                                 let was_thinking = j.lease.in_thinking();
-                                                if was_thinking && tok == TOKEN_EOS && j.has_pending_pivot_prefix() {
+                                                if j.should_rewrite_thinking_eos_to_think_end(was_thinking, tok) {
                                                     tok = wenfeng_guard::TOKEN_THINK_END;
                                                 }
                                                 let trig = j.lease.filter_committed_token(&mut tok, &metrics);
@@ -4847,10 +4913,10 @@ pub fn spawn_gpu_coordinator(
                                                     j.observe_shield_token(t, &shield_vocab);
                                                     j.history.push(t);
                                                 }
-                                                if j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
-                                                    metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
-                                                    metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
-                                                    eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping spec generation", j.slot_id, j.history.len());
+                                                if j.loop_guard
+                                                    && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, emitted.len(), emitted.len() > k_draft && k_draft >= 8)
+                                                    && handle_runaway_or_pivot_think(j, &metrics, "spec generation")
+                                                {
                                                     let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                                                     j.log_spec_stats(spec_stats_on);
                                                     active.remove(idx);
@@ -5317,7 +5383,7 @@ pub fn spawn_gpu_coordinator(
                                                 }
                                                 let mut tok = raw_y;
                                                 let was_thinking = j.lease.in_thinking();
-                                                if was_thinking && tok == TOKEN_EOS && j.has_pending_pivot_prefix() {
+                                                if j.should_rewrite_thinking_eos_to_think_end(was_thinking, tok) {
                                                     tok = wenfeng_guard::TOKEN_THINK_END;
                                                 }
                                                 let trig = j.lease.filter_committed_token(&mut tok, &metrics);
@@ -5441,10 +5507,10 @@ pub fn spawn_gpu_coordinator(
                                                     j.observe_shield_token(t, &shield_vocab);
                                                     j.history.push(t);
                                                 }
-                                                if j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, emitted.len(), emitted.len() > k_draft && k_draft >= 8) {
-                                                    metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
-                                                    metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
-                                                    eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping multi-spec generation", j.slot_id, j.history.len());
+                                                if j.loop_guard
+                                                    && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, emitted.len(), emitted.len() > k_draft && k_draft >= 8)
+                                                    && handle_runaway_or_pivot_think(j, &metrics, "multi-spec generation")
+                                                {
                                                     let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                                                     j.log_spec_stats(spec_stats_on);
                                                     finished_indices.push(idx);
@@ -5521,8 +5587,14 @@ pub fn spawn_gpu_coordinator(
                                 finished.push(idx);
                                 continue;
                             }
+                            let was_thinking = j.lease.in_thinking();
+                            if j.should_rewrite_thinking_eos_to_think_end(was_thinking, tok) {
+                                tok = wenfeng_guard::TOKEN_THINK_END;
+                            }
                             let trig = j.lease.filter_committed_token(&mut tok, &metrics);
+                            let _ = maybe_soft_pivot_reasoning_loop(j, &mut tok, &json_vocab, &metrics);
                             j.observe_shield_token(tok, &shield_vocab);
+                            j.arm_nonempty_after_think_if_exited(was_thinking);
                             if !j.ignore_eos && tok == TOKEN_EOS {
                                 let is_loop = j.loop_guard && trig == GuardTrigger::LoopDetected;
                                 if !is_loop {
@@ -5544,12 +5616,11 @@ pub fn spawn_gpu_coordinator(
                                 let committed_kv = j.history.len();
                                 j.decoded += 1;
                                 j.history.push(tok);
-                                let hit_loop = j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, 1, false);
+                                let hit_loop = j.loop_guard
+                                    && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, 1, false)
+                                    && handle_runaway_or_pivot_think(j, &metrics, "decode");
                                 if j.decoded >= j.max_tokens || hit_loop {
                                     if hit_loop {
-                                        metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
-                                        metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
-                                        eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping decode", j.slot_id, j.history.len());
                                         let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                                     } else {
                                         commit_post_decode_prefix(j, committed_kv, &mut engine, &kv_pool);
@@ -5715,7 +5786,11 @@ fn run_batched_masked_decode_step(
                     continue;
                 }
                 let was_thinking = j.lease.in_thinking();
+                if j.should_rewrite_thinking_eos_to_think_end(was_thinking, tok) {
+                    tok = wenfeng_guard::TOKEN_THINK_END;
+                }
                 let trig = j.lease.filter_committed_token(&mut tok, metrics);
+                let _ = maybe_soft_pivot_reasoning_loop(j, &mut tok, json_vocab, metrics);
                 j.observe_shield_token(tok, shield_vocab);
                 if let Some(ref mut fsm) = j.json_fsm {
                     fsm.advance_committed(tok, json_vocab);
@@ -5725,7 +5800,7 @@ fn run_batched_masked_decode_step(
                     pm.advance_committed(tok, in_t_after);
                 }
                 if !was_thinking && tok != TOKEN_EOS {
-                    j.need_nonempty_after_think = false;
+                    j.consume_post_think_token(was_thinking, tok, json_vocab);
                 } else {
                     j.arm_nonempty_after_think_if_exited(was_thinking);
                 }
@@ -5750,12 +5825,11 @@ fn run_batched_masked_decode_step(
                     let committed_kv = j.history.len();
                     j.decoded += 1;
                     j.history.push(tok);
-                    let hit_loop = j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, 1, false);
+                    let hit_loop = j.loop_guard
+                        && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, 1, false)
+                        && handle_runaway_or_pivot_think(j, metrics, "batched-masked decode");
                     if j.decoded >= j.max_tokens || hit_loop {
                         if hit_loop {
-                            metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
-                            metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
-                            eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping batched-masked decode", j.slot_id, j.history.len());
                             let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                         } else {
                             if let Some(pool) = kv_pool {
@@ -6079,10 +6153,17 @@ fn run_interleave_boundary_step(
                 }
                 let mut tok = raw_y;
                 let was_thinking = j.lease.in_thinking();
-                if was_thinking && tok == TOKEN_EOS && j.has_pending_pivot_prefix() {
+                if j.should_rewrite_thinking_eos_to_think_end(was_thinking, tok) {
                     tok = wenfeng_guard::TOKEN_THINK_END;
                 }
                 j.lease.filter_committed_token(&mut tok, metrics);
+                if j.force_close_think_next {
+                    j.force_close_think_next = false;
+                    if j.lease.in_thinking() {
+                        tok = wenfeng_guard::TOKEN_THINK_END;
+                        j.lease.force_exit_thinking(metrics);
+                    }
+                }
                 if !j.ignore_eos && tok == TOKEN_EOS {
                     finished = true;
                     break;
@@ -6126,10 +6207,10 @@ fn run_interleave_boundary_step(
                     j.history.push(t);
                 }
                 let full_wide = emitted.len() > k_draft;
-                if j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, emitted.len(), full_wide) {
-                    metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
-                    metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping interleave spec generation", j.slot_id, j.history.len());
+                if j.loop_guard
+                    && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, emitted.len(), full_wide)
+                    && handle_runaway_or_pivot_think(j, metrics, "interleave spec generation")
+                {
                     finished = true;
                 }
             }
@@ -6188,8 +6269,20 @@ fn run_interleave_boundary_step(
                 finished.push(idx);
                 continue;
             }
+            let was_thinking = j.lease.in_thinking();
+            if j.should_rewrite_thinking_eos_to_think_end(was_thinking, tok) {
+                tok = wenfeng_guard::TOKEN_THINK_END;
+            }
             j.lease.filter_committed_token(&mut tok, metrics);
+            if j.force_close_think_next {
+                j.force_close_think_next = false;
+                if j.lease.in_thinking() {
+                    tok = wenfeng_guard::TOKEN_THINK_END;
+                    j.lease.force_exit_thinking(metrics);
+                }
+            }
             j.observe_shield_token(tok, shield_vocab);
+            j.arm_nonempty_after_think_if_exited(was_thinking);
             if !j.ignore_eos && tok == TOKEN_EOS {
                 let _ = j.out_tx.send(GpuTokenEvent::Done);
                 finished.push(idx);
@@ -6198,15 +6291,12 @@ fn run_interleave_boundary_step(
             } else {
                 j.decoded += 1;
                 j.history.push(tok);
-                if j.decoded >= j.max_tokens
-                    || (j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, 1, false))
-                {
-                    if j.decoded < j.max_tokens {
-                        metrics.guard_loop_triggers.fetch_add(1, Ordering::Relaxed);
-                        metrics.guard_loop_triggers_runaway.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping interleave decode", j.slot_id, j.history.len());
-                    }
-                    let _ = j.out_tx.send(GpuTokenEvent::Done);
+                let hit_loop = j.loop_guard
+                    && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, 1, false)
+                    && handle_runaway_or_pivot_think(j, metrics, "interleave decode");
+                if j.decoded >= j.max_tokens || hit_loop {
+                    let ev = if hit_loop { GpuTokenEvent::LoopDetected } else { GpuTokenEvent::Done };
+                    let _ = j.out_tx.send(ev);
                     finished.push(idx);
                 } else {
                     let asalt = j.alias_salt();
@@ -6611,6 +6701,9 @@ fn accept_job(
         pivot_mask: job.pivot_mask,
         force_masked_next_step: false,
         need_nonempty_after_think: false,
+        post_think_ws_steps: 0,
+        force_close_think_next: false,
+        runaway_pivoted_think: false,
         prefill_only_state: job.prefill_only_state,
         exact_replay_snap_id,
         ready_to_decode: false,
@@ -7052,6 +7145,9 @@ mod pld_tests {
             pivot_mask: None,
             force_masked_next_step: false,
         need_nonempty_after_think: false,
+        post_think_ws_steps: 0,
+        force_close_think_next: false,
+        runaway_pivoted_think: false,
             prefill_only_state: false,
             exact_replay_snap_id: None,
             ready_to_decode: false,
@@ -7312,6 +7408,9 @@ mod pld_tests {
                 pivot_mask: None,
                 force_masked_next_step: false,
         need_nonempty_after_think: false,
+        post_think_ws_steps: 0,
+        force_close_think_next: false,
+        runaway_pivoted_think: false,
                 prefill_only_state: false,
                 exact_replay_snap_id: None,
                 ready_to_decode: false,
@@ -7853,5 +7952,144 @@ mod fatal_tests {
         // Plain prose / YAML without >= 3 numeric gutters must not be altered.
         let yaml = "host: localhost\nport: 8080\nmode: lossless\n";
         assert!(strip_line_number_gutters(yaml).is_none());
+    }
+
+    #[test]
+    fn test_runaway_in_thinking_pivots_and_nonempty_waits_past_whitespace() {
+        use super::{
+            handle_runaway_or_pivot_think, maybe_soft_pivot_reasoning_loop, ActiveJob,
+            GpuTokenEvent, JsonVocabTable, PldIndex, RunawayDetector,
+        };
+        use crate::scheduler::{BatchScheduler, PluginBinding, SamplingParams, ServerConfig, ServerMetrics};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{mpsc, Arc};
+        use std::time::Instant;
+        use wenfeng_guard::{ThinkingGuardConfig, TOKEN_EOS, TOKEN_THINK_END};
+        use wenfeng_model::resident_engine::SlotSampleCfg;
+
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 256;
+        let sched = BatchScheduler::new(cfg);
+        let params = SamplingParams::normalized(
+            0.0,
+            1.0,
+            0,
+            None,
+            128,
+            true,
+            None,
+            None,
+            Vec::new(),
+            &ThinkingGuardConfig::default(),
+        );
+        let prompt = vec![100, 101, 102, 103];
+        let lease = sched.acquire_slot(&params, &prompt).unwrap();
+        assert!(lease.in_thinking(), "thinking=true request must start inside <think>");
+        let slot_id = lease.slot_id as i32;
+        let pt = lease.snapshot_page_tables();
+        let (tx, _rx) = mpsc::channel::<GpuTokenEvent>();
+        let mut job = ActiveJob {
+            lease,
+            slot_id,
+            history: prompt.clone(),
+            vision_spans: Vec::new(),
+            pending_vision_images: std::collections::VecDeque::new(),
+            prefill_cursor: 0,
+            prompt_len: prompt.len(),
+            prefix_target: 0,
+            readonly_kv_end: 0,
+            fork_snap_pos: 0,
+            bridge_start_pos: 0,
+            reattach_checked: false,
+            synced_pt_lens: [pt[0].len(), pt[1].len(), pt[2].len(), pt[3].len()],
+            decoded: 20,
+            max_tokens: 128,
+            sample_cfg: SlotSampleCfg::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            out_tx: tx,
+            json_fsm: None,
+            pivot_mask: None,
+            force_masked_next_step: false,
+            need_nonempty_after_think: false,
+            post_think_ws_steps: 0,
+            force_close_think_next: false,
+            runaway_pivoted_think: false,
+            prefill_only_state: false,
+            exact_replay_snap_id: None,
+            ready_to_decode: true,
+            pending_next_tok: 42,
+            last_spec_full_acc: false,
+            ngram_skip_cooldown: 0,
+            verbatim_streak: 0,
+            acc_ema: 3.5,
+            pld: PldIndex::new(),
+            last_prefill_progress: Instant::now(),
+            srtf_wait_turns: 0,
+            donor_leader_slot: None,
+            donor_target_pos: 0,
+            donor_waited_since: None,
+            plugin: PluginBinding::default(),
+            has_tools: true,
+            ignore_eos: false,
+            sys_prefix_split_pos: 0,
+            priority: crate::swarm_ctrl::RequestPriority::Interactive,
+            loop_guard: true,
+            glp_shield_in_tag: false,
+            glp_json_depth: 0,
+            glp_in_svg: false,
+            glp_svg_prev_lt: 0,
+            runaway: RunawayDetector::default(),
+            t_accept: Instant::now(),
+            t_first_tok: None,
+            init_start_pos: 0,
+            stat_steps: 0,
+            stat_toks: 0,
+            stat_m_sum: 0,
+            stat_dsp_us: 0,
+            stat_ver_us: 0,
+            stat_pld: 0,
+            stat_lt512_steps: 0,
+            stat_lt512_toks: 0,
+            stat_lt512_us: 0,
+            stat_ge512_steps: 0,
+            stat_ge512_toks: 0,
+            stat_ge512_us: 0,
+        };
+
+        let metrics = ServerMetrics::default();
+        let mut pieces = vec!["a"; 128_826];
+        pieces[10] = "\n\n";
+        pieces[11] = "   ";
+        pieces[12] = "Hello";
+        pieces[TOKEN_EOS as usize] = "</s>";
+        pieces[TOKEN_THINK_END as usize] = "</think>";
+        let vocab = JsonVocabTable::from_pieces(&pieces);
+
+        // 1. Premature EOS inside <think> on a normal/stabilize turn must rewrite to </think>.
+        assert!(job.should_rewrite_thinking_eos_to_think_end(true, TOKEN_EOS));
+        assert!(!job.should_rewrite_thinking_eos_to_think_end(false, TOKEN_EOS));
+
+        // 2. RunawayDetector firing inside <think> must soft-pivot to </think> instead of empty abort!
+        assert!(!handle_runaway_or_pivot_think(&mut job, &metrics, "unit_test"));
+        assert!(job.force_close_think_next);
+        assert!(job.runaway_pivoted_think);
+        let mut tok = 42i32;
+        assert!(maybe_soft_pivot_reasoning_loop(&mut job, &mut tok, &vocab, &metrics));
+        assert_eq!(tok, TOKEN_THINK_END);
+        assert!(!job.lease.in_thinking());
+        assert!(job.arm_nonempty_after_think_if_exited(true));
+        assert!(job.need_nonempty_after_think);
+
+        // 3. Whitespace tokens (`\n\n`, `   `) right after </think> must NOT disarm non-empty guard!
+        job.consume_post_think_token(false, 10, &vocab);
+        assert!(job.need_nonempty_after_think, "newline must not clear non-empty guard");
+        job.consume_post_think_token(false, 11, &vocab);
+        assert!(job.need_nonempty_after_think, "spaces must not clear non-empty guard");
+        job.consume_post_think_token(false, 12, &vocab);
+        assert!(!job.need_nonempty_after_think, "visible token must clear non-empty guard");
+
+        // 4. Answer-phase runaway after exiting <think> MUST still terminate cleanly!
+        assert!(handle_runaway_or_pivot_think(&mut job, &metrics, "unit_test"));
     }
 }
