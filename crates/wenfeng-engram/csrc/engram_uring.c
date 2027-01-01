@@ -334,7 +334,7 @@ struct WenfengEngramReader {
     uint32_t* cache_ghost[2];  /* [n_sets * 8]; 8-entry FIFO ghost ring per set */
     uint8_t*  cache_hands[2];  /* [n_sets * 3]; [small_hand(0..1), main_hand(0..5), ghost_hand(0..7)] */
     uint8_t*  cache_data[2];   /* [n_sets * 8 * 264] */
-    volatile uint8_t cache_locks[ENGRAM_CACHE_LOCK_STRIPES];
+    struct { volatile uint8_t v; uint8_t pad[63]; } cache_locks[ENGRAM_CACHE_LOCK_STRIPES];
     /* Full RAM-resident bit-exact 3-bit differential UE8M0 scale table:
      * 1 uint32_t per 8-scale row (base_min:8 | 8x3-bit deltas:24) = 1.43 GiB x 2 = 2.86 GiB (2x smaller!)
      * Automatically falls back to 64 MiB scale-page cache if any row has span > 7 -> 100% bit-exact! */
@@ -402,7 +402,7 @@ static void engram_init_row_cache(WenfengEngramReader* r, int default_bits) {
     } else if (emib && emib[0]) {
         /* Convert total desired Engram RAM budget (MiB) into row-cache bits after scale tables. */
         int total_mib = atoi(emib);
-        int scale_mib = r->full_scale_enabled ? 5860 : 64;
+        int scale_mib = r->full_scale_enabled ? 2930 : 64;
         int row_mib = total_mib - scale_mib;
         if (row_mib >= 64) {
             /* 2 layers * (1<<bits) * ~273 bytes ≈ (546 << bits) / 1048576 MiB */
@@ -426,8 +426,8 @@ static void engram_init_row_cache(WenfengEngramReader* r, int default_bits) {
             uint8_t*  mptr = (uint8_t*)calloc((size_t)slots, 1);
             uint32_t* gptr = (uint32_t*)malloc((size_t)(slots * sizeof(uint32_t)));
             uint8_t*  hptr = (uint8_t*)calloc((size_t)(n_sets * 3ULL), 1);
-            if (tptr && mptr && gptr && hptr && posix_memalign(&dptr, 4096, data_bytes) == 0) {
-                madvise(dptr, data_bytes, MADV_NOHUGEPAGE);
+            if (tptr && mptr && gptr && hptr && posix_memalign(&dptr, 2ULL * 1024ULL * 1024ULL, data_bytes) == 0) {
+                madvise(dptr, data_bytes, MADV_HUGEPAGE);
                 memset(tptr, 0xFF, (size_t)(slots * sizeof(uint32_t)));
                 memset(gptr, 0xFF, (size_t)(slots * sizeof(uint32_t)));
                 /* Leave dptr untouched so Linux demand-faults pages lazily only on cache misses. */
@@ -568,7 +568,7 @@ static inline void engram_cache_insert_locked(
     const size_t set = engram_set_hash(g, r->cache_set_mask);
     const size_t base = set << 3;
     const uint32_t key = (uint32_t)g;
-    volatile uint8_t* lk = &r->cache_locks[set & (ENGRAM_CACHE_LOCK_STRIPES - 1)];
+    volatile uint8_t* lk = &r->cache_locks[set & (ENGRAM_CACHE_LOCK_STRIPES - 1)].v;
     while (__atomic_test_and_set(lk, __ATOMIC_ACQUIRE)) {
         engram_cpu_relax();
     }

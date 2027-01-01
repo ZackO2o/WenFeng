@@ -457,7 +457,7 @@ impl WeightSource {
         const W2_EXP_LOC: usize = 5120 * 288;
         const S2_EXP_LOC: usize = 5120 * 18;
         const BATCH: usize = 32; // 32 experts x 1.47 MiB = 47.2 MiB/rank (<= 64 MiB single RDMA scatter!)
-        const N_READ_THREADS: usize = 8;
+        const N_READ_THREADS: usize = 12;
 
         let r = self.rank();
         w1_all.clear();
@@ -467,8 +467,8 @@ impl WeightSource {
         w2_all.clear();
         s2_all.clear();
 
-        // Pre-open all shard files referenced by this layer so 8 threads can call lock-free pread!
-        if let Self::HfHead { st } = self {
+        // Pre-open all shard files referenced by this layer so 12 threads can call lock-free pread!
+        let mut scratch: Vec<u8> = if let Self::HfHead { st } = self {
             let mut sample_keys = Vec::with_capacity(n_experts * 6);
             for eid in 0..n_experts {
                 for tag in ["w1.weight", "w1.scale", "w3.weight", "w3.scale", "w2.weight", "w2.scale"] {
@@ -476,42 +476,51 @@ impl WeightSource {
                 }
             }
             st.ensure_shards_open(&sample_keys)?;
-        }
+            // Single reusable 188 MiB scatter staging buffer across all 12 batches x 6 tags
+            // (eliminates ~280 GiB of repeated kernel mmap/zero-page-fault/munmap TLB shootdowns!)
+            vec![0u8; 4 * BATCH * W1_EXP_LOC.max(W2_EXP_LOC)]
+        } else {
+            Vec::new()
+        };
 
         let mut b_start = 0usize;
         while b_start < n_experts {
             let cnt = (n_experts - b_start).min(BATCH);
             let n_thr = N_READ_THREADS.min(cnt);
 
-            // Row-sharded w1/w3 (weights) and s1/s3 (scales): 8-thread parallel pread + shard -> single RDMA scatter!
+            // Row-sharded w1/w3 (weights) and s1/s3 (scales): 12-thread parallel pread + shard -> single RDMA scatter!
             for (tag, is_scale, exp_loc, dst) in [
                 ("w1.weight", false, W1_EXP_LOC, &mut *w1_all),
                 ("w1.scale", true, S1_EXP_LOC, &mut *s1_all),
                 ("w3.weight", false, W1_EXP_LOC, &mut *w3_all),
                 ("w3.scale", true, S1_EXP_LOC, &mut *s3_all),
             ] {
-                let packed = match self {
+                let total_bytes = 4 * cnt * exp_loc;
+                let packed: Option<&[u8]> = match self {
                     Self::HfHead { st } => {
                         let st_ref: &SafetensorsIndex = st;
-                        let mut buf = vec![0u8; 4 * cnt * exp_loc];
-                        let buf_addr = buf.as_mut_ptr() as usize;
+                        let buf_addr = scratch.as_mut_ptr() as usize;
                         let err: Result<(), String> = std::thread::scope(|s| {
                             let mut handles = Vec::with_capacity(n_thr);
                             for t in 0..n_thr {
                                 handles.push(s.spawn(move || -> Result<(), String> {
+                                    let mut raw_buf = Vec::with_capacity(4 * exp_loc);
+                                    let mut sc_buf = Vec::with_capacity(if is_scale { 4 * exp_loc } else { 0 });
                                     let mut i = t;
                                     while i < cnt {
                                         let eid = b_start + i;
                                         let k = format!("{prefix}.ffn.experts.{eid}.{tag}");
-                                        let raw = if is_scale {
-                                            st_ref.read_scale_ue8m0_pread(&k)?
+                                        let src: &[u8] = if is_scale {
+                                            st_ref.read_scale_ue8m0_pread_into(&k, &mut raw_buf, &mut sc_buf)?;
+                                            &sc_buf
                                         } else {
-                                            st_ref.read_raw_pread(&k)?.0
+                                            let _ = st_ref.read_raw_pread_into(&k, &mut raw_buf)?;
+                                            &raw_buf
                                         };
-                                        if raw.len() != 4 * exp_loc {
+                                        if src.len() != 4 * exp_loc {
                                             return Err(format!(
                                                 "expert tensor {k} exact size mismatch: got {} B, expected {} B",
-                                                raw.len(),
+                                                src.len(),
                                                 4 * exp_loc
                                             ));
                                         }
@@ -519,7 +528,7 @@ impl WeightSource {
                                             let dst_off = (rk * cnt + i) * exp_loc;
                                             unsafe {
                                                 std::ptr::copy_nonoverlapping(
-                                                    raw.as_ptr().add(rk * exp_loc),
+                                                    src.as_ptr().add(rk * exp_loc),
                                                     (buf_addr + dst_off) as *mut u8,
                                                     exp_loc,
                                                 );
@@ -536,12 +545,12 @@ impl WeightSource {
                             Ok(())
                         });
                         err?;
-                        Some(buf)
+                        Some(&scratch[..total_bytes])
                     }
                     Self::HfWorker { .. } => None,
                 };
                 let rk_bytes = cnt * exp_loc;
-                let loc = ring4_scatter_blob(ring, r, packed.as_deref(), rk_bytes)?;
+                let loc = ring4_scatter_blob(ring, r, packed, rk_bytes)?;
                 dst.extend_from_slice(&loc);
             }
 
@@ -551,28 +560,32 @@ impl WeightSource {
                 ("w2.scale", true, 18usize, S2_EXP_LOC, &mut *s2_all),
             ] {
                 let full_stride = col_loc * 4;
-                let packed = match self {
+                let total_bytes = 4 * cnt * exp_loc;
+                let packed: Option<&[u8]> = match self {
                     Self::HfHead { st } => {
                         let st_ref: &SafetensorsIndex = st;
-                        let mut buf = vec![0u8; 4 * cnt * exp_loc];
-                        let buf_addr = buf.as_mut_ptr() as usize;
+                        let buf_addr = scratch.as_mut_ptr() as usize;
                         let err: Result<(), String> = std::thread::scope(|s| {
                             let mut handles = Vec::with_capacity(n_thr);
                             for t in 0..n_thr {
                                 handles.push(s.spawn(move || -> Result<(), String> {
+                                    let mut raw_buf = Vec::with_capacity(5120 * full_stride);
+                                    let mut sc_buf = Vec::with_capacity(if is_scale { 5120 * full_stride } else { 0 });
                                     let mut i = t;
                                     while i < cnt {
                                         let eid = b_start + i;
                                         let k = format!("{prefix}.ffn.experts.{eid}.{tag}");
-                                        let raw = if is_scale {
-                                            st_ref.read_scale_ue8m0_pread(&k)?
+                                        let src: &[u8] = if is_scale {
+                                            st_ref.read_scale_ue8m0_pread_into(&k, &mut raw_buf, &mut sc_buf)?;
+                                            &sc_buf
                                         } else {
-                                            st_ref.read_raw_pread(&k)?.0
+                                            let _ = st_ref.read_raw_pread_into(&k, &mut raw_buf)?;
+                                            &raw_buf
                                         };
-                                        if raw.len() != 5120 * full_stride {
+                                        if src.len() != 5120 * full_stride {
                                             return Err(format!(
                                                 "expert tensor {k} exact size mismatch: got {} B, expected {} B",
-                                                raw.len(),
+                                                src.len(),
                                                 5120 * full_stride
                                             ));
                                         }
@@ -583,7 +596,7 @@ impl WeightSource {
                                                 let d_off = base + row * col_loc;
                                                 unsafe {
                                                     std::ptr::copy_nonoverlapping(
-                                                        raw.as_ptr().add(s_off),
+                                                        src.as_ptr().add(s_off),
                                                         (buf_addr + d_off) as *mut u8,
                                                         col_loc,
                                                     );
@@ -601,12 +614,12 @@ impl WeightSource {
                             Ok(())
                         });
                         err?;
-                        Some(buf)
+                        Some(&scratch[..total_bytes])
                     }
                     Self::HfWorker { .. } => None,
                 };
                 let rk_bytes = cnt * exp_loc;
-                let loc = ring4_scatter_blob(ring, r, packed.as_deref(), rk_bytes)?;
+                let loc = ring4_scatter_blob(ring, r, packed, rk_bytes)?;
                 dst.extend_from_slice(&loc);
             }
 

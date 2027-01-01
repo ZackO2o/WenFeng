@@ -192,7 +192,7 @@ pub fn classify_prefix_block_salience(tokens: &[i32; PREFIX_BLOCK_TOKENS]) -> u8
 }
 
 /// Short `< 128` token 0-ULP Prefix Snapshot (`16..=126` even tokens) using 4–5 private snapshot pages + 1 SWA-128 snap.
-pub const MAX_SHORT_PREFIX_ENTRIES: usize = 64;
+pub const MAX_SHORT_PREFIX_ENTRIES: usize = 256;
 pub const MIN_SHORT_PREFIX_TOKENS: usize = 16;
 
 #[derive(Debug, Clone)]
@@ -980,11 +980,42 @@ impl PagedKvPool {
                 });
             }
         }
-        let use_bridge = allow_bridge
+        // Check whether `exact_blocks` itself has a committed exact/sub-block tail snapshot (`short_prefixes`
+        // carrying its own `swa_snap_id`, e.g. from post-decode prefix commit!). That strictly beats
+        // both an older block-level `best_snap_blocks` and a 5K-token SWA-Bridge replay at 0-ULP!
+        let mut exact_blocks_tail_idx: Option<usize> = None;
+        if exact_blocks > 0 && exact_blocks > best_snap_blocks && total >= exact_blocks * PREFIX_BLOCK_TOKENS {
+            let em = exact_blocks * PREFIX_BLOCK_TOKENS;
+            let parent_h = chain_hashes[exact_blocks - 1];
+            let mut best_et: Option<(usize, usize, bool)> = None;
+            for (i, e) in self.short_prefixes.iter().enumerate() {
+                let elen = e.tokens.len();
+                let is_exact = e.has_last_hidden && em + elen == total;
+                let is_strict_tail = elen >= 1 && em + elen < total;
+                if !e.tainted
+                    && e.parent_hash == parent_h
+                    && e.kv_salt == kv_salt
+                    && e.swa_tag == swa_tag
+                    && (is_exact || is_strict_tail)
+                    && e.mm_hash == range_mm_hash(em, em + elen, image_spans)
+                    && prompt_tokens[em..em + elen] == e.tokens[..]
+                    && best_et.map_or(true, |(_, bl, bex)| (is_exact && !bex) || (is_exact == bex && elen > bl))
+                {
+                    best_et = Some((i, elen, is_exact));
+                }
+            }
+            exact_blocks_tail_idx = best_et.map(|(i, _, _)| i);
+        }
+
+        let use_bridge = exact_blocks_tail_idx.is_none()
+            && allow_bridge
             && exact_blocks >= SWA_BRIDGE_BLOCKS + 4
             && exact_blocks > best_snap_blocks + SWA_BRIDGE_BLOCKS;
 
-        let (pin_blocks, swa_snap_id, prefill_start_tokens, readonly_kv_end, fork_snap_pos) = if use_bridge {
+        let (pin_blocks, swa_snap_id, prefill_start_tokens, readonly_kv_end, fork_snap_pos) = if exact_blocks_tail_idx.is_some() {
+            let matched_toks = exact_blocks * PREFIX_BLOCK_TOKENS;
+            (exact_blocks, None, matched_toks, 0, 0)
+        } else if use_bridge {
             let matched_toks = exact_blocks * PREFIX_BLOCK_TOKENS;
             let start_toks = (exact_blocks - SWA_BRIDGE_BLOCKS) * PREFIX_BLOCK_TOKENS;
             (exact_blocks, None, start_toks, matched_toks, matched_toks)
@@ -1007,18 +1038,27 @@ impl PagedKvPool {
         // Check for an exact sub-block tail snapshot (`2..=126` even tokens OR exact full-prompt `LAST_HIDDEN_REPLAY`)
         // pinned directly beneath `chain_hashes[pin_blocks - 1]`. Turns `M=53..127` warm replays into `M=0..4`!
         let mut pinned_tail: Option<(u64, [u32; 5], i32, usize, bool)> = None;
-        if pin_blocks > 0 && !use_bridge && swa_snap_id.is_some() && total >= matched_tokens {
+        if let Some(tidx) = exact_blocks_tail_idx {
+            let e = &mut self.short_prefixes[tidx];
+            let tail_len = e.tokens.len();
+            let is_exact = e.has_last_hidden && matched_tokens + tail_len == total;
+            e.refcount += 1;
+            e.last_used_tick = tick;
+            Self::lfu_touch(&mut e.lfu_counter, &mut e.lfu_decay_tick, tick, e.key);
+            self.slot_pinned_short[slot] = Some(e.key);
+            pinned_tail = Some((e.key, e.pages, e.swa_snap_id, tail_len, is_exact));
+        } else if pin_blocks > 0 && !use_bridge && swa_snap_id.is_some() && total >= matched_tokens {
             let parent_h = chain_hashes[pin_blocks - 1];
             let mut best_tail: Option<(usize, usize, bool)> = None;
             for (i, e) in self.short_prefixes.iter().enumerate() {
                 let elen = e.tokens.len();
                 let is_exact = e.has_last_hidden && matched_tokens + elen == total;
-                let is_strict_even_tail = elen >= 2 && (elen & 1) == 0 && matched_tokens + elen < total;
+                let is_strict_tail = elen >= 1 && matched_tokens + elen < total;
                 if !e.tainted
                     && e.parent_hash == parent_h
                     && e.kv_salt == kv_salt
                     && e.swa_tag == swa_tag
-                    && (is_exact || is_strict_even_tail)
+                    && (is_exact || is_strict_tail)
                     && e.mm_hash == range_mm_hash(matched_tokens, matched_tokens + elen, image_spans)
                     && prompt_tokens[matched_tokens..matched_tokens + elen] == e.tokens[..]
                     && best_tail.map_or(true, |(_, bl, bex)| (is_exact && !bex) || (is_exact == bex && elen > bl))
@@ -1169,12 +1209,12 @@ impl PagedKvPool {
             for e in &self.short_prefixes {
                 let elen = e.tokens.len();
                 let is_exact = e.has_last_hidden && matched_tokens + elen == total;
-                let is_strict_even_tail = elen >= 2 && (elen & 1) == 0 && matched_tokens + elen < total;
+                let is_strict_tail = elen >= 1 && matched_tokens + elen < total;
                 if !e.tainted
                     && e.parent_hash == parent_h
                     && e.kv_salt == kv_salt
                     && e.swa_tag == swa_tag
-                    && (is_exact || is_strict_even_tail)
+                    && (is_exact || is_strict_tail)
                     && e.mm_hash == range_mm_hash(matched_tokens, matched_tokens + elen, image_spans)
                     && prompt_tokens[matched_tokens..matched_tokens + elen] == e.tokens[..]
                     && best_tail_key.map_or(true, |(_, bl, bex)| (is_exact && !bex) || (is_exact == bex && elen > bl))
@@ -1753,10 +1793,11 @@ impl PagedKvPool {
         Some((swa_snap_id, pairs, n_pages))
     }
 
-    /// Commits a 0-ULP exact sub-block tail snapshot (`[base..computed_even_end)`) directly beneath
+    /// Commits a 0-ULP exact sub-block tail snapshot (`[base..computed_end)`) directly beneath
     /// the slot's last committed 128-token Radix block (`base = slot_pinned_prefixes.len() * 128`).
-    /// Must be called right when `computed_even_end` (even, `2..=126` tokens past `base`) is the
-    /// exact live GPU SWA-128 position (0 wraparound, 0 carry residue).
+    /// Must be called right when `computed_end` (`1..=127` tokens past `base`) is the exact live
+    /// GPU SWA-128 position (0 wraparound, 0 carry residue). Supports both even prefill splits and
+    /// arbitrary even/odd post-decode completions!
     pub fn commit_tail_prefix_tagged_mm(
         &mut self,
         slot: usize,
@@ -1774,11 +1815,11 @@ impl PagedKvPool {
         }
         let base = n_pinned * PREFIX_BLOCK_TOKENS;
         let computed_end = computed_prefix.len();
-        if computed_end <= base || (computed_end & 1) != 0 {
+        if computed_end <= base {
             return None;
         }
         let tail_len = computed_end - base;
-        if !(2..=PREFIX_BLOCK_TOKENS - 2).contains(&tail_len) {
+        if !(1..=PREFIX_BLOCK_TOKENS - 1).contains(&tail_len) {
             return None;
         }
         let parent_h = self.slot_pinned_prefixes[slot][n_pinned - 1];
@@ -3470,5 +3511,38 @@ mod tests {
         assert_eq!(m4.prefill_start_tokens, 150);
         assert_eq!(m4.swa_snap_id, Some(ex_long_sid));
         pool.free_slot(s4);
+    }
+
+    #[test]
+    fn test_post_decode_blocks_and_odd_tail_hit_without_block_swa_snap() {
+        let mut pool = PagedKvPool::new(8, 4_096);
+        // Turn 1: prompt 200 tokens (1 block + 72), then decoded 185 tokens -> total 385 tokens (3 full blocks + 1 odd tail!)
+        let mut turn1: Vec<i32> = (10_000..10_385).collect();
+        let s0 = pool.alloc_slot().unwrap();
+        let _ = pool.attach_prefix_and_reserve_tagged(s0, &turn1[..200], 0, 0).unwrap();
+        // Prefill commits block 0 (128 tok) with block-level SWA snap
+        let (snap0, _) = pool.commit_computed_prefix(s0, &turn1[..200], 128);
+        assert!(snap0.is_some());
+        // Decode extends slot to 385 tokens; post-decode commits blocks 1..2 WITHOUT block-level SWA snap
+        // plus exact odd-length tail snapshot at 385 (384 + 1)!
+        pool.reserve_tokens(s0, 385).unwrap();
+        let (snap_none, _) = pool.commit_computed_prefix_tagged_mm(s0, &turn1, 384, false, 0, 0, &[]);
+        assert!(snap_none.is_none());
+        let (tail_sid, _, n_pairs) = pool
+            .commit_tail_prefix_tagged_mm(s0, &turn1, 0, 0, &[])
+            .expect("must commit odd-length post-decode tail snapshot at 385");
+        assert_eq!(n_pairs, 4);
+        pool.free_slot(s0);
+
+        // Turn 2: appends 40 tool-result tokens -> 425 total tokens; MUST hit all 385 tokens (3 blocks + tail)!
+        turn1.extend(20_000..20_040);
+        let s1 = pool.alloc_slot().unwrap();
+        let m1 = pool.attach_prefix_and_reserve_tagged(s1, &turn1, 0, 0).unwrap();
+        assert_eq!(m1.matched_blocks, 3, "must pin all 3 post-decode blocks via exact_blocks_tail_idx");
+        assert_eq!(m1.matched_tokens, 385, "must match full 385 post-decode tokens including odd tail");
+        assert_eq!(m1.uncached_tokens, 40, "only the 40 new tool-result tokens remain uncached");
+        assert_eq!(m1.prefill_start_tokens, 385);
+        assert_eq!(m1.swa_snap_id, Some(tail_sid));
+        pool.free_slot(s1);
     }
 }

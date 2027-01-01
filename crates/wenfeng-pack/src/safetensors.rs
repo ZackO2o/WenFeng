@@ -542,15 +542,20 @@ impl SafetensorsIndex {
         Ok(())
     }
 
-    /// Lock-free thread-safe `pread` (`FileExt::read_at`) of a tensor from an already-opened shard.
-    pub fn read_raw_pread(&self, name: &str) -> Result<(Vec<u8>, StTensorMeta), String> {
+    /// Lock-free thread-safe `pread` (`FileExt::read_at`) directly into a reusable caller buffer
+    /// (avoids repeated `mmap`/zero-page-fault/`munmap` kernel churn across 46,080 expert tensors).
+    pub fn read_raw_pread_into(&self, name: &str, buf: &mut Vec<u8>) -> Result<StTensorMeta, String> {
         let m = self.meta(name)?;
         let f = self
             .open_files
             .get(&m.shard_file)
             .ok_or_else(|| format!("shard {} not pre-opened for pread", m.shard_file))?;
         let len = m.data_len as usize;
-        let mut buf = vec![0u8; len];
+        buf.clear();
+        if buf.capacity() < len {
+            buf.reserve(len - buf.capacity());
+        }
+        buf.resize(len, 0u8);
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -568,32 +573,58 @@ impl SafetensorsIndex {
         #[cfg(not(unix))]
         {
             let _ = f;
-            return Err("read_raw_pread requires Unix pread".into());
+            return Err("read_raw_pread_into requires Unix pread".into());
         }
+        Ok(m)
+    }
+
+    /// Lock-free thread-safe `pread` (`FileExt::read_at`) of a tensor from an already-opened shard.
+    pub fn read_raw_pread(&self, name: &str) -> Result<(Vec<u8>, StTensorMeta), String> {
+        let mut buf = Vec::new();
+        let m = self.read_raw_pread_into(name, &mut buf)?;
         Ok((buf, m))
+    }
+
+    /// Lock-free thread-safe `pread` of a UE8M0 scale tensor into reusable caller buffers.
+    pub fn read_scale_ue8m0_pread_into(
+        &self,
+        name: &str,
+        raw_buf: &mut Vec<u8>,
+        out_buf: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let m = self.read_raw_pread_into(name, raw_buf)?;
+        out_buf.clear();
+        match m.dtype.as_str() {
+            "U8" | "F8_E8M0" | "I8" => {
+                out_buf.extend_from_slice(raw_buf);
+                Ok(())
+            }
+            "F32" => {
+                out_buf.reserve(raw_buf.len() / 4);
+                for c in raw_buf.chunks_exact(4) {
+                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs();
+                    out_buf.push(if v == 0.0 || !v.is_finite() { 127u8 } else { ((v.to_bits() >> 23) & 0xFF) as u8 });
+                }
+                Ok(())
+            }
+            "BF16" => {
+                out_buf.reserve(raw_buf.len() / 2);
+                for c in raw_buf.chunks_exact(2) {
+                    let v = bf16_to_f32(u16::from_le_bytes([c[0], c[1]])).abs();
+                    out_buf.push(if v == 0.0 || !v.is_finite() { 127u8 } else { ((v.to_bits() >> 23) & 0xFF) as u8 });
+                }
+                Ok(())
+            }
+            other => Err(format!("unsupported scale dtype {other} for {name}")),
+        }
     }
 
     /// Lock-free thread-safe `pread` of a UE8M0 scale tensor.
     pub fn read_scale_ue8m0_pread(&self, name: &str) -> Result<Vec<u8>, String> {
-        let (raw, m) = self.read_raw_pread(name)?;
-        match m.dtype.as_str() {
-            "U8" | "F8_E8M0" | "I8" => Ok(raw),
-            "F32" => Ok(raw
-                .chunks_exact(4)
-                .map(|c| {
-                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs();
-                    if v == 0.0 || !v.is_finite() { 127u8 } else { ((v.to_bits() >> 23) & 0xFF) as u8 }
-                })
-                .collect()),
-            "BF16" => Ok(raw
-                .chunks_exact(2)
-                .map(|c| {
-                    let v = bf16_to_f32(u16::from_le_bytes([c[0], c[1]])).abs();
-                    if v == 0.0 || !v.is_finite() { 127u8 } else { ((v.to_bits() >> 23) & 0xFF) as u8 }
-                })
-                .collect()),
-            other => Err(format!("unsupported scale dtype {other} for {name}")),
-        }
+        let mut raw = Vec::new();
+        let mut out = Vec::new();
+        self.read_scale_ue8m0_pread_into(name, &mut raw, &mut out)?;
+        Ok(out)
     }
 
     /// Reads tensor as tightly-packed BF16 bytes (auto-converting F16/F32 if needed).

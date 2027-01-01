@@ -317,6 +317,7 @@ struct NrEngineCtx {
     int            w2_num_bands;    // 10 (single), 2 (B / CED_TAIL), or 1 (A)
     size_t         dev_band_zeroed_bytes; // skips redundant sb==0 cudaMemsetAsync when prior layer zeroed dev_band!
     size_t         l2_persist_max;  // GB10 18 MiB hardware L2 persisting set-aside for 16 MiB dev_band!
+    int            l2_persist_active; // 1 iff persisting L2 set-aside is currently armed (avoids 40x no-op ctx resets!)
     int            inline_snap_slot;
     int            inline_snap_id;
     int            inline_snap_pos;
@@ -1079,6 +1080,7 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
     // Leaves limit=0 for decode/mhc/wqb/attn64/wo64/w13 so they get full 242.7 GB/s 24 MiB L2,
     // avoiding the GB10 70.1 GB/s silicon cliff when limit>0 after ResetPersistingL2Cache!)
     c->l2_persist_max = 0;
+    c->l2_persist_active = 0;
     {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.persistingL2CacheMaxSize >= (16ULL << 20)) {
@@ -3091,7 +3093,8 @@ extern "C" int nr_engine_layer_attn_batch(
                     np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
                         c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
                         c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
-                        c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio);
+                        c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio,
+                        c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
                     np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
                         part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
                 }
@@ -4351,7 +4354,8 @@ extern "C" int nr_engine_launch_segment_ag4(
                     np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->copy_stream>>>(
                         c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
                         c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
-                        c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio);
+                        c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio,
+                        c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
                     np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, c->copy_stream>>>(
                         part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
                 } else {
@@ -4501,7 +4505,8 @@ extern "C" int nr_engine_launch_segment_ag4(
                     np4_idx_paged_grouped_splitk_mxfp8_kernel<<<48, 256, sizeof(Np4IdxQ16Fp8SlabSmem), c->stream>>>(
                         c->d_iq, c->d_iw, c->d_pos, c->d_page_tbl,
                         c->d_idxk_fp8, c->d_idxk_sc, c->d_idx_grp_meta,
-                        c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio);
+                        c->d_idx_cand_v, c->d_idx_cand_i, part_v, part_i, src_idx, ratio,
+                        c->d_idxk_pmin, c->d_idxk_pmax, c->d_idxk_pvalid);
                     np4_idx_grouped_merge_top512_kernel<<<M, 256, 0, c->stream>>>(
                         part_v, part_i, c->d_pos, c->d_idx_grp_meta, c->d_topk, M, ratio);
                 } else {
@@ -5188,8 +5193,9 @@ static int nr_engine_lm_head_top64_from_x_bf16(
 ) {
     if (out_m <= 0 || out_m > kNMaxSmallBatch) return -1;
     const uint32_t* vmask = (c->vocab_mask_active && c->d_vocab_mask) ? c->d_vocab_mask : nullptr;
-    const int top64_cert_max_m = std::max(16, c->binv_max_m);
-    if (!vmask && out_m >= 1 && out_m <= top64_cert_max_m && c->cert_wi8 != nullptr) {
+    // For M <= 8, 0-ULP Certified INT8 __dp4a + BF16 rescore beats BF16 GEMV (~0.66 ms vs 1.4 ms);
+    // for M >= 9 (e.g. T > 0 speculative verify K=8..15), exact cuBLASLt BF16 TC is ~0.59 ms faster!
+    if (!vmask && out_m >= 1 && out_m <= 8 && c->cert_wi8 != nullptr) {
         // 0-ULP Certified INT8 __dp4a Screening + Exact Radix-256 BF16 Rescore tiled in 16-row chunks (100% BINV=1 parity even for mixed T=0 + T>0 batches!)
         for (int m0 = 0; m0 < out_m; m0 += 16) {
             const int mt = (out_m - m0 < 16) ? (out_m - m0) : 16;
@@ -9081,11 +9087,12 @@ extern "C" int nr_engine_sp4_layer_w2_wait_copy(void* handle, int layer_id, int 
     const int nb = c ? c->w2_num_bands : 20;
     if (!c || sb < 0 || sb >= nb || sb >= 40) return -1;
     WENFENG_CHECK(cudaEventSynchronize(c->ev_w2_copy[sb]));
-    if (sb == nb - 1 && c->l2_persist_max > 0) {
+    if (sb == nb - 1 && c->l2_persist_active != 0) {
         // Must call cudaDeviceSetLimit(..., 0) (12 us!) after ResetPersistingL2Cache to
         // restore full 242.7 GB/s GB10 L2 bandwidth for mhc/wqb/attn64/wo64/w13!
         cudaCtxResetPersistingL2Cache();
         cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+        c->l2_persist_active = 0;
     }
     return 0;
 }
@@ -9126,6 +9133,7 @@ extern "C" int nr_engine_sp4_layer_w2_mxfp8_band(
             attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
             attr.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
             cudaStreamSetAttribute(c->stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+            c->l2_persist_active = 1;
         }
         if (layer_id == 0 || c->dev_band_zeroed_bytes < band_bytes) {
             WENFENG_CHECK(cudaMemsetAsync(dev_band, 0, band_bytes, c->stream));
@@ -9201,7 +9209,7 @@ extern "C" int nr_engine_sp4_layer_w2_mxfp8_band(
     }
     if (sb == nb - 1) {
         c->dev_band_zeroed_bytes = band_bytes;
-        if (c->l2_persist_max > 0) {
+        if (c->l2_persist_active != 0) {
             cudaStreamAttrValue attr{};
             attr.accessPolicyWindow.base_ptr  = nullptr;
             attr.accessPolicyWindow.num_bytes = 0;

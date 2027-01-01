@@ -3264,21 +3264,64 @@ fn responses_tool_error_body(f: &ToolParseFailure) -> String {
     )
 }
 
+/// Bounded 512-entry LRU recording the exact JSON object key order emitted by the model for each
+/// `tool_call_id`. When downstream OpenAI/Anthropic SDKs parse & re-serialize `tool_calls` with
+/// alphabetically sorted keys on Turn N+1, `format_dsml_assistant_calls` restores the model's
+/// original key order (keeping the client's exact values!) so the 100K–1M KV prefix cache stays
+/// 100% HIT instead of invalidating from the first tool call.
+static TOOL_CALL_KEY_ORDER_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<(String, Vec<String>)>>> =
+    std::sync::OnceLock::new();
+
+fn remember_tool_call_key_order(call_id: &str, arguments_json: &str) {
+    if call_id.is_empty() {
+        return;
+    }
+    let Ok(JsonVal::Obj(map)) = parse_json(arguments_json) else {
+        return;
+    };
+    if map.len() < 2 {
+        return;
+    }
+    let keys: Vec<String> = map.iter().map(|(k, _)| k.clone()).collect();
+    let cache = TOOL_CALL_KEY_ORDER_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(512)));
+    if let Ok(mut q) = cache.lock() {
+        if let Some(pos) = q.iter().position(|(id, _)| id == call_id) {
+            q.remove(pos);
+        }
+        if q.len() >= 512 {
+            q.pop_front();
+        }
+        q.push_back((call_id.to_string(), keys));
+    }
+}
+
+fn lookup_tool_call_key_order(call_id: &str) -> Option<Vec<String>> {
+    if call_id.is_empty() {
+        return None;
+    }
+    let cache = TOOL_CALL_KEY_ORDER_CACHE.get()?;
+    let q = cache.lock().ok()?;
+    q.iter().rev().find(|(id, _)| id == call_id).map(|(_, ks)| ks.clone())
+}
+
 fn format_openai_tool_calls(calls: &[ParsedToolCall], call_prefix: &str, include_index: bool) -> String {
     let mut out = String::from("[");
     for (idx, c) in calls.iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }
+        let cid = format!("{call_prefix}_{idx}");
+        remember_tool_call_key_order(&cid, &c.arguments_json);
         if include_index {
             out.push_str(&format!(
-                "{{\"index\":{idx},\"id\":\"{call_prefix}_{idx}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
+                "{{\"index\":{idx},\"id\":\"{cid}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
                 json_escape(&c.name),
                 json_escape(&c.arguments_json)
             ));
         } else {
             out.push_str(&format!(
-                "{{\"id\":\"{call_prefix}_{idx}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
+                "{{\"id\":\"{cid}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
                 json_escape(&c.name),
                 json_escape(&c.arguments_json)
             ));
@@ -3414,14 +3457,32 @@ fn format_dsml_assistant_calls(tc_arr: &[JsonVal]) -> (String, Vec<String>) {
         let mut params = Vec::new();
         match args_parsed {
             Some(JsonVal::Obj(map)) => {
-                for (k, v) in map.iter() {
-                    let (is_str, rendered) = match v {
-                        JsonVal::Str(s) => ("true", s.clone()),
-                        other => ("false", other.to_python_json_string()),
-                    };
-                    params.push(format!(
-                        "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
-                    ));
+                // Restore original emitted key order when a client SDK re-serialized keys (e.g.
+                // alphabetically), keeping the client's exact values intact for 100% KV prefix hits.
+                let ordered_keys: Option<Vec<String>> = lookup_tool_call_key_order(ids.last().map(String::as_str).unwrap_or(""))
+                    .filter(|ks| ks.len() == map.len() && ks.iter().all(|k| map.iter().any(|(mk, _)| mk == k)));
+                if let Some(ks) = ordered_keys {
+                    for k in &ks {
+                        if let Some((_, v)) = map.iter().find(|(mk, _)| mk.as_str() == k.as_str()) {
+                            let (is_str, rendered) = match v {
+                                JsonVal::Str(s) => ("true", s.clone()),
+                                other => ("false", other.to_python_json_string()),
+                            };
+                            params.push(format!(
+                                "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
+                            ));
+                        }
+                    }
+                } else {
+                    for (k, v) in map.iter() {
+                        let (is_str, rendered) = match v {
+                            JsonVal::Str(s) => ("true", s.clone()),
+                            other => ("false", other.to_python_json_string()),
+                        };
+                        params.push(format!(
+                            "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
+                        ));
+                    }
                 }
             }
             Some(other) => {
@@ -3448,20 +3509,41 @@ fn format_dsml_assistant_calls(tc_arr: &[JsonVal]) -> (String, Vec<String>) {
 
 /// Renders already-parsed tool calls into native `<｜DSML｜ calls>` for multi-turn state retention.
 fn format_dsml_parsed_calls(calls: &[ParsedToolCall]) -> String {
+    format_dsml_parsed_calls_with_ids(calls, &[])
+}
+
+fn format_dsml_parsed_calls_with_ids(calls: &[ParsedToolCall], call_ids: &[String]) -> String {
     let mut blocks = Vec::with_capacity(calls.len());
-    for c in calls {
+    for (ci, c) in calls.iter().enumerate() {
         let mut params = Vec::new();
         if let Ok(parsed) = parse_json(&c.arguments_json) {
             match parsed {
                 JsonVal::Obj(map) => {
-                    for (k, v) in map.iter() {
-                        let (is_str, rendered) = match v {
-                            JsonVal::Str(s) => ("true", s.clone()),
-                            other => ("false", other.to_python_json_string()),
-                        };
-                        params.push(format!(
-                            "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
-                        ));
+                    let cid = call_ids.get(ci).map(String::as_str).unwrap_or("");
+                    let ordered_keys: Option<Vec<String>> = lookup_tool_call_key_order(cid)
+                        .filter(|ks| ks.len() == map.len() && ks.iter().all(|k| map.iter().any(|(mk, _)| mk == k)));
+                    if let Some(ks) = ordered_keys {
+                        for k in &ks {
+                            if let Some((_, v)) = map.iter().find(|(mk, _)| mk.as_str() == k.as_str()) {
+                                let (is_str, rendered) = match v {
+                                    JsonVal::Str(s) => ("true", s.clone()),
+                                    other => ("false", other.to_python_json_string()),
+                                };
+                                params.push(format!(
+                                    "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
+                                ));
+                            }
+                        }
+                    } else {
+                        for (k, v) in map.iter() {
+                            let (is_str, rendered) = match v {
+                                JsonVal::Str(s) => ("true", s.clone()),
+                                other => ("false", other.to_python_json_string()),
+                            };
+                            params.push(format!(
+                                "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
+                            ));
+                        }
                     }
                 }
                 other => {
@@ -8612,9 +8694,11 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                 } else {
                     ""
                 };
+                let cid = format!("{call_prefix}_{idx}");
+                remember_tool_call_key_order(&cid, &c.arguments_json);
                 // 1. Standard OpenAI header delta (name + id + empty arguments)
                 let hdr_chunk = format!(
-                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{{role_pfx}\"tool_calls\":[{{\"index\":{idx},\"id\":\"{call_prefix}_{idx}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"\"}}}}]}},\"finish_reason\":null}}]}}",
+                    "{{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{{role_pfx}\"tool_calls\":[{{\"index\":{idx},\"id\":\"{cid}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"\"}}}}]}},\"finish_reason\":null}}]}}",
                     unix_ts(),
                     json_escape(&c.name)
                 );
@@ -9674,7 +9758,7 @@ fn parse_anthropic_messages_with_budget(
                     msg.reasoning_content = Some(reasoning_parts.join("\n"));
                 }
                 if !tool_use_calls.is_empty() {
-                    let dsml = format_dsml_parsed_calls(&tool_use_calls);
+                    let dsml = format_dsml_parsed_calls_with_ids(&tool_use_calls, &tool_use_ids);
                     if !dsml.is_empty() {
                         msg.dsml_calls = Some(dsml);
                         msg.tool_call_ids = tool_use_ids;
@@ -9972,7 +10056,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                             }
                         }
                     }
-                    LiveToolEvent::End(_call) => {
+                    LiveToolEvent::End(call) => {
+                        let tid = format!("{toolu_prefix}_{}", next_cid.saturating_sub(1));
+                        remember_tool_call_key_order(&tid, &call.arguments_json);
                         if *bopen {
                             let stop_ev = format!("{{\"type\":\"content_block_stop\",\"index\":{}}}", *bidx);
                             if write_anthropic_sse(st, "content_block_stop", &stop_ev).is_err() {
@@ -10086,6 +10172,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
                 *next_cid += 1;
                 let tid = format!("{toolu_prefix}_{cid}");
                 let obj_args = ensure_json_object_args(&c.arguments_json);
+                remember_tool_call_key_order(&tid, &obj_args);
                 let start_ev = format!(
                     "{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"{}\",\"input\":{{}}}}}}",
                     *bidx, json_escape(&tid), json_escape(&c.name)
@@ -10532,6 +10619,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         for (idx, c) in all_calls.iter().enumerate() {
             let tid = format!("{toolu_prefix}_{idx}");
             let obj_args = ensure_json_object_args(&c.arguments_json);
+            remember_tool_call_key_order(&tid, &obj_args);
             blocks.push(format!(
                 "{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"{}\",\"input\":{obj_args}}}",
                 json_escape(&tid), json_escape(&c.name)
@@ -19904,5 +19992,34 @@ mod tests {
         let mut m5 = msgs.clone();
         assert_eq!(apply_cross_turn_tool_loop_guard(&mut m5, &mut ht5, &mut p5, &crate::scheduler::ServerMetrics::default()), CrossTurnLoopAction::None);
         assert!((p5.temperature - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_tool_call_key_order_restored_for_kv_prefix_cache() {
+        let cid = "call_key_order_test_001";
+        // Model originally emitted keys in non-alphabetical order: path, command, timeout
+        remember_tool_call_key_order(cid, r#"{"path":"/tmp","command":"ls","timeout":30}"#);
+        // Client SDK re-serialized keys alphabetically AND updated a value -> order restored, values preserved!
+        let tc = parse_json(
+            r#"[{"id":"call_key_order_test_001","type":"function","function":{"name":"run_cmd","arguments":"{\"command\":\"pwd\",\"path\":\"/work\",\"timeout\":60}"}}]"#,
+        )
+        .unwrap();
+        let (dsml, _) = format_dsml_assistant_calls(tc.as_arr().unwrap());
+        let p_path = dsml.find("name=\"path\"").unwrap();
+        let p_cmd = dsml.find("name=\"command\"").unwrap();
+        let p_to = dsml.find("name=\"timeout\"").unwrap();
+        assert!(p_path < p_cmd && p_cmd < p_to, "must restore original key order: {dsml}");
+        assert!(dsml.contains(">/work<") && dsml.contains(">pwd<") && dsml.contains(">60<"));
+
+        // Anthropic `format_dsml_parsed_calls_with_ids` restores the same order too!
+        let aid = "toolu_key_order_test_002";
+        remember_tool_call_key_order(aid, r#"{"z_key":"a","a_key":"b"}"#);
+        let calls = vec![ParsedToolCall {
+            name: "edit_file".into(),
+            arguments_json: r#"{"a_key":"b2","z_key":"a2"}"#.into(),
+        }];
+        let anth_dsml = format_dsml_parsed_calls_with_ids(&calls, &[aid.to_string()]);
+        assert!(anth_dsml.find("name=\"z_key\"").unwrap() < anth_dsml.find("name=\"a_key\"").unwrap());
+        assert!(anth_dsml.contains(">a2<") && anth_dsml.contains(">b2<"));
     }
 }

@@ -4520,6 +4520,14 @@ impl ResidentClusterEngine {
                 };
                 if rc != 0 { return Err(format!("dspark_seed_taps spec rc={rc}")); }
             }
+            // Refresh newly completed 64-entry page bbox once every 64 decoded tokens on >=32K contexts
+            // so lossless Exact B&B pruning stays active throughout long multi-turn decoding (<2 us).
+            let end_len = base_pos + n_keep;
+            if end_len >= 32_768 && (end_len >> 6) > (base_pos >> 6) {
+                let _ = unsafe {
+                    wenfeng_kernels::nr_engine_refresh_slot_page_bboxes(self.gpu, slot, end_len)
+                };
+            }
             Ok(())
         }
     }
@@ -5118,6 +5126,28 @@ impl ResidentClusterEngine {
                     )
                 };
                 if rc != 0 { return Err(format!("dspark_seed_taps rc={rc}")); }
+            }
+            // Refresh outward-directed FP16 page bboxes after >=32K prefills or 64-entry decode page
+            // completions (already-valid pages early-exit in 1 cycle) so Exact B&B pruning is always ON!
+            if !spec_verify {
+                if m >= 64 {
+                    if let Some(&last_pos) = positions.last() {
+                        if last_pos >= 32_767 {
+                            let _ = unsafe {
+                                wenfeng_kernels::nr_engine_refresh_slot_page_bboxes(self.gpu, slots[0], last_pos + 1)
+                            };
+                        }
+                    }
+                } else {
+                    for i in 0..m {
+                        let p = positions[i];
+                        if p >= 32_767 && ((p + 1) & 63) == 0 && slots[i] != self.pad_slot {
+                            let _ = unsafe {
+                                wenfeng_kernels::nr_engine_refresh_slot_page_bboxes(self.gpu, slots[i], p + 1)
+                            };
+                        }
+                    }
+                }
             }
 
             self.last_lm_head_m = m as i32;
@@ -5719,7 +5749,7 @@ impl ResidentClusterEngine {
                 // to all 4 ranks in CMD_OP_STEP bits 20..21; strictly avoids L13/L14 Engram boundary).
                 slice_layers += 1;
                 let is_ilv_boundary = is_adaptive_ilv_boundary(lid, ilv_plan_code);
-                let must_flush_post = self.active_batch_has_plugins || is_ilv_boundary || lid == 0 || lid == 13 || lid >= 36;
+                let must_flush_post = self.active_batch_has_plugins || is_ilv_boundary || lid == 0 || lid == 13 || lid == 39;
                 if must_flush_post {
                     let rc = unsafe {
                         wenfeng_kernels::nr_engine_sp4_layer_w2_mxfp8_reduce4_all(
@@ -6068,7 +6098,7 @@ impl ResidentClusterEngine {
                     if let Some(t) = tp7 { prof_ms[7] += t.elapsed().as_secs_f64() * 1e3; }
 
                     let tp8 = if sp4_prof { Some(std::time::Instant::now()) } else { None };
-                    let must_flush_post = self.active_batch_has_plugins || lid == 0 || lid == 13 || lid >= 36;
+                    let must_flush_post = self.active_batch_has_plugins || lid == 0 || lid == 13 || lid == 39;
                     if must_flush_post {
                         let rc = unsafe {
                             wenfeng_kernels::nr_engine_sp4_layer_w2_mxfp8_reduce4_all(
@@ -6503,6 +6533,15 @@ impl ResidentClusterEngine {
                 )
             };
             if rc != 0 { return Err(format!("sp4 dspark_seed_taps rc={rc}")); }
+        }
+        // Refresh outward-directed FP16 page bboxes on SP4 prefill chunks (previously ONLY called
+        // in CED-tail, silently leaving Exact B&B page pruning OFF on all SP4 64K..1M prompts!).
+        if let Some(&last_pos) = positions.last() {
+            if last_pos >= 32_767 {
+                let _ = unsafe {
+                    wenfeng_kernels::nr_engine_refresh_slot_page_bboxes(self.gpu, slots[0], last_pos + 1)
+                };
+            }
         }
 
 

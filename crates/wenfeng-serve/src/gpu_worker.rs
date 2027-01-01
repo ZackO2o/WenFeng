@@ -1066,6 +1066,58 @@ fn propose_template_draft(tok: &BpeTokenizer, history: &[i32], max_out: usize) -
     }
 }
 
+/// Strips `read_file` / `cat -n` line-number gutters (`  123: `, `123| `, `  123\t`) when a text
+/// snippet contains at least 3 consecutive or recurring gutter-numbered lines, so verbatim code
+/// copying & JSON-escaped `write_file`/`edit_file` drafting match across line boundaries cleanly.
+fn strip_line_number_gutters(text: &str) -> Option<String> {
+    fn strip_one(line: &str) -> Option<&str> {
+        let b = line.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() && b[i] == b' ' {
+            i += 1;
+        }
+        let d0 = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let dlen = i - d0;
+        if dlen == 0 || dlen > 6 || i >= b.len() {
+            return None;
+        }
+        match b[i] {
+            b':' | b'|' => {
+                let rest = if i + 1 < b.len() && b[i + 1] == b' ' {
+                    &line[i + 2..]
+                } else {
+                    &line[i + 1..]
+                };
+                Some(rest)
+            }
+            b'\t' => Some(&line[i + 1..]),
+            _ => None,
+        }
+    }
+    let mut gutter_lines = 0usize;
+    let mut total_lines = 0usize;
+    for line in text.split('\n') {
+        total_lines += 1;
+        if strip_one(line).is_some() {
+            gutter_lines += 1;
+        }
+    }
+    if gutter_lines < 3 || total_lines == 0 {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    for (li, line) in text.split('\n').enumerate() {
+        if li > 0 {
+            out.push('\n');
+        }
+        out.push_str(strip_one(line).unwrap_or(line));
+    }
+    Some(out)
+}
+
 /// Strictly scoped per request (0% cross-request leakage, 0% false positives, 0-ULP lossless).
 struct PldIndex {
     t4: Vec<[u32; 4]>,
@@ -1074,13 +1126,18 @@ struct PldIndex {
     t12: Vec<[u32; 4]>,
     indexed_end: usize,
     sam: WfCopySam,
-    // Agent JSON-Escaped Virtual PLD (lazily built ONLY when `has_tools || json_fsm.is_some()`,
-    // 0% overhead on normal prose; unlocks 80-95% copy hits when writing JSON-escaped code strings!)
+    // Agent JSON-Escaped + Gutter-Stripped Virtual PLD (lazily & incrementally built up to 64K
+    // tokens ONLY when `has_tools || json_fsm.is_some()`, 0% overhead on normal prose; unlocks
+    // 80-95% copy hits when rewriting code from `read_file` outputs or JSON-escaped tool args!)
     escaped_ring: Vec<i32>,
     et4: Vec<[u32; 2]>,
     et6: Vec<[u32; 2]>,
     et8: Vec<[u32; 2]>,
-    escaped_seeded: bool,
+    stripped_ring: Vec<i32>,
+    st4: Vec<[u32; 2]>,
+    st6: Vec<[u32; 2]>,
+    st8: Vec<[u32; 2]>,
+    escaped_indexed_end: usize,
 }
 
 impl PldIndex {
@@ -1096,7 +1153,11 @@ impl PldIndex {
             et4: Vec::new(),
             et6: Vec::new(),
             et8: Vec::new(),
-            escaped_seeded: false,
+            stripped_ring: Vec::new(),
+            st4: Vec::new(),
+            st6: Vec::new(),
+            st8: Vec::new(),
+            escaped_indexed_end: 0,
         }
     }
 
@@ -1109,24 +1170,57 @@ impl PldIndex {
         }
     }
 
-    /// Lazily constructs a JSON-escaped virtual token ring from the recent prompt tail (`<= 8,192` tokens)
-    /// so coding agents emitting `write_file`/`edit_file` JSON string arguments (`\n`, `\"`, `\\`) match
-    /// raw source code in tool outputs at O(1) cost (100% target-verified, 0-ULP lossless!).
+    /// Lazily & incrementally constructs a JSON-escaped virtual token ring (plus a line-number
+    /// gutter-stripped raw ring when `read_file` output is detected) covering up to the latest
+    /// `65,536` prompt/history tokens so coding agents emitting `write_file`/`edit_file` args or
+    /// rewriting code read earlier in long sessions match at O(1) cost (0-ULP target-verified!).
     fn seed_escaped_if_needed(&mut self, tok: &BpeTokenizer, history: &[i32]) {
-        if self.escaped_seeded {
-            return;
-        }
-        self.escaped_seeded = true;
+        const ESCAPED_WINDOW: usize = 65_536;
         if history.len() < 16 {
             return;
         }
-        let start = history.len().saturating_sub(8192);
-        let raw_text = tok.decode(&history[start..]);
+        // Rebuild initially, and incrementally extend whenever >= 256 new tokens accumulate.
+        if self.escaped_indexed_end > 0 && history.len() < self.escaped_indexed_end + 256 {
+            return;
+        }
+        let chunk_start = if self.escaped_indexed_end == 0 {
+            history.len().saturating_sub(ESCAPED_WINDOW)
+        } else {
+            self.escaped_indexed_end.saturating_sub(16)
+        };
+        let raw_text = tok.decode(&history[chunk_start..]);
+        self.escaped_indexed_end = history.len();
         if !raw_text.contains('\n') && !raw_text.contains('"') && !raw_text.contains('\\') {
             return;
         }
-        let mut esc = String::with_capacity(raw_text.len() + raw_text.len() / 8);
-        for ch in raw_text.chars() {
+        let stripped_opt = strip_line_number_gutters(&raw_text);
+        let source_for_esc = stripped_opt.as_deref().unwrap_or(&raw_text);
+        if let Some(ref stripped) = stripped_opt {
+            let stoks = tok.encode_literal(stripped);
+            if stoks.len() >= 8 {
+                if self.st4.is_empty() {
+                    self.st4 = vec![[0u32; 2]; PLD_TABLE_LEN];
+                    self.st6 = vec![[0u32; 2]; PLD_TABLE_LEN];
+                    self.st8 = vec![[0u32; 2]; PLD_TABLE_LEN];
+                }
+                let base_off = self.stripped_ring.len();
+                self.stripped_ring.extend_from_slice(&stoks);
+                let end = self.stripped_ring.len().saturating_sub(1);
+                let p0 = base_off.max(4);
+                for p in p0..=end {
+                    let p32 = p as u32;
+                    Self::put2(&mut self.st4, Self::hash_n(&self.stripped_ring[p - 4..p]), p32);
+                    if p >= 6 {
+                        Self::put2(&mut self.st6, Self::hash_n(&self.stripped_ring[p - 6..p]), p32);
+                    }
+                    if p >= 8 {
+                        Self::put2(&mut self.st8, Self::hash_n(&self.stripped_ring[p - 8..p]), p32);
+                    }
+                }
+            }
+        }
+        let mut esc = String::with_capacity(source_for_esc.len() + source_for_esc.len() / 8);
+        for ch in source_for_esc.chars() {
             match ch {
                 '\n' => esc.push_str("\\n"),
                 '\r' => esc.push_str("\\r"),
@@ -1140,24 +1234,87 @@ impl PldIndex {
         if etoks.len() < 8 {
             return;
         }
-        let end = etoks.len().saturating_sub(1);
-        let mut et4 = vec![[0u32; 2]; PLD_TABLE_LEN];
-        let mut et6 = vec![[0u32; 2]; PLD_TABLE_LEN];
-        let mut et8 = vec![[0u32; 2]; PLD_TABLE_LEN];
-        for p in 4..=end {
+        if self.et4.is_empty() {
+            self.et4 = vec![[0u32; 2]; PLD_TABLE_LEN];
+            self.et6 = vec![[0u32; 2]; PLD_TABLE_LEN];
+            self.et8 = vec![[0u32; 2]; PLD_TABLE_LEN];
+        }
+        let base_off = self.escaped_ring.len();
+        self.escaped_ring.extend_from_slice(&etoks);
+        let end = self.escaped_ring.len().saturating_sub(1);
+        let p0 = base_off.max(4);
+        for p in p0..=end {
             let p32 = p as u32;
-            Self::put2(&mut et4, Self::hash_n(&etoks[p - 4..p]), p32);
+            Self::put2(&mut self.et4, Self::hash_n(&self.escaped_ring[p - 4..p]), p32);
             if p >= 6 {
-                Self::put2(&mut et6, Self::hash_n(&etoks[p - 6..p]), p32);
+                Self::put2(&mut self.et6, Self::hash_n(&self.escaped_ring[p - 6..p]), p32);
             }
             if p >= 8 {
-                Self::put2(&mut et8, Self::hash_n(&etoks[p - 8..p]), p32);
+                Self::put2(&mut self.et8, Self::hash_n(&self.escaped_ring[p - 8..p]), p32);
             }
         }
-        self.escaped_ring = etoks;
-        self.et4 = et4;
-        self.et6 = et6;
-        self.et8 = et8;
+    }
+
+    fn match_ring_tables(
+        ring: &[i32],
+        t4: &[[u32; 2]],
+        t6: &[[u32; 2]],
+        t8: &[[u32; 2]],
+        history: &[i32],
+        extra: &[i32],
+        min_order: usize,
+        max_out: usize,
+    ) -> Option<Vec<i32>> {
+        if ring.is_empty() || max_out == 0 {
+            return None;
+        }
+        let total = history.len() + extra.len();
+        let mut tail = [0i32; 8];
+        let want = total.min(8);
+        for i in 0..want {
+            let gpos = total - want + i;
+            tail[i] = if gpos < history.len() {
+                history[gpos]
+            } else {
+                extra[gpos - history.len()]
+            };
+        }
+        let max_pos = ring.len().saturating_sub(1);
+        for &(n, tbl) in &[(8usize, t8), (6usize, t6), (4usize, t4)] {
+            if n < min_order || want < n {
+                continue;
+            }
+            let needle = &tail[want - n..want];
+            let slots = tbl[Self::hash_n(needle)];
+            for &p32 in &slots {
+                let pos = p32 as usize;
+                if pos >= n && pos < max_pos && ring[pos - n..pos] == *needle {
+                    let avail = (ring.len() - pos).min(max_out);
+                    if avail > 0 {
+                        return Some(ring[pos..pos + avail].to_vec());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn match_stripped(
+        &mut self,
+        tok: &BpeTokenizer,
+        history: &[i32],
+        extra: &[i32],
+        min_order: usize,
+        max_out: usize,
+    ) -> Option<Vec<i32>> {
+        if max_out == 0 || history.len() < 4 {
+            return None;
+        }
+        self.seed_escaped_if_needed(tok, history);
+        Self::match_ring_tables(
+            &self.stripped_ring, &self.st4, &self.st6, &self.st8,
+            history, extra, min_order, max_out,
+        )
     }
 
     fn match_escaped(
@@ -1172,38 +1329,10 @@ impl PldIndex {
             return None;
         }
         self.seed_escaped_if_needed(tok, history);
-        if self.escaped_ring.is_empty() {
-            return None;
-        }
-        let total = history.len() + extra.len();
-        let mut tail = [0i32; 8];
-        let want = total.min(8);
-        for i in 0..want {
-            let gpos = total - want + i;
-            tail[i] = if gpos < history.len() {
-                history[gpos]
-            } else {
-                extra[gpos - history.len()]
-            };
-        }
-        let max_pos = self.escaped_ring.len().saturating_sub(1);
-        for &(n, tbl) in &[(8usize, &self.et8), (6usize, &self.et6), (4usize, &self.et4)] {
-            if n < min_order || want < n {
-                continue;
-            }
-            let needle = &tail[want - n..want];
-            let slots = tbl[Self::hash_n(needle)];
-            for &p32 in &slots {
-                let pos = p32 as usize;
-                if pos >= n && pos < max_pos && self.escaped_ring[pos - n..pos] == *needle {
-                    let avail = (self.escaped_ring.len() - pos).min(max_out);
-                    if avail > 0 {
-                        return Some(self.escaped_ring[pos..pos + avail].to_vec());
-                    }
-                }
-            }
-        }
-        None
+        Self::match_ring_tables(
+            &self.escaped_ring, &self.et4, &self.et6, &self.et8,
+            history, extra, min_order, max_out,
+        )
     }
 
     #[inline]
@@ -1307,11 +1436,12 @@ impl PldIndex {
         }
         self.sync(history);
         // WF-CopySAM: exact longest-suffix automaton match (arbitrary len 5..32) wins over fixed n-grams;
-        // cap extension to <= 10 (M <= 11 ~38ms) unless match_len >= 12 verbatim copy (avoids 52.8ms M=16 misses!).
+        // allow deep verbatim drafts (up to `max_out`, e.g. 24..31 during confirmed verbatim runs) when
+        // match_len >= 12, while keeping short/unconfirmed matches <= 10 so normal misses stay cheap!
         let mut best: Option<Vec<i32>> = None;
         let sam_min = min_order.max(5);
         if let Some((mlen, mut cont)) = self.sam.query_longest(history, extra, sam_min, max_out) {
-            let eff_max = if mlen >= 12 { max_out.min(15) } else { max_out.min(10) };
+            let eff_max = if mlen >= 12 { max_out } else { max_out.min(10) };
             cont.truncate(eff_max);
             if cont.len() >= eff_max || cont.len() >= 4 {
                 return Some(cont);
@@ -1347,7 +1477,7 @@ impl PldIndex {
             for &p32 in &slots {
                 let pos = p32 as usize;
                 if pos >= n && pos < max_pos && history[pos - n..pos] == *needle {
-                    let cap_n = if n >= 12 { max_out.min(15) } else { max_out.min(10) };
+                    let cap_n = if n >= 12 { max_out } else { max_out.min(10) };
                     let avail = (history.len() - pos).min(cap_n);
                     if avail == cap_n {
                         return Some(history[pos..pos + avail].to_vec());
@@ -2483,6 +2613,7 @@ struct ActiveJob {
     pending_next_tok: i32,
     last_spec_full_acc: bool,
     ngram_skip_cooldown: u8,
+    verbatim_streak: u8,
     acc_ema: f32,
     pld: PldIndex,
     last_prefill_progress: Instant,
@@ -4290,7 +4421,15 @@ pub fn spawn_gpu_coordinator(
                             // Cap C=1 verify to M <= 12 (slot_cap <= 11) for FP16x2 GEMV + 100% T=0 determinism.
                             let rem_toks = (active[idx].max_tokens.saturating_sub(active[idx].decoded)) as usize;
                             let slot_cap = c1_max_k.min(MAX_SPEC_EXTEND_K).min(rem_toks.saturating_sub(1));
-                            let ngram_cap = MAX_SPEC_EXTEND_K.min(rem_toks.saturating_sub(1));
+                            // Adaptive Verbatim Verify Depth: default <= 15 on first hit (fast miss recovery),
+                            // expanding dynamically to 24 (streak=1) and 31 (streak>=2) during confirmed
+                            // verbatim code/file rewrites, and dropping right back on any miss (0-ULP!).
+                            let dyn_verbatim_cap = match active[idx].verbatim_streak {
+                                0 => 15usize,
+                                1 => 24usize,
+                                _ => MAX_SPEC_EXTEND_K,
+                            };
+                            let ngram_cap = dyn_verbatim_cap.min(MAX_SPEC_EXTEND_K).min(rem_toks.saturating_sub(1));
                             let mut used_ngram_skip = false;
                             let mut used_fsm_forced = false;
                             let mut sm_feedback: Option<(u8, u64)> = None;
@@ -4345,6 +4484,10 @@ pub fn spawn_gpu_coordinator(
                                     if (active[idx].has_tools || active[idx].json_fsm.is_some()) && in_json_or_tool_str {
                                         let job_ref = &mut active[idx];
                                         job_ref.pld.match_escaped(&tok, &job_ref.history, &[], 4, ngram_cap)
+                                            .filter(|e| e.len() >= 4)
+                                    } else if active[idx].has_tools {
+                                        let job_ref = &mut active[idx];
+                                        job_ref.pld.match_stripped(&tok, &job_ref.history, &[], 4, ngram_cap)
                                             .filter(|e| e.len() >= 4)
                                     } else {
                                         None
@@ -4654,11 +4797,19 @@ pub fn spawn_gpu_coordinator(
                                                 spec_mem.record_feedback(ord, key, emitted.len() >= 2);
                                             }
                                             if used_ngram_skip && !used_fsm_forced && k_draft > 0 {
+                                                if emitted.len() >= k_draft {
+                                                    j.verbatim_streak = j.verbatim_streak.saturating_add(1).min(4);
+                                                } else {
+                                                    j.verbatim_streak = 0;
+                                                }
                                                 if emitted.len() < 4 {
                                                     j.ngram_skip_cooldown = 1;
                                                 }
-                                            } else if j.ngram_skip_cooldown > 0 {
-                                                j.ngram_skip_cooldown -= 1;
+                                            } else {
+                                                j.verbatim_streak = 0;
+                                                if j.ngram_skip_cooldown > 0 {
+                                                    j.ngram_skip_cooldown -= 1;
+                                                }
                                             }
                                             if spec_stats_on {
                                                 let step_us = dsp_us + ver_us;
@@ -4680,6 +4831,17 @@ pub fn spawn_gpu_coordinator(
                                                 }
                                             }
                                             if finished {
+                                                for &t in &emitted {
+                                                    j.history.push(t);
+                                                }
+                                                if !bad_tok && !send_closed && !loop_hit {
+                                                    commit_post_decode_prefix(
+                                                        j,
+                                                        base_pos + n_keep as usize,
+                                                        &mut engine,
+                                                        &kv_pool,
+                                                    );
+                                                }
                                                 j.log_spec_stats(spec_stats_on);
                                                 active.remove(idx);
                                             } else {
@@ -5265,6 +5427,17 @@ pub fn spawn_gpu_coordinator(
                                                 }
                                             }
                                             if finished {
+                                                for &t in emitted {
+                                                    j.history.push(t);
+                                                }
+                                                if !bad_tok && !send_closed && !loop_hit {
+                                                    commit_post_decode_prefix(
+                                                        j,
+                                                        (b_base_pos[bi] as usize) + (b_n_keep[bi] as usize),
+                                                        &mut engine,
+                                                        &kv_pool,
+                                                    );
+                                                }
                                                 j.log_spec_stats(spec_stats_on);
                                                 finished_indices.push(idx);
                                             } else {
@@ -5355,7 +5528,12 @@ pub fn spawn_gpu_coordinator(
                             let trig = j.lease.filter_committed_token(&mut tok, &metrics);
                             j.observe_shield_token(tok, &shield_vocab);
                             if !j.ignore_eos && tok == TOKEN_EOS {
-                                let ev = if j.loop_guard && trig == GuardTrigger::LoopDetected {
+                                let is_loop = j.loop_guard && trig == GuardTrigger::LoopDetected;
+                                if !is_loop {
+                                    let committed_kv = j.history.len();
+                                    commit_post_decode_prefix(j, committed_kv, &mut engine, &kv_pool);
+                                }
+                                let ev = if is_loop {
                                     GpuTokenEvent::LoopDetected
                                 } else {
                                     GpuTokenEvent::Done
@@ -5367,6 +5545,7 @@ pub fn spawn_gpu_coordinator(
                                     finished.push(idx);
                                     continue;
                                 }
+                                let committed_kv = j.history.len();
                                 j.decoded += 1;
                                 j.history.push(tok);
                                 let hit_loop = j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, 1, false);
@@ -5377,6 +5556,7 @@ pub fn spawn_gpu_coordinator(
                                         eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping decode", j.slot_id, j.history.len());
                                         let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                                     } else {
+                                        commit_post_decode_prefix(j, committed_kv, &mut engine, &kv_pool);
                                         let _ = j.out_tx.send(GpuTokenEvent::Done);
                                     }
                                     finished.push(idx);
@@ -5417,6 +5597,7 @@ pub fn spawn_gpu_coordinator(
                             &metrics,
                             &json_vocab,
                             &shield_vocab,
+                            Some(&kv_pool),
                         );
                     }
                 }
@@ -5450,6 +5631,7 @@ fn run_batched_masked_decode_step(
     metrics: &Arc<ServerMetrics>,
     json_vocab: &Arc<JsonVocabTable>,
     shield_vocab: &Arc<GlpShieldVocab>,
+    kv_pool: Option<&Arc<Mutex<PagedKvPool>>>,
 ) {
     // `d_vocab_mask` is 64 rows x 4096 words. The JSON prefill pack is already capped at 64,
     // but decode used to pass every ready JSON slot; overrunning the slab aborts the workers.
@@ -5552,7 +5734,14 @@ fn run_batched_masked_decode_step(
                     j.arm_nonempty_after_think_if_exited(was_thinking);
                 }
                 if !j.ignore_eos && tok == TOKEN_EOS {
-                    let ev = if j.loop_guard && trig == GuardTrigger::LoopDetected {
+                    let is_loop = j.loop_guard && trig == GuardTrigger::LoopDetected;
+                    if !is_loop {
+                        if let Some(pool) = kv_pool {
+                            let committed_kv = j.history.len();
+                            commit_post_decode_prefix(j, committed_kv, engine, pool);
+                        }
+                    }
+                    let ev = if is_loop {
                         GpuTokenEvent::LoopDetected
                     } else {
                         GpuTokenEvent::Done
@@ -5562,6 +5751,7 @@ fn run_batched_masked_decode_step(
                 } else if j.out_tx.send(GpuTokenEvent::Token(tok)).is_err() {
                     finished.push(idx);
                 } else {
+                    let committed_kv = j.history.len();
                     j.decoded += 1;
                     j.history.push(tok);
                     let hit_loop = j.loop_guard && j.runaway.observe_step_with_escaped(&j.history, j.prompt_len, &j.pld.escaped_ring, 1, false);
@@ -5572,6 +5762,9 @@ fn run_batched_masked_decode_step(
                             eprintln!("[WenFeng RunawayGuard] slot={} pos={}: terminating looping batched-masked decode", j.slot_id, j.history.len());
                             let _ = j.out_tx.send(GpuTokenEvent::LoopDetected);
                         } else {
+                            if let Some(pool) = kv_pool {
+                                commit_post_decode_prefix(j, committed_kv, engine, pool);
+                            }
                             let _ = j.out_tx.send(GpuTokenEvent::Done);
                         }
                         finished.push(idx);
@@ -6045,6 +6238,7 @@ fn run_interleave_boundary_step(
                 metrics,
                 json_vocab,
                 shield_vocab,
+                None,
             );
         }
     }
@@ -6093,6 +6287,51 @@ fn is_fatal_cluster_err(err: &str) -> bool {
         || err.contains("AG ced head")
         || err.contains("ced_sp4")
         || err.contains("sp4_w2_wait_copy")
+}
+
+/// Commits newly decoded KV blocks + exact sub-block tail SWA-128 snapshot right before a slot
+/// closes on clean completion so multi-turn follow-ups (Turn N+1 appending the assistant response
+/// + next tool result) hit 100% of Turn N's output in the Radix prefix cache at 0-ULP!
+fn commit_post_decode_prefix(
+    j: &mut ActiveJob,
+    committed_kv: usize,
+    engine: &mut ResidentClusterEngine,
+    kv_pool: &Arc<Mutex<PagedKvPool>>,
+) {
+    if j.prefill_only_state
+        || committed_kv <= j.prompt_len.saturating_add(16)
+        || committed_kv > j.history.len()
+    {
+        return;
+    }
+    let full_blocks_toks = (committed_kv / PREFIX_BLOCK_TOKENS) * PREFIX_BLOCK_TOKENS;
+    let exact_boundary = committed_kv == full_blocks_toks;
+    if full_blocks_toks >= PREFIX_BLOCK_TOKENS && full_blocks_toks > j.prefix_target {
+        let (snap_opt, _pt_swapped) = j.lease.commit_computed_prefix_ex(
+            &j.history[..committed_kv],
+            full_blocks_toks,
+            exact_boundary,
+        );
+        if let Some(sid) = snap_opt {
+            if let Err(e) = engine.save_swa_snap_head(j.slot_id, sid) {
+                eprintln!("[WenFeng GPU] post_decode save_swa_snap FAILED: {e}");
+                exit_if_fatal_cluster_err("post_decode_save_swa_snap", &e);
+                return;
+            }
+        }
+    }
+    if !exact_boundary && full_blocks_toks >= PREFIX_BLOCK_TOKENS {
+        if let Some((tail_sid, pairs, n_pairs)) = j.lease.commit_tail_prefix(&j.history[..committed_kv]) {
+            finish_prefix_snapshot_commit(
+                "post_decode_tail_prefix",
+                engine,
+                kv_pool,
+                j.slot_id,
+                tail_sid,
+                &pairs[..n_pairs],
+            );
+        }
+    }
 }
 
 /// Finishes a freshly committed short/tail prefix snapshot: copies its KV pages D2D into the
@@ -6382,6 +6621,7 @@ fn accept_job(
         pending_next_tok: 0,
         last_spec_full_acc: false,
         ngram_skip_cooldown: 0,
+        verbatim_streak: 0,
         acc_ema: 3.5,
         pld: PldIndex::new(),
         last_prefill_progress: Instant::now(),
@@ -6822,6 +7062,7 @@ mod pld_tests {
             pending_next_tok: 0,
             last_spec_full_acc: false,
             ngram_skip_cooldown: 0,
+            verbatim_streak: 0,
             acc_ema: 3.5,
             pld: PldIndex::new(),
             last_prefill_progress: Instant::now(),
@@ -7081,6 +7322,7 @@ mod pld_tests {
                 pending_next_tok: 0,
                 last_spec_full_acc: false,
                 ngram_skip_cooldown: 0,
+                verbatim_streak: 0,
                 acc_ema: 3.5,
                 pld: PldIndex::new(),
                 last_prefill_progress: Instant::now(),
@@ -7597,5 +7839,23 @@ mod fatal_tests {
         // Only evict hot tail blocks during idle trim when host RAM actually drops below the floor.
         assert!(should_evict_prefix_on_idle_trim(Some(3500), 4096));
         assert!(should_evict_prefix_on_idle_trim(Some(512), 4096));
+    }
+
+    #[test]
+    fn test_strip_line_number_gutters_handles_read_file_formats() {
+        use super::strip_line_number_gutters;
+        let numbered = "  1: fn main() {\n  2:     println!(\"hi\");\n  3: }\n";
+        let stripped = strip_line_number_gutters(numbered).expect("must strip colon gutters");
+        assert_eq!(stripped, "fn main() {\n    println!(\"hi\");\n}\n");
+
+        let piped = "10| let a = 1;\n11| let b = 2;\n12| let c = a + b;";
+        assert_eq!(
+            strip_line_number_gutters(piped).as_deref(),
+            Some("let a = 1;\nlet b = 2;\nlet c = a + b;")
+        );
+
+        // Plain prose / YAML without >= 3 numeric gutters must not be altered.
+        let yaml = "host: localhost\nport: 8080\nmode: lossless\n";
+        assert!(strip_line_number_gutters(yaml).is_none());
     }
 }
