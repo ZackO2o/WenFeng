@@ -6345,27 +6345,64 @@ fn timeout_head_is_prose(head: &str) -> bool {
     if DOC_CUES.iter().any(|cue| sentence.contains(cue)) {
         return true;
     }
-    // Numeric default-policy statements (`default timeout 30s`, `default limit 20 items`,
-    // `default 30s timeout`) are config documentation; operational phrases like
-    // `default timeout exceeded` or `default gateway unreachable` stay real events (#241).
-    for prefix in ["default timeout ", "default limit ", "default retry "] {
-        if let Some(rest) = sentence.split(prefix).nth(1) {
-            if rest.trim_start().as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
-                return true;
+    // Numeric default-policy statements (`default timeout 30s`, `default timeout: 30s`,
+    // `default timeout = 30s`, `default 30s timeout`, `default 30 seconds timeout`,
+    // `default 60 seconds limit`, `default value: 30s`, `default limit: 20 items`,
+    // `default retry: 3 attempts`) are config documentation; operational phrases like
+    // `default timeout exceeded` or `default gateway unreachable` stay real events (#241/#251).
+    for key in [
+        "default timeout", "default limit", "default retry", "default retries",
+        "default value", "default delay", "default interval", "default window",
+        "default backoff", "default ttl",
+    ] {
+        let mut from = 0usize;
+        while let Some(rel) = sentence[from..].find(key) {
+            let after_key = &sentence[from + rel + key.len()..];
+            // Require a word boundary right after the key (`:` / `=` / whitespace).
+            if after_key.as_bytes().first().is_some_and(|b| !b.is_ascii_alphanumeric()) {
+                let mut rest = after_key.trim_start();
+                if let Some(r) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) {
+                    rest = r.trim_start();
+                } else {
+                    for word in ["is ", "of ", "to ", "at "] {
+                        if let Some(r) = rest.strip_prefix(word) {
+                            rest = r.trim_start();
+                            break;
+                        }
+                    }
+                }
+                if rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                    return true;
+                }
             }
+            from += rel + key.len();
         }
     }
     let mut scan = sentence;
     while let Some(pos) = scan.find("default ") {
-        let after = scan[pos + "default ".len()..].trim_start();
+        let mut after = scan[pos + "default ".len()..].trim_start();
+        if let Some(r) = after.strip_prefix("of ") {
+            after = r.trim_start();
+        }
         let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 {
-            let unit_rest = &after[digits..];
+            let unit_rest = after[digits..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-');
             let unit_len = unit_rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
             let unit = &unit_rest[..unit_len];
-            let tail = unit_rest[unit_len..].trim_start();
-            if matches!(unit, "ms" | "s" | "sec" | "secs" | "m" | "min" | "mins" | "h" | "hr")
-                && (tail.starts_with("timeout") || tail.starts_with("limit") || tail.starts_with("window"))
+            let tail = unit_rest[unit_len..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-');
+            if matches!(
+                unit,
+                "ms" | "msec" | "msecs" | "millisecond" | "milliseconds"
+                    | "s" | "sec" | "secs" | "second" | "seconds"
+                    | "m" | "min" | "mins" | "minute" | "minutes"
+                    | "h" | "hr" | "hrs" | "hour" | "hours"
+                    | "attempt" | "attempts" | "retry" | "retries" | "item" | "items"
+            ) && [
+                "timeout", "limit", "window", "delay", "interval", "backoff", "ttl",
+                "cap", "budget", "retry", "retries",
+            ]
+            .iter()
+            .any(|noun| tail.starts_with(noun))
             {
                 return true;
             }
@@ -6692,8 +6729,8 @@ fn has_numeric_progress_marker(text: &str) -> bool {
     false
 }
 
-/// Split an ASCII identifier into lowercase words across `_`, `-`, and camelCase boundaries
-/// (`prevPageToken` -> `["prev", "page", "token"]`, `item_offset` -> `["item", "offset"]`).
+/// Split an ASCII identifier into lowercase words across `_`, `-`, camelCase, and alpha/digit
+/// boundaries (`prevPageToken` -> `["prev", "page", "token"]`, `page1` -> `["page", "1"]`).
 fn split_ident_words(ident: &str) -> Vec<String> {
     let mut words = Vec::new();
     let bytes = ident.as_bytes();
@@ -6712,6 +6749,7 @@ fn split_ident_words(ident: &str) -> Vec<String> {
             if (prev.is_ascii_lowercase() && b.is_ascii_uppercase())
                 || (prev.is_ascii_uppercase() && b.is_ascii_uppercase() && next_lower)
                 || (prev.is_ascii_digit() && b.is_ascii_alphabetic())
+                || (prev.is_ascii_alphabetic() && b.is_ascii_digit())
             {
                 words.push(ident[start..i].to_ascii_lowercase());
                 start = i;
@@ -6725,14 +6763,87 @@ fn split_ident_words(ident: &str) -> Vec<String> {
     words
 }
 
+/// Exact DP partition of an all-lowercase concatenated identifier (`pagesize`, `nextpagetoken`,
+/// `querystring`, `requestbody`) into >= 2 tokens drawn strictly from `vocab`. Returns `None`
+/// if `word` cannot be covered 100% by `vocab` (so `webpage`/`homepage`/`pageant` stay unsplit).
+fn decompose_compact_word<'a>(word: &'a str, vocab: &[&str]) -> Option<Vec<&'a str>> {
+    let n = word.len();
+    if n < 4 || n > 48 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let mut prev: Vec<Option<usize>> = vec![None; n + 1];
+    let mut parts: Vec<usize> = vec![0; n + 1];
+    prev[0] = Some(0);
+    for i in 0..n {
+        if prev[i].is_none() {
+            continue;
+        }
+        let rem = &word[i..];
+        for &tok in vocab {
+            let tlen = tok.len();
+            if tlen <= rem.len() && rem.as_bytes()[..tlen] == *tok.as_bytes() {
+                let j = i + tlen;
+                let cand_parts = parts[i] + 1;
+                // Prefer fewer, longer tokens (`previous` over `prev` + ...; exact full match stays 1 part).
+                if prev[j].is_none() || cand_parts < parts[j] {
+                    prev[j] = Some(i);
+                    parts[j] = cand_parts;
+                }
+            }
+        }
+    }
+    if prev[n].is_none() || parts[n] < 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(parts[n]);
+    let mut cur = n;
+    while cur > 0 {
+        let p = prev[cur]?;
+        out.push(&word[p..cur]);
+        cur = p;
+    }
+    out.reverse();
+    Some(out)
+}
+
 /// True when a DSML invoke/parameter identifier or extracted value key carries pagination intent.
-/// Uses structural camelCase/snake_case/kebab-case word decomposition instead of an unbounded
-/// hardcoded table: matches unambiguous paging roots, `page` compounds, and directional keyset
-/// pairs (`prevPageToken`, `afterKey`, `itemOffset`, `pageStart`, `next_page_token`, ...) while
-/// rejecting aggregates/non-paging nouns (`webpage`, `pageCount`, `totalPages`, `pageId`,
-/// `startAt`, `endAt`, `fromId`, `nextFrom`, `last`, `first`, `top`) (#217/#228/#239/#243).
+/// Combines camelCase/snake_case/kebab-case/digit splitting with exact DP decomposition of
+/// all-lowercase concatenated spellings (`pagesize`, `nextpagetoken`, `continuationtoken`,
+/// `afterid`, `startcursor`, `page1`, `page_1`, `nextPage1`, ...) while rejecting aggregates and
+/// non-paging nouns (`webpage`, `pageCount`, `totalPages`, `pageId`, `startAt`, `endAt`,
+/// `fromId`, `nextFrom`, `last`, `first`, `top`, `p1`) (#217/#228/#239/#243/#248).
 fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
-    let words = split_ident_words(ident.trim());
+    const PAGING_VOCAB: [&str; 53] = [
+        "page", "pages", "pageno", "pagenum", "pageidx", "cursor", "offset", "batch", "chunk",
+        "paging", "pagination", "paginate", "token", "key", "id", "index", "idx", "size",
+        "num", "number", "no", "limit", "start", "starting", "end", "ending", "next", "prev",
+        "previous", "first", "last", "current", "curr", "after", "before", "from", "to", "per",
+        "min", "max", "since", "until", "continuation", "scroll", "search", "item", "items",
+        "record", "records", "byte", "count", "total", "step",
+    ];
+    let raw_words = split_ident_words(ident.trim());
+    if raw_words.is_empty() {
+        return false;
+    }
+    // Expand any all-lowercase concatenated token (`pagesize`, `nextpagetoken`, `afterid`) into
+    // its structural sub-words via exact DP decomposition over `PAGING_VOCAB` (#248).
+    let mut words: Vec<String> = Vec::with_capacity(raw_words.len() + 2);
+    let mut had_digit_suffix = false;
+    for w in &raw_words {
+        if w.bytes().all(|b| b.is_ascii_digit()) {
+            had_digit_suffix = true;
+            continue;
+        }
+        if !PAGING_VOCAB.contains(&w.as_str()) {
+            if let Some(parts) = decompose_compact_word(w, &PAGING_VOCAB) {
+                for p in parts {
+                    words.push(p.to_string());
+                }
+                continue;
+            }
+        }
+        words.push(w.clone());
+    }
     if words.is_empty() {
         return false;
     }
@@ -6748,7 +6859,9 @@ fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
         ) {
             return true;
         }
+        // Short single-word params (`p`, `start`, `limit`) must NOT match digit-suffixed forms like `p1`.
         return allow_short_param
+            && !had_digit_suffix
             && matches!(w, "start" | "limit" | "skip" | "after" | "before" | "next" | "since" | "until" | "p");
     }
     // Unambiguous paging core nouns in any compound (`itemOffset`, `nextPageCursor`, `cursorFrom`).
@@ -6800,7 +6913,7 @@ fn is_paging_identifier(ident: &str, allow_short_param: bool) -> bool {
 }
 
 /// True when a tool name denotes a GUI/input/screenshot/browser-automation action whose arguments
-/// like `cursor`, `page` (tab/screen name), or `batch` are NOT API pagination (#223/#226/#242).
+/// like `cursor`, `page` (tab/screen name), or `batch` are NOT API pagination (#223/#226/#242/#252).
 fn is_gui_action_tool(tool_name: &str) -> bool {
     const GUI_TOOLS: [&str; 31] = [
         "click", "double_click", "right_click", "middle_click", "mouse", "mouse_move",
@@ -6813,12 +6926,19 @@ fn is_gui_action_tool(tool_name: &str) -> bool {
     if GUI_TOOLS.iter().any(|g| tr.eq_ignore_ascii_case(g)) {
         return true;
     }
-    // Any `browser_*` / `browser-*` automation tool is GUI unless its action is a pure data-fetch
-    // verb (`browser_fetch`, `browser_search`, `browser_query`, `browser_api`, `browser_request`).
+    // Any `browser_*` / `browser-*` automation tool is GUI unless its action contains a data-fetch
+    // verb (`fetch`/`search`/`query`/`api`/`request`/`graphql`/`get`/`list`/`read`/`scrape`/
+    // `extract`/`http`/`crawl`/`paginate`/`lookup`/`collect`/`export`). GUI actions like
+    // `browser_download_file`, `browser_upload_file`, `browser_snapshot` stay GUI (#242/#252).
     let low = tr.to_ascii_lowercase();
     if let Some(rest) = low.strip_prefix("browser_").or_else(|| low.strip_prefix("browser-")) {
         let is_data_verb = rest.split(['_', '-']).any(|seg| {
-            matches!(seg, "fetch" | "search" | "query" | "api" | "request" | "graphql")
+            matches!(
+                seg,
+                "fetch" | "search" | "query" | "api" | "request" | "graphql"
+                    | "get" | "list" | "read" | "scrape" | "extract" | "http"
+                    | "crawl" | "paginate" | "lookup" | "collect" | "export"
+            )
         });
         return !rest.is_empty() && !is_data_verb;
     }
@@ -6932,20 +7052,49 @@ fn value_has_paging_key(val: &str) -> bool {
 /// `urlParams`/`searchParams`). Skips GUI/browser-automation tools and `cmd`/`command`/`target`/
 /// `selector`/`path`/`file` values so GUI args never mask p=2 GUI loop detection (#193-#243).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const VALUE_SCANNED_CANON: [&str; 31] = [
-        "url", "uri", "endpoint", "href", "link", "api", "query", "params", "body", "json",
-        "data", "payload", "payloads", "args", "arguments", "kwargs", "parameters", "filter",
-        "filters", "search", "options", "input", "variables", "form", "formdata", "formbody",
-        "bodyjson", "jsonbody", "request", "queryparams", "requestparams",
+    const CONTAINER_VOCAB: [&str; 47] = [
+        "url", "uri", "endpoint", "href", "link", "http", "api", "request", "req", "query",
+        "qs", "search", "filter", "filters", "form", "body", "json", "data", "payload",
+        "payloads", "param", "params", "parameters", "arg", "args", "arguments", "kwargs",
+        "field", "fields", "input", "inputs", "options", "opts", "variables", "vars",
+        "string", "str", "map", "dict", "obj", "object", "raw", "post", "get", "extra",
+        "graphql", "gql",
     ];
+    let is_core_container = |w: &str| {
+        matches!(
+            w,
+            "url" | "uri" | "endpoint" | "href" | "link" | "api" | "request" | "req" | "query"
+                | "qs" | "search" | "filter" | "filters" | "form" | "body" | "json" | "data"
+                | "payload" | "payloads" | "param" | "params" | "parameters" | "arg" | "args"
+                | "arguments" | "kwargs" | "fields" | "input" | "inputs" | "options" | "opts"
+                | "variables" | "vars"
+        )
+    };
+    // Structural container recognition: covers single-word containers (`params`, `body`, `args`,
+    // `arguments`, `kwargs`, `request`, `payloads`, ...) AND any camelCase/snake_case/kebab-case
+    // or all-lowercase compound of container words (`requestBody`, `bodyParams`, `formFields`,
+    // `queryString`, `inputParams`, `paramsJson`, `dataParams`, `body_json`, `formBody`, ...),
+    // while strictly rejecting non-container wrappers (`metadata`, `context`, `config`, `headers`,
+    // `cmd`, `command`, `target`, `selector`, `path`, `file`) (#240/#250).
     let is_scanned_container = |name: &str| {
-        let canon: String = name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        VALUE_SCANNED_CANON.contains(&canon.as_str())
-            || matches!(canon.as_str(), "urlparams" | "searchparams")
+        let raw = split_ident_words(name.trim());
+        if raw.is_empty() {
+            return false;
+        }
+        let mut words: Vec<String> = Vec::with_capacity(raw.len() + 2);
+        for w in &raw {
+            if !CONTAINER_VOCAB.contains(&w.as_str()) {
+                if let Some(parts) = decompose_compact_word(w, &CONTAINER_VOCAB) {
+                    for p in parts {
+                        words.push(p.to_string());
+                    }
+                    continue;
+                }
+                return false;
+            }
+            words.push(w.clone());
+        }
+        words.iter().any(|w| is_core_container(w))
     };
     let mut pos = 0usize;
     let mut skip_gui_params = false;
@@ -19585,5 +19734,96 @@ mod tests {
         for non_gui in ["browser_fetch", "browser_search", "browser_query", "browser_api", "browser_request"] {
             assert!(!is_gui_action_tool(non_gui), "data tool misclassified as GUI: {non_gui}");
         }
+    }
+
+    #[test]
+    fn test_guard_compact_paging_containers_prose_and_browser_data() {
+        // #248: all-lowercase concatenated spellings & digit-suffixed page keys via structural DP.
+        for key in [
+            "pagesize", "perpage", "pagetoken", "nextpagetoken", "prevpagetoken", "lastpagetoken",
+            "firstpagetoken", "currentpage", "pageindex", "pagenumber", "nextpagenumber",
+            "pagelimit", "nextpage", "prevpage", "previouspage", "firstpage", "lastpage",
+            "startpage", "endpage", "afterpage", "beforepage", "pagestart", "pageend",
+            "pagefrom", "pageto", "startcursor", "endcursor", "nextcursor", "prevcursor",
+            "previouscursor", "aftercursor", "beforecursor", "pagecursor", "nextpagecursor",
+            "prevpagecursor", "cursorafter", "cursorbefore", "cursorfrom", "cursorto",
+            "continuationtoken", "nexttoken", "prevtoken", "aftertoken", "beforetoken",
+            "afterid", "beforeid", "sinceid", "maxid", "minid", "lastid", "firstid", "untilid",
+            "scrollid", "afterkey", "beforekey", "firstkey", "lastkey", "nextkey", "startkey",
+            "fromkey", "tokey", "startafter", "startingafter", "endbefore", "endingbefore",
+            "searchafter", "startindex", "itemoffset", "recordoffset", "endoffset", "minoffset",
+            "maxoffset", "byteoffset", "lastoffset", "nextoffset", "pageoffset", "startoffset",
+            "page1", "page2", "page0", "page10", "page_1", "page_2", "page_10", "nextPage1",
+            "nextpage1", "cursor2", "offset0",
+        ] {
+            assert!(is_paging_identifier(key, true), "expected compact/digit paging key: {key}");
+            assert!(value_has_paging_key(&format!("{key}=2")), "expected query value match: {key}=2");
+            assert!(value_has_paging_key(&format!("{{\"{key}\": 2}}")), "expected JSON value match: {key}");
+        }
+        for neg in [
+            "webpage", "homepage", "rampage", "pageant", "pagecount", "totalpages", "pageid",
+            "fromid", "startat", "endat", "nextfrom", "p1", "p2", "start1", "limit1", "next1",
+            "last", "first", "top",
+        ] {
+            assert!(!is_paging_identifier(neg, true), "non-paging word matched: {neg}");
+        }
+
+        // #250: structural request/body/form/query wrapper containers.
+        for container in [
+            "requestBody", "request_body", "requestbody", "bodyParams", "body_params",
+            "formFields", "form_fields", "queryString", "query_string", "querystring",
+            "inputParams", "input_params", "paramsJson", "params_json", "dataParams",
+            "data_params", "httpParams", "apiBody", "postData", "gqlVariables",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\">{{\"page\":2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "expected wrapper container scan: {container}");
+        }
+        for skipped in [
+            "metadata", "context", "config", "headers", "requestHeaders", "bodyMetadata",
+            "requestContext", "configOptions", "cmd", "command", "path", "file", "target",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{skipped}\">{{\"page\":2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(!has_paging_call_context(&dsml), "container should stay unscanned: {skipped}");
+        }
+
+        // #251: numeric default-policy docs with colon/equals and spelled-out time units.
+        for doc in [
+            "timed out: default timeout: 30s.",
+            "timed out: default timeout = 30s.",
+            "timed out: default 30 seconds timeout.",
+            "timed out: default 60 seconds limit.",
+            "timed out: default value: 30s.",
+            "timed out: default limit: 20 items.",
+            "timed out: default retry: 3 attempts.",
+            "timed out: default 500 milliseconds delay.",
+            "timed out: default 2-minute timeout.",
+        ] {
+            assert!(timeout_head_is_prose(doc), "default-policy doc misclassified: {doc}");
+        }
+        for ev in [
+            "timed out: default timeout exceeded",
+            "timed out: default gateway unreachable",
+            "timed out: retrying",
+        ] {
+            assert!(!timeout_head_is_prose(ev), "real timeout event misclassified: {ev}");
+        }
+
+        // #252: browser_* data-fetch verbs stay non-GUI so paging args are preserved; browser_download stays GUI.
+        for data_tool in [
+            "browser_get", "browser_list", "browser_read", "browser_get_page", "browser_scrape",
+            "browser_extract", "browser_http", "browser_http_get",
+        ] {
+            assert!(!is_gui_action_tool(data_tool), "browser data tool misclassified as GUI: {data_tool}");
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"{data_tool}\"><｜DSML｜ parameter name=\"page\">2</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "browser data tool paging masked: {data_tool}");
+        }
+        assert!(is_gui_action_tool("browser_download"));
+        assert!(is_gui_action_tool("browser_download_file"));
     }
 }
