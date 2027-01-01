@@ -111,6 +111,7 @@ pub const CMD_OP_LAST_HIDDEN_SAVE: u32 = 34;
 pub const CMD_OP_LM_HEAD_REPLAY: u32 = 35;
 /// Issue #85: 4-rank data-parallel 32L BF16 ViT image encoding (`<= 4` distinct images in parallel).
 pub const CMD_OP_VISION_DP_ENCODE: u32 = 36;
+pub const CMD_OP_KV_COPY_ROPE_SHIFT: u32 = 37;
 
 /// Exact 129,280-vocab FP64 NLL / Perplexity verification result (`POST /v1/nll`).
 #[derive(Debug, Clone)]
@@ -1628,6 +1629,64 @@ impl ResidentClusterEngine {
                 self.gpu, dsts.as_ptr(), srcs.as_ptr(), n as i32,
             );
             if rc != 0 { return Err(format!("copy_kv_pages rc={rc}")); }
+        }
+        Ok(())
+    }
+
+    /// `CacheSlide` in-place FP4 CSA2 + FP8 Indexer RoPE shift across all 4 ranks over CX-7 Ring4.
+    /// Copies `(dst_page, dst_off, src_page, src_off)` compressed KV entries, preserving NoPE
+    /// verbatim and rotating only the trailing 64-dim RoPE subspace by exact even `delta_tokens`.
+    pub fn kv_copy_rope_shift_head(
+        &mut self,
+        entries: &[(i32, i32, i32, i32)],
+        delta_tokens: i32,
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if (delta_tokens & 1) != 0 {
+            return Err(format!("kv_copy_rope_shift requires even delta_tokens (got {delta_tokens})"));
+        }
+        let n = entries.len();
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_KV_COPY_ROPE_SHIFT.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(n as i32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&delta_tokens.to_le_bytes());
+        self.ring
+            .bcast_cmd(&mut hdr)
+            .map_err(|e| format!("bcast_cmd KV_COPY_ROPE_SHIFT hdr rc={e}"))?;
+        let mut body = vec![0u8; n * 16];
+        let mut dst_pages = Vec::with_capacity(n);
+        let mut dst_offs = Vec::with_capacity(n);
+        let mut src_pages = Vec::with_capacity(n);
+        let mut src_offs = Vec::with_capacity(n);
+        for (i, &(dp, doff, sp, soff)) in entries.iter().enumerate() {
+            body[i * 16..i * 16 + 4].copy_from_slice(&dp.to_le_bytes());
+            body[i * 16 + 4..i * 16 + 8].copy_from_slice(&doff.to_le_bytes());
+            body[i * 16 + 8..i * 16 + 12].copy_from_slice(&sp.to_le_bytes());
+            body[i * 16 + 12..i * 16 + 16].copy_from_slice(&soff.to_le_bytes());
+            dst_pages.push(dp);
+            dst_offs.push(doff);
+            src_pages.push(sp);
+            src_offs.push(soff);
+        }
+        self.ring
+            .bcast_cmd(&mut body)
+            .map_err(|e| format!("bcast_cmd KV_COPY_ROPE_SHIFT body rc={e}"))?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc = wenfeng_kernels::nr_engine_kv_copy_rope_shift(
+                self.gpu,
+                dst_pages.as_ptr(),
+                dst_offs.as_ptr(),
+                src_pages.as_ptr(),
+                src_offs.as_ptr(),
+                n as i32,
+                delta_tokens,
+            );
+            if rc != 0 {
+                return Err(format!("kv_copy_rope_shift rc={rc}"));
+            }
         }
         Ok(())
     }
@@ -3832,6 +3891,41 @@ impl ResidentClusterEngine {
                                 self.gpu, dsts.as_ptr(), srcs.as_ptr(), n as i32,
                             );
                             if rc != 0 { return Err(format!("worker copy_kv_pages rc={rc}")); }
+                        }
+                    }
+                }
+                CMD_OP_KV_COPY_ROPE_SHIFT => {
+                    let n = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
+                    let delta_tokens = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                    if n > 0 {
+                        let mut body = vec![0u8; n * 16];
+                        self.ring
+                            .bcast_cmd(&mut body)
+                            .map_err(|e| format!("worker recv KV_COPY_ROPE_SHIFT rc={e}"))?;
+                        let mut dst_pages = Vec::with_capacity(n);
+                        let mut dst_offs = Vec::with_capacity(n);
+                        let mut src_pages = Vec::with_capacity(n);
+                        let mut src_offs = Vec::with_capacity(n);
+                        for i in 0..n {
+                            dst_pages.push(i32::from_le_bytes(body[i * 16..i * 16 + 4].try_into().unwrap()));
+                            dst_offs.push(i32::from_le_bytes(body[i * 16 + 4..i * 16 + 8].try_into().unwrap()));
+                            src_pages.push(i32::from_le_bytes(body[i * 16 + 8..i * 16 + 12].try_into().unwrap()));
+                            src_offs.push(i32::from_le_bytes(body[i * 16 + 12..i * 16 + 16].try_into().unwrap()));
+                        }
+                        #[cfg(target_os = "linux")]
+                        unsafe {
+                            let rc = wenfeng_kernels::nr_engine_kv_copy_rope_shift(
+                                self.gpu,
+                                dst_pages.as_ptr(),
+                                dst_offs.as_ptr(),
+                                src_pages.as_ptr(),
+                                src_offs.as_ptr(),
+                                n as i32,
+                                delta_tokens,
+                            );
+                            if rc != 0 {
+                                return Err(format!("worker kv_copy_rope_shift rc={rc}"));
+                            }
                         }
                     }
                 }

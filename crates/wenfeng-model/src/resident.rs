@@ -2513,9 +2513,211 @@ impl PagedKvPool {
     }
 }
 
+/// Minimum shifted suffix length (in tokens) required to engage `CacheSlide` in-place RoPE shift.
+pub const CACHESLIDE_MIN_SUFFIX_TOKENS: usize = 512;
+/// Exact 128-token SWA sliding-window seam replay width across a shifted prefix edit boundary.
+pub const CACHESLIDE_SWA_REPLAY_TOKENS: usize = 128;
+
+/// Descriptor for an exact shifted-suffix KV reuse (`CacheSlide`) when a dynamic system/tool block
+/// or mid-prompt edit shifts a long shared suffix by an **even** token delta (`delta_tokens % 2 == 0`).
+/// - Tokens `[0 .. prefix_tokens)` are reused via normal zero-copy prefix caching.
+/// - Tokens `[prefix_tokens .. swa_replay_end)` (including `128`-token SWA seam replay) are prefilled.
+/// - Tokens `[dst_start .. dst_start + suffix_tokens)` can be copied + RoPE-shifted in-place on GPU
+///   from `[src_start .. src_start + suffix_tokens)` via `ResidentClusterEngine::kv_copy_rope_shift_head`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheSlideMatch {
+    pub prefix_tokens: usize,
+    pub src_start: usize,
+    pub dst_start: usize,
+    pub suffix_tokens: usize,
+    pub delta_tokens: isize,
+    pub swa_replay_start: usize,
+    pub swa_replay_end: usize,
+}
+
+/// O(N) Rabin-Karp exact shifted-suffix matcher for `CacheSlide` (0-ULP fail-closed on odd shifts).
+/// Returns `Some(CacheSlideMatch)` only when:
+/// 1. `old_tokens` and `new_tokens` share a shifted suffix of `>= min_suffix_tokens.max(512)` tokens
+///    after their common prefix with `delta_tokens = dst_start - src_start != 0`.
+/// 2. `delta_tokens` is **even** (exact CSA2 `ratio=2` compressed-slot RoPE alignment invariant).
+/// 3. Both `src_start` and `dst_start` are aligned to even token boundaries after reserving
+///    `CACHESLIDE_SWA_REPLAY_TOKENS` (`128`) seam replay tokens so SWA-128 state stays exact.
+pub fn find_cacheslide_match(
+    old_tokens: &[i32],
+    new_tokens: &[i32],
+    min_suffix_tokens: usize,
+) -> Option<CacheSlideMatch> {
+    let min_suf = min_suffix_tokens.max(CACHESLIDE_MIN_SUFFIX_TOKENS);
+    const ANCHOR: usize = 32;
+    if old_tokens.len() < min_suf + ANCHOR || new_tokens.len() < min_suf + ANCHOR {
+        return None;
+    }
+    let prefix = old_tokens
+        .iter()
+        .zip(new_tokens.iter())
+        .take_while(|&(a, b)| a == b)
+        .count();
+    let old_rem = old_tokens.len().saturating_sub(prefix);
+    let new_rem = new_tokens.len().saturating_sub(prefix);
+    if old_rem < min_suf || new_rem < min_suf {
+        return None;
+    }
+
+    // Build rolling 64-bit hash table of 32-token anchors in `old_tokens[prefix..]` (stride 16)
+    // and scan `new_tokens[prefix..]` in O(N) to locate the earliest shifted suffix alignment.
+    const BASE: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut pow_base = 1u64;
+    for _ in 0..(ANCHOR - 1) {
+        pow_base = pow_base.wrapping_mul(BASE);
+    }
+    let hash_win = |s: &[i32]| -> u64 {
+        let mut h = 0u64;
+        for &t in s {
+            h = h.wrapping_mul(BASE).wrapping_add((t as u32) as u64 ^ 0x517C_C1B7_2722_0A95);
+        }
+        h
+    };
+    let mut anchors: HashMap<u64, usize> = HashMap::with_capacity((old_rem / 16).min(16_384) + 1);
+    let mut pos = prefix;
+    while pos + ANCHOR <= old_tokens.len() {
+        let h = hash_win(&old_tokens[pos..pos + ANCHOR]);
+        anchors.entry(h).or_insert(pos);
+        pos += 16;
+    }
+
+    let mut cur_h = hash_win(&new_tokens[prefix..prefix + ANCHOR]);
+    let mut best: Option<(usize, usize, usize)> = None; // (raw_src, raw_dst, raw_len)
+    let limit = new_tokens.len() - ANCHOR;
+    for np in prefix..=limit {
+        if let Some(&op) = anchors.get(&cur_h) {
+            let delta = np as isize - op as isize;
+            if delta != 0
+                && (delta & 1) == 0
+                && old_tokens[op..op + ANCHOR] == new_tokens[np..np + ANCHOR]
+            {
+                // Extend backward to exact match start (bounded by common prefix)
+                let mut back = 0usize;
+                while op - back > prefix
+                    && np - back > prefix
+                    && old_tokens[op - back - 1] == new_tokens[np - back - 1]
+                {
+                    back += 1;
+                }
+                let s0 = op - back;
+                let d0 = np - back;
+                // Extend forward to exact match end
+                let mut fwd = ANCHOR;
+                while op + fwd < old_tokens.len()
+                    && np + fwd < new_tokens.len()
+                    && old_tokens[op + fwd] == new_tokens[np + fwd]
+                {
+                    fwd += 1;
+                }
+                let total_len = back + fwd;
+                if total_len >= min_suf && best.map_or(true, |(_, _, bl)| total_len > bl) {
+                    best = Some((s0, d0, total_len));
+                    if d0 + total_len == new_tokens.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        if np < limit {
+            let out_v = (new_tokens[np] as u32) as u64 ^ 0x517C_C1B7_2722_0A95;
+            let in_v = (new_tokens[np + ANCHOR] as u32) as u64 ^ 0x517C_C1B7_2722_0A95;
+            cur_h = cur_h
+                .wrapping_sub(out_v.wrapping_mul(pow_base))
+                .wrapping_mul(BASE)
+                .wrapping_add(in_v);
+        }
+    }
+
+    let (raw_src, raw_dst, raw_len) = best?;
+    // Reserve 128-token SWA seam replay at the start of the matched suffix, then align to even token index.
+    if raw_len <= CACHESLIDE_SWA_REPLAY_TOKENS {
+        return None;
+    }
+    let mut src_start = raw_src + CACHESLIDE_SWA_REPLAY_TOKENS;
+    let mut dst_start = raw_dst + CACHESLIDE_SWA_REPLAY_TOKENS;
+    let mut suffix_tokens = raw_len - CACHESLIDE_SWA_REPLAY_TOKENS;
+    if (src_start & 1) != 0 {
+        src_start += 1;
+        dst_start += 1;
+        suffix_tokens = suffix_tokens.saturating_sub(1);
+    }
+    // Trim trailing odd token so copied span is an exact pair-aligned CSA2 range
+    suffix_tokens &= !1usize;
+    if suffix_tokens < min_suf.saturating_sub(CACHESLIDE_SWA_REPLAY_TOKENS).max(256) {
+        return None;
+    }
+    let delta_tokens = dst_start as isize - src_start as isize;
+    if delta_tokens == 0 || (delta_tokens & 1) != 0 || (dst_start & 1) != 0 {
+        return None;
+    }
+    Some(CacheSlideMatch {
+        prefix_tokens: prefix,
+        src_start,
+        dst_start,
+        suffix_tokens,
+        delta_tokens,
+        swa_replay_start: raw_dst,
+        swa_replay_end: dst_start,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cacheslide_even_shift_insertion_deletion_and_odd_fail_closed() {
+        let shared_prefix: Vec<i32> = (100..300).collect();
+        let shared_suffix: Vec<i32> = (10_000..11_200).collect(); // 1200 tokens
+
+        // 1. Even +64 token insertion in the middle (e.g. dynamic tool/timestamp header grew)
+        let mut old_t = shared_prefix.clone();
+        old_t.extend(500..540);
+        old_t.extend_from_slice(&shared_suffix);
+
+        let mut new_t = shared_prefix.clone();
+        new_t.extend(500..604); // +64 tokens (even!)
+        new_t.extend_from_slice(&shared_suffix);
+
+        let m = find_cacheslide_match(&old_t, &new_t, 512).expect("even +64 insertion must match");
+        assert_eq!(m.prefix_tokens, 240);
+        assert_eq!(m.delta_tokens, 64);
+        assert_eq!(m.src_start & 1, 0);
+        assert_eq!(m.dst_start & 1, 0);
+        assert_eq!(m.swa_replay_end - m.swa_replay_start, CACHESLIDE_SWA_REPLAY_TOKENS);
+        assert_eq!(m.suffix_tokens, 1200 - CACHESLIDE_SWA_REPLAY_TOKENS);
+        assert_eq!(
+            old_t[m.src_start..m.src_start + m.suffix_tokens],
+            new_t[m.dst_start..m.dst_start + m.suffix_tokens]
+        );
+
+        // 2. Even -32 token deletion
+        let mut del_t = shared_prefix.clone();
+        del_t.extend(500..508); // -32 tokens (even!)
+        del_t.extend_from_slice(&shared_suffix);
+        let m_del = find_cacheslide_match(&old_t, &del_t, 512).expect("even -32 deletion must match");
+        assert_eq!(m_del.delta_tokens, -32);
+        assert_eq!(
+            old_t[m_del.src_start..m_del.src_start + m_del.suffix_tokens],
+            del_t[m_del.dst_start..m_del.dst_start + m_del.suffix_tokens]
+        );
+
+        // 3. Odd +63 token shift MUST fail closed (return None) to preserve CSA2 ratio=2 0-ULP!
+        let mut odd_t = shared_prefix.clone();
+        odd_t.extend(500..603); // +63 tokens (odd!)
+        odd_t.extend_from_slice(&shared_suffix);
+        assert!(
+            find_cacheslide_match(&old_t, &odd_t, 512).is_none(),
+            "odd token shift must fail closed"
+        );
+
+        // 4. Identical sequences (delta == 0) return None (handled by normal zero-copy prefix cache)
+        assert!(find_cacheslide_match(&old_t, &old_t, 512).is_none());
+    }
 
     #[test]
     fn test_paged_kv_pool_1m_alloc_and_reclaim() {

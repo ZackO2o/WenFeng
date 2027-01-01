@@ -886,6 +886,83 @@ impl WfCopySam {
         Some((l, pos, history[pos..pos + avail].to_vec()))
     }
 
+    /// Walks up to the last `32` tokens of `query_a + query_b` through a cross-session corpus SAM
+    /// (`corpus`), stopping continuations at `i32::MIN` session sentinels (0% cross-session bleed,
+    /// 0-ULP target-verified).
+    fn query_corpus(
+        &self,
+        corpus: &[i32],
+        query_a: &[i32],
+        query_b: &[i32],
+        min_match: usize,
+        max_out: usize,
+    ) -> Option<(usize, Vec<i32>)> {
+        if self.states.is_empty() || max_out == 0 {
+            return None;
+        }
+        let total = query_a.len() + query_b.len();
+        let want = total.min(32);
+        if want < min_match {
+            return None;
+        }
+        let mut v = 0usize;
+        let mut l = 0usize;
+        for i in 0..want {
+            let gpos = total - want + i;
+            let tok = if gpos < query_a.len() { query_a[gpos] } else { query_b[gpos - query_a.len()] };
+            if tok == i32::MIN {
+                v = 0;
+                l = 0;
+                continue;
+            }
+            loop {
+                if let Some(nxt) = self.states[v].get_edge(tok) {
+                    v = nxt as usize;
+                    l += 1;
+                    break;
+                }
+                let lk = self.states[v].link;
+                if lk < 0 {
+                    v = 0;
+                    l = 0;
+                    break;
+                }
+                v = lk as usize;
+                l = self.states[v].len as usize;
+            }
+        }
+        if l < min_match {
+            return None;
+        }
+        let pos = self.states[v].endpos_last as usize;
+        if pos < l || pos >= corpus.len() {
+            return None;
+        }
+        for k in 0..l {
+            let gpos = total - l + k;
+            let expected = if gpos < query_a.len() { query_a[gpos] } else { query_b[gpos - query_a.len()] };
+            let ctok = corpus[pos - l + k];
+            if ctok == i32::MIN || ctok != expected {
+                return None;
+            }
+        }
+        let mut out = Vec::with_capacity(max_out);
+        let mut cur = pos;
+        while cur < corpus.len() && out.len() < max_out {
+            let tok = corpus[cur];
+            if tok == i32::MIN {
+                break;
+            }
+            out.push(tok);
+            cur += 1;
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some((l, out))
+        }
+    }
+
     #[cfg(test)]
     fn query_longest(&self, history: &[i32], extra: &[i32], min_match: usize, max_out: usize) -> Option<(usize, Vec<i32>)> {
         self.query_longest_near(history, extra, min_match, max_out, None).map(|(l, _, c)| (l, c))
@@ -1688,18 +1765,21 @@ impl PldIndex {
     }
 }
 
-/// Zero-dependency O(1) Cross-Slot Live Shared Suffix Index (`n = 8, 6, 4`, 32K buckets, 64K ring).
-/// Indexes committed tokens across all concurrent slots in real time; exact slice verification guarantees
-/// 0% false positives and 0.00000 KL target-verified lossless speculative drafting across C=1..32!
+/// Zero-dependency O(1) Cross-Slot Live Fleet Suffix Index (`n = 8, 6, 4` hash + bounded 32K-token
+/// cross-session Suffix Automaton `WfCopySam` for arbitrary `5..32`-token recall, `0 B` GPU VRAM).
+/// Indexes committed tokens across all concurrent & recent sessions with `i32::MIN` sentinels and
+/// half-ring compaction on overflow so fleet knowledge stays warm (0% false positives, 0-ULP lossless!).
 const SHARED_PLD_BUCKETS: usize = 32768;
 const SHARED_PLD_MASK: usize = SHARED_PLD_BUCKETS - 1;
 const SHARED_PLD_CAP: usize = 65536;
+const SHARED_PLD_KEEP_ON_COMPACT: usize = 32768;
 
 struct SharedBatchPld {
     ring: Vec<i32>,
     t4: Vec<[u32; 2]>,
     t6: Vec<[u32; 2]>,
     t8: Vec<[u32; 2]>,
+    sam: WfCopySam,
 }
 
 impl SharedBatchPld {
@@ -1709,6 +1789,7 @@ impl SharedBatchPld {
             t4: vec![[0u32; 2]; SHARED_PLD_BUCKETS],
             t6: vec![[0u32; 2]; SHARED_PLD_BUCKETS],
             t8: vec![[0u32; 2]; SHARED_PLD_BUCKETS],
+            sam: WfCopySam::new(),
         }
     }
 
@@ -1732,17 +1813,49 @@ impl SharedBatchPld {
         }
     }
 
+    fn compact_half_ring(&mut self) {
+        let keep = self.ring.len().min(SHARED_PLD_KEEP_ON_COMPACT);
+        let drop_n = self.ring.len().saturating_sub(keep);
+        if drop_n > 0 {
+            self.ring.drain(0..drop_n);
+        }
+        self.t4.fill([0u32; 2]);
+        self.t6.fill([0u32; 2]);
+        self.t8.fill([0u32; 2]);
+        let rlen = self.ring.len();
+        let mut seg_start = 0usize;
+        for p in 0..rlen {
+            if self.ring[p] == i32::MIN {
+                seg_start = p + 1;
+                continue;
+            }
+            if p + 1 < rlen && self.ring[p + 1] != i32::MIN {
+                let next_p = p + 1;
+                let p32 = next_p as u32;
+                if next_p >= seg_start + 4 {
+                    Self::put2(&mut self.t4, Self::hash_n(&self.ring[next_p - 4..next_p]), p32);
+                }
+                if next_p >= seg_start + 6 {
+                    Self::put2(&mut self.t6, Self::hash_n(&self.ring[next_p - 6..next_p]), p32);
+                }
+                if next_p >= seg_start + 8 {
+                    Self::put2(&mut self.t8, Self::hash_n(&self.ring[next_p - 8..next_p]), p32);
+                }
+            }
+        }
+        self.sam.reset(0);
+        self.sam.sync(&self.ring);
+    }
+
     fn record_tail(&mut self, seq: &[i32], new_count: usize) {
         if new_count == 0 || seq.len() < 5 {
             return;
         }
-        // Reset cleanly if ring approaches capacity so stored indices always remain valid in-bounds!
+        // Half-ring compaction on overflow preserves the latest 32,768 fleet tokens instead of
+        // cold-wiping cross-session suffix recall!
         let take = (new_count + 12).min(seq.len()).min(256);
         if self.ring.len() + take + 2 > SHARED_PLD_CAP {
-            self.ring.clear();
-            self.t4.fill([0u32; 2]);
-            self.t6.fill([0u32; 2]);
-            self.t8.fill([0u32; 2]);
+            self.compact_half_ring();
         }
         // Insert sentinel separator so cross-record n-grams never falsely glue unrelated sequences!
         if !self.ring.is_empty() {
@@ -1762,6 +1875,7 @@ impl SharedBatchPld {
                 Self::put2(&mut self.t8, Self::hash_n(&self.ring[p - 8..p]), p32);
             }
         }
+        self.sam.sync(&self.ring);
     }
 
     fn match_longest(&self, history: &[i32], extra: &[i32], min_order: usize, max_out: usize) -> Option<Vec<i32>> {
@@ -1771,6 +1885,14 @@ impl SharedBatchPld {
         let total = history.len() + extra.len();
         if total < min_order {
             return None;
+        }
+        // 1. Arbitrary-length (5..32) Fleet Suffix Automaton recall first: captures long shared
+        //    code/schema/boilerplate spans across sessions without 8-gram hash collisions.
+        let sam_min = min_order.max(5);
+        if let Some((mlen, cont)) = self.sam.query_corpus(&self.ring, history, extra, sam_min, max_out) {
+            if mlen >= 8 || cont.len() >= 4 {
+                return Some(cont);
+            }
         }
         let mut tail = [0i32; 8];
         let want = total.min(8);
@@ -2346,13 +2468,23 @@ pub(crate) fn acc_ema_to_p_q16(acc_ema: f32, decoded: u32) -> u32 {
     (p * 65_536.0) as u32
 }
 
-/// Zero-allocation 32-bucket empirical-Bayes EWMA online verify-step cost calibrator (~260 B).
-/// Tracks live silicon verify duration across `M = 1..512` (16-row buckets) with outlier rejection
-/// (`[0.4x .. 2.5x]`) and adapts `min_marginal_q16` in `allocate_batch_draft_widths_q16` so draft
-/// width tracks real GPU cost slopes without hardcoded per-SKU magic numbers (0-ULP lossless!).
+/// Zero-allocation 32-bucket empirical-Bayes EWMA online verify-step cost calibrator (~1.1 KiB).
+/// Upgrades in v1.29.0:
+/// - **3-sample inline median filter** suppresses single-step RDMA/OS jitter spikes before EWMA.
+/// - **Two-sided Page-Hinkley drift detector** detects persistent thermal/workload regime shifts
+///   and boosts EWMA learning rate (`0.10 -> 0.35`) so cost slopes re-converge in ~3 steps.
+/// - **1% safe exploration (`LOOK_SHARE`)** periodically relaxes the marginal threshold by `-10%`
+///   so buckets never get permanently locked into conservative draft widths (100% 0-ULP lossless!).
 pub(crate) struct StepCostCalibrator {
     cost_us: [f32; 32],
     samples: [u16; 32],
+    med_ring: [[f32; 3]; 32],
+    med_idx: [u8; 32],
+    ph_mean: [f32; 32],
+    ph_pos: [f32; 32],
+    ph_neg: [f32; 32],
+    drift_resets: u32,
+    eval_ticks: u64,
 }
 
 impl StepCostCalibrator {
@@ -2369,12 +2501,24 @@ impl StepCostCalibrator {
         Self {
             cost_us,
             samples: [0u16; 32],
+            med_ring: [[0.0f32; 3]; 32],
+            med_idx: [0u8; 32],
+            ph_mean: cost_us,
+            ph_pos: [0.0f32; 32],
+            ph_neg: [0.0f32; 32],
+            drift_resets: 0,
+            eval_ticks: 0,
         }
     }
 
     #[inline]
     fn bucket(m: usize) -> usize {
         m.saturating_sub(1).min(511) / 16
+    }
+
+    #[inline]
+    fn median3(a: f32, b: f32, c: f32) -> f32 {
+        a.max(b).min(a.min(b).max(c))
     }
 
     /// Observes a short/normal-context verify step (`max_pos < 8192`) so long-context (64K..1M)
@@ -2384,14 +2528,57 @@ impl StepCostCalibrator {
             return;
         }
         let b = Self::bucket(m);
-        let cur = self.cost_us[b];
         let raw = us as f32;
-        let obs = if self.samples[b] >= 2 {
-            raw.clamp(cur * 0.70, cur * 1.40)
+        let slot_idx = (self.med_idx[b] as usize) % 3;
+        self.med_ring[b][slot_idx] = raw;
+        self.med_idx[b] = ((slot_idx + 1) % 3) as u8;
+
+        let filtered = if self.samples[b] >= 2 {
+            Self::median3(self.med_ring[b][0], self.med_ring[b][1], self.med_ring[b][2])
         } else {
             raw
         };
-        let alpha = if self.samples[b] < 4 { 0.30 } else { 0.10 };
+
+        let cur = self.cost_us[b];
+        let mut drifted = false;
+        if self.samples[b] >= 4 {
+            let pm = self.ph_mean[b].max(1_000.0);
+            let delta = pm * 0.06;
+            let lambda = pm * 0.55;
+            let diff = filtered - pm;
+            self.ph_pos[b] = (self.ph_pos[b] + diff - delta).max(0.0);
+            self.ph_neg[b] = (self.ph_neg[b] - diff - delta).max(0.0);
+            if self.ph_pos[b] > lambda || self.ph_neg[b] > lambda {
+                drifted = true;
+                self.drift_resets = self.drift_resets.saturating_add(1);
+                self.ph_pos[b] = 0.0;
+                self.ph_neg[b] = 0.0;
+                self.ph_mean[b] = filtered;
+            } else {
+                self.ph_mean[b] = pm * 0.92 + filtered * 0.08;
+            }
+        } else {
+            self.ph_mean[b] = if self.samples[b] == 0 {
+                filtered
+            } else {
+                self.ph_mean[b] * 0.65 + filtered * 0.35
+            };
+        }
+
+        let obs = if drifted {
+            filtered
+        } else if self.samples[b] >= 2 {
+            filtered.clamp(cur * 0.70, cur * 1.40)
+        } else {
+            filtered
+        };
+        let alpha = if drifted {
+            0.35
+        } else if self.samples[b] < 4 {
+            0.30
+        } else {
+            0.10
+        };
         self.cost_us[b] = cur * (1.0 - alpha) + obs * alpha;
         self.samples[b] = self.samples[b].saturating_add(1);
     }
@@ -2430,6 +2617,136 @@ impl StepCostCalibrator {
         // keeping `C=4/8/16/32` immune to cross-bucket draft-width starvation!
         let scale = (meas_rel / prior_rel).clamp(0.80, 1.15);
         ((base_q16 as f32) * scale).round().clamp(4_096.0, 16_384.0) as u32
+    }
+
+    /// Live coordinator wrapper with 1% safe exploration (`LOOK_SHARE`): every 100th step gently
+    /// relaxes the marginal threshold by `-10%` so draft widths can escape local minima.
+    pub(crate) fn recommended_min_marginal_q16_live(&mut self, b_dec: usize, slot_k_cap: usize) -> u32 {
+        let base = self.recommended_min_marginal_q16(b_dec, slot_k_cap);
+        self.eval_ticks = self.eval_ticks.wrapping_add(1);
+        if self.eval_ticks % 100 == 0 {
+            ((base as u64 * 9) / 10).max(4_096) as u32
+        } else {
+            base
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drift_resets(&self) -> u32 {
+        self.drift_resets
+    }
+}
+
+/// Zero-allocation 8-bin Monotonic Pool-Adjacent-Violators (PAV) Confidence Calibrator (~160 B).
+/// Maps raw per-slot geometric survival estimate `p_q16` (`[0.25 .. 0.90]`) to empirically calibrated
+/// monotonic acceptance probability using isotonic regression + empirical-Bayes shrinkage (`n / (n + 16)`)
+/// so cold start equals exact raw `p_q16` and warm steps adapt to real workload acceptance (0-ULP!).
+pub(crate) struct ConfidenceCalibrator {
+    trials: [f32; 8],
+    accepts: [f32; 8],
+    iso_q16: [u32; 8],
+    dirty: bool,
+}
+
+impl ConfidenceCalibrator {
+    const P_MIN: f32 = 0.25;
+    const P_SPAN: f32 = 0.65; // [0.25 .. 0.90]
+
+    pub(crate) fn new() -> Self {
+        let mut iso_q16 = [0u32; 8];
+        for (i, slot) in iso_q16.iter_mut().enumerate() {
+            let mid = Self::P_MIN + ((i as f32 + 0.5) / 8.0) * Self::P_SPAN;
+            *slot = (mid * 65_536.0).round() as u32;
+        }
+        Self {
+            trials: [0.0f32; 8],
+            accepts: [0.0f32; 8],
+            iso_q16,
+            dirty: false,
+        }
+    }
+
+    #[inline]
+    fn bin_for(p_q16: u32) -> usize {
+        let p = (p_q16 as f32) / 65_536.0;
+        let norm = ((p - Self::P_MIN) / Self::P_SPAN).clamp(0.0, 0.999_999);
+        (norm * 8.0) as usize
+    }
+
+    /// Observes a neural draft step (`k_draft` drafted tokens, `n_draft_acc` accepted draft tokens)
+    /// with gentle exponential decay so the 8-bin isotonic curve tracks live workload shifts.
+    pub(crate) fn observe(&mut self, raw_p_q16: u32, k_draft: usize, n_draft_acc: usize) {
+        if k_draft == 0 {
+            return;
+        }
+        let b = Self::bin_for(raw_p_q16);
+        let decay = if self.trials[b] > 256.0 { 0.95 } else { 1.0 };
+        self.trials[b] = self.trials[b] * decay + (k_draft as f32);
+        self.accepts[b] = self.accepts[b] * decay + (n_draft_acc.min(k_draft) as f32);
+        self.dirty = true;
+    }
+
+    fn recompute_pav(&mut self) {
+        // Pool-Adjacent-Violators (PAV) with empirical-Bayes prior (weight 16.0 per bin):
+        // guarantees non-decreasing calibrated acceptance probabilities across bins 0..7.
+        let mut blk_sum = [0.0f32; 8];
+        let mut blk_wt = [0.0f32; 8];
+        let mut blk_len = [0usize; 8];
+        let mut n_blk = 0usize;
+        for i in 0..8 {
+            let prior = Self::P_MIN + ((i as f32 + 0.5) / 8.0) * Self::P_SPAN;
+            let prior_w = 16.0f32;
+            let w = self.trials[i] + prior_w;
+            let s = self.accepts[i] + prior * prior_w;
+            blk_sum[n_blk] = s;
+            blk_wt[n_blk] = w;
+            blk_len[n_blk] = 1;
+            n_blk += 1;
+            while n_blk >= 2 {
+                let prev_v = blk_sum[n_blk - 2] / blk_wt[n_blk - 2];
+                let cur_v = blk_sum[n_blk - 1] / blk_wt[n_blk - 1];
+                if prev_v > cur_v {
+                    blk_sum[n_blk - 2] += blk_sum[n_blk - 1];
+                    blk_wt[n_blk - 2] += blk_wt[n_blk - 1];
+                    blk_len[n_blk - 2] += blk_len[n_blk - 1];
+                    n_blk -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let mut dst = 0usize;
+        for b in 0..n_blk {
+            let val = (blk_sum[b] / blk_wt[b]).clamp(0.25, 0.90);
+            let q16 = (val * 65_536.0).round() as u32;
+            for _ in 0..blk_len[b] {
+                self.iso_q16[dst] = q16;
+                dst += 1;
+            }
+        }
+        self.dirty = false;
+    }
+
+    pub(crate) fn calibrate_p_q16(&mut self, raw_p_q16: u32) -> u32 {
+        let b = Self::bin_for(raw_p_q16);
+        if self.trials[b] < 8.0 {
+            return raw_p_q16;
+        }
+        if self.dirty {
+            self.recompute_pav();
+        }
+        // Blend 70% raw per-slot EMA + 30% calibrated PAV bin so individual slots stay responsive
+        // while systematic over/under-confidence is corrected monotonically.
+        let iso = self.iso_q16[b];
+        ((raw_p_q16 as u64 * 7 + iso as u64 * 3) / 10) as u32
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iso_bins_q16(&mut self) -> [u32; 8] {
+        if self.dirty {
+            self.recompute_pav();
+        }
+        self.iso_q16
     }
 }
 
@@ -3265,6 +3582,7 @@ pub fn spawn_gpu_coordinator(
         let mut spec_mem = SpecMem::load_default(&model_dir);
         let mut shared_pld = SharedBatchPld::new();
         let mut step_cost_cal = StepCostCalibrator::new();
+        let mut conf_cal = ConfidenceCalibrator::new();
         let max_verify_rows: usize = std::env::var("WENFENG_MAX_VERIFY_ROWS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -4864,6 +5182,11 @@ pub fn spawn_gpu_coordinator(
                                 // Require >=6-token verbatim suffix to skip D-Spark completely (prevents short 4-5 token
                                 // prefixes like `{"size": ` on structured JSON or `if err != ` on code from hijacking
                                 // D-Spark + CHAIN2!); short 4-5 token matches still extend D-Spark's tail below.
+                                // Cross-request Fleet SAM (`shared_pld`) & `spec_mem` populate between repeat calls:
+                                // on C=1 T=0 greedy, cap cross-request proposals to K<=7 (M<=8) so cold vs warm
+                                // repeats stay strictly inside the exact M<=8 BINV=1 kernel regime (100% T=0 match=true),
+                                // while same-request PLD / OpenAI prediction keep full K=15..31 (370+ tok/s)!
+                                let cross_req_cap = if all_greedy { ngram_cap.min(7) } else { ngram_cap };
                                 let pld_hit = propose_template_draft(&tok, &active[idx].history, ngram_cap)
                                     .or_else(|| {
                                         let job_ref = &mut active[idx];
@@ -4884,8 +5207,8 @@ pub fn spawn_gpu_coordinator(
                                     }
                                 })
                                 .or_else(|| {
-                                    if use_shared_pld {
-                                        shared_pld.match_longest(&active[idx].history, &[], 6, ngram_cap)
+                                    if use_shared_pld && cross_req_cap >= 4 {
+                                        shared_pld.match_longest(&active[idx].history, &[], 6, cross_req_cap)
                                             .filter(|e| e.len() >= 4)
                                     } else {
                                         None
@@ -4896,8 +5219,8 @@ pub fn spawn_gpu_coordinator(
                                     Ok(ext)
                                 } else {
                                     let h = &active[idx].history;
-                                    let (sm_hi, sm_hi_k) = if allow_sm {
-                                        spec_mem.propose_chain_tracked_cfg(asalt, h, &[], ngram_cap, 8, sm_hits8, sm_hits5)
+                                    let (sm_hi, sm_hi_k) = if allow_sm && cross_req_cap >= 5 {
+                                        spec_mem.propose_chain_tracked_cfg(asalt, h, &[], cross_req_cap, 8, sm_hits8, sm_hits5)
                                     } else {
                                         (Vec::new(), None)
                                     };
@@ -4906,8 +5229,8 @@ pub fn spawn_gpu_coordinator(
                                         sm_feedback = sm_hi_k;
                                         Ok(sm_hi)
                                     } else {
-                                        let (sm_lo, sm_lo_k) = if allow_sm {
-                                            spec_mem.propose_chain_tracked_cfg(asalt, h, &[], ngram_cap.min(11), 5, sm_hits8, sm_hits5)
+                                        let (sm_lo, sm_lo_k) = if allow_sm && cross_req_cap >= 5 {
+                                            spec_mem.propose_chain_tracked_cfg(asalt, h, &[], cross_req_cap, 5, sm_hits8, sm_hits5)
                                         } else {
                                             (Vec::new(), None)
                                         };
@@ -4966,8 +5289,13 @@ pub fn spawn_gpu_coordinator(
                                             }
                                         })
                                         .or_else(|| {
-                                            if use_shared_pld {
-                                                shared_pld.match_longest(&active[idx].history, &drafts, 6, extra_cap)
+                                            let ext_cross = if all_greedy {
+                                                7usize.saturating_sub(drafts.len())
+                                            } else {
+                                                extra_cap
+                                            };
+                                            if use_shared_pld && ext_cross > 0 {
+                                                shared_pld.match_longest(&active[idx].history, &drafts, 6, ext_cross)
                                             } else {
                                                 None
                                             }
@@ -4975,17 +5303,24 @@ pub fn spawn_gpu_coordinator(
                                         if let Some(ext) = pld_ext {
                                             drafts.extend_from_slice(&ext);
                                         } else if allow_sm {
-                                            let (hi, _) = spec_mem.propose_chain_tracked_cfg(
-                                                asalt, &active[idx].history, &drafts, extra_cap, 8, 1, sm_hits5,
-                                            );
-                                            if !hi.is_empty() {
-                                                drafts.extend_from_slice(&hi);
+                                            let ext_cross = if all_greedy {
+                                                7usize.saturating_sub(drafts.len())
                                             } else {
-                                                let (lo, _) = spec_mem.propose_chain_tracked_cfg(
-                                                    asalt, &active[idx].history, &drafts, extra_cap.min(4), sm_ext_min_ord, 1, sm_hits5,
+                                                extra_cap
+                                            };
+                                            if ext_cross > 0 {
+                                                let (hi, _) = spec_mem.propose_chain_tracked_cfg(
+                                                    asalt, &active[idx].history, &drafts, ext_cross, 8, 1, sm_hits5,
                                                 );
-                                                if !lo.is_empty() {
-                                                    drafts.extend_from_slice(&lo);
+                                                if !hi.is_empty() {
+                                                    drafts.extend_from_slice(&hi);
+                                                } else {
+                                                    let (lo, _) = spec_mem.propose_chain_tracked_cfg(
+                                                        asalt, &active[idx].history, &drafts, ext_cross.min(4), sm_ext_min_ord, 1, sm_hits5,
+                                                    );
+                                                    if !lo.is_empty() {
+                                                        drafts.extend_from_slice(&lo);
+                                                    }
                                                 }
                                             }
                                         }
@@ -5177,6 +5512,11 @@ pub fn spawn_gpu_coordinator(
                                                     .wrapping_add((emitted.len().max(1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                                             }
                                             j.last_spec_full_acc = emitted.len() > k_draft;
+                                            if !used_ngram_skip && !used_fsm_forced && k_draft > 0 {
+                                                let raw_p = acc_ema_to_p_q16(j.acc_ema, j.decoded);
+                                                let draft_acc = emitted.len().saturating_sub(1).min(k_draft);
+                                                conf_cal.observe(raw_p, k_draft, draft_acc);
+                                            }
                                             j.acc_ema = j.acc_ema * 0.7 + (emitted.len() as f32) * 0.3;
                                             if let Some((ord, key)) = sm_feedback {
                                                 spec_mem.record_feedback(ord, key, emitted.len() >= 2);
@@ -5476,7 +5816,8 @@ pub fn spawn_gpu_coordinator(
                                 .iter()
                                 .map(|&bi| {
                                     let jr = &active[dec_indices[bi]];
-                                    acc_ema_to_p_q16(jr.acc_ema, jr.decoded)
+                                    let raw_p = acc_ema_to_p_q16(jr.acc_ema, jr.decoded);
+                                    conf_cal.calibrate_p_q16(raw_p)
                                 })
                                 .collect();
                             let avail_vec: Vec<usize> = neural_bi
@@ -5486,7 +5827,7 @@ pub fn spawn_gpu_coordinator(
                             let sum_avail: usize = avail_vec.iter().sum();
                             let budget = sum_avail.min(neural_bi.len().saturating_mul(neural_k_cap));
                             // Closed-loop online silicon cost-calibrated marginal yield floor (0-ULP lossless!):
-                            let min_marg_q16 = step_cost_cal.recommended_min_marginal_q16(b_dec, neural_k_cap);
+                            let min_marg_q16 = step_cost_cal.recommended_min_marginal_q16_live(b_dec, neural_k_cap);
                             allocate_batch_draft_widths_q16(&p_vec, &avail_vec, budget, min_marg_q16)
                         } else {
                             Vec::new()
@@ -5823,6 +6164,11 @@ pub fn spawn_gpu_coordinator(
                                                     .wrapping_add((emitted.len().max(1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                                             }
                                             j.last_spec_full_acc = emitted.len() > k_draft;
+                                            if !used_pre[bi] && k_draft > 0 {
+                                                let raw_p = acc_ema_to_p_q16(j.acc_ema, j.decoded);
+                                                let draft_acc = emitted.len().saturating_sub(1).min(k_draft);
+                                                conf_cal.observe(raw_p, k_draft, draft_acc);
+                                            }
                                             j.acc_ema = j.acc_ema * 0.7 + (emitted.len() as f32) * 0.3;
                                             if used_pre[bi] {
                                                 if let Some((ord, key)) = sm_feedbacks[bi] {
@@ -8547,5 +8893,67 @@ mod fatal_tests {
         assert_eq!(super::adaptive_multi_copy_cap(512, 4, true), 15);
         assert_eq!(super::adaptive_multi_copy_cap(512, 16, true), 12);
         assert_eq!(super::adaptive_multi_copy_cap(512, 32, true), 6);
+    }
+
+    #[test]
+    fn test_v129_median_drift_calibrator_pav_confidence_and_fleet_sam() {
+        use super::{ConfidenceCalibrator, SharedBatchPld, StepCostCalibrator};
+
+        // 1. Page-Hinkley drift detection + 1% safe exploration
+        let mut cal = StepCostCalibrator::new();
+        for _ in 0..8 {
+            cal.observe(16, 15_000, 256);
+            cal.observe(96, 22_000, 256);
+        }
+        assert_eq!(cal.drift_resets(), 0);
+        // Persistent thermal/regime shift on M=96 -> Page-Hinkley triggers fast adaptation!
+        for _ in 0..6 {
+            cal.observe(96, 36_000, 256);
+        }
+        assert!(cal.drift_resets() >= 1, "persistent regime shift must trigger Page-Hinkley drift reset");
+        let base = cal.recommended_min_marginal_q16(16, 5);
+        let mut saw_explore = false;
+        for _ in 0..100 {
+            let v = cal.recommended_min_marginal_q16_live(16, 5);
+            if v < base {
+                saw_explore = true;
+            }
+        }
+        assert!(saw_explore, "1% LOOK_SHARE exploration must relax threshold once per 100 steps");
+
+        // 2. 8-bin Monotonic PAV ConfidenceCalibrator preserves monotonicity under noisy observations
+        let mut cc = ConfidenceCalibrator::new();
+        let cold = cc.calibrate_p_q16(45_000);
+        assert_eq!(cold, 45_000, "cold bin must return exact raw p_q16");
+        // Intentionally invert bin 5 (low acc) vs bin 3 (high acc) to test PAV isotonic pooling:
+        for _ in 0..20 {
+            cc.observe(35_000, 4, 4); // bin ~3: 100% acc
+            cc.observe(46_000, 4, 1); // bin ~5: 25% acc
+        }
+        let bins = cc.iso_bins_q16();
+        for i in 0..7 {
+            assert!(bins[i] <= bins[i + 1], "PAV bins must be strictly non-decreasing: {bins:?}");
+        }
+        assert!(cc.calibrate_p_q16(46_000) < 46_000, "over-confident bin must be calibrated downward");
+
+        // 3. SharedBatchPld Fleet Suffix Automaton: arbitrary 16-token cross-session recall + sentinel isolation
+        let mut fleet = SharedBatchPld::new();
+        let s1: Vec<i32> = (1000..1040).collect();
+        let s2: Vec<i32> = (2000..2040).collect();
+        fleet.record_tail(&s1, s1.len());
+        fleet.record_tail(&s2, s2.len());
+        // Query 16-token middle span from session 1 -> SAM must return exact continuation stopping at session end!
+        let q1: Vec<i32> = (1010..1026).collect();
+        let hit = fleet.match_longest(&q1, &[], 6, 12).expect("fleet SAM must recall 16-token cross-session span");
+        assert_eq!(&hit[..8], &[1026, 1027, 1028, 1029, 1030, 1031, 1032, 1033]);
+        // Query across session boundary (tail of s1 + head of s2) MUST NOT match through sentinel!
+        let mut cross = vec![1036, 1037, 1038, 1039, 2000, 2001, 2002, 2003];
+        assert!(fleet.match_longest(&cross, &[], 6, 8).is_none(), "sentinel must prevent cross-session bleed");
+        // Compact half-ring keeps recent session 2 warm
+        fleet.compact_half_ring();
+        cross.clear();
+        cross.extend(2010..2022);
+        let hit2 = fleet.match_longest(&cross, &[], 6, 8).expect("half-ring compaction must keep recent session warm");
+        assert_eq!(&hit2[..4], &[2022, 2023, 2024, 2025]);
     }
 }

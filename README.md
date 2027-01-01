@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.28.0</h1>
+<h1 align="center">WenFeng v1.29.0</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -17,13 +17,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.28.0-10b981?style=flat-square" alt="Release v1.28.0" />
+  <img src="https://img.shields.io/badge/release-v1.29.0-10b981?style=flat-square" alt="Release v1.29.0" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
   <img src="https://img.shields.io/badge/Quality_Battery-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="Quality 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/Tests-315%2F315_PASS-3b82f6?style=flat-square" alt="315/315 Tests" />
+  <img src="https://img.shields.io/badge/Tests-319%2F319_PASS-3b82f6?style=flat-square" alt="319/319 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -31,7 +31,7 @@
 
 ## How WenFeng Works
 
-![WenFeng v1.28.0 — How It Works](assets/wenfeng_overview.jpg)
+![WenFeng v1.29.0 — How It Works](assets/wenfeng_overview.jpg)
 
 - **Boot stock Hugging Face weights directly**: Runs the unmodified **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (text, 32-layer vision, and 189 GiB conditional memory) straight from official `*.safetensors`. No offline format conversion, no Python core, no external Rust crates, and **0 GiB model disk needed on Worker nodes**.
 - **100% native lossless &amp; hardware-safe by default**: Uses `--mode lossless` with zero accuracy-degrading quantization or pruning, and locks all 4 GPUs at **`<= 2,200 MHz`** to stay cool (`52–59°C`) and crash-free under sustained load.
@@ -41,7 +41,7 @@
 
 ## Real-World Speed &amp; Reliability
 
-![WenFeng v1.28.0 — Verified Live Speed & Quality](assets/wenfeng_performance.jpg)
+![WenFeng v1.29.0 — Verified Live Speed & Quality](assets/wenfeng_performance.jpg)
 
 Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in an isolated local environment (`127.0.0.1:8199`, zero external traffic, default `--mode lossless`):
 
@@ -53,8 +53,8 @@ Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in
 | **Reading Long Codebases (Cold → Warm)** | **`32K` `2.0–2.3 s` → `5 ms` · `131K` `7.7 s` · `262K` `15.8 s`** | Cold input up to **`17.0K tok/s`** (`91K` **`15,773 tok/s`**); cached `32K` replays respond in **`5 ms`** (**`465×`** faster). |
 | **Long-Context Accuracy** | **`24 / 24` recall (`16K–131K`) · `0` NaN/Inf** | Full long-context retrieval across every depth (`16K`, `32K`, `65K`, `131K`), exact native log-likelihood (`ΔNLL = 0.000000`). |
 | **4 Users × 16K Heavy Mixed Load** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion across all 4 simultaneous long-prompt streams with smooth, stall-free streaming. |
-| **Open Quality Certification (`--suite quality`)** | **`9 / 9` PASS · `12 / 12` Vision OCR · `C=32` `423.7` · `C=4 Pred` `1,024.3 tok/s`** | Built-in one-command quality verification (`9/9 PASS`) + official **`ffn.gate.bias_vl` + Engram vision masking** (`12/12` invoice table OCR, `0.32 s` warm exact replay) + **`v1.28.0` Agent Reliability, CUDA 13.5 Stability & Concurrency Upgrades**: **`PrematureStopGuard`** (fail-safe in-turn DSML tool-call recovery reusing hot KV cache whenever a tool-enabled agent emits plain-text next-step handoff prose while tasks remain pending/in-progress — zero false positives on completed tasks), **CUDA 13.5 GB10 Pinned-H2D & Startup Page Pretouch** (`24 KiB` pinned `h_lm_stage` + sync vision/exception copies eliminating pageable `cudaMemcpyAsync` races), **Opt-In `WENFENG_NON_BOS_GUARD=1`** (masks 22 BOS-sink experts on `pos != 0`, 0-ULP unmasked by default), **Unix TCP `listen` Backlog Scaling (`128..=4096`)**, **`adaptive_multi_copy_cap` HoL Protection + `blk=9` High-Acc Speculation** (**`C=4 Pred 1,024.3 tok/s`**, **`C=32 423.7 tok/s`**, **`C=32 T=1.0 394.2 tok/s`**), and **Hardened `CrossTurnLoopGuard`** (#263/#264/#265, PRs #266/#267/#268). Full tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. |
-| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` RDMA drops · `0 MiB` swap** | `2,184–2,197 MHz` strict lock, `16/16 HCA packet_seq_err = 0`, ARM64 `FEAT_WFxT` RDMA wait, streaming L1 Engram warm-ahead + HoL preemption, `PrematureStopGuard` + hardened `CrossTurnLoopGuard` + `RunawayGuard` think-pivot, **`315/315`** unit tests PASS, **`297/297`** zero-spill CUDA kernels. |
+| **Open Quality Certification (`--suite quality`)** | **`9 / 9` PASS · `12 / 12` Vision OCR · `-3.90 GiB` Arena · `C=32` `423.7 tok/s`** | Built-in one-command quality verification (`9/9 PASS`) + official **`ffn.gate.bias_vl` + Engram vision masking** (`12/12` invoice table OCR) + **`v1.29.0` Memory, Speculation, Cache & Agent Guard Upgrades**: **Static Liveness Activation Arena Coloring** (`-432 MiB/rank` extra = **`-976 MiB/rank` / `-3.90 GiB` cluster total** across Phase 0/2/3 buffers, 0-ULP, 0 ns overhead), **`CacheSlide` In-Place FP4 CSA2 + FP8 Indexer 64-Dim RoPE Shift Kernel** (`nr_kv_copy_and_rope_shift_fp4_kernel` + O(N) Rabin-Karp even-delta matcher + 4-node `CMD_OP_KV_COPY_ROPE_SHIFT`), **Opt-In SM121 Swap-AB MoE (`WENFENG_MOE_SWAP_AB=1`) & Gumbel `M>=9` cuBLASLt Fast Path**, **3-Sample Median + Page-Hinkley Drift `StepCostCalibrator` + 8-Bin Monotonic PAV `ConfidenceCalibrator` + 32K Cross-Session Fleet Suffix Automaton**, **Anthropic Rotating `x-anthropic-billing-header` KV Anti-Busting** (`100%` block-aligned warm cache reuse across turns), and **Complete `PrematureStopGuard` Hardening** (structured task `status` parsing, read-only `task_list` skipping, negation-aware done cues, and full coverage across OpenAI Chat, Anthropic `/v1/messages` stream/non-stream, and `/v1/responses` stream/non-stream; fixes #269–#272, PRs #273–#275). Full tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. |
+| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` RDMA drops · `0 MiB` swap** | `2,184–2,197 MHz` strict lock, `16/16 HCA packet_seq_err = 0`, ARM64 `FEAT_WFxT` RDMA wait, streaming L1 Engram warm-ahead + HoL preemption, `PrematureStopGuard` + hardened `CrossTurnLoopGuard` + `RunawayGuard` think-pivot, **`319/319`** unit tests PASS, **`299/299`** zero-spill CUDA kernels. |
 
 ---
 
@@ -89,7 +89,7 @@ Requires **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibver
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. Build, run all 315 unit tests, and audit zero-spill CUDA kernels (297/297)
+# 2. Build, run all 319 unit tests, and audit zero-spill CUDA kernels (299/299)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

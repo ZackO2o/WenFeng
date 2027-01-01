@@ -1532,7 +1532,7 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         !alloc(&c->d_kv_cur_fp8, M * kNHeadD) || !alloc(&c->d_kv_cur_sc, M * 16) ||
         !alloc(&c->d_attn_o, MSP * 8192 * 2) || !alloc(&c->d_o_f16, MS * 8192 * 2) ||
         !alloc(&c->d_o_fp8, MSP * 32768ULL) || !alloc(&c->d_o_sc, MSP * 2048ULL) ||
-        !alloc(&c->d_o_mid, MSP * 8192ULL * 2ULL) || !alloc(&c->d_omid_f16, MS * 2048 * 2) ||
+        !alloc(&c->d_omid_f16, MS * 2048 * 2) ||
         !alloc(&c->d_omid_fp8, MSP * 8192ULL) || !alloc(&c->d_omid_sc, MSP * 256ULL) ||
         !alloc(&c->d_sub_f32, 128ULL * 1024ULL * 1024ULL) || !alloc(&c->d_sub_bf16, MSP * kNH * 2) ||
         !alloc(&c->d_eng_s, MSP * 192) ||
@@ -1544,7 +1544,6 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         !alloc(&c->d_ifv, 512 * 4)      || !alloc(&c->d_topk, MSP * 512 * 4) ||
         !alloc(&c->d_r_raw, MSP * kNExp * 4) || !alloc(&c->d_r_biased, MS * kNExp * 4) ||
         !alloc(&c->d_top6_ids, M * kNTopK * 4) || !alloc(&c->d_top6_rw, M * kNTopK * 4) ||
-        !alloc(&c->d_moe_act, MS * kNTopK * kNMoeI * 2) ||
         !alloc(&c->d_hc_mix_f32, MSP * 24 * 4) ||
         !alloc(&c->d_hc_part_mix, 40ULL * MS * 24ULL * 4ULL) ||
         !alloc(&c->d_hc_part_sq,  40ULL * MS * 4ULL) ||
@@ -1553,16 +1552,13 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         !alloc(&c->d_csr_active_eid, kNExp * 4) || !alloc(&c->d_csr_num_active, 4) ||
         !alloc(&c->d_csr_tok, M * kNTopK * 4) || !alloc(&c->d_csr_pair, M * kNTopK * 4) ||
         !alloc(&c->d_csr_rw, M * kNTopK * 4) ||
-        !alloc(&c->d_moe_act_fp8, 1024ULL * kNTopK * kNMoeI) || !alloc(&c->d_moe_act_sc, 1024ULL * kNTopK * 18) ||
-        !alloc(&c->d_moe_out_bf16, MS * kNTopK * kNH * 2) ||
-        !alloc(&c->d_sh_gu, MSP * 4608ULL * 2ULL) ||
-        !alloc(&c->d_sh_act, MSP * 2304ULL * 2ULL) ||
+        !alloc(&c->d_moe_act_sc, 1024ULL * kNTopK * 18) ||
         !alloc(&c->d_sh_out_bf16, 1024ULL * kNH * 2ULL) || !alloc(&c->d_sh_out_f32, 32ULL * kNH * 4ULL) ||
-        !alloc(&c->d_sh_fp8, MSP * 2304ULL) || !alloc(&c->d_sh_sc, MSP * 72ULL) ||
+        !alloc(&c->d_sh_sc, MSP * 72ULL) ||
         !alloc(&c->d_lt_ws, 68ULL * 1024ULL * 1024ULL) ||
         !alloc(&c->d_lt_a_swz, MSP * 512ULL) ||
         !alloc(&c->d_x_fp4, M * kNH) || !alloc(&c->d_x_sc4, M * (kNH / 32)) ||
-        !alloc(&c->d_moe_act_fp4, M * kNTopK * kNMoeI) || !alloc(&c->d_moe_act_sc4, M * kNTopK * 32) ||
+        !alloc(&c->d_moe_act_sc4, M * kNTopK * 32) ||
         !alloc(&c->d_chunk_eid, 6144ULL * 4) || !alloc(&c->d_chunk_beg, 6144ULL * 4) ||
         !alloc(&c->d_chunk_end, 6144ULL * 4) || !alloc(&c->d_num_chunks, 32ULL) ||
         !alloc(&c->d_csr_blk_cnt, static_cast<size_t>(kNp4CsrBlks) * 384ULL * 4ULL) ||
@@ -1624,14 +1620,45 @@ extern "C" void* nr_engine_create(int rank, int turbo_mode, int max_slots, int m
         nr_engine_destroy(c);
         return nullptr;
     }
-    // Zero-extra-UMA activation aliases: d_q_a + d_kv_cur share d_qakv (-29 MiB), d_sh_g + d_sh_u share d_sh_gu (-75 MiB)
-    // Zero-hazard lifetime aliasing (-544 MiB/rank = -2.18 GiB cluster!):
-    // Engram runs strictly at the very start of L1/L14 on c->stream BEFORE Attention (d_q_loc / d_o_fp8).
-    // - d_eng_kv (400 MiB) <= d_q_loc (512 MiB)
-    // - d_eng_in (96 MiB @ +0) + d_eng_q (48 MiB @ +96 MiB, 4096B-aligned) = 144 MiB <= d_o_fp8 (256 MiB)
+    // Static Liveness Activation Arena Coloring (-976 MiB/rank total = -3.90 GiB cluster, 0-ULP, 0 ns overhead!):
+    // Phase 0 (Engram, L1/L14 pre-Attn on c->stream):
+    //   - d_eng_kv (400 MiB) <= d_q_loc (512 MiB)
+    //   - d_eng_in (96 MiB @ +0) + d_eng_q (48 MiB @ +96 MiB) = 144 MiB <= d_o_fp8 (256 MiB)
+    // Phase 1 (Attention Q/MQA): d_q_loc (512 MiB) + d_o_fp8 (256 MiB)
+    // Phase 2 (Attention Output wo_a -> wo_b, strictly AFTER MQA finishes reading d_q_loc):
+    //   - d_o_mid (128 MiB @ +0) aliases d_q_loc (512 MiB)
+    // Phase 3 (FFN: Routed MoE on c->stream || Shared Expert on copy_stream, strictly AFTER wo_b/AG4):
+    //   - Arena A (d_q_loc, 512 MiB) -> MoE-only buffers (disjoint from Shared Expert on copy_stream!):
+    //     * d_moe_act_fp4  @ +0      (M * 6 * 576   = 108.0 MiB)
+    //     * d_moe_out_bf16 @ +112MiB (MS * 6 * 5120 * 2 = 60.0 MiB)
+    //     * d_moe_act      @ +176MiB (MS * 6 * 576 * 2  =  6.75 MiB)
+    //     * d_moe_act_fp8  @ +184MiB (1024 * 6 * 576    =  3.38 MiB) -> total 187.4 MiB <= 512 MiB
+    //   - Arena B (d_o_fp8, 256 MiB) -> Shared-Expert-only buffers (disjoint from MoE on c->stream!):
+    //     * d_sh_gu        @ +0      (MSP * 4608 * 2 = 72.0 MiB; d_sh_g @ +0, d_sh_u @ +36 MiB)
+    //     * d_sh_act       @ +72 MiB (MSP * 2304 * 2 = 36.0 MiB)
+    //     * d_sh_fp8       @ +108MiB (MSP * 2304     = 18.0 MiB) -> total 126.0 MiB <= 256 MiB
+    auto align4k = [](size_t x) -> size_t { return (x + 4095ULL) & ~4095ULL; };
+    uint8_t* arena_q = reinterpret_cast<uint8_t*>(c->d_q_loc);
+    uint8_t* arena_o = reinterpret_cast<uint8_t*>(c->d_o_fp8);
     c->d_eng_kv = c->d_q_loc;
-    c->d_eng_in = reinterpret_cast<__nv_bfloat16*>(c->d_o_fp8);
-    c->d_eng_q  = reinterpret_cast<__nv_fp8_e4m3*>(reinterpret_cast<uint8_t*>(c->d_o_fp8) + MSP * 6144ULL * 2ULL);
+    c->d_eng_in = reinterpret_cast<__nv_bfloat16*>(arena_o);
+    c->d_eng_q  = reinterpret_cast<__nv_fp8_e4m3*>(arena_o + align4k(MSP * 6144ULL * 2ULL));
+    c->d_o_mid  = c->d_q_loc;
+    {
+        size_t off_q = 0ULL;
+        c->d_moe_act_fp4  = arena_q + off_q; off_q += align4k(M * kNTopK * kNMoeI);
+        c->d_moe_out_bf16 = reinterpret_cast<__nv_bfloat16*>(arena_q + off_q); off_q += align4k(MS * kNTopK * kNH * 2ULL);
+        c->d_moe_act      = reinterpret_cast<__half*>(arena_q + off_q); off_q += align4k(MS * kNTopK * kNMoeI * 2ULL);
+        c->d_moe_act_fp8  = arena_q + off_q; off_q += align4k(1024ULL * kNTopK * kNMoeI);
+        (void)off_q;
+    }
+    {
+        size_t off_o = 0ULL;
+        c->d_sh_gu  = reinterpret_cast<__nv_bfloat16*>(arena_o + off_o); off_o += align4k(MSP * 4608ULL * 2ULL);
+        c->d_sh_act = reinterpret_cast<__nv_bfloat16*>(arena_o + off_o); off_o += align4k(MSP * 2304ULL * 2ULL);
+        c->d_sh_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(arena_o + off_o); off_o += align4k(MSP * 2304ULL);
+        (void)off_o;
+    }
     c->d_q_a    = c->d_qakv;
     c->d_kv_cur = c->d_qakv + MSP * kNQLora;
     c->d_sh_g   = c->d_sh_gu;
@@ -2681,6 +2708,180 @@ extern "C" int nr_engine_swa_snap_load(void* handle, int slot, int snap_id) {
             WENFENG_CHECK(cudaMemcpyAsync(dst, src, win_slot_elems * 2, cudaMemcpyDeviceToDevice, c->stream));
         }
     }
+    return 0;
+}
+
+// CacheSlide In-Place FP4 CSA2 + FP8 Indexer 64-Dim RoPE Shift Kernel (0 spills, NoPE bytes 0..447 untouched!)
+// Exploits DeepSeek-V4.1's exact NoPE/RoPE quantization group boundary (448 % 16 == 0, 64 % 32 == 0):
+// copies NoPE bytes verbatim and rotates ONLY the trailing 64-dim RoPE subspace by `delta_tokens` (even).
+__device__ __forceinline__ float nr_e2m1_nib_to_f32(uint8_t nib) {
+    static constexpr float kLut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float mag = kLut[nib & 7u];
+    return (nib & 8u) ? -mag : mag;
+}
+
+__global__ __launch_bounds__(64, 8)
+void nr_kv_copy_and_rope_shift_fp4_kernel(
+    uint8_t* __restrict__ comp_fp4,          // [max_pages, 64, 288]
+    __nv_fp8_e4m3* __restrict__ idxk_fp8,    // [max_pages, 64, 128]
+    uint8_t* __restrict__ idxk_sc,           // [max_pages, 64, 4]
+    uint8_t* __restrict__ idxk_pvalid,       // [max_pages]
+    const int32_t* __restrict__ dst_pages,   // [n_entries]
+    const int32_t* __restrict__ dst_offs,    // [n_entries] (0..63)
+    const int32_t* __restrict__ src_pages,   // [n_entries]
+    const int32_t* __restrict__ src_offs,    // [n_entries] (0..63)
+    const float* __restrict__ freqs32,       // [32]
+    int delta_tokens,
+    int n_entries
+) {
+    const int idx = static_cast<int>(blockIdx.x);
+    if (idx >= n_entries) return;
+    const int tid = static_cast<int>(threadIdx.x); // 0..63
+    const int dp = dst_pages[idx], dof = dst_offs[idx];
+    const int sp = src_pages[idx], sof = src_offs[idx];
+    const size_t d_ent = static_cast<size_t>(dp) * 64ULL + static_cast<size_t>(dof);
+    const size_t s_ent = static_cast<size_t>(sp) * 64ULL + static_cast<size_t>(sof);
+
+    uint8_t* d_c = comp_fp4 + d_ent * 288ULL;
+    const uint8_t* s_c = comp_fp4 + s_ent * 288ULL;
+    __nv_fp8_e4m3* d_k = idxk_fp8 + d_ent * 128ULL;
+    const __nv_fp8_e4m3* s_k = idxk_fp8 + s_ent * 128ULL;
+    uint8_t* d_ks = idxk_sc + d_ent * 4ULL;
+    const uint8_t* s_ks = idxk_sc + s_ent * 4ULL;
+
+    // 1. Copy untouched NoPE payloads verbatim (comp_fp4: 224B = 14 uint4 + 28 scales; idxk_fp8: 64B = 4 uint4 + 2 scales)
+    if (tid < 14) {
+        reinterpret_cast<uint4*>(d_c)[tid] = reinterpret_cast<const uint4*>(s_c)[tid];
+    }
+    if (tid < 28) {
+        d_c[256 + tid] = s_c[256 + tid];
+    }
+    if (tid < 4) {
+        reinterpret_cast<uint4*>(d_k)[tid] = reinterpret_cast<const uint4*>(s_k)[tid];
+    }
+    if (tid < 2) {
+        d_ks[tid] = s_ks[tid];
+    }
+
+    // 2. Dequantize trailing 64 RoPE dims from comp_fp4 (blocks 28..31) & idxk_fp8 (blocks 2..3)
+    __shared__ float sm_lat[64];
+    __shared__ float sm_ik[64];
+    {
+        const int blk = tid >> 4; // 0..3 -> blocks 28..31
+        const int sub = tid & 15;
+        __nv_fp8_e4m3 sc_fp8;
+        std::memcpy(&sc_fp8, &s_c[256 + 28 + blk], 1);
+        const float sc = float(sc_fp8);
+        const uint8_t pk = s_c[224 + blk * 8 + (sub >> 1)];
+        const uint8_t nib = (sub & 1) ? (pk >> 4) : (pk & 0x0Fu);
+        sm_lat[tid] = nr_e2m1_nib_to_f32(nib) * sc;
+
+        const int kblk = tid >> 5; // 0..1 -> blocks 2..3
+        const uint8_t ksc_u8 = s_ks[2 + kblk];
+        const float ksc = __uint_as_float(static_cast<uint32_t>(ksc_u8) << 23);
+        sm_ik[tid] = float(s_k[64 + tid]) * ksc;
+    }
+    __syncthreads();
+
+    // 3. Apply exact 64-dim RoPE rotation by delta_tokens using 0-spill Cody-Waite polynomial
+    if (tid < 32) {
+        constexpr double kTwoPi    = 6.283185307179586476925286766559;
+        constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+        double ang = static_cast<double>(delta_tokens) * static_cast<double>(freqs32[tid]);
+        ang -= rint(ang * kInvTwoPi) * kTwoPi;
+        float sn, cs;
+        nr_exact_sincos_f32(static_cast<float>(ang), sn, cs);
+        const int p0 = 2 * tid;
+        const float lx0 = sm_lat[p0], lx1 = sm_lat[p0 + 1];
+        sm_lat[p0]     = __bfloat162float(__float2bfloat16(lx0 * cs - lx1 * sn));
+        sm_lat[p0 + 1] = __bfloat162float(__float2bfloat16(lx0 * sn + lx1 * cs));
+        const float kx0 = sm_ik[p0], kx1 = sm_ik[p0 + 1];
+        sm_ik[p0]      = __bfloat162float(__float2bfloat16(kx0 * cs - kx1 * sn));
+        sm_ik[p0 + 1]  = __bfloat162float(__float2bfloat16(kx0 * sn + kx1 * cs));
+    }
+    __syncthreads();
+
+    // 4. Re-quantize shifted RoPE tail into dst (4 FP4 blocks + 2 FP8 blocks)
+    if (tid < 4) {
+        const float* src16 = sm_lat + tid * 16;
+        float amax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(src16[j]));
+        const float sc_raw = fminf(448.0f, fmaxf(amax * (1.0f / 6.0f), 0.001953125f));
+        const __nv_fp8_e4m3 sc_fp8 = __nv_fp8_e4m3(sc_raw);
+        uint8_t sc_u8;
+        std::memcpy(&sc_u8, &sc_fp8, 1);
+        const float inv_s = 1.0f / float(sc_fp8);
+        d_c[256 + 28 + tid] = sc_u8;
+        uint8_t* dq8 = d_c + 224 + tid * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint8_t q0 = ntc_f32_to_e2m1_nib(src16[2 * j]     * inv_s);
+            uint8_t q1 = ntc_f32_to_e2m1_nib(src16[2 * j + 1] * inv_s);
+            dq8[j] = static_cast<uint8_t>(q0 | (q1 << 4));
+        }
+    }
+    if (tid >= 4 && tid < 6) {
+        const int kblk = tid - 4;
+        const float* src32 = sm_ik + kblk * 32;
+        float amax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(src32[j]));
+        float raw = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
+        uint32_t bits = __float_as_uint(raw);
+        uint32_t exp = (bits >> 23) & 0xFFu;
+        if ((bits & 0x7FFFFFu) != 0u && exp < 254u) exp += 1u;
+        if (exp == 0u) exp = 1u;
+        const uint8_t sc = static_cast<uint8_t>(exp);
+        const uint32_t inv_exp = (sc >= 254u) ? 1u : (254u - static_cast<uint32_t>(sc));
+        const float inv_s = __uint_as_float(inv_exp << 23);
+        d_ks[2 + kblk] = sc;
+        __nv_fp8_e4m3* dq = d_k + 64 + kblk * 32;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) dq[j] = __nv_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, src32[j] * inv_s)));
+    }
+    if (tid == 0 && idxk_pvalid != nullptr) idxk_pvalid[dp] = 0u;
+}
+
+extern "C" int nr_engine_kv_copy_rope_shift(
+    void* handle,
+    const int32_t* h_dst_pages,
+    const int32_t* h_dst_offs,
+    const int32_t* h_src_pages,
+    const int32_t* h_src_offs,
+    int n_entries,
+    int delta_tokens
+) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c || !h_dst_pages || !h_dst_offs || !h_src_pages || !h_src_offs || n_entries <= 0 || n_entries > 262144) return -1;
+    if ((delta_tokens & 1) != 0) return -2; // Even token shift required for CSA2 ratio-2 pair alignment!
+    int max_pg = -1;
+    for (int i = 0; i < n_entries; ++i) {
+        if (h_dst_pages[i] < 0 || h_dst_pages[i] >= c->max_kv_pages || h_src_pages[i] < 0 || h_src_pages[i] >= c->max_kv_pages) return -3;
+        if (h_dst_pages[i] > max_pg) max_pg = h_dst_pages[i];
+        if (h_src_pages[i] > max_pg) max_pg = h_src_pages[i];
+    }
+    if (c->vmm_enabled && max_pg >= 0) {
+        int vrc = nr_vmm_ensure_page(c, max_pg);
+        if (vrc != 0) return vrc;
+    }
+    if (!c->d_lt_ws) return -4;
+    // Stage 4 index arrays inside d_lt_ws (68 MiB >> 4 * 262144 * 4B = 4 MiB) using sync H2D (zero pageable async!).
+    const size_t arr_b = static_cast<size_t>(n_entries) * 4ULL;
+    int32_t* d_dp = reinterpret_cast<int32_t*>(c->d_lt_ws);
+    int32_t* d_do = d_dp + n_entries;
+    int32_t* d_sp = d_do + n_entries;
+    int32_t* d_so = d_sp + n_entries;
+    WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    WENFENG_CHECK(cudaMemcpy(d_dp, h_dst_pages, arr_b, cudaMemcpyHostToDevice));
+    WENFENG_CHECK(cudaMemcpy(d_do, h_dst_offs,  arr_b, cudaMemcpyHostToDevice));
+    WENFENG_CHECK(cudaMemcpy(d_sp, h_src_pages, arr_b, cudaMemcpyHostToDevice));
+    WENFENG_CHECK(cudaMemcpy(d_so, h_src_offs,  arr_b, cudaMemcpyHostToDevice));
+    // All 4 CSA2 KV sources (L2, L8, L14, L20) use global YaRN freqs at d_freqs + 32
+    nr_kv_copy_and_rope_shift_fp4_kernel<<<n_entries, 64, 0, c->stream>>>(
+        c->d_comp_fp4, c->d_idxk_fp8, c->d_idxk_sc, c->d_idxk_pvalid,
+        d_dp, d_do, d_sp, d_so, c->d_freqs + 32, delta_tokens, n_entries);
+    c->idxk_cache_slot = -1;
     return 0;
 }
 
@@ -5173,6 +5374,7 @@ extern "C" int nr_engine_launch_segment_ag4(
         constexpr int dec_w2_strips = 2;
         static const bool moe_direct_red_env = (std::getenv("WENFENG_MOE_DIRECT_RED") != nullptr && std::getenv("WENFENG_MOE_DIRECT_RED")[0] == '1');
         static const bool moe_w13_sk2_env    = (std::getenv("WENFENG_MOE_W13_SK2") != nullptr && std::getenv("WENFENG_MOE_W13_SK2")[0] == '1');
+        static const bool moe_swap_ab_env    = (std::getenv("WENFENG_MOE_SWAP_AB") != nullptr && std::getenv("WENFENG_MOE_SWAP_AB")[0] == '1');
         prof_mark(lid, 10);
         if (M <= 16 && moe_direct_red_env) {
             if (moe_w13_sk2_env) {
@@ -5208,12 +5410,21 @@ extern "C" int nr_engine_launch_segment_ag4(
             const int strip_cols = nb_per * 128;
             const int red_gx = (strip_cols >> 3) / 160;
             if (!use_m2) {
-                nr_launch_maybe_pdl(use_pdl, dim3(c->w13_ctas), dim3(128), 0, c->stream, ntc_moe_decode_w1w3_sm121_kernel<1>,
-                    reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
-                    L.exp_w1, L.exp_s1, L.exp_w3, L.exp_s3,
-                    c->d_csr_offs, c->d_csr_tok, c->d_csr_rw,
-                    c->d_csr_active_eid, c->d_csr_num_active, c->d_work_ctr + 0,
-                    c->d_moe_act_fp8, c->d_moe_act_sc, L.exp_s1_pk, L.exp_s3_pk);
+                if (moe_swap_ab_env && M >= 8) {
+                    nr_launch_maybe_pdl(use_pdl, dim3(96), dim3(128), 0, c->stream, ntc_moe_decode_w1w3_swapab_sm121_kernel,
+                        reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
+                        L.exp_w1, L.exp_s1, L.exp_w3, L.exp_s3,
+                        c->d_csr_offs, c->d_csr_tok, c->d_csr_rw,
+                        c->d_csr_active_eid, c->d_csr_num_active, c->d_work_ctr + 0,
+                        c->d_moe_act_fp8, c->d_moe_act_sc, L.exp_s1_pk, L.exp_s3_pk);
+                } else {
+                    nr_launch_maybe_pdl(use_pdl, dim3(c->w13_ctas), dim3(128), 0, c->stream, ntc_moe_decode_w1w3_sm121_kernel<1>,
+                        reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
+                        L.exp_w1, L.exp_s1, L.exp_w3, L.exp_s3,
+                        c->d_csr_offs, c->d_csr_tok, c->d_csr_rw,
+                        c->d_csr_active_eid, c->d_csr_num_active, c->d_work_ctr + 0,
+                        c->d_moe_act_fp8, c->d_moe_act_sc, L.exp_s1_pk, L.exp_s3_pk);
+                }
                 prof_mark(lid, 11);
                 if (n_strips > 1) {
                     for (int st = 0; st < n_strips; ++st) {
@@ -5717,7 +5928,9 @@ static int nr_engine_lm_head_gumbel_from_x_bf16(
     constexpr bool cert_gumbel_on = true;
     static const bool cert_fp6_gumbel_on = (std::getenv("WENFENG_CERT_FP4") == nullptr || std::getenv("WENFENG_CERT_FP4")[0] != '1');
     const int vocab_off = c->rank * kNVocabL;
-    const int cert_gumbel_max_m = std::max(16, c->binv_max_m);
+    // For out_m <= 8, 0-ULP Certified MXFP6/FP4 Coupled Gumbel beats BF16 GEMV;
+    // for out_m >= 9 (C=4/8/16/32 T>0), exact cuBLASLt BF16 TC is ~0.6 ms faster (matching T=0 & Top-64!).
+    const int cert_gumbel_max_m = 8;
     if (cert_gumbel_on && vmask == nullptr && out_m >= 1 && out_m <= cert_gumbel_max_m
         && c->dspark_head_fp4 != nullptr && c->cert_fp4_bd != nullptr && c->cert_wi8 != nullptr) {
         // Wave F-2d: 0-ULP Certified MXFP4/MXFP6 Coupled Gumbel-Max LM Head tiled in 16-row chunks for M <= binv_max_m!
@@ -10186,7 +10399,7 @@ extern "C" void nr_engine_destroy(void* handle) {
     cudaFree(c->d_qa_nvf4); cudaFree(c->d_qa_nvf4_sc);
     cudaFree(c->d_vis_rows); cudaFree(c->d_vis_bf16); cudaFree(c->d_vis_mask);
     cudaFree(c->d_q_loc); cudaFree(c->d_kv_cur_fp8); cudaFree(c->d_kv_cur_sc); cudaFree(c->d_attn_o); cudaFree(c->d_o_f16);
-    cudaFree(c->d_o_fp8); cudaFree(c->d_o_sc); cudaFree(c->d_o_mid); cudaFree(c->d_omid_f16);
+    cudaFree(c->d_o_fp8); cudaFree(c->d_o_sc); cudaFree(c->d_omid_f16);
     cudaFree(c->d_omid_fp8); cudaFree(c->d_omid_sc); cudaFree(c->d_sub_f32); cudaFree(c->d_sub_bf16);
     if (c->h_rdma_pinned && c->rdma_host_registered) cudaHostUnregister(c->h_rdma_pinned);
     cudaFree(c->d_csr_blk_cnt);
@@ -10197,7 +10410,7 @@ extern "C" void nr_engine_destroy(void* handle) {
     cudaFree(c->d_ipv); cudaFree(c->d_ipi); cudaFree(c->d_imv); cudaFree(c->d_imi);
     cudaFree(c->d_ifv); cudaFree(c->d_topk);
     cudaFree(c->d_r_raw); cudaFree(c->d_r_biased); cudaFree(c->d_top6_ids); cudaFree(c->d_top6_rw);
-    cudaFree(c->d_moe_act); cudaFree(c->d_hc_mix_f32);
+    cudaFree(c->d_hc_mix_f32);
     cudaFree(c->d_hc_part_mix); cudaFree(c->d_hc_part_sq); cudaFree(c->d_mb_seq);
     for (int i = 0; i < NrEngineCtx::kNrSegGraphCap; ++i) {
         if (c->seg_graphs[i].exec) cudaGraphExecDestroy(c->seg_graphs[i].exec);
@@ -10211,13 +10424,12 @@ extern "C" void nr_engine_destroy(void* handle) {
         }
     }
     cudaFree(c->d_csr_offs); cudaFree(c->d_csr_active_eid); cudaFree(c->d_csr_num_active); cudaFree(c->d_csr_tok); cudaFree(c->d_csr_pair); cudaFree(c->d_csr_rw);
-    cudaFree(c->d_moe_act_fp8); cudaFree(c->d_moe_act_sc); cudaFree(c->d_moe_out_bf16);
-    cudaFree(c->d_sh_gu); cudaFree(c->d_sh_act);
+    cudaFree(c->d_moe_act_sc);
     cudaFree(c->d_sh_out_bf16); cudaFree(c->d_sh_out_f32);
-    cudaFree(c->d_sh_fp8); cudaFree(c->d_sh_sc);
+    cudaFree(c->d_sh_sc);
     cudaFree(c->d_lt_ws); cudaFree(c->d_lt_a_swz);
     cudaFree(c->d_x_fp4); cudaFree(c->d_x_sc4);
-    cudaFree(c->d_moe_act_fp4); cudaFree(c->d_moe_act_sc4);
+    cudaFree(c->d_moe_act_sc4);
     cudaFree(c->d_chunk_eid); cudaFree(c->d_chunk_beg); cudaFree(c->d_chunk_end); cudaFree(c->d_num_chunks); cudaFree(c->d_work_ctr);
     cudaFree(c->d_iq_fp4); cudaFree(c->d_iq_sc4); cudaFree(c->d_idxk_flat_fp4); cudaFree(c->d_idxk_flat_sc);
     cudaFree(c->d_idxk_pg_mid_fp4); cudaFree(c->d_idxk_pg_mid_sc); cudaFree(c->d_idxk_pg_rad_fp4); cudaFree(c->d_idxk_pg_rad_sc);

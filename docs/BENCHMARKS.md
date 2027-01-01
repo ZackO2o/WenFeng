@@ -1,6 +1,6 @@
-# WenFeng v1.28.0 — Open Performance, Quality & Uncensored Certification Benchmarks
+# WenFeng v1.29.0 — Open Performance, Quality & Uncensored Certification Benchmarks
 
-This document publishes **100% live-measured, reproducible benchmark, quality, and uncensored certification data** for **WenFeng `v1.28.0`** running stock, unmodified **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (552B) and our official **`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`** (DWM v3.5) weights on **4× NVIDIA DGX Spark (GB10)** under strict hardware safety (`<= 2,200 MHz` clock lock), native lossless default (`--mode lossless`), and the opt-in Fast-Decode Profile. `v1.28.0` builds on `v1.27.1` with **`PrematureStopGuard`** (fail-safe mid-task DSML tool-call recovery reusing hot KV prefix cache when an agent emits plain-text next-step handoff prose while tasks remain pending/in-progress — zero false positives on completed tasks), **CUDA 13.5 GB10 Pinned-H2D & Startup Page Pretouch** (`24 KiB` pinned `h_lm_stage` + sync vision/exception H2D/D2H + `nr_pretouch_host_pages`), **Opt-In `WENFENG_NON_BOS_GUARD=1`** (masks 22 BOS-sink experts on `pos != 0` while keeping default `--mode lossless` 100% unmasked 0-ULP), **Unix TCP `listen` Backlog Scaling (`128..=4096`)**, **`adaptive_multi_copy_cap` HoL Protection + `blk=9` High-Acc Speculation** (**`C=4 Pred 1,024.3 tok/s`**), and **Hardened `CrossTurnLoopGuard`** (#263/#264/#265, PRs #266/#267/#268).
+This document publishes **100% live-measured, reproducible benchmark, quality, and uncensored certification data** for **WenFeng `v1.29.0`** running stock, unmodified **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (552B) and our official **`ZackLabs/DeepSeek-V4.1-Flash-1214-WenFeng-Uncensored`** (DWM v3.5) weights on **4× NVIDIA DGX Spark (GB10)** under strict hardware safety (`<= 2,200 MHz` clock lock), native lossless default (`--mode lossless`), and the opt-in Fast-Decode Profile. `v1.29.0` builds on `v1.28.0` with **Static Liveness Activation Arena Coloring** (`-432 MiB/rank` extra = **`-976 MiB/rank` / `-3.90 GiB` cluster total** across Phase 0/2/3 buffers, 0-ULP, 0 ns overhead), **`CacheSlide` In-Place FP4 CSA2 + FP8 Indexer 64-Dim RoPE Shift Kernel** (`nr_kv_copy_and_rope_shift_fp4_kernel` + O(N) Rabin-Karp even-delta matcher + 4-node `CMD_OP_KV_COPY_ROPE_SHIFT`), **Opt-In SM121 Swap-AB MoE (`WENFENG_MOE_SWAP_AB=1`) & Gumbel `M>=9` cuBLASLt Fast Path**, **3-Sample Median + Page-Hinkley Drift `StepCostCalibrator` + 8-Bin Monotonic PAV `ConfidenceCalibrator` + 32K Cross-Session Fleet Suffix Automaton (`SharedBatchPld`)**, **Anthropic Rotating `x-anthropic-billing-header` KV Anti-Busting** (`1024/1112` block-aligned warm cache hits across rotating billing headers), and **Complete `PrematureStopGuard` Hardening** (structured `status` parsing, read-only `task_list` skipping, negation-aware done cues, and full coverage across OpenAI Chat, Anthropic `/v1/messages` stream/non-stream, and `/v1/responses` stream/non-stream; fixes #269–#272, PRs #273–#275).
 
 Every benchmark and quality probe below is built directly into the zero-dependency Rust `wenfeng` binary so any user can independently verify both speed and output fidelity on their own cluster with a single command.
 
@@ -8,7 +8,7 @@ Every benchmark and quality probe below is built directly into the zero-dependen
 
 ## 1. Hardware, Runtime & Verification Environment
 
-| Parameter | Verified Production Configuration (`v1.28.0`) |
+| Parameter | Verified Production Configuration (`v1.29.0`) |
 |---|---|
 | **Cluster Hardware** | `4× NVIDIA DGX Spark (GB10, sm_121a)`, `123.7 GiB` OS-usable UMA/node (`494.8 GiB` cluster) |
 | **Interconnect** | Switchless Dual-Rail `200GbE ConnectX-7 RoCEv2 Ring4` (`gid=3`, `MTU=4096B`, 4 HCAs/node) |
@@ -16,8 +16,8 @@ Every benchmark and quality probe below is built directly into the zero-dependen
 | **Model Weights** | Stock Hugging Face [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`40L`, `384` MoE Top-6 + official `ffn.gate.bias_vl` for vision rows, `32L` BF16 Vision DP `4×`, `189 GiB` Block-32 FP8 Engram via `O_DIRECT io_uring` with exact image-position masking; `0 GiB` model disk on Workers) |
 | **Precision Policy** | Default `--mode lossless` (`0-ULP` FP8 dense + full Top-6 MoE); opt-in **`v1.25.0` Fast-Decode Profile**: `WENFENG_DEC_MXFP6=1`, `WENFENG_DEC_NVFP4=1`, `WENFENG_WOA_NVFP4=1`, `WENFENG_MOE_DIRECT_RED=1`, `WENFENG_MOE_W13_SK2=1`, `WENFENG_ROUTER_I8=1`, `WENFENG_CERT_FP4=1`, `WENFENG_DSPARK_NVFP4=0` (keeps D-Spark full precision for max acceptance), `WENFENG_DSPARK_HEAD_FP4=1`, `WENFENG_SPEC_CUM_TAU=0.05`, `WENFENG_SPEC_STEP_TAU=0.05`, `WENFENG_CHAIN2_TAU=0.20`, `WENFENG_MOE_SINGLETON_TAU=1.00`, `WENFENG_MOE_SINGLETON_MIN_K=3` (prefill & `L0/L1/L38/L39` 100% untouched Top-6; 100% of shared experts preserved) |
 | **KV Pool & Concurrency** | `WENFENG_KV_PAGES=262144` (**`6.71M` hot KV tokens**), `WENFENG_MAX_CONCURRENCY=64`, `WENFENG_SEG_GRAPH=1`, `WENFENG_SPEC_MEM=1` |
-| **Cluster Cold Boot** | **`74.3 s`** (`83.72 GiB` GPU resident on Rank 0 — **`-544 MiB/rank` / `-2.18 GiB` cluster** via zero-hazard Engram activation aliasing, `70,918 MiB` / `121` VMM-PK sorted 2 MiB weight slabs with `0 MiB` wasted, `23.5–24.5 GiB` post-boot `MemAvailable`, 4-node CX-7 Ring4 synced) |
-| **Static & Kernel Gates** | **`315/315`** workspace unit tests PASS (`RUSTFLAGS="-D warnings"`); **`297/297`** CUDA kernels PASS `wenfeng audit-sass` (`0` local/stack spills, `0` odd-UR `LDGSTS`); `16/16 HCA packet_seq_err = 0`; `0 MiB` swap |
+| **Cluster Cold Boot** | **`74.3 s`** (`83.29 GiB` GPU resident on Rank 0 — **`-976 MiB/rank` / `-3.90 GiB` cluster total** via Phase 0/2/3 Static Liveness Activation Arena Coloring, `70,918 MiB` / `121` VMM-PK sorted 2 MiB weight slabs with `0 MiB` wasted, `24.1 GiB` post-boot `MemAvailable`, 4-node CX-7 Ring4 synced) |
+| **Static & Kernel Gates** | **`319/319`** workspace unit tests PASS (`RUSTFLAGS="-D warnings"`); **`299/299`** CUDA kernels PASS `wenfeng audit-sass` (`0` local/stack spills, `0` odd-UR `LDGSTS`); `16/16 HCA packet_seq_err = 0`; `0 MiB` swap |
 
 ---
 
@@ -158,17 +158,17 @@ Measured while a `131K` cold prefill ran concurrently with active decoders **plu
 
 ## 4. 4-Node Hardware Safety, Memory & Kernel Audit Ledger
 
-Captured directly across all 4 DGX Spark nodes immediately after running the full `v1.28.0` benchmark suite:
+Captured directly across all 4 DGX Spark nodes immediately after running the full `v1.29.0` benchmark suite:
 
 | Node | GPU | Locked Clock (`<= 2,200 MHz`) | Temp | Available RAM | Swap Used | RDMA `packet_seq_err` | NVIDIA Xid |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `rank0` (Head) | NVIDIA GB10 | `2,184 MHz` | `48°C` | `18,912 MiB` (`18.5 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
-| `rank1` (Worker) | NVIDIA GB10 | `2,197 MHz` | `46°C` | `26,920 MiB` (`26.3 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
-| `rank2` (Worker) | NVIDIA GB10 | `2,197 MHz` | `47°C` | `26,643 MiB` (`26.0 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
-| `rank3` (Worker) | NVIDIA GB10 | `2,197 MHz` | `46°C` | `26,746 MiB` (`26.1 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
+| `rank0` (Head) | NVIDIA GB10 | `2,184 MHz` | `50°C` | `21,710 MiB` (`21.2 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
+| `rank1` (Worker) | NVIDIA GB10 | `2,197 MHz` | `48°C` | `29,440 MiB` (`28.8 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
+| `rank2` (Worker) | NVIDIA GB10 | `2,197 MHz` | `50°C` | `29,040 MiB` (`28.4 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
+| `rank3` (Worker) | NVIDIA GB10 | `2,197 MHz` | `48°C` | `29,285 MiB` (`28.6 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
 
-- **CUDA SASS Zero-Spill Gate**: `./target/release/wenfeng audit-sass ./target/release/wenfeng` → **`297/297 kernels PASS (0 LOCAL/STACK spills, 0 odd-UR LDGSTS)`**.
-- **Workspace Tests & Watchdog**: **`315/315` PASS (`RUSTFLAGS="-D warnings"`)**, `watchdog_tripped: false`, `watchdog_total_trips: 0`, `0` crashes, `0` OOMs.
+- **CUDA SASS Zero-Spill Gate**: `./target/release/wenfeng audit-sass ./target/release/wenfeng` → **`299/299 kernels PASS (0 LOCAL/STACK spills, 0 odd-UR LDGSTS)`**.
+- **Workspace Tests & Watchdog**: **`319/319` PASS (`RUSTFLAGS="-D warnings"`)**, `watchdog_tripped: false`, `watchdog_total_trips: 0`, `0` crashes, `0` OOMs.
 
 ---
 

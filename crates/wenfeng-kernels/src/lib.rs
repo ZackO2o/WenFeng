@@ -107,6 +107,15 @@ extern "C" {
         h_src_pages: *const i32,
         n_pages: i32,
     ) -> i32;
+    pub fn nr_engine_kv_copy_rope_shift(
+        handle: *mut std::ffi::c_void,
+        h_dst_pages: *const i32,
+        h_dst_offs: *const i32,
+        h_src_pages: *const i32,
+        h_src_offs: *const i32,
+        n_entries: i32,
+        delta_tokens: i32,
+    ) -> i32;
     pub fn nr_engine_embed_batch(
         handle: *mut std::ffi::c_void,
         h_tok_ids: *const i32,

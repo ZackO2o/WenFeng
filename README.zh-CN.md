@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.28.0</h1>
+<h1 align="center">WenFeng v1.29.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,13 +17,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.28.0-10b981?style=flat-square" alt="Release v1.28.0" />
+  <img src="https://img.shields.io/badge/release-v1.29.0-10b981?style=flat-square" alt="Release v1.29.0" />
   <img src="https://img.shields.io/badge/精度模式-100%25_原生无损-059669?style=flat-square" alt="100% 原生无损" />
   <img src="https://img.shields.io/badge/硬件安全-%E2%89%A4_2%2C200_MHz_锁频-14b8a6?style=flat-square" alt="安全锁频" />
   <img src="https://img.shields.io/badge/实测解码-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
   <img src="https://img.shields.io/badge/开放质量与视觉-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="质量 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/无审查_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="无审查权重 DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/测试-315%2F315_PASS-3b82f6?style=flat-square" alt="315/315 通过" />
+  <img src="https://img.shields.io/badge/测试-319%2F319_PASS-3b82f6?style=flat-square" alt="319/319 通过" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -31,7 +31,7 @@
 
 ## 工作原理一目了然
 
-![WenFeng v1.28.0 — 架构与工作原理](assets/wenfeng_overview.jpg)
+![WenFeng v1.29.0 — 架构与工作原理](assets/wenfeng_overview.jpg)
 
 - **下载官方模型直接跑**：直读未改动的 **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** 官方 Hugging Face `*.safetensors`（含 32 层视觉塔与 189 GiB 条件记忆表）。无需离线转格式、内核不依赖 Python、零外部 Rust 第三方包，且 **3 台 Worker 节点只需 `0 GiB` 本地硬盘**。
 - **默认 100% 原生无损 + 硬件安全锁频**：默认 `--mode lossless`（不做降精度量化或剪枝），四机锁定 **`<= 2,200 MHz`**，满载温度仅 **`52–59°C`**，长期运行稳健不炸卡。
@@ -41,7 +41,7 @@
 
 ## 真实使用速度与稳定性
 
-![WenFeng v1.28.0 — 实测速度与质量一览](assets/wenfeng_performance.jpg)
+![WenFeng v1.29.0 — 实测速度与质量一览](assets/wenfeng_performance.jpg)
 
 以下数据在 **4 台 NVIDIA DGX Spark (GB10)**、安全锁频 **`<= 2,200 MHz`**、本地零外部干扰环境（`127.0.0.1:8199`，默认 `--mode lossless`）下实测所得：
 
@@ -53,8 +53,8 @@
 | **读长代码库 / 长文档（冷 → 热）** | **`32K` `2.0–2.3 秒` → `5 ms` · `131K` `7.7 秒` · `262K` `15.8 秒`** | 冷读高达 **`17.0K tok/s`**（`91K` **`15,773 tok/s`**）；`32K` 缓存命中仅 **`5 ms`**（**`465×`** 加速）。 |
 | **长上下文准确度与记忆力** | **`16K–131K` 捞针 `24/24` 全中 · `0` 异常值** | 长文多跳检索 100% 精准命中，短文/32K 对数似然与原版完全一致（`ΔNLL = 0.000000`）。 |
 | **4 人同时发 16K 长文并回复** | **总耗时 `15.52 秒` · 最大停顿 `0.57 秒`** | 4 路重负载并发 `100%` 完整输出，流式体验顺滑无长卡顿。 |
-| **开放质量基准认证（`--suite quality`）** | **`9 / 9` 全过 · `12 / 12` 视觉 OCR · `C=32` `423.7` · `C=4 Pred` `1,024.3 tok/s`** | 内置一键 9 项开放质量自检 + 官方多模态 **`ffn.gate.bias_vl` 与 Engram 视觉屏蔽**（发票表格数字 OCR **`12/12`** 全中、`0.32 s` 复放逐字一致）+ **`v1.28.0` Agent 续跑、CUDA 13.5 稳定与并发升级**：**`PrematureStopGuard`（任务中途停手治本恢复）**（当带工具 Agent 仍有待办/进行中任务却以纯文本“下一步需要…”提前结束时，复用热 KV 缓存无损续推并恢复真实工具调用，已完成任务零误触发）、**CUDA 13.5 GB10 Pinned-H2D 与启动页预热**（`24 KiB` pinned `h_lm_stage` + 视觉/异常同步拷贝，彻底消除 pageable `cudaMemcpyAsync` 隐患）、**可选 `WENFENG_NON_BOS_GUARD=1`**（对 `pos != 0` 屏蔽 22 个 BOS-sink 专家，默认 0-ULP 不改路由）、**Unix TCP `listen` Backlog 自动扩容（`128..=4096`）**、**`adaptive_multi_copy_cap` 混跑队头保护 + 高接受度 `blk=9` 投机**（**`C=4 Pred 1,024.3 tok/s`**、**`C=32 423.7 tok/s`**、**`C=32 T=1.0 394.2 tok/s`**），以及**增强型 `CrossTurnLoopGuard`（#263/#264/#265，合入 PR #266/#267/#268）**。详见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
-| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` RDMA 丢包 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,197 MHz`、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT` 节能等待、流式 L1 Engram 预取与队头抢占、`PrematureStopGuard` + 长任务防误杀 `CrossTurnLoopGuard` + `RunawayGuard` 思考软收束、**`315/315`** 单测与 **`297/297`** CUDA 零溢出全过。 |
+| **开放质量基准认证（`--suite quality`）** | **`9 / 9` 全过 · `12 / 12` 视觉 OCR · `-3.90 GiB` 显存复用 · `C=32` `423.7 tok/s`** | 内置一键 9 项开放质量自检 + 官方多模态 **`ffn.gate.bias_vl` 与 Engram 视觉屏蔽**（发票表格数字 OCR **`12/12`** 全中）+ **`v1.29.0` 静态显存复用、投机校准、KV 保活与全端点 Guard 升级**：**静态生命周期激活内存着色复用**（额外再省 `-432 MiB/rank`，集群总计节省 **`-976 MiB/rank` = `-3.90 GiB`** 激活显存，0-ULP 零开销）、**`CacheSlide` 原位 FP4 CSA2 + FP8 Indexer 64 维 RoPE 偏移核**（`nr_kv_copy_and_rope_shift_fp4_kernel` + O(N) Rabin-Karp 偶数偏移匹配器 + 4 节点 `CMD_OP_KV_COPY_ROPE_SHIFT`）、**可选 SM121 Swap-AB MoE（`WENFENG_MOE_SWAP_AB=1`）与 Gumbel `M>=9` cuBLASLt 快路径**、**三样本中值 + Page-Hinkley 漂移检测 `StepCostCalibrator` + 8-bin 单调 PAV `ConfidenceCalibrator` + 32K 跨会话 Fleet Suffix Automaton**、**Anthropic 轮换 `x-anthropic-billing-header` KV 防失效剥离**（跨轮次 100% 块级前缀缓存命中），以及**全端点 `PrematureStopGuard` 完善**（结构化任务 `status` 解析、跳过只读 `task_list`、否定语义完成词感知，全覆盖 OpenAI Chat、Anthropic `/v1/messages` 流式/非流式及 `/v1/responses` 流式/非流式；修复 #269–#272，合入 PR #273–#275）。详见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
+| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` RDMA 丢包 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,197 MHz`、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT` 节能等待、流式 L1 Engram 预取与队头抢占、`PrematureStopGuard` + 长任务防误杀 `CrossTurnLoopGuard` + `RunawayGuard` 思考软收束、**`319/319`** 单测与 **`299/299`** CUDA 零溢出全过。 |
 
 ---
 
@@ -89,7 +89,7 @@
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 编译、跑完 315 项单元测试并做 CUDA 零溢出检查 (297/297)
+# 2. 编译、跑完 319 项单元测试并做 CUDA 零溢出检查 (299/299)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

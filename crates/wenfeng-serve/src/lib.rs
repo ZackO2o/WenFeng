@@ -8486,13 +8486,77 @@ fn apply_cross_turn_tool_loop_guard(
     action
 }
 
-/// Checks whether the most recent task/todo/plan tool call in `messages` still has
-/// `in_progress`, `pending`, or `todo` items remaining.
+const TASK_TOOLS: &[&str] = &[
+    "todo_write", "todowrite", "write_todos", "update_plan", "update_steps",
+    "task_write", "manage_tasks", "set_todos", "update_todo_list", "task_list",
+];
+
+/// Base tool name (strips an optional `namespace.` prefix) lowercased for whitelist matching.
+fn task_tool_base_name(name: &str) -> String {
+    name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase()
+}
+
+/// Read-only task listings never establish task state: skipping them keeps an earlier
+/// unfinished `todo_write` visible instead of silently masking it.
+fn task_tool_is_read_only_list(base: &str) -> bool {
+    base == "task_list"
+}
+
+/// Legacy keyword fallback for non-standard arguments / malformed DSML (`string="true"`
+/// task payloads, custom schemas that still embed the usual status words).
+fn task_tool_raw_has_unfinished(low: &str) -> bool {
+    low.contains("in_progress")
+        || low.contains("\"pending\"")
+        || low.contains("'pending'")
+        || low.contains("\"status\":\"todo\"")
+        || low.contains("\"status\": \"todo\"")
+        || low.contains("进行中")
+        || low.contains("待处理")
+}
+
+/// Inspects only structured `status` **field values** (recursively) in task-tool arguments.
+/// Returns `Some(true)` if any status is unfinished, `Some(false)` if status fields exist but
+/// all are finished, and `None` if the arguments carry no status fields at all.
+fn task_tool_status_summary(args_json: &str) -> Option<bool> {
+    fn walk(v: &JsonVal, saw_status: &mut bool, unfinished: &mut bool) {
+        match v {
+            JsonVal::Obj(map) => {
+                for (k, val) in map.iter() {
+                    if k.eq_ignore_ascii_case("status") {
+                        if let Some(s) = val.as_str() {
+                            *saw_status = true;
+                            if matches!(
+                                s.to_ascii_lowercase().as_str(),
+                                "pending" | "in_progress" | "todo" | "进行中" | "待处理"
+                            ) {
+                                *unfinished = true;
+                            }
+                        }
+                    }
+                    walk(val, saw_status, unfinished);
+                }
+            }
+            JsonVal::Arr(arr) => {
+                for val in arr {
+                    walk(val, saw_status, unfinished);
+                }
+            }
+            _ => {}
+        }
+    }
+    let parsed = parse_json(args_json).ok()?;
+    let mut saw_status = false;
+    let mut unfinished = false;
+    walk(&parsed, &mut saw_status, &mut unfinished);
+    saw_status.then_some(unfinished)
+}
+
+/// Checks whether the most recent task/todo/plan **status update** in `messages` still has
+/// `in_progress`, `pending`, or `todo` items remaining. Only structured `status` field values
+/// count (completed task content mentioning `in_progress` / `进行中` / `待处理` must not look
+/// unfinished), and read-only `task_list` calls are skipped so they never mask an earlier
+/// unfinished update.
 fn has_unfinished_task_list(messages: &[ChatMessage]) -> bool {
-    const TASK_TOOLS: &[&str] = &[
-        "todo_write", "todowrite", "write_todos", "update_plan", "update_steps",
-        "task_write", "manage_tasks", "set_todos", "update_todo_list", "task_list",
-    ];
     for m in messages.iter().rev() {
         if m.role != "assistant" {
             continue;
@@ -8500,20 +8564,70 @@ fn has_unfinished_task_list(messages: &[ChatMessage]) -> bool {
         let Some(ref calls) = m.dsml_calls else {
             continue;
         };
-        let low = calls.to_ascii_lowercase();
-        let is_task_tool = TASK_TOOLS.iter().any(|t| {
-            low.contains(&format!("name=\"{t}\"")) || low.contains(&format!("name='{t}'"))
-        });
-        if !is_task_tool {
+        let Some(parsed) = parse_model_tool_calls(calls, &[]) else {
+            let low = calls.to_ascii_lowercase();
+            let is_task_tool = TASK_TOOLS.iter().any(|t| {
+                low.contains(&format!("name=\"{t}\"")) || low.contains(&format!("name='{t}'"))
+            });
+            if is_task_tool {
+                return task_tool_raw_has_unfinished(&low);
+            }
+            continue;
+        };
+        let mut saw_list_only = false;
+        for call in &parsed.calls {
+            let base = task_tool_base_name(&call.name);
+            if !TASK_TOOLS.contains(&base.as_str()) {
+                continue;
+            }
+            if task_tool_is_read_only_list(&base) {
+                saw_list_only = true;
+                continue;
+            }
+            if let Some(unfinished) = task_tool_status_summary(&call.arguments_json) {
+                return unfinished;
+            }
+            return task_tool_raw_has_unfinished(&calls.to_ascii_lowercase());
+        }
+        if saw_list_only {
             continue;
         }
-        return low.contains("in_progress")
-            || low.contains("\"pending\"")
-            || low.contains("'pending'")
-            || low.contains("\"status\":\"todo\"")
-            || low.contains("\"status\": \"todo\"")
-            || low.contains("进行中")
-            || low.contains("待处理");
+    }
+    false
+}
+
+/// True when the words immediately before a completion cue negate it (`尚未全部完成`,
+/// `没有全部完成`, `不能算全部完成`, `not all tasks completed`).
+fn done_cue_prefix_is_negated(prefix: &str) -> bool {
+    let p = prefix.trim_end();
+    const CJK_NEG_SUFFIXES: &[&str] = &[
+        "未", "没", "不", "非", "不能", "未能", "没有", "无法", "不能算", "不算", "不是", "并非",
+        "并未", "尚未", "还没", "并不", "不再",
+    ];
+    if CJK_NEG_SUFFIXES.iter().any(|n| p.ends_with(n)) {
+        return true;
+    }
+    p.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .take(3)
+        .any(|w| matches!(w, "not" | "never" | "cannot") || w.ends_with("n't"))
+}
+
+/// True iff at least one completion cue occurs without a negation directly before it.
+fn contains_unnegated_done_cue(low_full: &str, cues: &[&str]) -> bool {
+    for cue in cues {
+        let mut from = 0usize;
+        while let Some(rel) = low_full[from..].find(cue) {
+            let idx = from + rel;
+            let mut w = idx.saturating_sub(24);
+            while w < idx && !low_full.is_char_boundary(w) {
+                w += 1;
+            }
+            if !done_cue_prefix_is_negated(&low_full[w..idx]) {
+                return true;
+            }
+            from = idx + cue.len();
+        }
     }
     false
 }
@@ -8537,15 +8651,21 @@ fn detect_premature_handoff_prose(ans_prose: &str, has_unfinished_tasks: bool) -
         return false;
     }
     let low_full = trimmed.to_ascii_lowercase();
-    const USER_HANDOFF_OR_DONE_CUES: &[&str] = &[
+    const USER_HANDOFF_CUES: &[&str] = &[
         "请提供", "请确认", "请告知", "请告诉我", "请你", "需要你", "需要您",
         "是否需要", "如需", "如果你", "如果希望", "建议你", "你可以", "等待你",
-        "手动", "无法继续", "已全部完成", "全部完成", "任务已完成", "已完成全部",
+        "手动", "无法继续",
         "please provide", "please confirm", "let me know", "would you like",
         "do you want", "requires your", "manual intervention", "cannot proceed",
+    ];
+    if USER_HANDOFF_CUES.iter().any(|c| low_full.contains(c)) {
+        return false;
+    }
+    const DONE_CUES: &[&str] = &[
+        "已全部完成", "全部完成", "任务已完成", "已完成全部",
         "all tasks completed", "task is complete", "tasks are complete",
     ];
-    if USER_HANDOFF_OR_DONE_CUES.iter().any(|c| low_full.contains(c)) {
+    if contains_unnegated_done_cue(&low_full, DONE_CUES) {
         return false;
     }
     if has_unfinished_tasks {
@@ -10132,6 +10252,26 @@ fn parse_anthropic_messages(val: &JsonVal, has_vision: bool) -> Result<Vec<ChatM
     parse_anthropic_messages_with_budget(val, has_vision, &mut img_budget)
 }
 
+/// Strips per-turn rotating `x-anthropic-billing-header:...` lines from Anthropic system prompts
+/// before tokenization so coding-agent harnesses preserve 99.9% KV prefix cache reuse across turns.
+fn strip_anthropic_billing_headers(text: &str) -> String {
+    if !text.as_bytes().windows(26).any(|w| w.eq_ignore_ascii_case(b"x-anthropic-billing-header")) {
+        return text.to_string();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.len() >= 27
+            && t.as_bytes()[..26].eq_ignore_ascii_case(b"x-anthropic-billing-header")
+            && t.as_bytes()[26] == b':'
+        {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_string()
+}
+
 fn parse_anthropic_messages_with_budget(
     val: &JsonVal,
     has_vision: bool,
@@ -10139,7 +10279,7 @@ fn parse_anthropic_messages_with_budget(
 ) -> Result<Vec<ChatMessage>, String> {
     let mut messages = Vec::new();
     if let Some(sys_s) = val.get("system") {
-        let stxt = extract_content_text(Some(sys_s));
+        let stxt = strip_anthropic_billing_headers(&extract_content_text(Some(sys_s)));
         if !stxt.is_empty() {
             messages.push(ChatMessage::text("system", stxt));
         }
@@ -11031,7 +11171,20 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         let mut stop_flt = StopFilter::new(&params.stop);
         let mut hit_stop = false;
         let mut in_think = params.thinking;
-        let (comp_toks, aborted) = run_generation(
+        let cont_eligible = has_tools
+            && !params.json_strict
+            && params.loop_guard
+            && vision_images.is_empty()
+            && state.gpu_tx.is_some()
+            && !matches!(&loop_action, CrossTurnLoopAction::Break { .. })
+            && messages
+                .iter()
+                .rev()
+                .find(|m| m.role != "system")
+                .is_some_and(|m| m.role == "tool");
+        let saved_prompt_ids = if cont_eligible { prompt_ids.clone() } else { Vec::new() };
+        let mut gen_toks_buf: Vec<i32> = if cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
+        let (mut comp_toks, aborted) = run_generation(
             stream,
             state,
             lease,
@@ -11042,6 +11195,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             false,
             &valid_tool_names,
             |tok| {
+                if cont_eligible && tok != TOKEN_EOS {
+                    gen_toks_buf.push(tok);
+                }
                 if tok == TOKEN_THINK_END {
                     if in_think {
                         think_text.push_str(&think_dec.finish());
@@ -11158,6 +11314,28 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             }
             if !out_text.is_empty() || all_calls.is_empty() {
                 blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(&out_text)));
+            }
+        }
+        if all_calls.is_empty()
+            && cont_eligible
+            && !hit_stop
+            && !hit_length
+            && comp_toks < params.max_tokens
+            && should_continue_premature_handoff(&messages, &out_text)
+        {
+            if let Some((rec_calls, extra_toks)) = try_recover_premature_handoff_tool_calls(
+                state,
+                plugin,
+                &saved_prompt_ids,
+                &gen_toks_buf,
+                &params,
+                comp_toks,
+                sys_prefix_split_pos,
+                &valid_tool_names,
+                &msg_id,
+            ) {
+                comp_toks = comp_toks.saturating_add(extra_toks);
+                all_calls.extend(rec_calls);
             }
         }
         for (idx, c) in all_calls.iter().enumerate() {
@@ -11479,7 +11657,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
-    apply_cross_turn_tool_loop_guard(&mut messages, &mut has_tools, &mut params, &state.sched.metrics);
+    let loop_action = apply_cross_turn_tool_loop_guard(&mut messages, &mut has_tools, &mut params, &state.sched.metrics);
     let resp_id = next_unique_id("resp_wenfeng");
     let item_id = next_unique_id("msg_resp");
     let call_prefix = next_unique_id("fc_wenfeng");
@@ -11647,6 +11825,18 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         }
     };
     let cached_toks = lease.prefix_match.matched_tokens;
+    let cont_eligible = has_tools
+        && !params.json_strict
+        && params.loop_guard
+        && vision_images.is_empty()
+        && state.gpu_tx.is_some()
+        && !matches!(&loop_action, CrossTurnLoopAction::Break { .. })
+        && messages
+            .iter()
+            .rev()
+            .find(|m| m.role != "system")
+            .is_some_and(|m| m.role == "tool");
+    let saved_prompt_ids = if cont_eligible { prompt_ids.clone() } else { Vec::new() };
 
     if is_stream {
         let seq_no = std::cell::Cell::new(pre_seq_no);
@@ -11870,7 +12060,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             true
         };
 
-        let (comp_toks, aborted) = run_generation_with_idle(
+        let mut gen_toks_buf: Vec<i32> = if cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
+        let (mut comp_toks, aborted) = run_generation_with_idle(
             state,
             lease,
             prompt_ids,
@@ -11880,6 +12071,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             false,
             &valid_tool_names,
             |tok| {
+                if cont_eligible && tok != TOKEN_EOS {
+                    gen_toks_buf.push(tok);
+                }
                 if tok == TOKEN_THINK_END {
                     if !in_think {
                         return true;
@@ -12179,6 +12373,35 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        if wire_ok
+            && cont_eligible
+            && emitted_calls.is_empty()
+            && !hit_stop
+            && comp_toks < params.max_tokens
+            && should_continue_premature_handoff(&messages, &full_text)
+        {
+            if let Some((rec_calls, extra_toks)) = try_recover_premature_handoff_tool_calls(
+                state,
+                plugin,
+                &saved_prompt_ids,
+                &gen_toks_buf,
+                &params,
+                comp_toks,
+                sys_prefix_split_pos,
+                &valid_tool_names,
+                &resp_id,
+            ) {
+                comp_toks = comp_toks.saturating_add(extra_toks);
+                wire_ok = emit_resp_calls(
+                    stream,
+                    rec_calls,
+                    &mut tool_parser.next_call_idx,
+                    &mut next_output_idx,
+                    &seq_no,
+                    &mut emitted_calls,
+                );
+            }
+        }
         if wire_ok && (msg_output_idx.is_some() || emitted_calls.is_empty()) {
             let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, &seq_no, stream, &mut wire_ok);
             let s_tdn = next_seq(&seq_no);
@@ -12287,7 +12510,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     let mut stop_flt = StopFilter::new(&params.stop);
     let mut hit_stop = false;
     let mut in_think = params.thinking;
-    let (comp_toks, aborted) = run_generation(
+    let mut gen_toks_buf: Vec<i32> = if cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
+    let (mut comp_toks, aborted) = run_generation(
         stream,
         state,
         lease,
@@ -12298,6 +12522,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         false,
         &valid_tool_names,
         |tok| {
+            if cont_eligible && tok != TOKEN_EOS {
+                gen_toks_buf.push(tok);
+            }
             if tok == TOKEN_THINK_END {
                 if in_think {
                     think_text.push_str(&think_dec.finish());
@@ -12394,6 +12621,28 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 "{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}",
                 json_escape(&final_txt)
             ));
+        }
+        if stored_calls.is_empty()
+            && cont_eligible
+            && !hit_stop
+            && !hit_length
+            && comp_toks < params.max_tokens
+            && should_continue_premature_handoff(&messages, &out_text)
+        {
+            if let Some((rec_calls, extra_toks)) = try_recover_premature_handoff_tool_calls(
+                state,
+                plugin,
+                &saved_prompt_ids,
+                &gen_toks_buf,
+                &params,
+                comp_toks,
+                sys_prefix_split_pos,
+                &valid_tool_names,
+                &resp_id,
+            ) {
+                comp_toks = comp_toks.saturating_add(extra_toks);
+                stored_calls.extend(rec_calls);
+            }
         }
         for (idx, c) in stored_calls.iter().enumerate() {
             out_items.push(format!(
@@ -21058,5 +21307,117 @@ mod tests {
                 assert!(matches!(action, CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }), "GUI loop must Break: {tool}");
             }
         }
+    }
+
+    #[test]
+    fn test_guard_task_list_status_fields_and_readonly_list() {
+        let todo_dsml = |rows: &str| {
+            let mut m = ChatMessage::text("assistant", "");
+            m.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"todo_write\"><｜DSML｜ parameter name=\"todos\">{rows}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            m
+        };
+        let list_dsml = |args: &str| {
+            let mut m = ChatMessage::text("assistant", "");
+            m.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"task_list\"><｜DSML｜ parameter name=\"filter\" string=\"true\">{args}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            m
+        };
+        for content in ["确认 in_progress 队列已清空", "复查进行中工单", "清理待处理队列"] {
+            let rows = format!(
+                "[{{\"id\":\"1\",\"status\":\"completed\",\"content\":\"{content}\"}},{{\"id\":\"2\",\"status\":\"completed\",\"content\":\"上传源码\"}}]"
+            );
+            let msgs = vec![
+                ChatMessage::text("user", "部署并验收"),
+                todo_dsml(&rows),
+                ChatMessage::text("tool", "Todo updated"),
+            ];
+            assert!(!has_unfinished_task_list(&msgs), "completed content must not count: {content}");
+            assert!(!should_continue_premature_handoff(
+                &msgs,
+                "部署与真实采集均已验收通过，服务已在 8080 端口正常运行。"
+            ));
+        }
+        let pending_rows = "[{\"id\":\"1\",\"status\":\"in_progress\",\"content\":\"完成环境\"},{\"id\":\"2\",\"status\":\"pending\",\"content\":\"上传源码\"}]";
+        let mut msgs = vec![
+            ChatMessage::text("user", "继续完成全部任务"),
+            todo_dsml(pending_rows),
+            ChatMessage::text("tool", "Todo updated"),
+        ];
+        assert!(has_unfinished_task_list(&msgs));
+        msgs.push(list_dsml("all"));
+        msgs.push(ChatMessage::text("tool", "3 tasks: 2 pending, 1 in_progress"));
+        assert!(has_unfinished_task_list(&msgs), "read-only task_list must not mask pending todo");
+        assert!(should_continue_premature_handoff(
+            &msgs,
+            "当前状态：依赖安装遇到阻塞，正在排查 Python 环境与 pip 缺失原因。"
+        ));
+        let mut filter_only = vec![
+            ChatMessage::text("user", "check tasks"),
+            list_dsml("pending"),
+            ChatMessage::text("tool", "2 pending"),
+        ];
+        assert!(!has_unfinished_task_list(&filter_only));
+        filter_only.push(todo_dsml("[{\"id\":\"1\",\"status\":\"completed\",\"content\":\"完成环境\"}]"));
+        filter_only.push(ChatMessage::text("tool", "Todo updated"));
+        assert!(!has_unfinished_task_list(&filter_only));
+        let mut cleared = vec![
+            ChatMessage::text("user", "clear tasks"),
+            todo_dsml(pending_rows),
+            ChatMessage::text("tool", "Todo updated"),
+            todo_dsml("[]"),
+            ChatMessage::text("tool", "Todo updated"),
+        ];
+        assert!(!has_unfinished_task_list(&cleared));
+        cleared.push(list_dsml("all"));
+        assert!(!has_unfinished_task_list(&cleared));
+    }
+
+    #[test]
+    fn test_guard_negated_done_cues_and_billing_header_strip() {
+        for prose in [
+            "当前状态：依赖安装尚未全部完成，pip 缺失；下一步需要重新引导 pip。",
+            "当前状态：依赖安装没有全部完成，pip 缺失；下一步需要重新引导 pip。",
+            "当前状态：依赖安装并不能全部完成，pip 缺失；下一步需要重新引导 pip。",
+            "Current state: not all tasks completed yet; next step: re-bootstrap pip.",
+            "Current state: we have not yet all tasks completed; next step: re-bootstrap pip.",
+        ] {
+            assert!(
+                detect_premature_handoff_prose(prose, true),
+                "negated done cue must not suppress guard: {prose}"
+            );
+        }
+        for prose in [
+            "已全部完成，服务已在 8080 端口运行。",
+            "全部部署和真实采集已全部完成，服务正在运行。",
+            "All tasks completed successfully. Service is live on port 8080.",
+            "全部完成。",
+            "各阶段不同部分已全部完成，服务运行中。",
+            "No doubt all tasks completed successfully on all four nodes.",
+            "没有遗留问题，任务已完成。",
+        ] {
+            assert!(
+                !detect_premature_handoff_prose(prose, true),
+                "genuine done cue must suppress guard: {prose}"
+            );
+        }
+        assert!(!detect_premature_handoff_prose(
+            "下一步需要登录目标服务器，请提供目标机器的管理员密码？",
+            true
+        ));
+        // Billing header anti-busting for Anthropic coding-agent harnesses
+        let req_a = parse_json(
+            r#"{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.7; cch=aaa111;"},{"type":"text","text":"You are a coding assistant."}],"messages":[{"role":"user","content":"hi"}]}"#,
+        ).unwrap();
+        let req_b = parse_json(
+            r#"{"system":"x-anthropic-billing-header: cc_version=2.1.7; cch=bbb222;\nYou are a coding assistant.","messages":[{"role":"user","content":"hi"}]}"#,
+        ).unwrap();
+        let ma = parse_anthropic_messages(&req_a, false).unwrap();
+        let mb = parse_anthropic_messages(&req_b, false).unwrap();
+        assert_eq!(ma[0].role, "system");
+        assert_eq!(ma[0].content, "You are a coding assistant.");
+        assert_eq!(ma[0].content, mb[0].content);
     }
 }
