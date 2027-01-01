@@ -153,8 +153,10 @@ pub(crate) fn build_engram_toks4<F: Fn(isize) -> Option<i32>>(
 const DEFAULT_PREFILL_CHUNK: usize = 32768;
 const INTERACTIVE_PREFILL_CHUNK: usize = 16384;
 const INTERACTIVE_DECODE_BURST: usize = 2;
-const MAX_SPEC_EXTEND_K: usize = 31; // C=1: CopySAM/PLD up to K=31 (M<=32, cuBLASLt + SEG_GRAPH); D-Spark stays <= slot_cap!
+const MAX_SPEC_EXTEND_K: usize = 31; // C=1: CopySAM/PLD/Prediction up to K=31 (verify_len<=32 == kNMaxSpecVerify, 100% SEG_GRAPH); D-Spark stays <= slot_cap!
 const MAX_SPEC_MULTI_K: usize = 15; // C>=2: D-Spark (blk=5/7) + 4-Way LFU SpecMem/Corpus -> verify_len <= 16 (B<=5 capped at 7 -> M<=40 BINV=1!)
+const MAX_SPEC_MULTI_COPY_K: usize = 31; // C>=2: Confirmed verbatim / OpenAI prediction slots up to K=31 (verify_len<=32 == kNMaxSpecVerify)!
+const _: () = assert!(MAX_SPEC_EXTEND_K + 1 <= 32 && MAX_SPEC_MULTI_COPY_K + 1 <= 32);
 const SPECMEM_SETS: usize = 1 << 15; // 32,768 sets x 4 ways x 3 orders {5,8,12} = 393,216 entries (~24 MiB RAM, zero C=8/C=32 collision!)
 const SPECMEM_MASK: usize = SPECMEM_SETS - 1;
 const SPECMEM_TOKS: usize = 12;
@@ -642,12 +644,44 @@ const SAM_MAX_TOKENS: usize = 16_384;
 struct SamState {
     len: u32,
     link: i32,
-    endpos: u32, // 1-based end position inside `history` (token right after match is `history[endpos]`)
+    endpos_first: u32, // earliest occurrence (1-based endpos inside `history`)
+    endpos_prev: u32,  // second-most-recent occurrence
+    endpos_last: u32,  // latest occurrence (token right after match is `history[endpos_last]`)
     next: Vec<(i32, u32)>,
     next_map: Option<std::collections::HashMap<i32, u32>>,
 }
 
 impl SamState {
+    #[inline]
+    fn record_endpos(&mut self, pos: u32) {
+        if pos > self.endpos_last {
+            self.endpos_prev = self.endpos_last;
+            self.endpos_last = pos;
+        }
+    }
+
+    /// Selects whichever of the 3 stored anchors (`first`, `prev`, `last`) lies nearest ahead of
+    /// `cursor_hint` within `[hint .. hint + 2048]`, falling back to `endpos_last`.
+    #[inline]
+    fn pick_endpos(&self, cursor_hint: Option<usize>) -> u32 {
+        if let Some(hint) = cursor_hint {
+            let h32 = hint as u32;
+            let mut best: Option<(u32, u32)> = None;
+            for &cand in &[self.endpos_first, self.endpos_prev, self.endpos_last] {
+                if cand >= h32 && cand.saturating_sub(h32) <= 2048 {
+                    let dist = cand - h32;
+                    if best.map_or(true, |(bd, _)| dist < bd) {
+                        best = Some((dist, cand));
+                    }
+                }
+            }
+            if let Some((_, c)) = best {
+                return c;
+            }
+        }
+        self.endpos_last
+    }
+
     #[inline]
     fn get_edge(&self, tok: i32) -> Option<u32> {
         if let Some(ref m) = self.next_map {
@@ -706,10 +740,13 @@ impl WfCopySam {
 
     fn reset(&mut self, base_pos: usize) {
         self.states.clear();
+        let bp = base_pos as u32;
         self.states.push(SamState {
             len: 0,
             link: -1,
-            endpos: base_pos as u32,
+            endpos_first: bp,
+            endpos_prev: bp,
+            endpos_last: bp,
             next: Vec::new(),
             next_map: Some(std::collections::HashMap::with_capacity(256)),
         });
@@ -721,7 +758,15 @@ impl WfCopySam {
     fn extend(&mut self, tok: i32, endpos_after: u32) {
         let cur = self.states.len();
         let cur_len = self.states[self.last].len + 1;
-        self.states.push(SamState { len: cur_len, link: 0, endpos: endpos_after, next: Vec::new(), next_map: None });
+        self.states.push(SamState {
+            len: cur_len,
+            link: 0,
+            endpos_first: endpos_after,
+            endpos_prev: endpos_after,
+            endpos_last: endpos_after,
+            next: Vec::new(),
+            next_map: None,
+        });
         let mut p = self.last as i32;
         while p >= 0 && self.states[p as usize].get_edge(tok).is_none() {
             self.states[p as usize].set_edge(tok, cur as u32);
@@ -747,19 +792,17 @@ impl WfCopySam {
             }
         };
         self.states[cur].link = link_target as i32;
-        // Refresh endpos along suffix-link ancestors so repeated structures return the latest
-        // occurrence instead of the oldest first match. When a clone is created, link_target is
-        // the clone (skipping q, whose strings are strictly longer). Bound traversal depth and
-        // stop once a state is already at/past endpos_after to avoid O(len) degradation.
+        // Refresh 3-anchor endpos along suffix-link ancestors so repeated structures retain
+        // earliest, previous, and latest positions for near-aware file-edit cursor selection.
         const MAX_ENDPOS_WALK: usize = 64;
         let mut u = link_target as i32;
         let mut steps = 0usize;
         while u > 0 && steps < MAX_ENDPOS_WALK {
             let st = &mut self.states[u as usize];
-            if st.endpos >= endpos_after {
+            if st.endpos_last >= endpos_after {
                 break;
             }
-            st.endpos = endpos_after;
+            st.record_endpos(endpos_after);
             u = st.link;
             steps += 1;
         }
@@ -782,9 +825,16 @@ impl WfCopySam {
         self.fed_end = end;
     }
 
-    /// Walks up to the last `32` tokens of `history + extra` through the SAM and returns the
-    /// continuation slice following the longest exact match (when `match_len >= min_match`).
-    fn query_longest(&self, history: &[i32], extra: &[i32], min_match: usize, max_out: usize) -> Option<(usize, Vec<i32>)> {
+    /// Walks up to the last `32` tokens of `history + extra` through the SAM and returns
+    /// `(match_len, endpos, continuation)` using 3-anchor near-aware cursor selection.
+    fn query_longest_near(
+        &self,
+        history: &[i32],
+        extra: &[i32],
+        min_match: usize,
+        max_out: usize,
+        cursor_hint: Option<usize>,
+    ) -> Option<(usize, usize, Vec<i32>)> {
         if self.states.is_empty() || max_out == 0 {
             return None;
         }
@@ -817,7 +867,7 @@ impl WfCopySam {
         if l < min_match {
             return None;
         }
-        let pos = self.states[v].endpos as usize;
+        let pos = self.states[v].pick_endpos(cursor_hint) as usize;
         if pos < l || pos >= history.len() {
             return None;
         }
@@ -833,7 +883,12 @@ impl WfCopySam {
         if avail == 0 {
             return None;
         }
-        Some((l, history[pos..pos + avail].to_vec()))
+        Some((l, pos, history[pos..pos + avail].to_vec()))
+    }
+
+    #[cfg(test)]
+    fn query_longest(&self, history: &[i32], extra: &[i32], min_match: usize, max_out: usize) -> Option<(usize, Vec<i32>)> {
+        self.query_longest_near(history, extra, min_match, max_out, None).map(|(l, _, c)| (l, c))
     }
 }
 
@@ -1126,6 +1181,14 @@ struct PldIndex {
     t12: Vec<[u32; 4]>,
     indexed_end: usize,
     sam: WfCopySam,
+    /// Last matched end position in `history` for 3-anchor near-aware lookup & 4-token edit-gap re-anchor.
+    cursor_hint: Option<usize>,
+    /// Optional OpenAI `prediction` (`{"type":"content","content":"..."}`) 0-ULP copy buffer.
+    pred_ring: Vec<i32>,
+    pt4: Vec<[u32; 2]>,
+    pt6: Vec<[u32; 2]>,
+    pt8: Vec<[u32; 2]>,
+    pred_cursor: Option<usize>,
     // Agent JSON-Escaped + Gutter-Stripped Virtual PLD (lazily & incrementally built up to 64K
     // tokens ONLY when `has_tools || json_fsm.is_some()`, 0% overhead on normal prose; unlocks
     // 80-95% copy hits when rewriting code from `read_file` outputs or JSON-escaped tool args!)
@@ -1149,6 +1212,12 @@ impl PldIndex {
             t12: Vec::new(),
             indexed_end: 0,
             sam: WfCopySam::new(),
+            cursor_hint: None,
+            pred_ring: Vec::new(),
+            pt4: Vec::new(),
+            pt6: Vec::new(),
+            pt8: Vec::new(),
+            pred_cursor: None,
             escaped_ring: Vec::new(),
             et4: Vec::new(),
             et6: Vec::new(),
@@ -1255,7 +1324,94 @@ impl PldIndex {
         }
     }
 
-    fn match_ring_tables(
+    fn has_prediction(&self) -> bool {
+        !self.pred_ring.is_empty()
+    }
+
+    fn seed_prediction(&mut self, toks: Vec<i32>) {
+        if toks.len() < 8 {
+            return;
+        }
+        self.pred_ring = toks;
+        self.pt4 = vec![[0u32; 2]; PLD_TABLE_LEN];
+        self.pt6 = vec![[0u32; 2]; PLD_TABLE_LEN];
+        self.pt8 = vec![[0u32; 2]; PLD_TABLE_LEN];
+        let end = self.pred_ring.len().saturating_sub(1);
+        for p in 4..=end {
+            let p32 = p as u32;
+            Self::put2(&mut self.pt4, Self::hash_n(&self.pred_ring[p - 4..p]), p32);
+            if p >= 6 {
+                Self::put2(&mut self.pt6, Self::hash_n(&self.pred_ring[p - 6..p]), p32);
+            }
+            if p >= 8 {
+                Self::put2(&mut self.pt8, Self::hash_n(&self.pred_ring[p - 8..p]), p32);
+            }
+        }
+        self.pred_cursor = Some(0);
+    }
+
+    /// Probes a tight local edit-gap window `[cursor .. cursor + 16]` for a 3-token exact re-anchor
+    /// so single-line/single-word edits immediately re-lock onto the very next token without a miss!
+    fn probe_edit_gap(buf: &[i32], cursor: usize, history: &[i32], max_out: usize) -> Option<(usize, Vec<i32>)> {
+        if history.len() < 3 || max_out == 0 || buf.len() <= 3 {
+            return None;
+        }
+        let needle = &history[history.len() - 3..];
+        let lo = cursor.max(3);
+        let hi = (cursor + 16).min(buf.len().saturating_sub(1));
+        if lo > hi {
+            return None;
+        }
+        for pos in lo..=hi {
+            if buf[pos - 3..pos] == *needle {
+                let avail = (buf.len() - pos).min(max_out);
+                if avail >= 4 {
+                    return Some((pos, buf[pos..pos + avail].to_vec()));
+                }
+            }
+        }
+        None
+    }
+
+    fn advance_cursor(&mut self, emitted_len: usize, from_pred: bool) {
+        if from_pred {
+            if let Some(c) = self.pred_cursor {
+                self.pred_cursor = Some(c.saturating_add(emitted_len).min(self.pred_ring.len()));
+            }
+        } else if let Some(c) = self.cursor_hint {
+            self.cursor_hint = Some(c.saturating_add(emitted_len));
+        }
+    }
+
+    fn match_prediction(
+        &mut self,
+        history: &[i32],
+        extra: &[i32],
+        min_order: usize,
+        max_out: usize,
+    ) -> Option<Vec<i32>> {
+        if self.pred_ring.is_empty() || max_out == 0 {
+            return None;
+        }
+        if extra.is_empty() {
+            if let Some(cur) = self.pred_cursor {
+                if let Some((pos, cont)) = Self::probe_edit_gap(&self.pred_ring, cur, history, max_out) {
+                    self.pred_cursor = Some(pos);
+                    return Some(cont);
+                }
+            }
+        }
+        if let Some((pos, cont)) = Self::match_ring_tables_with_pos(
+            &self.pred_ring, &self.pt4, &self.pt6, &self.pt8,
+            history, extra, min_order, max_out,
+        ) {
+            self.pred_cursor = Some(pos);
+            return Some(cont);
+        }
+        None
+    }
+
+    fn match_ring_tables_with_pos(
         ring: &[i32],
         t4: &[[u32; 2]],
         t6: &[[u32; 2]],
@@ -1264,7 +1420,7 @@ impl PldIndex {
         extra: &[i32],
         min_order: usize,
         max_out: usize,
-    ) -> Option<Vec<i32>> {
+    ) -> Option<(usize, Vec<i32>)> {
         if ring.is_empty() || max_out == 0 {
             return None;
         }
@@ -1291,12 +1447,26 @@ impl PldIndex {
                 if pos >= n && pos < max_pos && ring[pos - n..pos] == *needle {
                     let avail = (ring.len() - pos).min(max_out);
                     if avail > 0 {
-                        return Some(ring[pos..pos + avail].to_vec());
+                        return Some((pos, ring[pos..pos + avail].to_vec()));
                     }
                 }
             }
         }
         None
+    }
+
+    fn match_ring_tables(
+        ring: &[i32],
+        t4: &[[u32; 2]],
+        t6: &[[u32; 2]],
+        t8: &[[u32; 2]],
+        history: &[i32],
+        extra: &[i32],
+        min_order: usize,
+        max_out: usize,
+    ) -> Option<Vec<i32>> {
+        Self::match_ring_tables_with_pos(ring, t4, t6, t8, history, extra, min_order, max_out)
+            .map(|(_, cont)| cont)
     }
 
     fn match_stripped(
@@ -1435,21 +1605,37 @@ impl PldIndex {
             return None;
         }
         self.sync(history);
-        // WF-CopySAM: exact longest-suffix automaton match (arbitrary len 5..32) wins over fixed n-grams;
-        // allow deep verbatim drafts (up to `max_out`, e.g. 24..31 during confirmed verbatim runs) when
+        // Local 3-token edit-gap re-anchor right ahead of last verified verbatim cursor:
+        // recovers immediately after 1..6 token inline edits without waiting for a 6-token suffix!
+        if extra.is_empty() {
+            if let Some(hint) = self.cursor_hint {
+                if hint < history.len().saturating_sub(4) {
+                    if let Some((pos, cont)) = Self::probe_edit_gap(history, hint, history, max_out) {
+                        self.cursor_hint = Some(pos);
+                        return Some(cont);
+                    }
+                }
+            }
+        }
+        // WF-CopySAM: 3-anchor near-aware exact longest-suffix automaton match (arbitrary len 5..32);
+        // allow deep verbatim drafts (up to `max_out`, e.g. 24..47 during confirmed verbatim runs) when
         // match_len >= 12, while keeping short/unconfirmed matches <= 10 so normal misses stay cheap!
-        let mut best: Option<Vec<i32>> = None;
+        let mut best: Option<(usize, Vec<i32>)> = None;
         let sam_min = min_order.max(5);
-        if let Some((mlen, mut cont)) = self.sam.query_longest(history, extra, sam_min, max_out) {
+        if let Some((mlen, endpos, mut cont)) = self.sam.query_longest_near(history, extra, sam_min, max_out, self.cursor_hint) {
             let eff_max = if mlen >= 12 { max_out } else { max_out.min(10) };
             cont.truncate(eff_max);
             if cont.len() >= eff_max || cont.len() >= 4 {
+                self.cursor_hint = Some(endpos);
                 return Some(cont);
             }
-            best = Some(cont);
+            best = Some((endpos, cont));
         }
         if self.t4.is_empty() {
-            return best;
+            return best.map(|(p, c)| {
+                self.cursor_hint = Some(p);
+                c
+            });
         }
         let total = history.len() + extra.len();
         let mut tail = [0i32; 12];
@@ -1480,18 +1666,25 @@ impl PldIndex {
                     let cap_n = if n >= 12 { max_out } else { max_out.min(10) };
                     let avail = (history.len() - pos).min(cap_n);
                     if avail == cap_n {
+                        self.cursor_hint = Some(pos);
                         return Some(history[pos..pos + avail].to_vec());
                     }
-                    if avail > 0 && best.as_ref().map_or(true, |b| avail > b.len()) {
-                        best = Some(history[pos..pos + avail].to_vec());
+                    if avail > 0 && best.as_ref().map_or(true, |(_, b)| avail > b.len()) {
+                        best = Some((pos, history[pos..pos + avail].to_vec()));
                     }
                 }
             }
-            if best.as_ref().map_or(false, |b| b.len() >= 4) {
-                return best;
+            if best.as_ref().map_or(false, |(_, b)| b.len() >= 4) {
+                return best.map(|(p, c)| {
+                    self.cursor_hint = Some(p);
+                    c
+                });
             }
         }
-        best
+        best.map(|(p, c)| {
+            self.cursor_hint = Some(p);
+            c
+        })
     }
 }
 
@@ -2153,6 +2346,71 @@ pub(crate) fn acc_ema_to_p_q16(acc_ema: f32, decoded: u32) -> u32 {
     (p * 65_536.0) as u32
 }
 
+/// Zero-allocation 32-bucket empirical-Bayes EWMA online verify-step cost calibrator (~260 B).
+/// Tracks live silicon verify duration across `M = 1..512` (16-row buckets) with outlier rejection
+/// (`[0.4x .. 2.5x]`) and adapts `min_marginal_q16` in `allocate_batch_draft_widths_q16` so draft
+/// width tracks real GPU cost slopes without hardcoded per-SKU magic numbers (0-ULP lossless!).
+pub(crate) struct StepCostCalibrator {
+    cost_us: [f32; 32],
+    samples: [u16; 32],
+}
+
+impl StepCostCalibrator {
+    pub(crate) fn new() -> Self {
+        let mut cost_us = [0.0f32; 32];
+        for (i, slot) in cost_us.iter_mut().enumerate() {
+            *slot = 14_000.0 + (i as f32) * 1_650.0;
+        }
+        Self {
+            cost_us,
+            samples: [0u16; 32],
+        }
+    }
+
+    #[inline]
+    fn bucket(m: usize) -> usize {
+        m.saturating_sub(1).min(511) / 16
+    }
+
+    pub(crate) fn observe(&mut self, m: usize, us: u64) {
+        if m == 0 || !(1_000..=500_000).contains(&us) {
+            return;
+        }
+        let b = Self::bucket(m);
+        let cur = self.cost_us[b];
+        let raw = us as f32;
+        let obs = if self.samples[b] >= 2 {
+            raw.clamp(cur * 0.4, cur * 2.5)
+        } else {
+            raw
+        };
+        let alpha = if self.samples[b] < 4 { 0.30 } else { 0.125 };
+        self.cost_us[b] = cur * (1.0 - alpha) + obs * alpha;
+        self.samples[b] = self.samples[b].saturating_add(1);
+    }
+
+    pub(crate) fn recommended_min_marginal_q16(&self, b_dec: usize, slot_k_cap: usize) -> u32 {
+        let base_q16: u32 = if b_dec >= 16 {
+            6_554  // ~0.10
+        } else if b_dec >= 6 {
+            11_796 // ~0.18
+        } else {
+            5_243  // ~0.08
+        };
+        let ref_k = slot_k_cap.clamp(1, 5);
+        let b_lo = Self::bucket(b_dec.max(1));
+        let b_hi = Self::bucket(b_dec.saturating_mul(ref_k + 1).max(1));
+        if b_hi <= b_lo || self.samples[b_lo] < 3 || self.samples[b_hi] < 3 {
+            return base_q16;
+        }
+        let c_lo = self.cost_us[b_lo].max(1_000.0);
+        let c_hi = self.cost_us[b_hi].max(c_lo);
+        let frac_per_step = ((c_hi - c_lo) / c_lo) / (ref_k as f32);
+        let scale = (frac_per_step / 0.09).clamp(0.75, 1.35);
+        ((base_q16 as f32) * scale).round().clamp(4_096.0, 16_384.0) as u32
+    }
+}
+
 /// Computes the optimal lossless D-Spark proposal `inv_temp` for a slot's `SlotSampleCfg` (Issue #40 #4).
 /// - For `T <= 0` or `top_k == 1` (exact greedy), returns `0.0`.
 /// - For full-vocab sampling (`top_p >= 0.9999 && top_k == 0`), returns exact `1.0 / T` for 0-KL Coupled Gumbel-Max.
@@ -2595,6 +2853,8 @@ fn now_epoch_ms() -> u64 {
 pub struct GpuJob {
     pub lease: SlotLease,
     pub prompt_ids: Vec<i32>,
+    /// Optional tokenized OpenAI `prediction` content seeded into per-request `PldIndex` (0-ULP verified).
+    pub prediction_ids: Option<Vec<i32>>,
     pub vision_images: Vec<(usize, PreparedImage)>,
     pub max_tokens: u32,
     pub sample_cfg: SlotSampleCfg,
@@ -2962,6 +3222,7 @@ pub fn spawn_gpu_coordinator(
         let mut idle_reclaimed = false;
         let mut spec_mem = SpecMem::load_default(&model_dir);
         let mut shared_pld = SharedBatchPld::new();
+        let mut step_cost_cal = StepCostCalibrator::new();
         let max_verify_rows: usize = std::env::var("WENFENG_MAX_VERIFY_ROWS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -3769,6 +4030,7 @@ pub fn spawn_gpu_coordinator(
                     .map(|w| w.donor_target_pos)
                     .min();
                 let active_count = active.len();
+                let n_dec_ready = active.iter().filter(|a| a.ready_to_decode).count();
                 let job = &mut active[pidx];
                 // Pass 2: lazily upgrade ONLY the ONE selected prefill job into SWA-Bridge
                 // so it promotes the permanent fork snapshot ONCE for all other waiting agents!
@@ -3824,9 +4086,16 @@ pub fn spawn_gpu_coordinator(
                         base_chunk
                     }
                 } else if has_ready_decode {
-                    // When non-interleaved (129..8191t, plugins, JSON-FSM), bound prefill slice to <= 2048
-                    // so joining prefills never pause active decode streams for a full 40L 8K+ pass!
-                    let ic = base_chunk.min(interactive_chunk).min(2048);
+                    // Concurrency-aware non-interleaved prefill slice (128-aligned): keeps decode
+                    // ITL smooth under medium/high concurrency while preserving solo 32K throughput!
+                    let dec_cap = if n_dec_ready > 8 {
+                        1024
+                    } else if n_dec_ready > 2 {
+                        1536
+                    } else {
+                        2048
+                    };
+                    let ic = base_chunk.min(interactive_chunk).min(dec_cap);
                     if rem_total <= ic + 512 {
                         base_chunk.min(rem_total)
                     } else {
@@ -4487,16 +4756,17 @@ pub fn spawn_gpu_coordinator(
                             // Cap C=1 verify to M <= 12 (slot_cap <= 11) for FP16x2 GEMV + 100% T=0 determinism.
                             let rem_toks = (active[idx].max_tokens.saturating_sub(active[idx].decoded)) as usize;
                             let slot_cap = c1_max_k.min(MAX_SPEC_EXTEND_K).min(rem_toks.saturating_sub(1));
-                            // Adaptive Verbatim Verify Depth: default <= 15 on first hit (fast miss recovery),
-                            // expanding dynamically to 24 (streak=1) and 31 (streak>=2) during confirmed
-                            // verbatim code/file rewrites, and dropping right back on any miss (0-ULP!).
+                            // Adaptive Verbatim Verify Depth: default <= 15 on first hit (fast miss recovery;
+                            // 24 on OpenAI `prediction`), expanding dynamically to 24 (streak=1) and 31 (streak>=2)
+                            // during confirmed verbatim rewrites (verify_len <= 32 == kNMaxSpecVerify, 0-ULP!).
                             let dyn_verbatim_cap = match active[idx].verbatim_streak {
-                                0 => 15usize,
+                                0 => if active[idx].pld.has_prediction() { 24usize } else { 15usize },
                                 1 => 24usize,
                                 _ => MAX_SPEC_EXTEND_K,
                             };
                             let ngram_cap = dyn_verbatim_cap.min(MAX_SPEC_EXTEND_K).min(rem_toks.saturating_sub(1));
                             let mut used_ngram_skip = false;
+                            let mut used_pred_draft = false;
                             let mut used_fsm_forced = false;
                             let mut sm_feedback: Option<(u8, u64)> = None;
                             let want_blk = if (!chain2_enabled || spec_blk7_on)
@@ -4533,10 +4803,22 @@ pub fn spawn_gpu_coordinator(
                                 && active[idx].ngram_skip_cooldown == 0
                                 && active[idx].history.len() >= 10
                             {
-                                // 0-ms Structural Template Progression Drafter (JSON/CSV/SQL/test tables, 100% target-verified!)
-                                // + O(1) 20K Longest-Suffix PLD (n=8,6,4) + Agent Escaped PLD + Two-Tier SpecMem {8,5}.
+                                // 0-ms OpenAI `prediction` copy buffer + Structural Template Progression Drafter
+                                // + O(1) 3-Anchor SAM/PLD (n=12,8,6,4) + Agent Escaped PLD + Two-Tier SpecMem {8,5}.
                                 let asalt = active[idx].alias_salt();
                                 let use_shared_pld = !active[idx].plugin.has_active() && active[idx].plugin.kv_salt == 0;
+                                let pred_hit = if active[idx].pld.has_prediction() {
+                                    let job_ref = &mut active[idx];
+                                    job_ref.pld.match_prediction(&job_ref.history, &[], 4, ngram_cap)
+                                        .filter(|e| e.len() >= 4)
+                                } else {
+                                    None
+                                };
+                                if let Some(ext) = pred_hit {
+                                    used_ngram_skip = true;
+                                    used_pred_draft = true;
+                                    Ok(ext)
+                                } else {
                                 // Require >=6-token verbatim suffix to skip D-Spark completely (prevents short 4-5 token
                                 // prefixes like `{"size": ` on structured JSON or `if err != ` on code from hijacking
                                 // D-Spark + CHAIN2!); short 4-5 token matches still extend D-Spark's tail below.
@@ -4603,6 +4885,7 @@ pub fn spawn_gpu_coordinator(
                                             engine.dspark_draft_head_k_sampled(slot_id, anchor_tok, anchor_pos, want_blk, draft_inv_temp, draft_base_seed)
                                         }
                                     }
+                                }
                                 }
                             } else {
                                 let h = &active[idx].history;
@@ -4857,8 +5140,13 @@ pub fn spawn_gpu_coordinator(
                                                 spec_mem.record_feedback(ord, key, emitted.len() >= 2);
                                             }
                                             if used_ngram_skip && !used_fsm_forced && k_draft > 0 {
+                                                j.pld.advance_cursor(emitted.len(), used_pred_draft);
                                                 if emitted.len() >= k_draft {
                                                     j.verbatim_streak = j.verbatim_streak.saturating_add(1).min(4);
+                                                } else if emitted.len() >= 12 {
+                                                    // Productive partial at a genuine edit boundary: keep warm
+                                                    // width (24) instead of collapsing back to 15!
+                                                    j.verbatim_streak = j.verbatim_streak.max(1).min(2);
                                                 } else {
                                                     j.verbatim_streak = 0;
                                                 }
@@ -4950,9 +5238,19 @@ pub fn spawn_gpu_coordinator(
                         }
                     }
                 } else if can_spec && b_dec >= 2 {
-                    // Multi-Slot Batched D-Spark + Cross-Request SpecMem Speculative Decode (B = 2..64)!
+                    // Multi-Slot Batched D-Spark + Multi-Client Verbatim Copy/Prediction + SpecMem (B = 2..64)!
+                    let any_multi_copy = dec_indices.iter().any(|&idx| {
+                        active[idx].verbatim_streak >= 1 || active[idx].pld.has_prediction()
+                    });
+                    let multi_copy_cap = (max_verify_rows / b_dec)
+                        .saturating_sub(1)
+                        .clamp(1, MAX_SPEC_MULTI_COPY_K);
                     let est_k_cap = (max_verify_rows / b_dec).saturating_sub(1).clamp(1, multi_max_k);
-                    let max_verify_len = (est_k_cap + 1).min(MAX_SPEC_MULTI_K + 1);
+                    let max_verify_len = if any_multi_copy {
+                        (multi_copy_cap + 1).min(MAX_SPEC_MULTI_COPY_K + 1)
+                    } else {
+                        (est_k_cap + 1).min(MAX_SPEC_MULTI_K + 1)
+                    };
                     let mut all_ready = true;
                     for &idx in &dec_indices {
                         let base_pos = active[idx].history.len() - 1;
@@ -5028,6 +5326,7 @@ pub fn spawn_gpu_coordinator(
                             .max()
                             .unwrap_or(0);
                         let mut pre_drafts: Vec<Option<Vec<i32>>> = vec![None; b_dec];
+                        let mut used_pred: Vec<bool> = vec![false; b_dec];
                         let mut slot_caps: Vec<usize> = vec![slot_k_cap; b_dec];
                         let mut sm_feedbacks: Vec<Option<(u8, u64)>> = vec![None; b_dec];
                         let mut neural_bi = Vec::with_capacity(b_dec);
@@ -5049,16 +5348,35 @@ pub fn spawn_gpu_coordinator(
                                 pre_drafts[bi] = Some(Vec::new());
                                 continue;
                             }
+                            // Multi-client 0-ULP copy/prediction width: confirmed verbatim or OpenAI
+                            // `prediction` slots can safely take up to `multi_copy_cap` (<= 31) rows!
+                            let pre_copy_cap = if j.verbatim_streak >= 1 || j.pld.has_prediction() {
+                                multi_copy_cap.max(sc).min(rem_toks.saturating_sub(1))
+                            } else {
+                                sc
+                            };
                             // Issue #40 #2: Decouple pre-draft PLD/SpecMem recall gate from c4_long_cap's
                             // K=3 prose cap so long-context C=4 batches still get 0-ms PLD/SpecMem hits!
                             let min_pre_len = if c4_long_cap { 3usize } else { 4usize };
-                            if sc >= min_pre_len && active[idx].ngram_skip_cooldown == 0 && active[idx].history.len() >= 10 {
+                            if pre_copy_cap >= min_pre_len && active[idx].ngram_skip_cooldown == 0 && active[idx].history.len() >= 10 {
                                 let asalt = active[idx].alias_salt();
                                 let use_shared_pld = !active[idx].plugin.has_active() && active[idx].plugin.kv_salt == 0;
+                                if active[idx].pld.has_prediction() {
+                                    let pred_hit = {
+                                        let job_ref = &mut active[idx];
+                                        job_ref.pld.match_prediction(&job_ref.history, &[], 4, pre_copy_cap)
+                                            .filter(|e| e.len() >= min_pre_len)
+                                    };
+                                    if let Some(ext) = pred_hit {
+                                        pre_drafts[bi] = Some(ext);
+                                        used_pred[bi] = true;
+                                        continue;
+                                    }
+                                }
                                 // Issue #40 #1: Filter local PLD hit BEFORE falling back to shared_pld!
                                 let pld_hit = {
                                     let job_ref = &mut active[idx];
-                                    job_ref.pld.match_longest(&job_ref.history, &[], 4, sc)
+                                    job_ref.pld.match_longest(&job_ref.history, &[], 4, pre_copy_cap)
                                 }
                                 .filter(|e| e.len() >= min_pre_len)
                                 .or_else(|| {
@@ -5112,15 +5430,8 @@ pub fn spawn_gpu_coordinator(
                                 .collect();
                             let sum_avail: usize = avail_vec.iter().sum();
                             let budget = sum_avail.min(neural_bi.len().saturating_mul(neural_k_cap));
-                            // Analytical MoE marginal-cost yield floor (0-ULP lossless): scales with b_dec so
-                            // C=4..C=12 trims low-yield tail rows while C=16+ retains high-acceptance Code chains!
-                            let min_marg_q16: u32 = if b_dec >= 16 {
-                                6_554  // ~0.10
-                            } else if b_dec >= 6 {
-                                11_796 // ~0.18
-                            } else {
-                                5_243  // ~0.08 (keeps C=4 drafting K=3..5 instead of double-pruning!)
-                            };
+                            // Closed-loop online silicon cost-calibrated marginal yield floor (0-ULP lossless!):
+                            let min_marg_q16 = step_cost_cal.recommended_min_marginal_q16(b_dec, neural_k_cap);
                             allocate_batch_draft_widths_q16(&p_vec, &avail_vec, budget, min_marg_q16)
                         } else {
                             Vec::new()
@@ -5325,7 +5636,7 @@ pub fn spawn_gpu_coordinator(
                                 // Wave E: Prefire L1/L14 Engram NVMe io_uring for b_dec >= 2 BEFORE CMD_OP_STEP RDMA!
                                 engine.prefire_engram_decode_pair_head(&verify_et4);
                                 let _ = engine.set_batch_plugins_head(&row_lid, &row_lsc, &row_gid, &row_gal);
-                                let t_mver0 = if spec_stats_on { Some(Instant::now()) } else { None };
+                                let t_mver0 = Instant::now();
                                 let verify_res = if all_greedy {
                                     engine.forward_spec_verify_head(&verify_slots, &verify_toks, &verify_pos, &verify_et4)
                                 } else {
@@ -5353,8 +5664,9 @@ pub fn spawn_gpu_coordinator(
                                 };
                                 match verify_res {
                                     Ok(target_toks) => {
-                                        let mver_us = t_mver0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+                                        let mver_us = t_mver0.elapsed().as_micros() as u64;
                                         let m_tot_used = verify_slots.len() as u64;
+                                        step_cost_cal.observe(verify_slots.len(), mver_us);
                                         // Ping-Pong 1-Step CPU-GPU Async Overlap (C=2..32):
                                         // 1) Fast pure-CPU pass computes all `B` slots' accepted tokens & `b_n_keep` (< 5 us).
                                         // 2) Immediately launches async 4-node GPU rollback + 3L D-Spark tap seeding
@@ -5459,11 +5771,22 @@ pub fn spawn_gpu_coordinator(
                                                 }
                                             }
                                             if used_pre[bi] && k_draft > 0 {
+                                                j.pld.advance_cursor(emitted.len(), used_pred[bi]);
+                                                if emitted.len() >= k_draft {
+                                                    j.verbatim_streak = j.verbatim_streak.saturating_add(1).min(4);
+                                                } else if emitted.len() >= 10 {
+                                                    j.verbatim_streak = j.verbatim_streak.max(1).min(2);
+                                                } else {
+                                                    j.verbatim_streak = 0;
+                                                }
                                                 if emitted.len() < 3 {
                                                     j.ngram_skip_cooldown = 1;
                                                 }
-                                            } else if j.ngram_skip_cooldown > 0 {
-                                                j.ngram_skip_cooldown -= 1;
+                                            } else {
+                                                j.verbatim_streak = 0;
+                                                if j.ngram_skip_cooldown > 0 {
+                                                    j.ngram_skip_cooldown -= 1;
+                                                }
                                             }
                                             if spec_stats_on {
                                                 let step_us = mdsp_us + mver_us;
@@ -6712,7 +7035,13 @@ fn accept_job(
         ngram_skip_cooldown: 0,
         verbatim_streak: 0,
         acc_ema: 3.5,
-        pld: PldIndex::new(),
+        pld: {
+            let mut p = PldIndex::new();
+            if let Some(pred) = job.prediction_ids {
+                p.seed_prediction(pred);
+            }
+            p
+        },
         last_prefill_progress: Instant::now(),
         srtf_wait_turns: 0,
         donor_leader_slot: None,
@@ -8091,5 +8420,53 @@ mod fatal_tests {
 
         // 4. Answer-phase runaway after exiting <think> MUST still terminate cleanly!
         assert!(handle_runaway_or_pivot_think(&mut job, &metrics, "unit_test"));
+    }
+
+    #[test]
+    fn test_sam_3anchor_near_selection_edit_gap_prediction_and_calibrator() {
+        use super::{PldIndex, StepCostCalibrator};
+
+        // 1. 3-Anchor near-aware selection: identical 8-token header appears at offset 10 and 60
+        //    with DIFFERENT continuations; cursor_hint near 10 MUST select occurrence #1, not #2!
+        let mut hist = vec![1i32; 10];
+        let hdr = [100, 101, 102, 103, 104, 105, 106, 107];
+        hist.extend_from_slice(&hdr); // pos 10..18
+        hist.extend_from_slice(&[200, 201, 202, 203, 204, 205, 206, 207]); // copy #1 body
+        hist.extend(std::iter::repeat(2).take(34)); // spacer -> pos 60
+        hist.extend_from_slice(&hdr); // pos 60..68
+        hist.extend_from_slice(&[300, 301, 302, 303, 304, 305, 306, 307]); // copy #2 body
+        // Now append the same 8-token header at the tail as the model starts rewriting copy #1:
+        hist.extend_from_slice(&hdr);
+
+        let mut pld = PldIndex::new();
+        pld.cursor_hint = Some(12); // cursor currently walking near copy #1
+        let got = pld.match_longest(&hist, &[], 6, 8).expect("must match near anchor #1");
+        assert_eq!(&got[..4], &[200, 201, 202, 203], "3-anchor SAM must select copy #1 near cursor_hint");
+
+        // 2. OpenAI prediction ring + local 3-token edit-gap recovery
+        let mut pld2 = PldIndex::new();
+        let pred: Vec<i32> = (500..540).collect();
+        pld2.seed_prediction(pred);
+        assert!(pld2.has_prediction());
+        let h_start = vec![500, 501, 502, 503, 504, 505];
+        let m0 = pld2.match_prediction(&h_start, &[], 4, 12).expect("must match prediction start");
+        assert_eq!(&m0[..4], &[506, 507, 508, 509]);
+        pld2.advance_cursor(4, true); // cursor near 10 (tok 510)
+        // Skip 3 edited tokens (510..512) and emit 3 matching tokens (513, 514, 515) -> edit-gap re-anchors!
+        let h_edit = vec![900, 901, 513, 514, 515];
+        let m1 = pld2.match_prediction(&h_edit, &[], 4, 12).expect("3-token edit-gap must re-anchor");
+        assert_eq!(&m1[..4], &[516, 517, 518, 519]);
+
+        // 3. StepCostCalibrator outlier rejection + slope scaling within safe rails
+        let mut cal = StepCostCalibrator::new();
+        let cold = cal.recommended_min_marginal_q16(8, 5);
+        assert_eq!(cold, 11_796);
+        for _ in 0..8 {
+            cal.observe(8, 15_000);   // M=8 bucket (~15 ms)
+            cal.observe(48, 16_500);  // M=48 bucket (~16.5 ms -> very flat cost slope!)
+        }
+        cal.observe(48, 400_000); // single huge jitter spike must be outlier-clamped
+        let flat = cal.recommended_min_marginal_q16(8, 5);
+        assert!(flat < cold && flat >= 4_096, "flat measured slope must lower marginal threshold (got {flat} vs {cold})");
     }
 }

@@ -84,19 +84,15 @@ impl ResidentMemoryPlan {
         // Exact TP4 column-slicing of mtp.{0,1,2}.main_proj [5120, 15360] (75 MiB -> 18.75 MiB) = 56.25 MiB * 3
         let tp4_sliced_mtp_saved_bytes: u64 = 3 * (56_250 * 1024);
 
-        // Online L2..L38 (37 layers) MXFP4v2 repacking of TP4-sliced dense attention:
-        let turbo_mxfp4_saved_bytes: u64 = match mode {
-            PrecisionMode::Lossless => 0,
-            PrecisionMode::Turbo => 37 * ((34_250 * 1024 * 15) / 32),
-        };
+        // Dense attention stays exact native MXFP8 in all modes (0-ULP lossless parity):
+        let turbo_mxfp4_saved_bytes: u64 = 0;
 
         let resident_weights_bytes = non_vision_per_rank
             .saturating_sub(tp4_sliced_attn_saved_bytes)
-            .saturating_sub(tp4_sliced_mtp_saved_bytes)
-            .saturating_sub(turbo_mxfp4_saved_bytes);
+            .saturating_sub(tp4_sliced_mtp_saved_bytes);
 
         let cert_int8_head_bytes: u64 = 165_871_616; // in-memory Cert-INT8 LM head (~158.2 MiB/rank)
-        let runtime_workspace_bytes: u64 = 1_536 * 1024 * 1024; // 1.5 GiB activations + CUDA Graphs + RDMA slab + SWA rings
+        let runtime_workspace_bytes: u64 = 2_048 * 1024 * 1024; // ~2.0 GiB activations (post Engram alias) + CUDA Graphs + RDMA slab + SWA rings
 
         let fixed_used = resident_weights_bytes + cert_int8_head_bytes + runtime_workspace_bytes + HARD_MIN_FREE_RAM_BYTES;
         let kv_pool_budget_bytes = total_ram_bytes.saturating_sub(fixed_used);
@@ -163,6 +159,8 @@ pub struct CachedPrefixBlock {
     /// Biases Sampled-16 LFU victim eviction so high-entropy noise leaves evict ahead of valuable code/doc prefixes
     /// (zero GPU cost, zero KV math change -> 100% 0-ULP lossless).
     pub salience_tier: u8,
+    /// Block depth index (`0` = tokens `0..128`, `128` = `16K`, `512` = `64K`) for bounded warm long-prefix eviction credit.
+    pub block_depth: u16,
     /// Quarantined due to a numerical fault on a slot that used/shared this block:
     /// excluded from all future prefix matches and freed immediately when `refcount == 0 && child_count == 0`.
     pub tainted: bool,
@@ -539,7 +537,25 @@ impl PagedKvPool {
             2 if decayed > 0 => decayed.saturating_add(4),
             _ => decayed,
         };
-        (weighted, blk.last_used_tick)
+        // Bounded recency credit for warm long-context prefix leaves (>=16K / >=64K):
+        // shields expensive 64K-1M agent prefixes from transient short-prompt churn while
+        // decaying cleanly to 0 once idle > 64 ticks so stale blocks always evict!
+        let age = now_tick.saturating_sub(blk.last_used_tick);
+        let (depth_lfu, depth_tick) = if age <= 64 {
+            if blk.block_depth >= 512 {
+                (6u8, 24u64)
+            } else if blk.block_depth >= 128 {
+                (2u8, 8u64)
+            } else {
+                (0u8, 0u64)
+            }
+        } else {
+            (0u8, 0u64)
+        };
+        (
+            weighted.saturating_add(depth_lfu),
+            blk.last_used_tick.saturating_add(depth_tick),
+        )
     }
 
     /// O(1) Radix Leaf-First Sampled-16 LFU Eviction:
@@ -1657,6 +1673,7 @@ impl PagedKvPool {
                     lfu_counter: 5,
                     lfu_decay_tick: tick,
                     salience_tier: classify_prefix_block_salience(&chunk),
+                    block_depth: k.min(u16::MAX as usize) as u16,
                     tainted: false,
                 },
             );
@@ -2478,6 +2495,7 @@ impl PagedKvPool {
                     lfu_counter: 10,
                     lfu_decay_tick: tick,
                     salience_tier: classify_prefix_block_salience(&chunk),
+                    block_depth: k.min(u16::MAX as usize) as u16,
                     tainted: false,
                 },
             );
@@ -3459,6 +3477,38 @@ mod tests {
         let m_anchor = pool.attach_prefix_and_reserve(s2, &anchor_p).unwrap();
         assert_eq!(m_anchor.matched_tokens, 128, "structured anchor block must survive noise eviction");
         pool.free_slot(s2);
+    }
+
+    #[test]
+    fn test_warm_long_prefix_credit_protects_hot_and_evicts_stale() {
+        let mk = |depth: u16, last_used: u64| CachedPrefixBlock {
+            hash: depth as u64 + 1,
+            parent_hash: 0,
+            child_count: 0,
+            tokens: [1i32; PREFIX_BLOCK_TOKENS],
+            mm_hash: 0,
+            pages: [0; 5],
+            swa_snap_id: None,
+            swa_tag: 0,
+            alt_swa_snaps: Vec::new(),
+            refcount: 0,
+            last_used_tick: last_used,
+            lfu_counter: 5,
+            lfu_decay_tick: last_used,
+            salience_tier: 1,
+            block_depth: depth,
+            tainted: false,
+        };
+        let short_blk = mk(4, 100);
+        let long16k_blk = mk(128, 100);
+        let long64k_blk = mk(512, 100);
+        let s_short = PagedKvPool::lfu_effective_score(&short_blk, 110);
+        let s_16k = PagedKvPool::lfu_effective_score(&long16k_blk, 110);
+        let s_64k = PagedKvPool::lfu_effective_score(&long64k_blk, 110);
+        assert!(s_64k > s_16k && s_16k > s_short, "warm long prefixes must receive bounded credit");
+        let stale_short = PagedKvPool::lfu_effective_score(&short_blk, 228);
+        let stale_64k = PagedKvPool::lfu_effective_score(&long64k_blk, 228);
+        assert_eq!(stale_64k, stale_short, "stale long prefix credit must decay cleanly to 0");
     }
 
     #[test]

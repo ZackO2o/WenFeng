@@ -609,6 +609,9 @@ pub struct SamplingParams {
     /// Structurally force the native DSML tool-call opener immediately after `</think>` closes
     /// (set only on loop-guard `Pivot` turns with active tools so mid-task agents never stop early).
     pub force_tool_after_think: bool,
+    /// Optional OpenAI `prediction` (`{"type":"content","content":"..."}`) seed text used purely
+    /// as a 0-ULP target-verified speculative copy buffer (zero quality impact when wrong!).
+    pub prediction_text: Option<String>,
 }
 
 impl SamplingParams {
@@ -649,6 +652,7 @@ impl SamplingParams {
             loop_guard: true,
             min_think_tokens: 0,
             force_tool_after_think: false,
+            prediction_text: None,
         }
     }
 }

@@ -4938,9 +4938,9 @@ impl ResidentClusterEngine {
                         }
                         g
                     };
-                    let need_idx = if max_pos >= 65_536 && m <= 128 && n_slot_grps <= 48 {
+                    let need_idx = if max_pos >= 65_536 && m <= 512 && n_slot_grps <= 48 {
                         2i32 // 64K..1M: 48-SM Grouped Split-K Exact MXFP8 Indexer inside SEG_GRAPH
-                    } else if max_pos >= 2_048 && m <= 128 && n_slot_grps <= 48 {
+                    } else if max_pos >= 2_048 && m <= 256 && n_slot_grps <= 48 {
                         1i32 // 2K..64K: 48-SM Grouped Radix Top-512 (L2-hot idx_k_fp8 for <=32K!)
                     } else if max_pos + 1 >= 1024 {
                         3i32 // 1K..2K: 29 KiB 1-kernel Fused Paged MXFP8 Top-512 (3 CTAs/SM, 0 scratch!)

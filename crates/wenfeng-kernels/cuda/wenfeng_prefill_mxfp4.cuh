@@ -8625,7 +8625,9 @@ void np4_moe_resw2_mxfp8_fp4_256n_kernel(
     if (p_beg >= p_end) { nr_pdl_wait(); nr_pdl_launch_dependents(); return; }
     const uint64_t pol_el = np4_l2_evict_last_policy();
     const uint64_t pol_ef = np4_l2_evict_first_policy();
-    const uint64_t a_pol  = (nt_loc + 1 < band_nt256) ? pol_el : pol_ef;
+    // Global band index across all 20 W2 N-tiles (5120 / 256 = 20): keep d_moe_act_fp4 L2-hot
+    // across bands 0..18 even when band_nt256 == 1 (w2_num_bands == 20), evicting only on band 19!
+    const uint64_t a_pol  = (nt256_start + nt_loc + 1 < 20) ? pol_el : pol_ef;
     const uint64_t w_pol  = (w_l2_el != 0) ? pol_el : pol_ef;
     const int n0 = (nt256_start + nt_loc) * 256, col_off = out_col_base + nt_loc * 256;
     const uint8_t* w2_base = exp_w2 + static_cast<size_t>(eid) * 5120ULL * 288ULL + static_cast<size_t>(n0) * 288ULL;
@@ -10803,9 +10805,9 @@ void np4_idx_splitk_merge_top512_kernel(
 
 // ============================================================================
 // Unified 48-SM Multi-Slot Grouped Split-K Exact MXFP8 Paged Indexer
-// - Groups consecutive same-slot verify rows (<= 16/group) across ANY B = 1..128 slots (M <= 128)!
-// - Eliminates redundant K DRAM reads on C4/C8/C16/C64 (reads each slot's paged K ONCE across 48 SMs!)
-// - 100.0000% Bit-Exact Top-512, 100% CUDA-Graph-safe, 0 extra GPU VRAM, 0 LOCAL / 0 STACK spills!
+// - Groups consecutive same-slot verify rows (<= 16/group) across ANY B = 1..128 slots (M <= 512)!
+// - Eliminates redundant K DRAM reads on C4/C8/C16/C32/C64 (reads each slot's paged K ONCE across 48 SMs!)
+// - 100.0000% Bit-Exact Top-512, 100% CUDA-Graph-safe, +3 KiB metadata only, 0 LOCAL / 0 STACK spills!
 // ============================================================================
 struct Np4IdxGrpMeta {
     int32_t num_grps;
@@ -10816,8 +10818,8 @@ struct Np4IdxGrpMeta {
     int32_t grp_part_off[128];  // in units of 512 floats
     int32_t cta_grp[48];        // group index for CTA 0..47 (-1 if idle; used when num_grps <= 48)
     int32_t cta_sub[48];        // split index within group for CTA 0..47
-    int32_t row_part_base[128]; // in units of 512 floats
-    int32_t row_nsplits[128];   // number of splits to merge for row q
+    int32_t row_part_base[512]; // in units of 512 floats (supports M <= 512)
+    int32_t row_nsplits[512];   // number of splits to merge for row q (supports M <= 512)
 };
 
 __global__ __launch_bounds__(32, 1)

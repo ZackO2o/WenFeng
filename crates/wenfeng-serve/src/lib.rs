@@ -4538,6 +4538,7 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
         .and_then(|v| v.as_bool())
         .unwrap_or_else(|| profile_defaults.map_or(false, |d| d.confidence_audit));
     let loop_guard = val.get("loop_guard").and_then(|v| v.as_bool()).unwrap_or(true);
+    let prediction_text = extract_openai_prediction_text(val);
     let mut sp = SamplingParams::normalized(
         temp, top_p, top_k, seed, max_tokens, thinking, effort, explicit_budget, stop, &state.sched.cfg.guard_cfg,
     );
@@ -4545,7 +4546,47 @@ fn extract_sampling(val: &JsonVal, state: &AppState, default_thinking: bool) -> 
     sp.priority = priority;
     sp.confidence_audit = confidence_audit;
     sp.loop_guard = loop_guard;
+    sp.prediction_text = prediction_text;
     (sp, effort_str)
+}
+
+/// Parses optional OpenAI `prediction: {"type":"content","content":"..." | [{"type":"text","text":"..."}]}`
+/// (capped at 256 KiB UTF-8) for 0-ULP target-verified copy drafting on file edits / rewrites.
+fn extract_openai_prediction_text(val: &JsonVal) -> Option<String> {
+    const MAX_PRED_BYTES: usize = 262_144;
+    let pred = val.get("prediction")?;
+    if let Some(s) = pred.as_str() {
+        return (!s.is_empty()).then(|| s.chars().take(MAX_PRED_BYTES).collect());
+    }
+    let content = pred.get("content")?;
+    if let Some(s) = content.as_str() {
+        if s.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(s.len().min(MAX_PRED_BYTES));
+        for ch in s.chars() {
+            if out.len() + ch.len_utf8() > MAX_PRED_BYTES {
+                break;
+            }
+            out.push(ch);
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    if let Some(arr) = content.as_arr() {
+        let mut out = String::new();
+        for part in arr {
+            if let Some(t) = part.get("text").and_then(|v| v.as_str()).or_else(|| part.as_str()) {
+                for ch in t.chars() {
+                    if out.len() + ch.len_utf8() > MAX_PRED_BYTES {
+                        return (!out.is_empty()).then_some(out);
+                    }
+                    out.push(ch);
+                }
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    None
 }
 
 fn apply_explicit_effort_hint(effort_str: Option<&str>, thinking: bool, messages: &mut Vec<ChatMessage>) {
@@ -5229,9 +5270,17 @@ where
             ns ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         });
         let plugin = lease.plugin;
+        let prediction_ids = params.prediction_text.as_deref().and_then(|txt| {
+            let mut toks = state.tok.encode_literal(txt);
+            if toks.len() > 65_536 {
+                toks.truncate(65_536);
+            }
+            (toks.len() >= 8).then_some(toks)
+        });
         let job = GpuJob {
             lease,
             prompt_ids,
+            prediction_ids,
             vision_images,
             max_tokens: params.max_tokens,
             sample_cfg: SlotSampleCfg {
@@ -12340,6 +12389,7 @@ fn handle_state_snapshot(stream: &mut TcpStream, state: &AppState, body: &str) -
     let job = GpuJob {
         lease,
         prompt_ids,
+        prediction_ids: None,
         vision_images: Vec::new(),
         max_tokens: 0,
         sample_cfg: SlotSampleCfg::default(),
@@ -13508,6 +13558,7 @@ fn create_resident_state_from_tokens(
         let job = GpuJob {
             lease,
             prompt_ids,
+            prediction_ids: None,
             vision_images: Vec::new(),
             max_tokens: 0,
             sample_cfg: SlotSampleCfg::default(),
@@ -20131,6 +20182,16 @@ mod tests {
             matches!(detect_cross_turn_tool_loop(&dgx_case), CrossTurnLoopAction::Pivot { .. }),
             "single relapse immediately after a novel Pivot command must Pivot, not hard-Break"
         );
+    }
+
+    #[test]
+    fn test_extract_openai_prediction_text_string_and_parts() {
+        let v1 = parse_json(r#"{"model":"wf","prediction":{"type":"content","content":"fn main() { println!(\"ok\"); }"}}"#).unwrap();
+        assert_eq!(extract_openai_prediction_text(&v1).as_deref(), Some("fn main() { println!(\"ok\"); }"));
+        let v2 = parse_json(r#"{"prediction":{"type":"content","content":[{"type":"text","text":"part1\n"},{"type":"text","text":"part2"}]}}"#).unwrap();
+        assert_eq!(extract_openai_prediction_text(&v2).as_deref(), Some("part1\npart2"));
+        let v3 = parse_json(r#"{"prediction":{"type":"content","content":""}}"#).unwrap();
+        assert_eq!(extract_openai_prediction_text(&v3), None);
     }
 
     #[test]
