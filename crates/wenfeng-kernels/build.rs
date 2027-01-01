@@ -103,6 +103,7 @@ fn main() {
     }
     println!("cargo:rustc-link-lib=static=wenfeng_kernels");
     println!("cargo:rustc-link-lib=dylib=cudart");
+    println!("cargo:rustc-link-lib=dylib=cuda");
     println!("cargo:rustc-link-lib=dylib=cublasLt");
     println!("cargo:rustc-link-lib=dylib=cublas");
     println!("cargo:rustc-link-lib=dylib=stdc++");

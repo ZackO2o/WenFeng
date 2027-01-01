@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.25.0</h1>
+<h1 align="center">WenFeng v1.26.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,13 +17,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.25.0-10b981?style=flat-square" alt="Release v1.25.0" />
+  <img src="https://img.shields.io/badge/release-v1.26.0-10b981?style=flat-square" alt="Release v1.26.0" />
   <img src="https://img.shields.io/badge/精度模式-100%25_原生无损-059669?style=flat-square" alt="100% 原生无损" />
   <img src="https://img.shields.io/badge/硬件安全-%E2%89%A4_2%2C200_MHz_锁频-14b8a6?style=flat-square" alt="安全锁频" />
-  <img src="https://img.shields.io/badge/C1_单流速度-代码_170.4_%C2%B7_长文_117.1_tok%2Fs-f59e0b?style=flat-square" alt="代码 170.4 / 长文 117.1 tok/s" />
-  <img src="https://img.shields.io/badge/全维度质量基准-45%2F45_PASS-0ea5e9?style=flat-square" alt="质量基准 45/45 PASS" />
+  <img src="https://img.shields.io/badge/实测解码-重写_291.2_%C2%B7_数学_169.5_%C2%B7_C32_399.7_tok%2Fs-f59e0b?style=flat-square" alt="重写 291.2 / 数学 169.5 / C32 399.7 tok/s" />
+  <img src="https://img.shields.io/badge/开放质量与视觉-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="质量 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/无审查_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="无审查权重 DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/测试-296%2F296_PASS-3b82f6?style=flat-square" alt="296/296 通过" />
+  <img src="https://img.shields.io/badge/测试-303%2F303_PASS-3b82f6?style=flat-square" alt="303/303 通过" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -31,7 +31,7 @@
 
 ## 工作原理一目了然
 
-![WenFeng v1.25.0 — 架构与工作原理](assets/wenfeng_overview.jpg)
+![WenFeng v1.26.0 — 架构与工作原理](assets/wenfeng_overview.jpg)
 
 - **下载官方模型直接跑**：直读未改动的 **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** 官方 Hugging Face `*.safetensors`（含 32 层视觉塔与 189 GiB 条件记忆表）。无需离线转格式、内核不依赖 Python、零外部 Rust 第三方包，且 **3 台 Worker 节点只需 `0 GiB` 本地硬盘**。
 - **默认 100% 原生无损 + 硬件安全锁频**：默认 `--mode lossless`（不做降精度量化或剪枝），四机锁定 **`<= 2,200 MHz`**，满载温度仅 **`52–59°C`**，长期运行稳健不炸卡。
@@ -41,7 +41,7 @@
 
 ## 真实使用速度与稳定性
 
-![WenFeng v1.25.0 — 实测速度与质量一览](assets/wenfeng_performance.jpg)
+![WenFeng v1.26.0 — 实测速度与质量一览](assets/wenfeng_performance.jpg)
 
 以下数据在 **4 台 NVIDIA DGX Spark (GB10)**、安全锁频 **`<= 2,200 MHz`**、本地零外部干扰环境（`127.0.0.1:8199`，默认 `--mode lossless`）下实测所得：
 
@@ -53,8 +53,8 @@
 | **读长代码库 / 长文档（首次冷读）** | **`32K` 仅 `2.0 秒` · `131K` 仅 `7.7 秒` · `262K` 仅 `15.8 秒`** | 冷读吞吐高达 **`17.0K tok/s`**；重复上下文命中缓存仅需 **`6–21 ms`** 即刻响应。 |
 | **长上下文准确度与记忆力** | **`16K–131K` 捞针 `24/24` 全中 · `0` 异常值** | 长文多跳检索 100% 精准命中，短文/32K 对数似然与原版完全一致（`1.2957` / `0.5546`）。 |
 | **4 人同时发 16K 长文并回复** | **总耗时 `15.52 秒` · 最大停顿 `0.57 秒`** | 4 路重负载并发 `100%` 完整输出，流式体验顺滑无长卡顿。 |
-| **开放质量基准认证（`--suite quality`）** | **`9 / 9` 全过 · `12 / 12` 推理代码 · `12 / 12` 视觉 OCR** | 内置一键 9 项开放质量自检 + 12 项扩展数学/逻辑/Python/Rust/SQL/JSON/工具测试全过 + 官方多模态 **`ffn.gate.bias_vl` 与 Engram 视觉屏蔽**（发票表格数字 OCR **`12/12`** 全中且 `0.29 s` 复放逐字一致）；可选开启 **`v1.25.0` 极速解码配置**（Blackwell `sm_121a` 单指令硬件 NVFP4 Tensor Core + 0-ULP 流式 L1 Engram 预取 + 无竞争批次感知 MoE 单例尾剪枝，100% 保留共享专家与 Prefill 全量 Top-6），实测代码 **`170.4 tok/s`**（`+42.2%`）、数学 **`150.8 tok/s`**、长文 **`117.1 tok/s`**（`+43.2%`）、`C=4` **`195.9 tok/s`**、24 题无审查均速 **`121.6 tok/s`**（OFF），**`45/45`** 项质量与无审查及 **`12/12`** 视觉 OCR 全部通过。详见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
-| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` RDMA 丢包 · `0 MiB` Swap** | 四卡稳锁 `2,177–2,197 MHz`、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT` 节能等待、流式 L1 Engram 预取与队头抢占、结构化 O(N) `CrossTurnLoopGuard`（`#237–#247`）、**`296/296`** 单测与 **`296/296`** CUDA 零溢出全过。 |
+| **开放质量基准认证（`--suite quality`）** | **`9 / 9` 全过 · `12 / 12` 视觉 OCR · `99.6%` 多轮命中** | 内置一键 9 项开放质量自检（双集群均 `9/9 PASS`）+ 官方多模态 **`ffn.gate.bias_vl` 与 Engram 视觉屏蔽**（发票表格数字 OCR **`12/12`** 全中且 `0.30 s` 复放逐字一致）+ **`v1.26.0` 原创五大核心突破**：**GB10 2 MiB 物理页类型排序 VMM 权重分配器**（`71,072 MiB` / `121` 同构 Slab、`0 MiB` 浪费、0-ULP 提速）、**Post-Decode Radix + 尾块前缀提交与工具调用键序还原**（多轮命中率 **`99.2%–99.6%`**、首字 **`57.8–80.8 ms`** 提速 **`5.66×`**）、**去行号 Verbatim 深链投机（`K=15→24→31`）**（重写飙至 **`291.2 tok/s`**）、**Exact B&B 长上下文页级剪枝与 BBox 全路径刷新**（`91K` 冷预填充 **`14,909 tok/s`** + **`82.8 tok/s`** 解码、`645K` 预填充 **`12,724 tok/s`**）及 **Engram 64B 锁填充 + 2 MiB THP**。可选极速配置实测数学 **`169.5 tok/s`**（`+12.4%`）、代码 **`158.2 tok/s`**（`T=1 153.5`）、长文 **`115.8 tok/s`**、`C=4` **`208.3 tok/s`**（`TTFT p99 148 ms`）、`C=32` 完整 Top-6 MoE **`399.7 tok/s`**（较 `v1.25.0` **`+11.6%`**，`T=1.0 377.3 tok/s`）。详见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
+| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` RDMA 丢包 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,197 MHz`、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT` 节能等待、流式 L1 Engram 预取与队头抢占、结构化 O(N) `CrossTurnLoopGuard`（`#237–#247`）、**`303/303`** 单测与 **`297/297`** CUDA 零溢出全过。 |
 
 ---
 

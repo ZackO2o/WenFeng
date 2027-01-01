@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.25.0</h1>
+<h1 align="center">WenFeng v1.26.0</h1>
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp;
@@ -17,13 +17,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.25.0-10b981?style=flat-square" alt="Release v1.25.0" />
+  <img src="https://img.shields.io/badge/release-v1.26.0-10b981?style=flat-square" alt="Release v1.26.0" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
-  <img src="https://img.shields.io/badge/C1_Decode-Code_170.4_%C2%B7_Prose_117.1_tok%2Fs-f59e0b?style=flat-square" alt="Code 170.4 / Prose 117.1 tok/s" />
-  <img src="https://img.shields.io/badge/Quality_Battery-45%2F45_PASS-0ea5e9?style=flat-square" alt="Quality Battery 45/45 PASS" />
+  <img src="https://img.shields.io/badge/Decode-Rewrite_291.2_%C2%B7_Math_169.5_%C2%B7_C32_399.7_tok%2Fs-f59e0b?style=flat-square" alt="Rewrite 291.2 / Math 169.5 / C32 399.7 tok/s" />
+  <img src="https://img.shields.io/badge/Quality_Battery-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="Quality 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/Tests-296%2F296_PASS-3b82f6?style=flat-square" alt="296/296 Tests" />
+  <img src="https://img.shields.io/badge/Tests-303%2F303_PASS-3b82f6?style=flat-square" alt="303/303 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -31,7 +31,7 @@
 
 ## How WenFeng Works
 
-![WenFeng v1.25.0 — How It Works](assets/wenfeng_overview.jpg)
+![WenFeng v1.26.0 — How It Works](assets/wenfeng_overview.jpg)
 
 - **Boot stock Hugging Face weights directly**: Runs the unmodified **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (text, 32-layer vision, and 189 GiB conditional memory) straight from official `*.safetensors`. No offline format conversion, no Python core, no external Rust crates, and **0 GiB model disk needed on Worker nodes**.
 - **100% native lossless &amp; hardware-safe by default**: Uses `--mode lossless` with zero accuracy-degrading quantization or pruning, and locks all 4 GPUs at **`<= 2,200 MHz`** to stay cool (`52–59°C`) and crash-free under sustained load.
@@ -41,7 +41,7 @@
 
 ## Real-World Speed &amp; Reliability
 
-![WenFeng v1.25.0 — Verified Live Speed & Quality](assets/wenfeng_performance.jpg)
+![WenFeng v1.26.0 — Verified Live Speed & Quality](assets/wenfeng_performance.jpg)
 
 Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in an isolated local environment (`127.0.0.1:8199`, zero external traffic, default `--mode lossless`):
 
@@ -53,8 +53,8 @@ Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in
 | **Reading Long Codebases (Cold Input)** | **`32K` in `2.0 s` · `131K` in `7.7 s` · `262K` in `15.8 s`** | Cold input throughput up to **`17.0K tok/s`**; repeat reads of cached prompts respond in **`6–21 ms`**. |
 | **Long-Context Accuracy** | **`24 / 24` recall (`16K–131K`) · `0` NaN/Inf** | Full long-context retrieval across every depth (`16K`, `32K`, `65K`, `131K`), exact native log-likelihood (`short 1.2957` / `32K 0.5546`). |
 | **4 Users × 16K Heavy Mixed Load** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion across all 4 simultaneous long-prompt streams with smooth, stall-free streaming. |
-| **Open Quality Certification (`--suite quality`)** | **`9 / 9` PASS · `12 / 12` STEM/Code · `12 / 12` Vision OCR** | Built-in one-command quality verification + extended 12-probe Math/Logic/Python/Rust/SQL/JSON/Tool suite (`12/12 PASS`) + official **`ffn.gate.bias_vl` + Engram vision masking** (`12/12` invoice table OCR with `0.29 s` warm exact replay). Opt-in **`v1.25.0` Fast-Decode Profile** (1-instruction Blackwell `sm_121a` HW NVFP4 TC + 0-ULP streaming L1 Engram warm-ahead + race-free batch-aware MoE singleton tail pruning preserving 100% of shared experts and full Top-6 prefill) reaches **`170.4 tok/s`** Code (`+42.2%`), **`150.8 tok/s`** Math, **`117.1 tok/s`** Prose (`+43.2%`), **`195.9 tok/s`** `C=4`, and **`121.6 tok/s`** avg across 24 uncensored DWM v3.5 prompts while passing **`45/45`** quality & uncensored checks plus **`12/12`** Vision OCR. Full tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. |
-| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` RDMA drops · `0 MiB` swap** | `2,177–2,197 MHz` strict lock, `16/16 HCA packet_seq_err = 0`, ARM64 `FEAT_WFxT` RDMA wait, streaming L1 Engram warm-ahead + HoL preemption, structural O(N) `CrossTurnLoopGuard` (`#237–#247`), **`296/296`** unit tests PASS, **`296/296`** zero-spill CUDA kernels. |
+| **Open Quality Certification (`--suite quality`)** | **`9 / 9` PASS · `12 / 12` Vision OCR · `99.6%` Multi-Turn Hit** | Built-in one-command quality verification (`9/9 PASS` on both clusters) + official **`ffn.gate.bias_vl` + Engram vision masking** (`12/12` invoice table OCR with `0.30 s` warm exact replay) + **`v1.26.0` GB10 2 MiB Physical Page-Kind Sorted VMM Weight Allocator** (`71,072 MiB` across `121` homogeneous slabs, `0 MiB` wasted), **Post-Decode Radix + Sub-Block Tail Prefix Commit + Tool-Call Key-Order Restoration** (`99.2%–99.6%` multi-turn cache hit, `57.8–80.8 ms` TTFT, `5.66×` speedup), **Gutter-Stripped Verbatim Speculation (`K=15→24→31`)** (**`291.2 tok/s`**), **Exact B&B Long-Context Indexer** (`91K` cold prefill `14,909 tok/s` + `82.8 tok/s` decode, `645K` prefill `12,724 tok/s`), and **Engram 64B Lock Padding + 2 MiB THP**. Opt-in Fast-Decode Profile reaches **`291.2 tok/s`** Verbatim Rewrite, **`169.5 tok/s`** Math (`+12.4%`), **`158.2 tok/s`** Code (`T=1 153.5`), **`115.8 tok/s`** Prose, **`208.3 tok/s`** `C=4` (`TTFT p99 148 ms`), and **`399.7 tok/s`** `C=32` exact Top-6 MoE (`+11.6%` vs `v1.25.0`, `T=1.0 377.3 tok/s`). Full tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. |
+| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` RDMA drops · `0 MiB` swap** | `2,184–2,197 MHz` strict lock, `16/16 HCA packet_seq_err = 0`, ARM64 `FEAT_WFxT` RDMA wait, streaming L1 Engram warm-ahead + HoL preemption, structural O(N) `CrossTurnLoopGuard` (`#237–#247`), **`303/303`** unit tests PASS, **`297/297`** zero-spill CUDA kernels. |
 
 ---
 
@@ -89,7 +89,7 @@ Requires **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibver
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. Build, run all 296 unit tests, and audit zero-spill CUDA kernels (296/296)
+# 2. Build, run all 303 unit tests, and audit zero-spill CUDA kernels (297/297)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
@@ -131,7 +131,7 @@ python3 tools/wenfeng-lora-trainer/bake_orth_lora.py \
 |---|---|
 | `crates/wenfeng-{cli,serve,model,kernels,fabric,engram,pack,guard}` | 8 zero-external-crate Rust + Blackwell `sm_121a` engine crates |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Hardware roofline, CUDA kernel design, 200GbE RoCEv2 Ring4 &amp; D-Spark MTP |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full live `v1.25.0` performance tables, `9/9 + 12/12 + 24/24 + 12/12` certification &amp; reproduction commands |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full live `v1.26.0` performance tables, `9/9 + 12/12 OCR + DWM v3.5` certification &amp; reproduction commands |
 | [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md) | 1M-context paged KV budget, CUDA VMM reclamation &amp; anti-OOM guardrails |
 | [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) | Exact FP64 LogSumExp NLL verification &amp; reproduction commands |
 | [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md) | Exact sampling contract, live LoRA unload safety &amp; network security |

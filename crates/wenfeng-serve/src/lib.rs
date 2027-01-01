@@ -8672,8 +8672,10 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
                             }
                         }
                     }
-                    LiveToolEvent::End(_call) => {
-                        *live_idx = None;
+                    LiveToolEvent::End(call) => {
+                        if let Some(idx) = live_idx.take() {
+                            remember_tool_call_key_order(&format!("{call_prefix}_{idx}"), &call.arguments_json);
+                        }
                         *tc_emitted = true;
                     }
                 }
@@ -11252,6 +11254,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                     }
                     LiveToolEvent::End(c) => {
                         if let Some((out_idx, cid)) = live_tool.take() {
+                            remember_tool_call_key_order(&format!("{call_prefix}_{cid}"), &c.arguments_json);
                             let s_fc = next_seq(seq_ref);
                             let fc_ev = format!(
                                 "{{\"type\":\"response.function_call_arguments.done\",\"sequence_number\":{s_fc},\"item_id\":\"{call_prefix}_{cid}\",\"call_id\":\"{call_prefix}_{cid}\",\"output_index\":{out_idx},\"name\":\"{}\",\"arguments\":\"{}\"}}",

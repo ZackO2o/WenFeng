@@ -4776,13 +4776,7 @@ pub fn spawn_gpu_coordinator(
                                                     }
                                                 }
                                             }
-                                            if bad_tok {
-                                                finished = true;
-                                            } else if finished && !send_closed {
-                                                let ev = if loop_hit { GpuTokenEvent::LoopDetected } else { GpuTokenEvent::Done };
-                                                let _ = j.out_tx.send(ev);
-                                            }
-                                            if send_closed {
+                                            if bad_tok || send_closed {
                                                 finished = true;
                                             }
                                             if !all_greedy {
@@ -4841,6 +4835,10 @@ pub fn spawn_gpu_coordinator(
                                                         &mut engine,
                                                         &kv_pool,
                                                     );
+                                                }
+                                                if !bad_tok && !send_closed {
+                                                    let ev = if loop_hit { GpuTokenEvent::LoopDetected } else { GpuTokenEvent::Done };
+                                                    let _ = j.out_tx.send(ev);
                                                 }
                                                 j.log_spec_stats(spec_stats_on);
                                                 active.remove(idx);
@@ -5378,13 +5376,7 @@ pub fn spawn_gpu_coordinator(
                                                     }
                                                 }
                                             }
-                                            if bad_tok {
-                                                finished = true;
-                                            } else if finished && !send_closed {
-                                                let ev = if loop_hit { GpuTokenEvent::LoopDetected } else { GpuTokenEvent::Done };
-                                                let _ = j.out_tx.send(ev);
-                                            }
-                                            if send_closed {
+                                            if bad_tok || send_closed {
                                                 finished = true;
                                             }
                                             if !all_greedy && j.sample_cfg.temperature > 0.0 {
@@ -5437,6 +5429,10 @@ pub fn spawn_gpu_coordinator(
                                                         &mut engine,
                                                         &kv_pool,
                                                     );
+                                                }
+                                                if !bad_tok && !send_closed {
+                                                    let ev = if loop_hit { GpuTokenEvent::LoopDetected } else { GpuTokenEvent::Done };
+                                                    let _ = j.out_tx.send(ev);
                                                 }
                                                 j.log_spec_stats(spec_stats_on);
                                                 finished_indices.push(idx);

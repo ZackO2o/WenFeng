@@ -1662,7 +1662,16 @@ impl BpeTokenizer {
                     let has_dsml = am.dsml_calls.as_ref().map(|d| !d.is_empty()).unwrap_or(false);
                     let mut assistant_text = am.content.clone();
                     if has_dsml {
-                        assistant_text.push_str("\n\n");
+                        // Avoid doubling `\n\n` into `\n\n\n\n` when streamed assistant prose
+                        // already ended with the blank separator before `<｜DSML｜ calls>`, while
+                        // preserving exact `\n\n` on empty or trimmed assistant content.
+                        if assistant_text.is_empty() || !assistant_text.ends_with("\n\n") {
+                            if assistant_text.ends_with('\n') {
+                                assistant_text.push('\n');
+                            } else {
+                                assistant_text.push_str("\n\n");
+                            }
+                        }
                     }
                     self.encode_content_with_images_fn(&assistant_text, &am.images, &mut ids, &mut out_images, |t, s| {
                         t.encode_assistant_text(s, false)
@@ -2309,5 +2318,20 @@ mod tests {
             assert_eq!(local_counter.load(Ordering::Relaxed), cap);
         }
         assert_eq!(local_counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_dsml_assistant_separator_no_double_blank_line() {
+        let tok = build_byte_level_tokenizer();
+        let make_msg = |content: &str| {
+            let mut m = ChatMessage::text("assistant", content);
+            m.dsml_calls = Some("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\"/>\n</｜DSML｜ calls>".into());
+            m
+        };
+        let ids_plain = tok.apply_chat_template(&[ChatMessage::text("user", "hi"), make_msg("Done.")], false);
+        let ids_one_nl = tok.apply_chat_template(&[ChatMessage::text("user", "hi"), make_msg("Done.\n")], false);
+        let ids_two_nl = tok.apply_chat_template(&[ChatMessage::text("user", "hi"), make_msg("Done.\n\n")], false);
+        assert_eq!(ids_plain, ids_one_nl, "single trailing newline must normalize to exact blank separator");
+        assert_eq!(ids_plain, ids_two_nl, "streamed prose ending with \\n\\n must not double to \\n\\n\\n\\n");
     }
 }

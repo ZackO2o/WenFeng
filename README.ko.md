@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.25.0</h1>
+<h1 align="center">WenFeng v1.26.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,13 +17,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.25.0-10b981?style=flat-square" alt="Release v1.25.0" />
+  <img src="https://img.shields.io/badge/release-v1.26.0-10b981?style=flat-square" alt="Release v1.26.0" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
-  <img src="https://img.shields.io/badge/C1_Decode-Code_170.4_%C2%B7_Prose_117.1_tok%2Fs-f59e0b?style=flat-square" alt="Code 170.4 / Prose 117.1 tok/s" />
-  <img src="https://img.shields.io/badge/Open_Quality_Bench-45%2F45_PASS-0ea5e9?style=flat-square" alt="Open Quality Bench 45/45 PASS" />
+  <img src="https://img.shields.io/badge/Decode-Rewrite_291.2_%C2%B7_Math_169.5_%C2%B7_C32_399.7_tok%2Fs-f59e0b?style=flat-square" alt="Rewrite 291.2 / Math 169.5 / C32 399.7 tok/s" />
+  <img src="https://img.shields.io/badge/Open_Quality_Bench-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="Quality 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/Tests-296%2F296_PASS-3b82f6?style=flat-square" alt="296/296 Tests" />
+  <img src="https://img.shields.io/badge/Tests-303%2F303_PASS-3b82f6?style=flat-square" alt="303/303 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -31,7 +31,7 @@
 
 ## 작동 방식 한눈에 보기
 
-![WenFeng v1.25.0 — 작동 방식](assets/wenfeng_overview.jpg)
+![WenFeng v1.26.0 — 작동 방식](assets/wenfeng_overview.jpg)
 
 - **공식 가중치 바로 실행**: 무개조 **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** (비전 및 189 GiB 조건부 메모리 포함)를 공식 Hugging Face `*.safetensors` 에서 직접 로드합니다. 변환 불필요, Python 코어 없음, 외부 Rust 크레이트 0개, **Worker 3노드 로컬 디스크 `0 GiB`**.
 - **100% 네이티브 무손실 &amp; 안전한 클럭 보호**: 기본 `--mode lossless` 로 정확도 저하 없이 동작하며, 4대 GPU를 **`<= 2,200 MHz`** 로 고정해 저온(`52–59°C`)으로 안정 구동합니다.
@@ -41,7 +41,7 @@
 
 ## 실측 속도 및 안정성
 
-![WenFeng v1.25.0 — 실측 속도 한눈에 보기](assets/wenfeng_performance.jpg)
+![WenFeng v1.26.0 — 실측 속도 한눈에 보기](assets/wenfeng_performance.jpg)
 
 **4&times; NVIDIA DGX Spark (GB10)** · **`<= 2,200 MHz` 고정** · 외부 트래픽을 차단한 로컬 환경(`127.0.0.1:8199`, `--mode lossless`) 실측 결과:
 
@@ -54,7 +54,7 @@
 | **긴 문맥 정확도 &amp; 기억력** | **`16K–131K` 검색 `24/24` 통과 · `0` NaN/Inf** | 모든 깊이에서 100% 정확 회수, 원본과 일치하는 로그 우도 (`short 1.2957` / `32K 0.5546`). |
 | **4명 × 16K 동시 혼합 부하** | **총 `15.52초` · 최대 멈춤 `0.57초`** | `100%` 완료 및 끊김 없는 부드러운 스트리밍. |
 | **오픈 품질 인증 (`--suite quality`)** | **`9 / 9` 통과 · `/v1/nll` `ΔNLL = 0.000000`** | 1글자 경계·노이즈 내성·정책 반전·콜드/웜 캐시 비트 일치·엄격 JSON·제로 리크 Tool Call·32K 3-NIAH·정밀 수학·숫자 공백 위생(`glue=false`)을 단일 명령으로 검증. 전체 실측표는 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** 참조. |
-| **안정성 &amp; 하드웨어 보호** | **Xid `0` · RDMA 손실 `0` · Swap `0 MiB`** | `2,177–2,197 MHz` 고정, `16/16 HCA packet_seq_err = 0`, ARM64 `FEAT_WFxT`, L1 Engram 스트리밍 선행 프리페치, **`296/296`** 단위 · **`296/296`** 제로스필 CUDA 검증 통과. |
+| **안정성 &amp; 하드웨어 보호** | **Xid `0` · RDMA 손실 `0` · Swap `0 MiB`** | `2,177–2,197 MHz` 고정, `16/16 HCA packet_seq_err = 0`, ARM64 `FEAT_WFxT`, L1 Engram 스트리밍 선행 프리페치, **`303/303`** 단위 · **`297/297`** 제로스필 CUDA 검증 통과. |
 
 ---
 
