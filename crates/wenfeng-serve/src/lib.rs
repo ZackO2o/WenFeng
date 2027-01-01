@@ -7573,14 +7573,20 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 .iter()
                 .filter(|t| uniq.iter().any(|(u, cnt)| *u == t.0.as_str() && *cnt >= 2))
                 .count();
+            let prev_is_repeated = uniq
+                .iter()
+                .any(|(u, cnt)| *u == slice[win - 2].0.as_str() && *cnt >= 2);
             // Allow at most 1 single outlier call inside a 10/12-turn window (e.g. a one-off
             // Pivot-tweaked command before immediately relapsing back into the exact same <=4 cycle).
             // Require true cyclic recurrence (`last_interleaved_recur`), sufficient occurrences of
             // the latest call, and >=3 of the last 4 calls repeated so sequential stages never trip.
+            // Never hard-Break on the very first relapse immediately after a novel Pivot command
+            // (`slice[win - 2]` unique) — let it Pivot cleanly while keeping tools active!
             if top4_hits >= win - 1
                 && last_interleaved_recur
                 && last_cnt >= min_last_cnt
                 && tail4_repeated_cnt >= 3
+                && (!is_break || prev_is_repeated)
             {
                 let p = uniq.len().min(4).max(1);
                 let cycles = win / p;
@@ -7891,7 +7897,19 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 let tail_start = n - p - matched;
                 let any_paging = rev_sigs[tail_start..n].iter().any(|t| has_paging_call_context(t.1));
                 let all_ok_prog = rev_sigs[tail_start..n].iter().all(|t| t.2 && t.7 && !t.3 && !t.4);
-                if !any_paging && !all_ok_prog {
+                // Require genuine output stagnation or failure across the latest cycle: distinct
+                // commands that merely reuse generic short description labels while succeeding with
+                // genuinely different outputs are real multi-step progress, NOT a loop!
+                let latest_cycle_stagnant = (0..p).any(|j| {
+                    let cur = &rev_sigs[n - p + j];
+                    let prev = &rev_sigs[n - 2 * p + j];
+                    cur.3
+                        || cur.4
+                        || cur.6.is_empty()
+                        || prev.6.is_empty()
+                        || cur.6 == prev.6
+                });
+                if !any_paging && !all_ok_prog && latest_cycle_stagnant {
                     let raw_tail: Vec<&str> = rev_sigs[n - p..n].iter().map(|t| t.1).collect();
                     let tools = summarize_dsml_tool_names(&raw_tail);
                     return if cycles >= break_cyc {
@@ -7902,8 +7920,9 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
                 }
             }
         }
-        // Shuffled/relapse intent window (mirrors Section 2 for `<=4` recurring intents across 10/12
-        // tool turns, tolerating 1 outlier call such as a Pivot-tweaked step before relapsing).
+        // Shuffled/relapse intent window (Pivot-only, NEVER hard-Break): catches agents cycling
+        // through <=4 recurring intent labels with stagnant/failing outputs across 10 tool turns
+        // without ever stripping tools (`*has_tools = false`) when the actual commands are changing!
         let intent_tools: Vec<(usize, &str)> = rev_sigs
             .iter()
             .enumerate()
@@ -7911,63 +7930,65 @@ fn detect_cross_turn_tool_loop(messages: &[ChatMessage]) -> CrossTurnLoopAction 
             .map(|(i, _)| (i, intents[i].as_str()))
             .collect();
         let itn = intent_tools.len();
-        for (win, is_break) in [(12usize, true), (10usize, false)] {
-            if itn < win {
-                continue;
-            }
+        let win = 10usize;
+        if itn >= win {
             let slice = &intent_tools[itn - win..itn];
+            let last_idx = slice[win - 1].0;
             let last_int = slice[win - 1].1;
-            if last_int.is_empty() {
-                continue;
-            }
-            let mut uniq: Vec<(&str, usize)> = Vec::new();
-            for &(_, s) in slice {
-                if s.is_empty() {
-                    continue;
-                }
-                if let Some(e) = uniq.iter_mut().find(|(u, _)| *u == s) {
-                    e.1 += 1;
-                } else {
-                    uniq.push((s, 1));
-                }
-            }
-            if uniq.len() < 2 {
-                continue;
-            }
-            uniq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-            let top4_hits: usize = uniq.iter().take(4).map(|(_, c)| *c).sum();
-            let last_cnt = uniq.iter().find(|(u, _)| *u == last_int).map(|(_, c)| *c).unwrap_or(0);
-            let tail_run_start = (0..win)
-                .rev()
-                .take_while(|&i| slice[i].1 == last_int)
-                .last()
-                .unwrap_or(win - 1);
-            let last_interleaved_recur = slice[..tail_run_start].iter().any(|&(_, s)| s == last_int);
-            let min_last_cnt = if is_break { 3usize } else { 2usize };
-            let tail4_repeated_cnt = slice[win - 4..]
-                .iter()
-                .filter(|&&(_, s)| !s.is_empty() && uniq.iter().any(|(u, cnt)| *u == s && *cnt >= 2))
-                .count();
-            if top4_hits >= win - 1
-                && last_interleaved_recur
-                && last_cnt >= min_last_cnt
-                && tail4_repeated_cnt >= 3
-            {
-                let any_paging = slice.iter().any(|&(idx, _)| has_paging_call_context(rev_sigs[idx].1));
-                let all_ok_prog = slice.iter().all(|&(idx, _)| {
-                    let t = &rev_sigs[idx];
-                    t.2 && t.7 && !t.3 && !t.4
-                });
-                if !any_paging && !all_ok_prog {
-                    let p = uniq.len().min(4).max(2);
-                    let cycles = win / p;
-                    let raw_tail: Vec<&str> = slice.iter().map(|&(idx, _)| rev_sigs[idx].1).collect();
-                    let tools = summarize_dsml_tool_names(&raw_tail);
-                    return if is_break {
-                        CrossTurnLoopAction::Break { period: p, cycles, tools }
+            if !last_int.is_empty() {
+                let mut uniq: Vec<(&str, usize)> = Vec::new();
+                for &(_, s) in slice {
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if let Some(e) = uniq.iter_mut().find(|(u, _)| *u == s) {
+                        e.1 += 1;
                     } else {
-                        CrossTurnLoopAction::Pivot { period: p, cycles, tools }
-                    };
+                        uniq.push((s, 1));
+                    }
+                }
+                if uniq.len() >= 2 {
+                    uniq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                    let top4_hits: usize = uniq.iter().take(4).map(|(_, c)| *c).sum();
+                    let last_cnt = uniq.iter().find(|(u, _)| *u == last_int).map(|(_, c)| *c).unwrap_or(0);
+                    let tail_run_start = (0..win)
+                        .rev()
+                        .take_while(|&i| slice[i].1 == last_int)
+                        .last()
+                        .unwrap_or(win - 1);
+                    let last_interleaved_recur = slice[..tail_run_start].iter().any(|&(_, s)| s == last_int);
+                    let tail4_repeated_cnt = slice[win - 4..]
+                        .iter()
+                        .filter(|&&(_, s)| !s.is_empty() && uniq.iter().any(|(u, cnt)| *u == s && *cnt >= 2))
+                        .count();
+                    let last_t = &rev_sigs[last_idx];
+                    let last_stagnant = last_t.3
+                        || last_t.4
+                        || slice[..win - 1].iter().any(|&(idx, s)| {
+                            s == last_int
+                                && (last_t.6.is_empty()
+                                    || rev_sigs[idx].6.is_empty()
+                                    || last_t.6 == rev_sigs[idx].6)
+                        });
+                    if top4_hits >= win - 1
+                        && last_interleaved_recur
+                        && last_cnt >= 2
+                        && tail4_repeated_cnt >= 3
+                        && last_stagnant
+                    {
+                        let any_paging = slice.iter().any(|&(idx, _)| has_paging_call_context(rev_sigs[idx].1));
+                        let all_ok_prog = slice.iter().all(|&(idx, _)| {
+                            let t = &rev_sigs[idx];
+                            t.2 && t.7 && !t.3 && !t.4
+                        });
+                        if !any_paging && !all_ok_prog {
+                            let p = uniq.len().min(4).max(2);
+                            let cycles = win / p;
+                            let raw_tail: Vec<&str> = slice.iter().map(|&(idx, _)| rev_sigs[idx].1).collect();
+                            let tools = summarize_dsml_tool_names(&raw_tail);
+                            return CrossTurnLoopAction::Pivot { period: p, cycles, tools };
+                        }
+                    }
                 }
             }
         }
@@ -8008,8 +8029,8 @@ fn greedy_copy_lock_stabilize_level(messages: &[ChatMessage]) -> u8 {
     if !saw_tool_or_auto {
         return 0;
     }
-    // (sig, intent_sig, failed, out_sig, out_skel, has_prog)
-    let mut rev: Vec<(String, String, bool, String, String, bool)> = Vec::with_capacity(12);
+    // (sig, intent_sig, skel_sig, failed, out_sig, out_skel, has_prog)
+    let mut rev: Vec<(String, String, String, bool, String, String, bool)> = Vec::with_capacity(12);
     let mut p_fail = false;
     let mut p_sig = String::new();
     let mut p_skel = String::new();
@@ -8059,7 +8080,15 @@ fn greedy_copy_lock_stabilize_level(messages: &[ChatMessage]) -> u8 {
                 let Some(dsml) = m.dsml_calls.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                     break;
                 };
-                rev.push((normalize_loop_sig(dsml), extract_dsml_intent_sig(dsml), fail, osig, oskel, prog));
+                rev.push((
+                    normalize_loop_sig(dsml),
+                    extract_dsml_intent_sig(dsml),
+                    normalize_all_digits_sig(dsml),
+                    fail,
+                    osig,
+                    oskel,
+                    prog,
+                ));
                 if rev.len() >= 10 {
                     break;
                 }
@@ -8070,13 +8099,13 @@ fn greedy_copy_lock_stabilize_level(messages: &[ChatMessage]) -> u8 {
     if rev.len() < 2 {
         return 0;
     }
-    let stagnant_pair = |a: &(String, String, bool, String, String, bool),
-                         b: &(String, String, bool, String, String, bool)| {
-        let same_out = a.3.is_empty()
-            || b.3.is_empty()
-            || a.3 == b.3
-            || (a.4 == b.4 && !a.5 && !b.5);
-        a.2 || b.2 || same_out
+    let stagnant_pair = |a: &(String, String, String, bool, String, String, bool),
+                         b: &(String, String, String, bool, String, String, bool)| {
+        let same_out = a.4.is_empty()
+            || b.4.is_empty()
+            || a.4 == b.4
+            || (a.5 == b.5 && !a.6 && !b.6);
+        a.3 || b.3 || same_out
     };
     let last = &rev[0];
     let prev = &rev[1];
@@ -8107,12 +8136,26 @@ fn greedy_copy_lock_stabilize_level(messages: &[ChatMessage]) -> u8 {
         }
     }
     // Post-pivot 2-turn cooldown: the latest call broke out (`rev[0] != rev[1]`), but 1–2 turns
-    // ago (`k in 1..=2`) there was an adjacent stagnant repeat (`[NEW, OLD, OLD]` or
-    // `[NEW2, NEW, OLD, OLD]`). Keep mild temperature diversity for 2 turns so greedy `T=0.0`
-    // induction-head attention does not immediately drag the model back into `OLD`.
+    // ago (`k in 1..=2`) there was a stagnant exact, digit-skeleton, or intent-cycle repeat.
+    // Keep mild temperature diversity + micro-thinking for 2 turns so greedy `T=0.0` / `thinking=false`
+    // induction-head attention does not immediately drag the model back into the old loop!
     for k in 1..=2usize {
-        if k + 1 < rev.len() && rev[k].0 == rev[k + 1].0 && stagnant_pair(&rev[k], &rev[k + 1]) {
+        if k + 1 < rev.len()
+            && (rev[k].0 == rev[k + 1].0 || rev[k].2 == rev[k + 1].2)
+            && stagnant_pair(&rev[k], &rev[k + 1])
+        {
             return 3;
+        }
+        for lag in 2..=4usize {
+            if k + lag < rev.len() {
+                let a = &rev[k];
+                let b = &rev[k + lag];
+                let exact_or_skel = a.0 == b.0 || a.2 == b.2;
+                let intent_rep = !a.1.is_empty() && a.1 == b.1 && rev[k + 1..k + lag].iter().any(|t| t.1 != a.1);
+                if (exact_or_skel || intent_rep) && stagnant_pair(a, b) {
+                    return 3;
+                }
+            }
         }
     }
     0
@@ -8155,7 +8198,7 @@ fn apply_cross_turn_tool_loop_guard(
                     }
                     params.thinking = true;
                     params.min_think_tokens = 16;
-                    params.explicit_think_budget = Some((params.max_tokens / 4).clamp(64, 256));
+                    params.explicit_think_budget = Some((params.max_tokens / 3).clamp(64, 512));
                 } else if params.explicit_think_budget.is_none() {
                     // Greedy thinking copy-lock (`thinking=true, T=0.0`): diversify temperature
                     // and bound thinking before it spirals into repeated tool calls.
@@ -19485,7 +19528,7 @@ mod tests {
         assert_eq!(act, CrossTurnLoopAction::None, "turn #2 stabilize must not escalate to Pivot/Break");
         assert!(st_tools && st_params.has_tools, "stabilize must keep tools enabled");
         assert!(st_params.thinking, "stabilize must wake up micro-thinking on greedy repeat #2");
-        assert_eq!(st_params.explicit_think_budget, Some(256));
+        assert_eq!(st_params.explicit_think_budget, Some(512));
         assert_eq!(st_params.temperature, 0.45);
         assert_eq!(st_params.top_k, 0);
         assert_eq!(rep2.last().unwrap().content.len(), orig_tool_len, "stabilize must inject ZERO warning text");
@@ -19994,7 +20037,100 @@ mod tests {
         let mut ht5 = true;
         let mut m5 = msgs.clone();
         assert_eq!(apply_cross_turn_tool_loop_guard(&mut m5, &mut ht5, &mut p5, &crate::scheduler::ServerMetrics::default()), CrossTurnLoopAction::None);
-        assert!((p5.temperature - 0.0).abs() < 1e-5);
+        assert!(p5.temperature.abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_cross_turn_loop_guard_no_false_break_on_pwsh_intent_or_post_pivot_relapse() {
+        // 1. Live incident regression: 12 distinct `pwsh` commands reusing 4 short setup
+        //    descriptions with genuinely changing state outputs (kill ensurepip -> venv --without-pip
+        //    -> check pip -> install via global pip) must NEVER trigger Break or even Pivot!
+        let labels = [
+            "诊断目标机器依赖安装状态",
+            "清理卡住的 Python 安装进程",
+            "重建项目虚拟环境目录结构",
+            "检查目标虚拟环境 pip 可用性",
+        ];
+        let mut progressing = vec![ChatMessage::text("user", "完成环境部署并启动采集工作台")];
+        for i in 0..12usize {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Step-Setup -Action action_{i}</｜DSML｜ parameter><｜DSML｜ parameter name=\"description\" string=\"true\">{}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+                labels[i % 4]
+            ));
+            progressing.push(a);
+            let distinct_out = match i % 4 {
+                0 => format!("Exit code: 0\nstate_alpha_{i} venv_dir_checked=true"),
+                1 => format!("Exit code: 0\nkilled_ensurepip_pid_phase_{i}"),
+                2 => format!("Exit code: 0\ncreated_venv_without_pip_rev_{i}"),
+                _ => format!("Exit code: 0\nglobal_pip_ready_stage_{i}"),
+            };
+            // Vary lexical structure every cycle so out_skel genuinely changes across cycles
+            let extra = match i / 4 {
+                0 => "initial_probe",
+                1 => "after_cleanup_rebuild_ok",
+                _ => "ready_for_global_pip_install",
+            };
+            progressing.push(ChatMessage::text("tool", format!("{distinct_out} {extra}")));
+        }
+        assert_eq!(
+            detect_cross_turn_tool_loop(&progressing),
+            CrossTurnLoopAction::None,
+            "distinct succeeding pwsh commands with changing state must never trigger Pivot/Break"
+        );
+
+        // 2. Shuffled intent window with stagnant outputs must cap at Pivot (keeping tools active)
+        //    and NEVER hard-Break (`*has_tools = false`) when commands are distinct!
+        let shuffled_idx = [0, 1, 2, 0, 3, 1, 2, 0, 1, 3, 2, 0];
+        let mut shuf_intent = vec![ChatMessage::text("user", "完成环境部署")];
+        for (turn, &li) in shuffled_idx.iter().enumerate() {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">Invoke-Check -RunTag unique_tag_{turn}</｜DSML｜ parameter><｜DSML｜ parameter name=\"description\" string=\"true\">{}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+                labels[li]
+            ));
+            shuf_intent.push(a);
+            shuf_intent.push(ChatMessage::text("tool", "Exit code: 0\nvenv_state=ready_without_pip"));
+        }
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&shuf_intent), CrossTurnLoopAction::Pivot { .. }),
+            "shuffled intent window with distinct commands must cap at Pivot, never hard-Break"
+        );
+
+        // 3. Post-pivot cooldown must ALSO stay active right after a skeleton/intent Pivot so
+        //    `thinking=false, T=0.0` clients do not immediately relapse on the next turn!
+        let mut after_skel_pivot = shuf_intent[..1 + 2 * 6].to_vec();
+        let mut brand_new = ChatMessage::text("assistant", "");
+        brand_new.dsml_calls = Some(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"pwsh\"><｜DSML｜ parameter name=\"command\" string=\"true\">python -m venv --without-pip C:\\App\\.venv</｜DSML｜ parameter><｜DSML｜ parameter name=\"description\" string=\"true\">用无pip模式重建虚拟环境成功</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into()
+        );
+        after_skel_pivot.push(brand_new);
+        after_skel_pivot.push(ChatMessage::text("tool", "Exit code: 0\nvenv created"));
+        assert_eq!(
+            greedy_copy_lock_stabilize_level(&after_skel_pivot),
+            3,
+            "turn immediately after an intent-cycle Pivot must stay in post_pivot_cooldown"
+        );
+
+        // 4. Section 2 exact shuffled window: 1st relapse immediately after a novel Pivot command
+        //    (`slice[win - 2]` unique) must Pivot (keep tools enabled), NOT hard-Break!
+        let mk_term = |cmd: &str| {
+            let mut a = ChatMessage::text("assistant", "");
+            a.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"terminal\"><｜DSML｜ parameter name=\"command\" string=\"true\">{cmd}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            a
+        };
+        let seq = ["old", "old", "old", "old", "alt1", "alt2", "old", "old", "old", "old", "novel_pivot", "old"];
+        let mut dgx_case = vec![ChatMessage::text("user", "keep running")];
+        for c in seq {
+            dgx_case.push(mk_term(c));
+            dgx_case.push(ChatMessage::text("tool", "Exit code: 0\nstatus=running"));
+        }
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&dgx_case), CrossTurnLoopAction::Pivot { .. }),
+            "single relapse immediately after a novel Pivot command must Pivot, not hard-Break"
+        );
     }
 
     #[test]
