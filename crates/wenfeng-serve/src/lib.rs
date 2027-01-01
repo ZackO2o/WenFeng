@@ -7014,6 +7014,18 @@ fn is_gui_action_tool(tool_name: &str) -> bool {
     // `browser_download_file`, `browser_upload_file`, `browser_snapshot` stay GUI (#242/#252).
     let low = tr.to_ascii_lowercase();
     if let Some(rest) = low.strip_prefix("browser_").or_else(|| low.strip_prefix("browser-")) {
+        // GUI-specific nouns win over data-verb segments: `browser_get_screenshot`,
+        // `browser_read_image`, `browser_list_tabs`, `browser_export_pdf` take tab/screen/
+        // coordinate args, not API pagination (#258).
+        let has_gui_noun = rest.split(['_', '-']).any(|seg| {
+            matches!(
+                seg,
+                "screenshot" | "image" | "tabs" | "tab" | "window" | "windows" | "pdf" | "print"
+                    | "click" | "mouse" | "key" | "keyboard" | "press" | "type" | "fill"
+                    | "drag" | "hover" | "scroll" | "swipe" | "tap" | "upload" | "download"
+                    | "record" | "video"
+            )
+        });
         let is_data_verb = rest.split(['_', '-']).any(|seg| {
             matches!(
                 seg,
@@ -7022,7 +7034,7 @@ fn is_gui_action_tool(tool_name: &str) -> bool {
                     | "crawl" | "paginate" | "lookup" | "collect" | "export"
             )
         });
-        return !rest.is_empty() && !is_data_verb;
+        return !rest.is_empty() && (has_gui_noun || !is_data_verb);
     }
     low.split(['_', '-']).any(|seg| {
         matches!(
@@ -20160,5 +20172,52 @@ mod tests {
         let anth_dsml = format_dsml_parsed_calls_with_ids(&calls, &[aid.to_string()]);
         assert!(anth_dsml.find("name=\"z_key\"").unwrap() < anth_dsml.find("name=\"a_key\"").unwrap());
         assert!(anth_dsml.contains(">a2<") && anth_dsml.contains(">b2<"));
+    }
+
+    #[test]
+    fn test_guard_browser_gui_noun_override() {
+        // #258: GUI nouns (screenshot/image/tab/pdf/...) win over data-verb segments.
+        for tool in [
+            "browser_get_screenshot", "browser-get-screenshot", "browser_read_image",
+            "browser_list_tabs", "browser_export_pdf", "browser_download_file",
+            "browser_upload_file", "browser_snapshot", "browser_click",
+        ] {
+            assert!(is_gui_action_tool(tool), "expected GUI tool: {tool}");
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\">tab-1</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(!has_paging_call_context(&dsml), "GUI tool masked by page arg: {tool}");
+        }
+        for tool in [
+            "browser_get_page", "browser_scrape", "browser_get_text", "browser_get_html",
+            "browser_get_title", "browser_get_url", "browser_fetch", "browser_search",
+            "browser_query", "browser_api", "browser_request", "browser_graphql",
+            "browser_http", "browser_http_get", "browser_crawl", "browser_lookup",
+            "browser_collect", "browser_paginate",
+        ] {
+            assert!(!is_gui_action_tool(tool), "data tool misclassified as GUI: {tool}");
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\" string=\"false\">2</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "data tool paging arg masked: {tool}");
+        }
+        // A p2 GUI loop (screenshot with tab page id) still Breaks.
+        let mut msgs = vec![ChatMessage::text("user", "Check the screen pages.")];
+        for k in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"browser_get_screenshot\"><｜DSML｜ parameter name=\"page\" string=\"true\">tab-{k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            msgs.push(a1);
+            msgs.push(ChatMessage::text("tool", format!("Page {k}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            msgs.push(a2);
+            msgs.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }),
+            "screenshot GUI loop must Break"
+        );
     }
 }
