@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/release-v1.28.0-10b981?style=flat-square" alt="Release v1.28.0" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
-  <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_417.7_%C2%B7_C16_309.1_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 417.7 / C16 309.1 tok/s" />
+  <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
   <img src="https://img.shields.io/badge/Open_Quality_Bench-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="Quality 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
   <img src="https://img.shields.io/badge/Tests-315%2F315_PASS-3b82f6?style=flat-square" alt="315/315 Tests" />
@@ -47,10 +47,10 @@
 
 | 실제 사용 시나리오 | 실측 결과 | 체감 설명 |
 |---|---:|---|
-| **단일 사용자 출력 (무손실)** | **JSON `316` · 코드 `100` · 장문 `71 tok/s`** | 구조화 JSON/표를 즉시 생성하며 코드와 문서도 매끄럽게 출력 (100% 타깃 검증 무손실). |
-| **팀 동시 접속 (병렬 코드)** | **`1명 152` · `2명 221` · `4명 292` · `8명 462 tok/s`** | 8명 동시 접속 또는 8병렬 에이전트에서 합산 **`462 tok/s`** 로 안정 확장. |
+| **단일 사용자 출력 (`C=1`, `<= 2,200 MHz`)** | **Pred `374.8` · 코드 `179.3` · 장문 `110.4 tok/s`** | `0-ULP` 예측 편집, 고속 코드 생성(`179.3` `T=0` / `129.1` `T=1.0`), 매끄러운 장문 출력(평균 `104.4` / 최고 `110.4`). |
+| **멀티 유저 동시성 (`ext_done=0`)** | **`C=4 211.5` · `C=8 223.1` · `C=16 309.1` · `C=32 423.7 tok/s`** | 32 동시 세션까지 안정 확장(**`423.7 tok/s`** `T=0.0`, **`394.2 tok/s`** `T=1.0`, `C=4` 예측 리라이트 **`1,024.3 tok/s`**). |
 | **장·단문 혼합 동시 처리** | **`200K+32K` `122 tok/s` · `2×128K` `114 tok/s`** | 비례 48-SM Split-K + SP4 인터리빙으로 `64K` 프리필 중에도 대화 TTFT **`0.40–0.55초`** 유지. |
-| **긴 코드/문서 읽기 (콜드 입력)** | **`32K` `2.0초` · `131K` `7.7초` · `262K` `15.8초`** | 최대 **`17.0K tok/s`** 콜드 입력 속도, 캐시 재사용 시 **`6–21 ms`** 즉시 응답. |
+| **긴 코드/문서 읽기 (콜드 → 캐시)** | **`32K` `2.0–2.3초` → `5 ms` · `131K` `7.7초` · `262K` `15.8초`** | 최대 **`17.0K tok/s`** 콜드 입력, `32K` 캐시 재사용 시 **`5 ms`**(**`465×`**) 즉시 응답. |
 | **긴 문맥 정확도 &amp; 기억력** | **`16K–131K` 검색 `24/24` 통과 · `0` NaN/Inf** | 모든 깊이에서 100% 정확 회수, 원본과 일치하는 로그 우도 (`short 1.2957` / `32K 0.5546`). |
 | **4명 × 16K 동시 혼합 부하** | **총 `15.52초` · 최대 멈춤 `0.57초`** | `100%` 완료 및 끊김 없는 부드러운 스트리밍. |
 | **오픈 품질 인증 (`--suite quality`)** | **`9 / 9` 통과 · `/v1/nll` `ΔNLL = 0.000000`** | 1글자 경계·노이즈 내성·정책 반전·콜드/웜 캐시 비트 일치·엄격 JSON·제로 리크 Tool Call·32K 3-NIAH·정밀 수학·숫자 공백 위생(`glue=false`)을 단일 명령으로 검증. 전체 실측표는 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** 참조. |

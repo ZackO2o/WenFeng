@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/release-v1.28.0-10b981?style=flat-square" alt="Release v1.28.0" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
-  <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_417.7_%C2%B7_C16_309.1_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 417.7 / C16 309.1 tok/s" />
+  <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
   <img src="https://img.shields.io/badge/Open_Quality_Bench-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="Quality 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
   <img src="https://img.shields.io/badge/Tests-315%2F315_PASS-3b82f6?style=flat-square" alt="315/315 Tests" />
@@ -47,10 +47,10 @@
 
 | 実用シナリオ | 実測値 | 体感の目安 |
 |---|---:|---|
-| **単一ユーザー出力（無劣化）** | **JSON `316` · Code `100` · Prose `71 tok/s`** | JSON や表を瞬時に出力し、コードや長文も滑らかに生成（100% ターゲット検証無劣化）。 |
-| **チーム同時利用（並列コード）** | **`1人 152` · `2人 221` · `4人 292` · `8人 462 tok/s`** | 8 人同時または 8 並列エージェントでも合計 **`462 tok/s`** で安定動作。 |
+| **単一ユーザー出力 (`C=1`, `<= 2,200 MHz`)** | **Pred `374.8` · Code `179.3` · Prose `110.4 tok/s`** | `0-ULP` 予測編集・高速コード生成（`179.3` `T=0` / `129.1` `T=1.0`）・滑らかな長文生成（平均 `104.4` / ピーク `110.4`）。 |
+| **マルチユーザー並列 (`ext_done=0`)** | **`C=4 211.5` · `C=8 223.1` · `C=16 309.1` · `C=32 423.7 tok/s`** | 32 並列まで安定スケール（**`423.7 tok/s`** `T=0.0`、**`394.2 tok/s`** `T=1.0`、`C=4` 予測書き換え **`1,024.3 tok/s`**）。 |
 | **長短コンテキスト混在並列** | **`200K+32K` `122 tok/s` · `2×128K` `114 tok/s`** | 比例配分 48-SM Split-K + SP4 インターリーブにより、`64K` プリフィル中でも対話 TTFT **`0.40–0.55 秒`** を維持。 |
-| **長文読み込み（冷態入力）** | **`32K` `2.0 秒` · `131K` `7.7 秒` · `262K` `15.8 秒`** | 最大 **`17.0K tok/s`** の高速読み込み。キャッシュ再利用時は **`6–21 ms`** で即応答。 |
+| **長文読み込み（冷態 → キャッシュ）** | **`32K` `2.0–2.3 秒` → `5 ms` · `131K` `7.7 秒` · `262K` `15.8 秒`** | 最大 **`17.0K tok/s`** の高速読み込み。`32K` キャッシュ再利用時は **`5 ms`**（**`465×`**）で即応答。 |
 | **長文記憶 &amp; 精度** | **`16K–131K` 検索 `24/24` 全正解 · `0` NaN/Inf** | すべての深さで取りこぼしゼロ、元モデルと一致する対数尤度（`short 1.2957` / `32K 0.5546`）。 |
 | **4 人×16K 同時混合負荷** | **合計 `15.52 秒` · 最大停止 `0.57 秒`** | `100%` 完了、ストリーミングの引っかかりなし。 |
 | **オープン品質認証 (`--suite quality`)** | **`9 / 9` 合格 · `/v1/nll` `ΔNLL = 0.000000`** | 1 文字境界・ノイズ耐性・ポリシー反転・冷/温キャッシュ bit 一致・厳格 JSON・ゼロリーク Tool Call・32K 3-NIAH・厳密計算・数字スペース衛生（`glue=false`）を 1 コマンドで検証。全実測値は **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |

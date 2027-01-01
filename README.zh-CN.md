@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/release-v1.28.0-10b981?style=flat-square" alt="Release v1.28.0" />
   <img src="https://img.shields.io/badge/精度模式-100%25_原生无损-059669?style=flat-square" alt="100% 原生无损" />
   <img src="https://img.shields.io/badge/硬件安全-%E2%89%A4_2%2C200_MHz_锁频-14b8a6?style=flat-square" alt="安全锁频" />
-  <img src="https://img.shields.io/badge/实测解码-C4_Pred_1%2C024.3_%C2%B7_C32_417.7_%C2%B7_C16_309.1_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 417.7 / C16 309.1 tok/s" />
+  <img src="https://img.shields.io/badge/实测解码-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
   <img src="https://img.shields.io/badge/开放质量与视觉-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="质量 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/无审查_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="无审查权重 DWM v3.5 24/24" />
   <img src="https://img.shields.io/badge/测试-315%2F315_PASS-3b82f6?style=flat-square" alt="315/315 通过" />
@@ -47,13 +47,13 @@
 
 | 真实使用场景 | 实测表现 | 直观体感 |
 |---|---:|---|
-| **单人打字输出（100% 无损）** | **JSON `316` · 代码 `100` · 长文 `71 tok/s`** | 结构化 JSON/表格瞬间出结果，写代码和长文输出流畅，所有输出均经目标模型 100% 无损校验。 |
-| **团队多人同时使用（并发代码）** | **`1人 152` · `2人 221` · `4人 292` · `8人 462 tok/s`** | 8 名开发者或 8 路并行 Agent 同时工作时总吞吐达 **`462 tok/s`**，无掉线、无卡死。 |
+| **单人打字输出（`C=1`，`<= 2,200 MHz`）** | **预测 `374.8` · 代码 `179.3` · 长文 `110.4 tok/s`** | `0-ULP` 预测改写秒出（`369.8–374.8`），代码极速输出（`179.3` `T=0` / `129.1` `T=1.0`），长文流畅（均 `104.4` / 峰 `110.4`，数学 `97.6`）。 |
+| **团队多人并发（`ext_done=0` 零干扰）** | **`C=4 211.5` · `C=8 223.1` · `C=16 309.1` · `C=32 423.7 tok/s`** | 32 路并发无掉线高吞吐（**`423.7 tok/s`** `T=0.0`、**`394.2 tok/s`** `T=1.0`，`C=4` 预测重写达 **`1,024.3 tok/s`**）。 |
 | **长短上下文混合并发** | **`200K+32K` `122 tok/s` · `2×128K` `114 tok/s`** | 48-SM 按需比例 Split-K + SP4 预填充交织，在 `64K` 长输入同时保持交互会话首字 **`0.40–0.55 秒`**。 |
-| **读长代码库 / 长文档（首次冷读）** | **`32K` 仅 `2.0 秒` · `131K` 仅 `7.7 秒` · `262K` 仅 `15.8 秒`** | 冷读吞吐高达 **`17.0K tok/s`**；重复上下文命中缓存仅需 **`6–21 ms`** 即刻响应。 |
-| **长上下文准确度与记忆力** | **`16K–131K` 捞针 `24/24` 全中 · `0` 异常值** | 长文多跳检索 100% 精准命中，短文/32K 对数似然与原版完全一致（`1.2957` / `0.5546`）。 |
+| **读长代码库 / 长文档（冷 → 热）** | **`32K` `2.0–2.3 秒` → `5 ms` · `131K` `7.7 秒` · `262K` `15.8 秒`** | 冷读高达 **`17.0K tok/s`**（`91K` **`15,773 tok/s`**）；`32K` 缓存命中仅 **`5 ms`**（**`465×`** 加速）。 |
+| **长上下文准确度与记忆力** | **`16K–131K` 捞针 `24/24` 全中 · `0` 异常值** | 长文多跳检索 100% 精准命中，短文/32K 对数似然与原版完全一致（`ΔNLL = 0.000000`）。 |
 | **4 人同时发 16K 长文并回复** | **总耗时 `15.52 秒` · 最大停顿 `0.57 秒`** | 4 路重负载并发 `100%` 完整输出，流式体验顺滑无长卡顿。 |
-| **开放质量基准认证（`--suite quality`）** | **`9 / 9` 全过 · `12 / 12` 视觉 OCR · `C=32` `417.7` · `C=4 Pred` `1,024.3 tok/s`** | 内置一键 9 项开放质量自检 + 官方多模态 **`ffn.gate.bias_vl` 与 Engram 视觉屏蔽**（发票表格数字 OCR **`12/12`** 全中、`0.32 s` 复放逐字一致）+ **`v1.28.0` Agent 续跑、CUDA 13.5 稳定与并发升级**：**`PrematureStopGuard`（任务中途停手治本恢复）**（当带工具 Agent 仍有待办/进行中任务却以纯文本“下一步需要…”提前结束时，复用热 KV 缓存无损续推并恢复真实工具调用，已完成任务零误触发）、**CUDA 13.5 GB10 Pinned-H2D 与启动页预热**（`24 KiB` pinned `h_lm_stage` + 视觉/异常同步拷贝，彻底消除 pageable `cudaMemcpyAsync` 隐患）、**可选 `WENFENG_NON_BOS_GUARD=1`**（对 `pos != 0` 屏蔽 22 个 BOS-sink 专家，默认 0-ULP 不改路由）、**Unix TCP `listen` Backlog 自动扩容（`128..=4096`）**、**`adaptive_multi_copy_cap` 混跑队头保护 + 高接受度 `blk=9` 投机**（**`C=4 Pred 1,024.3 tok/s`**、`C=16 309.1`、`C=32 417.7`），以及**增强型 `CrossTurnLoopGuard`（#263/#264/#265，合入 PR #266/#267/#268）**。详见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
+| **开放质量基准认证（`--suite quality`）** | **`9 / 9` 全过 · `12 / 12` 视觉 OCR · `C=32` `423.7` · `C=4 Pred` `1,024.3 tok/s`** | 内置一键 9 项开放质量自检 + 官方多模态 **`ffn.gate.bias_vl` 与 Engram 视觉屏蔽**（发票表格数字 OCR **`12/12`** 全中、`0.32 s` 复放逐字一致）+ **`v1.28.0` Agent 续跑、CUDA 13.5 稳定与并发升级**：**`PrematureStopGuard`（任务中途停手治本恢复）**（当带工具 Agent 仍有待办/进行中任务却以纯文本“下一步需要…”提前结束时，复用热 KV 缓存无损续推并恢复真实工具调用，已完成任务零误触发）、**CUDA 13.5 GB10 Pinned-H2D 与启动页预热**（`24 KiB` pinned `h_lm_stage` + 视觉/异常同步拷贝，彻底消除 pageable `cudaMemcpyAsync` 隐患）、**可选 `WENFENG_NON_BOS_GUARD=1`**（对 `pos != 0` 屏蔽 22 个 BOS-sink 专家，默认 0-ULP 不改路由）、**Unix TCP `listen` Backlog 自动扩容（`128..=4096`）**、**`adaptive_multi_copy_cap` 混跑队头保护 + 高接受度 `blk=9` 投机**（**`C=4 Pred 1,024.3 tok/s`**、**`C=32 423.7 tok/s`**、**`C=32 T=1.0 394.2 tok/s`**），以及**增强型 `CrossTurnLoopGuard`（#263/#264/#265，合入 PR #266/#267/#268）**。详见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
 | **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` RDMA 丢包 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,197 MHz`、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT` 节能等待、流式 L1 Engram 预取与队头抢占、`PrematureStopGuard` + 长任务防误杀 `CrossTurnLoopGuard` + `RunawayGuard` 思考软收束、**`315/315`** 单测与 **`297/297`** CUDA 零溢出全过。 |
 
 ---

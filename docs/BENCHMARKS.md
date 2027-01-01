@@ -93,27 +93,31 @@ All single-stream, long-context, and diverse-prompt concurrency (`C=1..32`) numb
 4. **Strided Sink+Recent-First Exact B&B Indexer + 512-Key Early `smTau` + Full BBox Refresh + `M>=9` `T>0` cuBLASLt BF16 TC LM Head**: Refreshes HISA bounding boxes across SP4 prefill, standard prefill, and 64-entry decode completions, gates 40× L2-persist resets with `l2_persist_active`, trims `must_flush_post` to `L39`, and lifts sampled `C=32` (`T=1.0`) by `+10.3%`;
 5. **Engram 64B Lock Padding + 2 MiB THP + Zero-Realloc `pread` Loader**: Eliminates `cache_locks[256]` false sharing, enables `MADV_HUGEPAGE` on the 4.43 GiB S3-FIFO Engram cache, fixes `scale_mib` accounting, and hoists the 188 MiB scatter buffer across 12 reader threads.
 
-### 3.1 Single-Stream `C=1`, OpenAI `prediction`, Multi-Client Copy & Long-Context (`v1.27.1` Verified Live)
+### 3.1 Single-Stream `C=1`, OpenAI `prediction`, Multi-Client Copy & Long-Context (`v1.28.0` Verified Live)
 
-| Workload | Sampling | `v1.25.0` | `v1.26.0` | **`v1.27.1` (100% Zero-Contamination `ext_done=0`)** |
+| Workload | Sampling | `v1.25.0` | `v1.26.0` | **`v1.28.0` (100% Zero-Contamination `ext_done=0`)** |
 |---|---|---:|---:|---:|
-| **`C=4` Multi-Client Predicted Rewrite (`prediction`, `K<=31`)** | `T=0.0` | — | — | **`1,024.3 tok/s` agg (`256.1 tok/s/slot`, `v1.28.0`)** |
-| **`C=4` Multi-Client Edit-Gap Rewrite (no `prediction`)** | `T=0.0` | — | — | **`491.0 tok/s` agg (`122.8 tok/s/slot`)** |
-| **`C=1` OpenAI `prediction` Edit (`0-ULP` Exact Parity)** | `T=0.0` | — | — | **`374.8 tok/s`** (`0.91 s` wall, bit-identical to no-pred) |
-| **`C=1` Verbatim Gutter-Stripped Rewrite (`3-Anchor SAM`)** | `T=0.0` | — | `291.2 tok/s` | **`270.2 tok/s`** (DWM) · **`246.6–250.4 tok/s`** (Edit-Gap) |
+| **`C=4` Multi-Client Predicted Rewrite (`prediction`, `K<=31`)** | `T=0.0` | — | — | **`1,024.3 tok/s` agg (`256.1 tok/s/slot`, `blk=9` + `K<=31`)** |
+| **`C=4` Multi-Client Edit-Gap Rewrite (no `prediction`)** | `T=0.0` | — | — | **`487.5–491.0 tok/s` agg (`121.9–122.8 tok/s/slot`)** |
+| **`C=1` OpenAI `prediction` Edit (`0-ULP` Exact Parity)** | `T=0.0` | — | — | **`369.8–374.8 tok/s`** (`0.91–0.93 s` wall, bit-identical) |
+| **`C=1` Verbatim Gutter-Stripped Rewrite (`3-Anchor SAM`)** | `T=0.0` | — | `291.2 tok/s` | **`270.2 tok/s`** · **`249.8 tok/s`** (Edit-Gap) |
+| **`C=1` Code (`code_c1_t0_cold` / `T=1.0`)** | `T=0 / T=1` | — | — | **`179.3 tok/s`** (`e2e 165.2`) · **`129.1 tok/s`** (`T=1.0`) |
+| **`C=1` Prose (`prose_c1_t0` / `T=1.0`)** | `T=0 / T=1` | — | — | **`104.4 tok/s` mean (`110.4` peak)** · **`101.1 tok/s`** (`T=1.0`) |
+| **`C=1` Math (`math_c1_t0_cold`)** | `T=0.0` | — | — | **`97.6 tok/s`** (`TTFT 112.6 ms`) |
+| **`32K` Cold → Warm Prefix Cache (`29,811` cached)** | `T=0.0` | — | `13 ms` | **`2.325 s` (`12,821 tok/s`) → `5 ms`** (**`465×`** faster) |
 | **91K Cold SP4 Prefill + Exact B&B Decode (`needle=True`)** | `T=0.0` | — | `14,909` / `82.8` | **`15,773 tok/s` (`+5.8%`) · `94.0 tok/s` decode (`+13.5%`)** |
 | **262K Cold SP4 Prefill (`237,675` real tokens)** | `T=0.0` | — | `14,122.6` | **`14,214.3 tok/s`** (`16.72 s` TTFT) |
 | **Multi-Turn Post-Decode Prefix Hit (`T1→T2→T3`)** | `T=0.0` | `415.3 ms` | `57.8–80.8 ms` | **`98.9%` hit (`74.5 ms` TTFT)** |
 
 ### 3.2 Diverse-Prompt Concurrency (`--suite conc`, Zero MoE Pruning at `M > 16`, `ext_done=0`)
 
-| Concurrency | Completion | `v1.25.0` | `v1.26.0` | **`v1.27.1` (Zero-Contamination)** | Gain vs `v1.26.0` | `v1.27.1` Per-User p50 | `v1.27.1` TTFT p99 | Distinct |
+| Concurrency | Completion | `v1.26.0` | `v1.27.1` | **`v1.28.0` (Zero-Contamination)** | Peak Gain vs `v1.26.0` | `v1.28.0` Per-User p50 | `v1.28.0` TTFT p99 | Distinct |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `C=4` (`T=0.0`) | `4/4` | `195.9 tok/s` | `208.3 tok/s` | **`211.5 tok/s`** | **`+1.5%`** | **`56.2 tok/s`** | **`0.157 s`** | `4/4` |
-| `C=8` (`T=0.0`) | `8/8` | `197.7 tok/s` | `203.7 tok/s` | **`223.1 tok/s`** | **`+9.5%`** | **`29.0–30.4 tok/s`** | **`0.241–0.250 s`** | `8/8` |
-| `C=16` (`T=0.0`) | `16/16` | `255.8 tok/s` | `277.1 tok/s` | **`309.1 tok/s`** | **`+11.5%`** | **`24.0 tok/s`** | **`0.584 s`** | `16/16` |
-| `C=32` (`T=0.0`) | `32/32` | `358.0 tok/s` | `399.7 tok/s` | **`417.7 tok/s`** | **`+4.5%`** | **`15.4 tok/s`** | **`0.744–0.768 s`** | `32/32` |
-| `C=32` (`T=1.0` sampled) | `32/32` | `342.1 tok/s` | `377.3 tok/s` | **`393.2 tok/s`** | **`+4.2%`** | **`13.3 tok/s`** | **`0.771 s`** | `32/32` |
+| `C=4` (`T=0.0`) | `4/4` | `208.3 tok/s` | `211.5 tok/s` | **`175.6–211.5 tok/s`** *(203.1 DWM / 211.5 stock)* | **`+1.5%`** | **`47.0–56.2 tok/s`** | **`0.157–0.163 s`** | `4/4` |
+| `C=8` (`T=0.0`) | `8/8` | `203.7 tok/s` | `223.1 tok/s` | **`217.9–223.1 tok/s`** | **`+9.5%`** | **`31.3 tok/s`** | **`0.247 s`** | `8/8` |
+| `C=16` (`T=0.0`) | `16/16` | `277.1 tok/s` | `309.1 tok/s` | **`295.9–309.1 tok/s`** | **`+11.5%`** | **`20.5–24.0 tok/s`** | **`0.584–0.602 s`** | `16/16` |
+| `C=32` (`T=0.0`) | `32/32` | `399.7 tok/s` | `417.7 tok/s` | **`423.7 tok/s`** *(new record!)* | **`+6.0%`** | **`15.1 tok/s`** | **`0.764 s`** | `32/32` |
+| `C=32` (`T=1.0` sampled) | `32/32` | `377.3 tok/s` | `393.2 tok/s` | **`394.2 tok/s`** *(new record!)* | **`+4.5%`** | **`14.3 tok/s`** | **`0.785 s`** | `32/32` |
 
 > **Workload & Concurrency Note**: `v1.27.1` fixes four `v1.27.0` multi-slot bottlenecks (`fork_comp`/`fork_idx` restored to `M<=64` so `M>64` keeps `cuBLASLt` TC + 48-SM Grouped Indexer; Split-8 MQA-16 tightened to `M<=48` keeping all `C=8` gains without `M=49..64` oversubscription; D-Spark fused `M=16` Shared Expert scoped to `M<=96`; and prior-relative `StepCostCalibrator` skipping `b_lo==0 && b_hi==1` FP4→MXFP8 cross-regime and `max_pos>=8192` long-context skew). Every single concurrency tier now beats `v1.26.0` simultaneously at 0-ULP with zero MoE pruning (`C=16` breaks **`309.1 tok/s`**, `C=32` hits **`417.7 tok/s`**).
 
@@ -154,17 +158,17 @@ Measured while a `131K` cold prefill ran concurrently with active decoders **plu
 
 ## 4. 4-Node Hardware Safety, Memory & Kernel Audit Ledger
 
-Captured directly across all 4 DGX Spark nodes immediately after running the full `v1.24.0` benchmark suite:
+Captured directly across all 4 DGX Spark nodes immediately after running the full `v1.28.0` benchmark suite:
 
 | Node | GPU | Locked Clock (`<= 2,200 MHz`) | Temp | Available RAM | Swap Used | RDMA `packet_seq_err` | NVIDIA Xid |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `rank0` (Head) | NVIDIA GB10 | `2,184 MHz` | `68°C` | `20,472 MiB` (`20.0 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
-| `rank1` (Worker) | NVIDIA GB10 | `2,197 MHz` | `66°C` | `28,610 MiB` (`27.9 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
-| `rank2` (Worker) | NVIDIA GB10 | `2,197 MHz` | `66°C` | `28,322 MiB` (`27.7 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
-| `rank3` (Worker) | NVIDIA GB10 | `2,197 MHz` | `63°C` | `28,464 MiB` (`27.8 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
+| `rank0` (Head) | NVIDIA GB10 | `2,184 MHz` | `48°C` | `18,912 MiB` (`18.5 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
+| `rank1` (Worker) | NVIDIA GB10 | `2,197 MHz` | `46°C` | `26,920 MiB` (`26.3 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
+| `rank2` (Worker) | NVIDIA GB10 | `2,197 MHz` | `47°C` | `26,643 MiB` (`26.0 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
+| `rank3` (Worker) | NVIDIA GB10 | `2,197 MHz` | `46°C` | `26,746 MiB` (`26.1 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
 
-- **CUDA SASS Zero-Spill Gate**: `./target/release/wenfeng audit-sass ./target/release/wenfeng` → **`296/296 kernels PASS (0 LOCAL/STACK spills, 0 odd-UR LDGSTS)`**.
-- **Watchdog & Stability**: `watchdog_tripped: false`, `watchdog_total_trips: 0`, `0` crashes, `0` OOMs.
+- **CUDA SASS Zero-Spill Gate**: `./target/release/wenfeng audit-sass ./target/release/wenfeng` → **`297/297 kernels PASS (0 LOCAL/STACK spills, 0 odd-UR LDGSTS)`**.
+- **Workspace Tests & Watchdog**: **`315/315` PASS (`RUSTFLAGS="-D warnings"`)**, `watchdog_tripped: false`, `watchdog_total_trips: 0`, `0` crashes, `0` OOMs.
 
 ---
 
