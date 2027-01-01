@@ -6932,11 +6932,12 @@ fn value_has_paging_key(val: &str) -> bool {
 /// `urlParams`/`searchParams`). Skips GUI/browser-automation tools and `cmd`/`command`/`target`/
 /// `selector`/`path`/`file` values so GUI args never mask p=2 GUI loop detection (#193-#243).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const VALUE_SCANNED_CANON: [&str; 31] = [
+    const VALUE_SCANNED_CANON: [&str; 38] = [
         "url", "uri", "endpoint", "href", "link", "api", "query", "params", "body", "json",
         "data", "payload", "payloads", "args", "arguments", "kwargs", "parameters", "filter",
         "filters", "search", "options", "input", "variables", "form", "formdata", "formbody",
-        "bodyjson", "jsonbody", "request", "queryparams", "requestparams",
+        "bodyjson", "jsonbody", "request", "queryparams", "requestparams", "requestbody",
+        "bodyparams", "formfields", "querystring", "inputparams", "paramsjson", "dataparams",
     ];
     let is_scanned_container = |name: &str| {
         let canon: String = name
@@ -19585,5 +19586,48 @@ mod tests {
         for non_gui in ["browser_fetch", "browser_search", "browser_query", "browser_api", "browser_request"] {
             assert!(!is_gui_action_tool(non_gui), "data tool misclassified as GUI: {non_gui}");
         }
+    }
+
+    #[test]
+    fn test_guard_request_wrapper_containers() {
+        // #250: request/body wrapper names are scanned for paging keys (canonical matching covers camel/snake/kebab).
+        for container in [
+            "requestBody", "request_body", "bodyParams", "body_params", "formFields",
+            "form_fields", "queryString", "query_string", "querystring", "inputParams",
+            "input_params", "paramsJson", "params_json", "dataParams", "data_params",
+        ] {
+            let json_dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\" string=\"true\">{{\"page\": 2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&json_dsml), "expected paging context in {container}: {json_dsml}");
+            let query_dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\" string=\"true\">page=2&sort=asc</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&query_dsml), "expected paging context in {container}: {query_dsml}");
+        }
+        for dsml in [
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"metadata\">{\"page\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"context\">{\"page\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"config\">{\"page\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"headers\">{\"page\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"cmd\">curl \"https://api.example.com/items?page=2\"</｜DSML｜ parameter></｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"requestBody\">{\"pageCount\":2}</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ] {
+            assert!(!has_paging_call_context(dsml), "non-scanned/GUI context must stay non-paging: {dsml}");
+        }
+        let mut body_loop = vec![ChatMessage::text("user", "Process the pages.")];
+        for page in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"requestBody\" string=\"true\">{{\"page\": {page}}}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            body_loop.push(a1);
+            body_loop.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            body_loop.push(a2);
+            body_loop.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&body_loop), CrossTurnLoopAction::None);
     }
 }
