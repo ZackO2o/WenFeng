@@ -2356,10 +2356,15 @@ pub(crate) struct StepCostCalibrator {
 }
 
 impl StepCostCalibrator {
+    #[inline]
+    fn prior_us(b: usize) -> f32 {
+        14_000.0 + (b as f32) * 1_650.0
+    }
+
     pub(crate) fn new() -> Self {
         let mut cost_us = [0.0f32; 32];
         for (i, slot) in cost_us.iter_mut().enumerate() {
-            *slot = 14_000.0 + (i as f32) * 1_650.0;
+            *slot = Self::prior_us(i);
         }
         Self {
             cost_us,
@@ -2372,19 +2377,21 @@ impl StepCostCalibrator {
         m.saturating_sub(1).min(511) / 16
     }
 
-    pub(crate) fn observe(&mut self, m: usize, us: u64) {
-        if m == 0 || !(1_000..=500_000).contains(&us) {
+    /// Observes a short/normal-context verify step (`max_pos < 8192`) so long-context (64K..1M)
+    /// indexer/attention steps never contaminate short-context `C=4..C=32` cost slopes.
+    pub(crate) fn observe(&mut self, m: usize, us: u64, max_pos: i32) {
+        if m == 0 || max_pos >= 8192 || !(1_000..=500_000).contains(&us) {
             return;
         }
         let b = Self::bucket(m);
         let cur = self.cost_us[b];
         let raw = us as f32;
         let obs = if self.samples[b] >= 2 {
-            raw.clamp(cur * 0.4, cur * 2.5)
+            raw.clamp(cur * 0.70, cur * 1.40)
         } else {
             raw
         };
-        let alpha = if self.samples[b] < 4 { 0.30 } else { 0.125 };
+        let alpha = if self.samples[b] < 4 { 0.30 } else { 0.10 };
         self.cost_us[b] = cur * (1.0 - alpha) + obs * alpha;
         self.samples[b] = self.samples[b].saturating_add(1);
     }
@@ -2400,13 +2407,25 @@ impl StepCostCalibrator {
         let ref_k = slot_k_cap.clamp(1, 5);
         let b_lo = Self::bucket(b_dec.max(1));
         let b_hi = Self::bucket(b_dec.saturating_mul(ref_k + 1).max(1));
-        if b_hi <= b_lo || self.samples[b_lo] < 3 || self.samples[b_hi] < 3 {
+        // Skip cross-regime calibration when `b_lo == 0 && b_hi == 1` (`C<=5`): bucket 0 (`M<=16`)
+        // runs FP4/FP6 small-M decode kernels while bucket 1 (`M=17..32`) runs 1-pass M32 BINV=1 TC,
+        // so `c[1] - c[0]` reflects the precision-tier step rather than per-draft marginal cost!
+        if b_hi <= b_lo
+            || (b_lo == 0 && b_hi == 1)
+            || self.samples[b_lo] < 3
+            || self.samples[b_hi] < 3
+        {
             return base_q16;
         }
         let c_lo = self.cost_us[b_lo].max(1_000.0);
         let c_hi = self.cost_us[b_hi].max(c_lo);
-        let frac_per_step = ((c_hi - c_lo) / c_lo) / (ref_k as f32);
-        let scale = (frac_per_step / 0.09).clamp(0.75, 1.35);
+        let p_lo = Self::prior_us(b_lo);
+        let p_hi = Self::prior_us(b_hi);
+        let prior_rel = ((p_hi - p_lo) / p_lo).max(0.05);
+        let meas_rel = (c_hi - c_lo) / c_lo;
+        // Compare against this bucket pair's OWN prior relative slope (not a fixed 0.09/step),
+        // keeping `C=4/16/32` immune to cross-bucket draft-width starvation!
+        let scale = (meas_rel / prior_rel).clamp(0.80, 1.15);
         ((base_q16 as f32) * scale).round().clamp(4_096.0, 16_384.0) as u32
     }
 }
@@ -5666,7 +5685,7 @@ pub fn spawn_gpu_coordinator(
                                     Ok(target_toks) => {
                                         let mver_us = t_mver0.elapsed().as_micros() as u64;
                                         let m_tot_used = verify_slots.len() as u64;
-                                        step_cost_cal.observe(verify_slots.len(), mver_us);
+                                        step_cost_cal.observe(verify_slots.len(), mver_us, max_b_pos);
                                         // Ping-Pong 1-Step CPU-GPU Async Overlap (C=2..32):
                                         // 1) Fast pure-CPU pass computes all `B` slots' accepted tokens & `b_n_keep` (< 5 us).
                                         // 2) Immediately launches async 4-node GPU rollback + 3L D-Spark tap seeding
@@ -8457,16 +8476,30 @@ mod fatal_tests {
         let m1 = pld2.match_prediction(&h_edit, &[], 4, 12).expect("3-token edit-gap must re-anchor");
         assert_eq!(&m1[..4], &[516, 517, 518, 519]);
 
-        // 3. StepCostCalibrator outlier rejection + slope scaling within safe rails
+        // 3. StepCostCalibrator outlier rejection + prior-relative slope scaling + long-ctx guard
         let mut cal = StepCostCalibrator::new();
         let cold = cal.recommended_min_marginal_q16(8, 5);
         assert_eq!(cold, 11_796);
         for _ in 0..8 {
-            cal.observe(8, 15_000);   // M=8 bucket (~15 ms)
-            cal.observe(48, 16_500);  // M=48 bucket (~16.5 ms -> very flat cost slope!)
+            cal.observe(8, 15_000, 256);   // M=8 bucket (~15 ms)
+            cal.observe(48, 16_500, 256);  // M=48 bucket (~16.5 ms -> very flat cost slope!)
         }
-        cal.observe(48, 400_000); // single huge jitter spike must be outlier-clamped
+        cal.observe(48, 400_000, 256);   // single huge jitter spike must be outlier-clamped
+        cal.observe(48, 120_000, 91_000); // long-context step must be ignored completely!
         let flat = cal.recommended_min_marginal_q16(8, 5);
         assert!(flat < cold && flat >= 4_096, "flat measured slope must lower marginal threshold (got {flat} vs {cold})");
+        // Realistic C=16 & C=32 slopes must stay near base_q16 (never starving drafts by +35%!)
+        for _ in 0..8 {
+            cal.observe(16, 14_500, 256);
+            cal.observe(96, 22_500, 256);
+            cal.observe(32, 16_500, 256);
+            cal.observe(192, 34_000, 256);
+        }
+        let c4_q16 = cal.recommended_min_marginal_q16(4, 5);
+        let c16_q16 = cal.recommended_min_marginal_q16(16, 5);
+        let c32_q16 = cal.recommended_min_marginal_q16(32, 5);
+        assert_eq!(c4_q16, 5_243, "C=4 must not be penalized by M<=16 FP4 -> M=17..32 MXFP8 regime jump");
+        assert!(c16_q16 <= 7_200, "C=16 prior-relative slope must not starve drafts (got {c16_q16})");
+        assert!(c32_q16 <= 7_200, "C=32 prior-relative slope must not starve drafts (got {c32_q16})");
     }
 }

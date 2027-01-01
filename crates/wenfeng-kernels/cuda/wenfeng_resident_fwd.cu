@@ -4447,13 +4447,14 @@ extern "C" int nr_engine_launch_segment_ag4(
         if (c->async_mhc) {
             cudaEventRecord(c->ev_mhc_done, c->mhc_stream);
         }
-        // Fork/Join #2 (L2, L8, L14, L20 for M <= 40):
+        // Fork/Join #2 (L2, L8, L14, L20 for M <= 64, strictly below cuBLASLt M-threshold):
         // Overlap CSA2 KV Compressor branch on copy_stream concurrently with wqa->wkv->q_norm->wqb->RoPE->kv_norm->swa_stage!
+        // For M > 64 (C=4 packed prefill, C=16/C=32 verify), stay on main stream so cuBLASLt BF16 TC runs uncontended!
         const int src_idx = nr_kv_source_for_layer(lid);
         const int ratio   = nr_compress_ratio_for_layer(lid);
         const bool need_idx_layer = (need_idx != 0) && !((need_idx == 4 || need_idx == 5) && ratio == 2);
         const int  eff_need_idx   = (need_idx == 4) ? 1 : ((need_idx == 5) ? 3 : need_idx);
-        const bool fork_comp = (c->seg_fork_join != 0) && (M <= 512) && nr_is_kv_source_layer(lid) && (L.comp_wkv != nullptr);
+        const bool fork_comp = (c->seg_fork_join != 0) && (M <= 64) && nr_is_kv_source_layer(lid) && (L.comp_wkv != nullptr);
         if (fork_comp) {
             cudaEventRecord(c->ev_sh_start, c->stream);
             cudaStreamWaitEvent(c->copy_stream, c->ev_sh_start, 0);
@@ -4570,11 +4571,11 @@ extern "C" int nr_engine_launch_segment_ag4(
             nr_launch_maybe_pdl(use_pdl, dim3(nr_quant_grid(M * 40)), dim3(256), 0, c->stream, nr_quant_bf16_to_mxfp8_f16_batch_kernel,
                 c->d_q_a, static_cast<__nv_fp8_e4m3*>(nullptr), static_cast<uint8_t*>(nullptr), c->d_qa_f16, M, 1280);
         }
-        // Fork/Join #3 (ALL 8 Indexer layers L2,8,14,20,24,28,32,36 for need_idx_layer && M <= 40):
+        // Fork/Join #3 (ALL 8 Indexer layers L2,8,14,20,24,28,32,36 for need_idx_layer && M <= 64):
         // Overlap Indexer (idx_wqb + 32-CTA idx_wproj + RoPE + Top-512) on copy_stream concurrently with wqb + RoPE + kv_norm!
-        // On L2/8/14/20, fork_comp already queued comp_write on copy_stream -> copy_stream waits for qnorm (ev_sh_start) then chains indexer!
+        // For M > 64, stay on main stream so cuBLASLt MXFP8 TC + 48-SM Grouped Indexer (M <= 256/512) run at peak speed!
         const bool fork_idx = (c->seg_fork_join != 0) && need_idx_layer
-            && nr_is_idx_source_layer(lid) && (L.idx_wqb_w != nullptr) && (M <= 512);
+            && nr_is_idx_source_layer(lid) && (L.idx_wqb_w != nullptr) && (M <= 64);
         if (fork_idx) {
             cudaEventRecord(c->ev_sh_start, c->stream);
             cudaStreamWaitEvent(c->copy_stream, c->ev_sh_start, 0);
@@ -4803,7 +4804,7 @@ extern "C" int nr_engine_launch_segment_ag4(
                 L.turbo_fp4 ? static_cast<uint8_t*>(nullptr) : c->d_o_sc,
                 M, c->rank * 16, lid, is_same_slot, 0);
             if (!L.turbo_fp4) attn_o_quant_fused = true;
-        } else if (M <= c->binv_max_m || (M <= 64 && src_idx >= 0)) {
+        } else if (M <= c->binv_max_m || (M <= 48 && src_idx >= 0)) {
             // Only PDL-chain split4 when no cross-stream fork_comp/fork_idx join just happened!
             const bool attn_pdl = use_pdl && !fork_comp && !fork_idx;
             nr_launch_maybe_pdl(attn_pdl, dim3(M, 8), dim3(256), 0, c->stream, ntc_swa_csa2_mqa16_tc_split4_sm121_kernel,
@@ -7672,10 +7673,21 @@ extern "C" int nr_engine_dspark_launch_full_multi_k(void* handle, int B, int blk
                 nr_launch_mxfp8_binv(c->copy_stream, false,
                     reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, D.sh_w2, D.sh_s2, c->d_sh_out_bf16, nullptr, M, kNH, kNMoeI, 0, kNMoeI, kNH, 0, 0, 0, 1);
             }
-        } else {
+        } else if (M <= 96) {
+            // M = 65..96 (e.g. C=16 D-Spark M=80): 2-wave fused M=16 SwiGLU eliminates BF16 DRAM roundtrip
             ntc_gemm_mxfp8_m16_sh_w1w3_swiglu_kernel<<<dim3(18, (M + 15) / 16), 128, 0, c->copy_stream>>>(
                 reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc,
                 D.sh_w1, D.sh_s1, D.sh_w3, D.sh_s3, c->d_sh_fp8, c->d_sh_sc, M);
+            ntc_gemm_mxfp8_sm121_kernel<<<dim3((kNH + 127) / 128, (M + 63) / 64, 1), 256, 0, c->copy_stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, D.sh_w2, D.sh_s2, c->d_sh_out_bf16, nullptr, M, kNH, kNMoeI, 0, kNMoeI, kNH, 0, 0, 0);
+        } else {
+            // M > 96 (C=32 D-Spark M=160..192): 64-row tile avoids 10..12x redundant weight re-reads!
+            ntc_gemm_mxfp8_sm121_kernel<<<dim3((kNMoeI + 127) / 128, (M + 63) / 64, 1), 256, 0, c->copy_stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, D.sh_w1, D.sh_s1, c->d_sh_g, nullptr, M, kNMoeI, kNH, 0, kNH, kNMoeI, 0, 0, 0);
+            ntc_gemm_mxfp8_sm121_kernel<<<dim3((kNMoeI + 127) / 128, (M + 63) / 64, 1), 256, 0, c->copy_stream>>>(
+                reinterpret_cast<const uint8_t*>(c->d_x_fp8), c->d_x_sc, D.sh_w3, D.sh_s3, c->d_sh_u, nullptr, M, kNMoeI, kNH, 0, kNH, kNMoeI, 0, 0, 0);
+            nr_shared_swiglu_batch_kernel<<<(M * kNMoeI + 255) / 256, 256, 0, c->copy_stream>>>(c->d_sh_g, c->d_sh_u, c->d_sh_act, M * kNMoeI);
+            nr_quant_bf16_to_mxfp8_f16_batch_kernel<<<nr_quant_grid(M * 18), 256, 0, c->copy_stream>>>(c->d_sh_act, c->d_sh_fp8, c->d_sh_sc, nullptr, M, kNMoeI);
             ntc_gemm_mxfp8_sm121_kernel<<<dim3((kNH + 127) / 128, (M + 63) / 64, 1), 256, 0, c->copy_stream>>>(
                 reinterpret_cast<const uint8_t*>(c->d_sh_fp8), c->d_sh_sc, D.sh_w2, D.sh_s2, c->d_sh_out_bf16, nullptr, M, kNH, kNMoeI, 0, kNMoeI, kNH, 0, 0, 0);
         }

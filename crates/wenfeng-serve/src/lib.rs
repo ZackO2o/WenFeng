@@ -6509,6 +6509,63 @@ fn timeout_head_is_prose(head: &str) -> bool {
             from += rel + key.len();
         }
     }
+    // Qualified default-policy statements (`default request timeout is 30s`,
+    // `default connect timeout: 5s`, `default retry limit is 3`, `default request limit: 20`,
+    // `default request retry limit: 3`, ...) are config documentation; events such as
+    // `default request timeout exceeded` stay real events (#257).
+    const QUALIFIER_WORDS: [&str; 15] = [
+        "request", "connect", "connection", "read", "write", "idle", "max", "response",
+        "socket", "http", "api", "rpc", "network", "retry", "retries",
+    ];
+    const POLICY_NOUNS: [&str; 13] = [
+        "timeout", "limit", "window", "delay", "interval", "backoff", "ttl", "cap", "budget",
+        "retry", "retries", "attempts", "count",
+    ];
+    let mut scan_q = sentence;
+    while let Some(pos) = scan_q.find("default ") {
+        let mut rest = scan_q[pos + "default ".len()..].trim_start();
+        let mut matched = false;
+        for _ in 0..4 {
+            let wlen = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            if wlen == 0 {
+                break;
+            }
+            let word = &rest[..wlen];
+            let after_word = rest[wlen..].trim_start();
+            if POLICY_NOUNS.contains(&word) {
+                let mut r = after_word;
+                if let Some(x) = r.strip_prefix(':').or_else(|| r.strip_prefix('=')) {
+                    r = x.trim_start();
+                } else {
+                    for sep in ["is ", "of ", "to ", "at "] {
+                        if let Some(x) = r.strip_prefix(sep) {
+                            r = x.trim_start();
+                            break;
+                        }
+                    }
+                }
+                if r.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                    matched = true;
+                    break;
+                }
+                // `retry`/`retries` may qualify another noun (`retry limit is 3`).
+                if QUALIFIER_WORDS.contains(&word) {
+                    rest = after_word;
+                    continue;
+                }
+                break;
+            }
+            if QUALIFIER_WORDS.contains(&word) {
+                rest = after_word;
+                continue;
+            }
+            break;
+        }
+        if matched {
+            return true;
+        }
+        scan_q = &scan_q[pos + "default ".len()..];
+    }
     let mut scan = sentence;
     while let Some(pos) = scan.find("default ") {
         let mut after = scan[pos + "default ".len()..].trim_start();
@@ -6520,7 +6577,23 @@ fn timeout_head_is_prose(head: &str) -> bool {
             let unit_rest = after[digits..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-');
             let unit_len = unit_rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
             let unit = &unit_rest[..unit_len];
-            let tail = unit_rest[unit_len..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-');
+            let mut tail = unit_rest[unit_len..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-');
+            for _ in 0..3 {
+                let stripped = [
+                    "request", "connect", "connection", "read", "write", "idle", "max",
+                    "response", "socket", "http", "api", "rpc", "network", "retry", "retries",
+                ]
+                .iter()
+                .find_map(|q| {
+                    tail.strip_prefix(q)
+                        .and_then(|r| r.strip_prefix(' ').or_else(|| r.strip_prefix('-')))
+                });
+                if let Some(rest) = stripped {
+                    tail = rest.trim_start();
+                } else {
+                    break;
+                }
+            }
             if matches!(
                 unit,
                 "ms" | "msec" | "msecs" | "millisecond" | "milliseconds"
@@ -7063,6 +7136,18 @@ fn is_gui_action_tool(tool_name: &str) -> bool {
     // `browser_download_file`, `browser_upload_file`, `browser_snapshot` stay GUI (#242/#252).
     let low = tr.to_ascii_lowercase();
     if let Some(rest) = low.strip_prefix("browser_").or_else(|| low.strip_prefix("browser-")) {
+        // GUI-specific nouns win over data-verb segments: `browser_get_screenshot`,
+        // `browser_read_image`, `browser_list_tabs`, `browser_export_pdf` take tab/screen/
+        // coordinate args, not API pagination (#258).
+        let has_gui_noun = rest.split(['_', '-']).any(|seg| {
+            matches!(
+                seg,
+                "screenshot" | "image" | "tabs" | "tab" | "window" | "windows" | "pdf" | "print"
+                    | "click" | "mouse" | "key" | "keyboard" | "press" | "type" | "fill"
+                    | "drag" | "hover" | "scroll" | "swipe" | "tap" | "upload" | "download"
+                    | "record" | "video"
+            )
+        });
         let is_data_verb = rest.split(['_', '-']).any(|seg| {
             matches!(
                 seg,
@@ -7071,7 +7156,7 @@ fn is_gui_action_tool(tool_name: &str) -> bool {
                     | "crawl" | "paginate" | "lookup" | "collect" | "export"
             )
         });
-        return !rest.is_empty() && !is_data_verb;
+        return !rest.is_empty() && (has_gui_noun || !is_data_verb);
     }
     low.split(['_', '-']).any(|seg| {
         matches!(
@@ -7183,22 +7268,23 @@ fn value_has_paging_key(val: &str) -> bool {
 /// `urlParams`/`searchParams`). Skips GUI/browser-automation tools and `cmd`/`command`/`target`/
 /// `selector`/`path`/`file` values so GUI args never mask p=2 GUI loop detection (#193-#243).
 fn has_paging_call_context(dsml: &str) -> bool {
-    const CONTAINER_VOCAB: [&str; 47] = [
+    const CONTAINER_VOCAB: [&str; 55] = [
         "url", "uri", "endpoint", "href", "link", "http", "api", "request", "req", "query",
         "qs", "search", "filter", "filters", "form", "body", "json", "data", "payload",
-        "payloads", "param", "params", "parameters", "arg", "args", "arguments", "kwargs",
-        "field", "fields", "input", "inputs", "options", "opts", "variables", "vars",
-        "string", "str", "map", "dict", "obj", "object", "raw", "post", "get", "extra",
-        "graphql", "gql",
+        "payloads", "param", "params", "parameter", "parameters", "arg", "args", "argument",
+        "arguments", "kwargs", "field", "fields", "input", "inputs", "option", "options",
+        "opts", "variable", "variables", "vars", "string", "str", "map", "dict", "obj",
+        "object", "raw", "post", "get", "extra", "graphql", "gql", "value", "values",
+        "content", "text",
     ];
     let is_core_container = |w: &str| {
         matches!(
             w,
             "url" | "uri" | "endpoint" | "href" | "link" | "api" | "request" | "req" | "query"
                 | "qs" | "search" | "filter" | "filters" | "form" | "body" | "json" | "data"
-                | "payload" | "payloads" | "param" | "params" | "parameters" | "arg" | "args"
-                | "arguments" | "kwargs" | "fields" | "input" | "inputs" | "options" | "opts"
-                | "variables" | "vars"
+                | "payload" | "payloads" | "param" | "params" | "parameter" | "parameters"
+                | "arg" | "args" | "argument" | "arguments" | "kwargs" | "fields" | "input"
+                | "inputs" | "option" | "options" | "opts" | "variable" | "variables" | "vars"
         )
     };
     // Structural container recognition: covers single-word containers (`params`, `body`, `args`,
@@ -20221,5 +20307,183 @@ mod tests {
         let anth_dsml = format_dsml_parsed_calls_with_ids(&calls, &[aid.to_string()]);
         assert!(anth_dsml.find("name=\"z_key\"").unwrap() < anth_dsml.find("name=\"a_key\"").unwrap());
         assert!(anth_dsml.contains(">a2<") && anth_dsml.contains(">b2<"));
+    }
+
+    #[test]
+    fn test_guard_container_singular_and_derived_vocab() {
+        // #256: singular parameter/argument/variable/option and value/content/text compounds.
+        for container in [
+            "queryParameter", "requestParameter", "bodyParameter", "formArgument",
+            "queryVariable", "queryOption", "parameterJson", "argumentJson", "variableJson",
+            "optionJson", "bodyContent", "requestContent", "inputText", "queryValues",
+            "bodyValues", "formValues", "dataValues", "parameter", "argument", "variable",
+            "option",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\">{{\"page\":2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "expected container scan: {container}");
+        }
+        for container in [
+            "requestParameters", "queryVariables", "bodyFields", "httpParams", "apiBody",
+            "postData", "gqlVariables", "queryParams", "inputParams", "argsJson",
+            "argumentsJson",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\">{{\"page\":2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "expected existing container scan: {container}");
+        }
+        for container in [
+            "metadata", "context", "config", "headers", "requestHeaders", "bodyMetadata",
+            "requestContext", "configOptions", "cmd", "path", "file", "target", "selector",
+            "value", "values", "content", "text", "responseBody",
+        ] {
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"{container}\">{{\"page\":2}}</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(!has_paging_call_context(&dsml), "container should stay unscanned: {container}");
+        }
+        // A p2 loop through a singular wrapper stays None.
+        let mut msgs = vec![ChatMessage::text("user", "Process the pages.")];
+        for page in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"fetch\"><｜DSML｜ parameter name=\"url\" string=\"true\">https://api.example.com/items</｜DSML｜ parameter><｜DSML｜ parameter name=\"queryParameter\" string=\"true\">{{\"page\":{page}}}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            msgs.push(a1);
+            msgs.push(ChatMessage::text("tool", format!("Page {page}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">assets\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            msgs.push(a2);
+            msgs.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::None);
+    }
+
+    #[test]
+    fn test_guard_qualified_default_policy_docs() {
+        // #257: subject-qualified default-policy statements are config documentation.
+        for doc in [
+            "timed out: default request timeout is 30s.",
+            "timed out: default connect timeout: 5s.",
+            "timed out: default connection timeout = 60s.",
+            "timed out: default idle timeout: 60s.",
+            "timed out: default read timeout = 10s.",
+            "timed out: default write timeout: 15s.",
+            "timed out: default 30s request timeout.",
+            "timed out: default 5s connect timeout.",
+            "timed out: default retry limit is 3.",
+            "timed out: default retry attempts: 3.",
+            "timed out: default request limit: 20.",
+            "timed out: default idle limit = 20.",
+            "timed out: default max timeout: 30s.",
+            "timed out: default request retry limit: 3.",
+            "timed out: default connect retry count is 3.",
+            // existing controls
+            "timed out: default timeout is 30s.",
+            "timed out: default timeout: 30s.",
+            "timed out: default value: 30s.",
+            "timed out: default 30 seconds timeout.",
+            "timed out: default 2-minute timeout.",
+            "timed out: default 500 milliseconds delay.",
+        ] {
+            assert_eq!(
+                classify_tool_feedback(doc),
+                (false, false, false),
+                "qualified default doc must stay neutral: {doc}"
+            );
+            assert!(timeout_head_is_prose(doc.lines().next().unwrap()), "doc misclassified: {doc}");
+        }
+        for ev in [
+            "timed out: default timeout exceeded",
+            "timed out: default request timeout exceeded",
+            "timed out: default connect timeout: connection refused",
+            "timed out: default gateway unreachable",
+            "timed out: retrying",
+        ] {
+            assert_eq!(classify_tool_feedback(ev), (false, true, true), "real timeout event must stay timed_out: {ev}");
+            assert!(!timeout_head_is_prose(ev.lines().next().unwrap()), "real timeout event misclassified as prose: {ev}");
+        }
+        // 6-turn doc read loop stays None for qualified docs; event loops still Break p1 c6.
+        for mid in [
+            "Timed out: default request timeout is 30s.",
+            "Timed out: default retry limit is 3.",
+            "Timed out: default 30s request timeout.",
+            "Timed out: default request retry limit: 3.",
+        ] {
+            let mut msgs = vec![ChatMessage::text("user", "Read the docs.")];
+            for k in 1..=6usize {
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                msgs.push(a);
+                msgs.push(ChatMessage::text("tool", format!("Config snapshot {k}\n{mid}\nStatus: OK")));
+            }
+            assert_eq!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::None, "doc loop must stay None: {mid}");
+        }
+        for mid in ["Timed out: default request timeout exceeded", "Timed out: retrying"] {
+            let mut msgs = vec![ChatMessage::text("user", "Read the docs.")];
+            for k in 1..=6usize {
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                msgs.push(a);
+                msgs.push(ChatMessage::text("tool", format!("Config snapshot {k}\n{mid}\nStatus: OK")));
+            }
+            assert!(
+                matches!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }),
+                "event loop must Break: {mid}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_guard_browser_gui_noun_override() {
+        // #258: GUI nouns (screenshot/image/tab/pdf/...) win over data-verb segments.
+        for tool in [
+            "browser_get_screenshot", "browser-get-screenshot", "browser_read_image",
+            "browser_list_tabs", "browser_export_pdf", "browser_download_file",
+            "browser_upload_file", "browser_snapshot", "browser_click",
+        ] {
+            assert!(is_gui_action_tool(tool), "expected GUI tool: {tool}");
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\">tab-1</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(!has_paging_call_context(&dsml), "GUI tool masked by page arg: {tool}");
+        }
+        for tool in [
+            "browser_get_page", "browser_scrape", "browser_get_text", "browser_get_html",
+            "browser_get_title", "browser_get_url", "browser_fetch", "browser_search",
+            "browser_query", "browser_api", "browser_request", "browser_graphql",
+            "browser_http", "browser_http_get", "browser_crawl", "browser_lookup",
+            "browser_collect", "browser_paginate",
+        ] {
+            assert!(!is_gui_action_tool(tool), "data tool misclassified as GUI: {tool}");
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\" string=\"false\">2</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "data tool paging arg masked: {tool}");
+        }
+        // A p2 GUI loop (screenshot with tab page id) still Breaks.
+        let mut msgs = vec![ChatMessage::text("user", "Check the screen pages.")];
+        for k in 1..=6usize {
+            let mut a1 = ChatMessage::text("assistant", "");
+            a1.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"browser_get_screenshot\"><｜DSML｜ parameter name=\"page\" string=\"true\">tab-{k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            msgs.push(a1);
+            msgs.push(ChatMessage::text("tool", format!("Page {k}: 1 item")));
+            let mut a2 = ChatMessage::text("assistant", "");
+            a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">assets\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+            msgs.push(a2);
+            msgs.push(ChatMessage::text("tool", "Image loaded"));
+        }
+        assert!(
+            matches!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }),
+            "screenshot GUI loop must Break"
+        );
     }
 }
