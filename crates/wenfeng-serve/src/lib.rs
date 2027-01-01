@@ -7136,19 +7136,26 @@ fn is_gui_action_tool(tool_name: &str) -> bool {
     // `browser_download_file`, `browser_upload_file`, `browser_snapshot` stay GUI (#242/#252).
     let low = tr.to_ascii_lowercase();
     if let Some(rest) = low.strip_prefix("browser_").or_else(|| low.strip_prefix("browser-")) {
-        // GUI-specific nouns win over data-verb segments: `browser_get_screenshot`,
-        // `browser_read_image`, `browser_list_tabs`, `browser_export_pdf` take tab/screen/
-        // coordinate args, not API pagination (#258).
-        let has_gui_noun = rest.split(['_', '-']).any(|seg| {
-            matches!(
-                seg,
-                "screenshot" | "image" | "tabs" | "tab" | "window" | "windows" | "pdf" | "print"
-                    | "click" | "mouse" | "key" | "keyboard" | "press" | "type" | "fill"
-                    | "drag" | "hover" | "scroll" | "swipe" | "tap" | "upload" | "download"
-                    | "record" | "video"
-            )
-        });
-        let is_data_verb = rest.split(['_', '-']).any(|seg| {
+        // A GUI noun only overrides a data verb when it is the final action segment and a GUI
+        // action verb precedes it: `get_screenshot`/`read_image`/`list_tabs`/`export_pdf` are
+        // GUI, while `fetch_image`/`extract_image`/`scrape_pdf`/`get_window_data`/`get_tab_info`
+        // remain data tools (#258/#265).
+        const GUI_NOUNS: [&str; 24] = [
+            "screenshot", "image", "tabs", "tab", "window", "windows", "pdf", "print", "click",
+            "mouse", "key", "keyboard", "press", "type", "fill", "drag", "hover", "scroll",
+            "swipe", "tap", "upload", "download", "record", "video",
+        ];
+        const GUI_VERBS: [&str; 24] = [
+            "get", "read", "take", "capture", "list", "export", "print", "click", "press",
+            "type", "fill", "drag", "hover", "scroll", "swipe", "tap", "upload", "record",
+            "video", "open", "close", "switch", "navigate", "wait",
+        ];
+        let segs: Vec<&str> = rest.split(['_', '-']).collect();
+        let last = segs.last().copied().unwrap_or("");
+        let last_is_gui_noun = GUI_NOUNS.contains(&last);
+        let has_gui_noun = last_is_gui_noun
+            && (segs.len() == 1 || segs[..segs.len() - 1].iter().any(|s| GUI_VERBS.contains(s)));
+        let is_data_verb = segs.iter().any(|&seg| {
             matches!(
                 seg,
                 "fetch" | "search" | "query" | "api" | "request" | "graphql"
@@ -20485,5 +20492,57 @@ mod tests {
             matches!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }),
             "screenshot GUI loop must Break"
         );
+    }
+
+    #[test]
+    fn test_guard_browser_gui_noun_narrowing() {
+        // #265: GUI noun only overrides data verbs when it is the final action with a GUI verb.
+        for tool in [
+            "browser_get_screenshot", "browser-take-screenshot", "browser_capture_screenshot",
+            "browser_read_image", "browser_list_tabs", "browser_list_windows", "browser_export_pdf",
+            "browser_get_page_screenshot", "browser_screenshot", "browser_click",
+            "browser_download_file", "browser_upload_file", "browser_snapshot",
+        ] {
+            assert!(is_gui_action_tool(tool), "expected GUI tool: {tool}");
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\">tab-1</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(!has_paging_call_context(&dsml), "GUI tool masked by page arg: {tool}");
+        }
+        for tool in [
+            "browser_fetch_image", "browser_extract_image", "browser_scrape_pdf",
+            "browser_get_window_data", "browser_get_tab_info", "browser_get_page",
+            "browser_list_pages", "browser_get_text", "browser_get_html", "browser_get_title",
+            "browser_get_url", "browser_scrape", "browser_fetch", "browser_search",
+            "browser_query", "browser_api", "browser_request", "browser_graphql", "browser_http",
+            "browser_crawl", "browser_lookup", "browser_collect", "browser_paginate",
+        ] {
+            assert!(!is_gui_action_tool(tool), "data tool misclassified as GUI: {tool}");
+            let dsml = format!(
+                "<｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\" string=\"false\">2</｜DSML｜ parameter></｜DSML｜ invoke>"
+            );
+            assert!(has_paging_call_context(&dsml), "data tool paging arg masked: {tool}");
+        }
+        for (tool, expect_none) in [("browser_fetch_image", true), ("browser_get_screenshot", false)] {
+            let mut msgs = vec![ChatMessage::text("user", "Check the screen pages.")];
+            for k in 1..=6usize {
+                let mut a1 = ChatMessage::text("assistant", "");
+                a1.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"page\" string=\"true\">tab-{k}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                msgs.push(a1);
+                msgs.push(ChatMessage::text("tool", format!("Page {k}: 1 item")));
+                let mut a2 = ChatMessage::text("assistant", "");
+                a2.dsml_calls = Some("<｜DSML｜ calls><｜DSML｜ invoke name=\"read_image\"><｜DSML｜ parameter name=\"path\" string=\"true\">HyattToken\\runtime\\logo.png</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into());
+                msgs.push(a2);
+                msgs.push(ChatMessage::text("tool", "Image loaded"));
+            }
+            let action = detect_cross_turn_tool_loop(&msgs);
+            if expect_none {
+                assert_eq!(action, CrossTurnLoopAction::None, "data loop must stay None: {tool}");
+            } else {
+                assert!(matches!(action, CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }), "GUI loop must Break: {tool}");
+            }
+        }
     }
 }
