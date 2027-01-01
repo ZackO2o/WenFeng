@@ -6513,10 +6513,6 @@ fn timeout_head_is_prose(head: &str) -> bool {
     // `default connect timeout: 5s`, `default retry limit is 3`, `default request limit: 20`,
     // `default request retry limit: 3`, ...) are config documentation; events such as
     // `default request timeout exceeded` stay real events (#257).
-    const QUALIFIER_WORDS: [&str; 15] = [
-        "request", "connect", "connection", "read", "write", "idle", "max", "response",
-        "socket", "http", "api", "rpc", "network", "retry", "retries",
-    ];
     const POLICY_NOUNS: [&str; 13] = [
         "timeout", "limit", "window", "delay", "interval", "backoff", "ttl", "cap", "budget",
         "retry", "retries", "attempts", "count",
@@ -6525,13 +6521,18 @@ fn timeout_head_is_prose(head: &str) -> bool {
     while let Some(pos) = scan_q.find("default ") {
         let mut rest = scan_q[pos + "default ".len()..].trim_start();
         let mut matched = false;
-        for _ in 0..4 {
+        // Up to three subject words (e.g. `maximum timeout`, `connection pool timeout`,
+        // `per-request timeout`, `socket read timeout`) may precede the policy noun.
+        for _ in 0..3 {
             let wlen = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
             if wlen == 0 {
                 break;
             }
             let word = &rest[..wlen];
-            let after_word = rest[wlen..].trim_start();
+            let mut after_word = rest[wlen..].trim_start();
+            if let Some(x) = after_word.strip_prefix('-') {
+                after_word = x.trim_start();
+            }
             if POLICY_NOUNS.contains(&word) {
                 let mut r = after_word;
                 if let Some(x) = r.strip_prefix(':').or_else(|| r.strip_prefix('=')) {
@@ -6549,17 +6550,13 @@ fn timeout_head_is_prose(head: &str) -> bool {
                     break;
                 }
                 // `retry`/`retries` may qualify another noun (`retry limit is 3`).
-                if QUALIFIER_WORDS.contains(&word) {
+                if matches!(word, "retry" | "retries") {
                     rest = after_word;
                     continue;
                 }
                 break;
             }
-            if QUALIFIER_WORDS.contains(&word) {
-                rest = after_word;
-                continue;
-            }
-            break;
+            rest = after_word;
         }
         if matched {
             return true;
@@ -6578,21 +6575,23 @@ fn timeout_head_is_prose(head: &str) -> bool {
             let unit_len = unit_rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
             let unit = &unit_rest[..unit_len];
             let mut tail = unit_rest[unit_len..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-');
+            let mut tail_hit = false;
             for _ in 0..3 {
-                let stripped = [
-                    "request", "connect", "connection", "read", "write", "idle", "max",
-                    "response", "socket", "http", "api", "rpc", "network", "retry", "retries",
+                if [
+                    "timeout", "limit", "window", "delay", "interval", "backoff", "ttl",
+                    "cap", "budget", "retry", "retries",
                 ]
                 .iter()
-                .find_map(|q| {
-                    tail.strip_prefix(q)
-                        .and_then(|r| r.strip_prefix(' ').or_else(|| r.strip_prefix('-')))
-                });
-                if let Some(rest) = stripped {
-                    tail = rest.trim_start();
-                } else {
+                .any(|noun| tail.starts_with(noun))
+                {
+                    tail_hit = true;
                     break;
                 }
+                let wlen = tail.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+                if wlen == 0 {
+                    break;
+                }
+                tail = tail[wlen..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-');
             }
             if matches!(
                 unit,
@@ -6601,12 +6600,7 @@ fn timeout_head_is_prose(head: &str) -> bool {
                     | "m" | "min" | "mins" | "minute" | "minutes"
                     | "h" | "hr" | "hrs" | "hour" | "hours"
                     | "attempt" | "attempts" | "retry" | "retries" | "item" | "items"
-            ) && [
-                "timeout", "limit", "window", "delay", "interval", "backoff", "ttl",
-                "cap", "budget", "retry", "retries",
-            ]
-            .iter()
-            .any(|noun| tail.starts_with(noun))
+            ) && tail_hit
             {
                 return true;
             }
@@ -20485,5 +20479,86 @@ mod tests {
             matches!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }),
             "screenshot GUI loop must Break"
         );
+    }
+
+    #[test]
+    fn test_guard_qualified_default_policy_subjects() {
+        // #263: subject-qualified default-policy docs (maximum/per-request/upstream/keepalive/...).
+        for doc in [
+            "timed out: default maximum timeout is 30s.",
+            "timed out: default minimum timeout is 5s.",
+            "timed out: default per-request timeout is 30s.",
+            "timed out: default per request timeout is 30s.",
+            "timed out: default upstream timeout is 5s.",
+            "timed out: default downstream timeout is 5s.",
+            "timed out: default server timeout is 30s.",
+            "timed out: default client timeout is 30s.",
+            "timed out: default keepalive timeout is 30s.",
+            "timed out: default handshake timeout is 5s.",
+            "timed out: default proxy timeout is 30s.",
+            "timed out: default gateway timeout is 5s.",
+            "timed out: default dns timeout is 5s.",
+            "timed out: default tls timeout is 5s.",
+            "timed out: default 30s keepalive timeout.",
+            "timed out: default 5s handshake timeout.",
+            "timed out: default 30s server timeout.",
+            "timed out: default 30s upstream timeout.",
+            "timed out: default 5s client timeout.",
+            "timed out: default connection pool timeout is 30s.",
+            "timed out: default minimum retry interval is 1s.",
+            "timed out: default socket read timeout is 5s.",
+            "timed out: default connect retry count is 3.",
+            "timed out: default request retry limit: 3.",
+            "timed out: default retry limit is 3.",
+            "timed out: default timeout is 30s.",
+            "timed out: default timeout: 30s.",
+            "timed out: default value: 30s.",
+        ] {
+            assert_eq!(classify_tool_feedback(doc), (false, false, false), "doc must stay neutral: {doc}");
+            assert!(timeout_head_is_prose(doc.lines().next().unwrap()), "doc misclassified: {doc}");
+        }
+        for ev in [
+            "timed out: default timeout exceeded",
+            "timed out: default request timeout exceeded",
+            "timed out: default connect timeout: connection refused",
+            "timed out: default gateway unreachable",
+            "timed out: default gateway unreachable after timeout 30s",
+            "timed out: default request failed with timeout 30s",
+            "timed out: retrying",
+        ] {
+            assert_eq!(classify_tool_feedback(ev), (false, true, true), "real timeout event must stay timed_out: {ev}");
+            assert!(!timeout_head_is_prose(ev.lines().next().unwrap()), "real event misclassified as prose: {ev}");
+        }
+        for mid in [
+            "Timed out: default maximum timeout is 30s.",
+            "Timed out: default connection pool timeout is 30s.",
+            "Timed out: default 30s keepalive timeout.",
+        ] {
+            let mut msgs = vec![ChatMessage::text("user", "Read the docs.")];
+            for k in 1..=6usize {
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                msgs.push(a);
+                msgs.push(ChatMessage::text("tool", format!("Config snapshot {k}\n{mid}\nStatus: OK")));
+            }
+            assert_eq!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::None, "doc loop must stay None: {mid}");
+        }
+        for mid in ["Timed out: default request timeout exceeded", "Timed out: retrying"] {
+            let mut msgs = vec![ChatMessage::text("user", "Read the docs.")];
+            for k in 1..=6usize {
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                msgs.push(a);
+                msgs.push(ChatMessage::text("tool", format!("Config snapshot {k}\n{mid}\nStatus: OK")));
+            }
+            assert!(
+                matches!(detect_cross_turn_tool_loop(&msgs), CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }),
+                "event loop must Break: {mid}"
+            );
+        }
     }
 }
