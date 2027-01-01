@@ -8486,13 +8486,77 @@ fn apply_cross_turn_tool_loop_guard(
     action
 }
 
-/// Checks whether the most recent task/todo/plan tool call in `messages` still has
-/// `in_progress`, `pending`, or `todo` items remaining.
+const TASK_TOOLS: &[&str] = &[
+    "todo_write", "todowrite", "write_todos", "update_plan", "update_steps",
+    "task_write", "manage_tasks", "set_todos", "update_todo_list", "task_list",
+];
+
+/// Base tool name (strips an optional `namespace.` prefix) lowercased for whitelist matching.
+fn task_tool_base_name(name: &str) -> String {
+    name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase()
+}
+
+/// Read-only task listings never establish task state: skipping them keeps an earlier
+/// unfinished `todo_write` visible instead of silently masking it.
+fn task_tool_is_read_only_list(base: &str) -> bool {
+    base == "task_list"
+}
+
+/// Legacy keyword fallback for non-standard arguments / malformed DSML (`string="true"`
+/// task payloads, custom schemas that still embed the usual status words).
+fn task_tool_raw_has_unfinished(low: &str) -> bool {
+    low.contains("in_progress")
+        || low.contains("\"pending\"")
+        || low.contains("'pending'")
+        || low.contains("\"status\":\"todo\"")
+        || low.contains("\"status\": \"todo\"")
+        || low.contains("进行中")
+        || low.contains("待处理")
+}
+
+/// Inspects only structured `status` **field values** (recursively) in task-tool arguments.
+/// Returns `Some(true)` if any status is unfinished, `Some(false)` if status fields exist but
+/// all are finished, and `None` if the arguments carry no status fields at all.
+fn task_tool_status_summary(args_json: &str) -> Option<bool> {
+    fn walk(v: &JsonVal, saw_status: &mut bool, unfinished: &mut bool) {
+        match v {
+            JsonVal::Obj(map) => {
+                for (k, val) in map.iter() {
+                    if k.eq_ignore_ascii_case("status") {
+                        if let Some(s) = val.as_str() {
+                            *saw_status = true;
+                            if matches!(
+                                s.to_ascii_lowercase().as_str(),
+                                "pending" | "in_progress" | "todo" | "进行中" | "待处理"
+                            ) {
+                                *unfinished = true;
+                            }
+                        }
+                    }
+                    walk(val, saw_status, unfinished);
+                }
+            }
+            JsonVal::Arr(arr) => {
+                for val in arr {
+                    walk(val, saw_status, unfinished);
+                }
+            }
+            _ => {}
+        }
+    }
+    let parsed = parse_json(args_json).ok()?;
+    let mut saw_status = false;
+    let mut unfinished = false;
+    walk(&parsed, &mut saw_status, &mut unfinished);
+    saw_status.then_some(unfinished)
+}
+
+/// Checks whether the most recent task/todo/plan **status update** in `messages` still has
+/// `in_progress`, `pending`, or `todo` items remaining. Only structured `status` field values
+/// count (completed task content mentioning `in_progress` / `进行中` / `待处理` must not look
+/// unfinished), and read-only `task_list` calls are skipped so they never mask an earlier
+/// unfinished update.
 fn has_unfinished_task_list(messages: &[ChatMessage]) -> bool {
-    const TASK_TOOLS: &[&str] = &[
-        "todo_write", "todowrite", "write_todos", "update_plan", "update_steps",
-        "task_write", "manage_tasks", "set_todos", "update_todo_list", "task_list",
-    ];
     for m in messages.iter().rev() {
         if m.role != "assistant" {
             continue;
@@ -8500,20 +8564,38 @@ fn has_unfinished_task_list(messages: &[ChatMessage]) -> bool {
         let Some(ref calls) = m.dsml_calls else {
             continue;
         };
-        let low = calls.to_ascii_lowercase();
-        let is_task_tool = TASK_TOOLS.iter().any(|t| {
-            low.contains(&format!("name=\"{t}\"")) || low.contains(&format!("name='{t}'"))
-        });
-        if !is_task_tool {
+        let Some(parsed) = parse_model_tool_calls(calls, &[]) else {
+            // Malformed / legacy task DSML: keep the old keyword fallback.
+            let low = calls.to_ascii_lowercase();
+            let is_task_tool = TASK_TOOLS.iter().any(|t| {
+                low.contains(&format!("name=\"{t}\"")) || low.contains(&format!("name='{t}'"))
+            });
+            if is_task_tool {
+                return task_tool_raw_has_unfinished(&low);
+            }
+            continue;
+        };
+        let mut saw_list_only = false;
+        for call in &parsed.calls {
+            let base = task_tool_base_name(&call.name);
+            if !TASK_TOOLS.contains(&base.as_str()) {
+                continue;
+            }
+            if task_tool_is_read_only_list(&base) {
+                saw_list_only = true;
+                continue;
+            }
+            if let Some(unfinished) = task_tool_status_summary(&call.arguments_json) {
+                return unfinished;
+            }
+            // Task-writing call whose arguments carry no recognizable status fields: preserve the
+            // legacy keyword behavior for this call rather than fall through to older turns.
+            return task_tool_raw_has_unfinished(&calls.to_ascii_lowercase());
+        }
+        if saw_list_only {
+            // Only read-only listings in this message: keep scanning older task updates.
             continue;
         }
-        return low.contains("in_progress")
-            || low.contains("\"pending\"")
-            || low.contains("'pending'")
-            || low.contains("\"status\":\"todo\"")
-            || low.contains("\"status\": \"todo\"")
-            || low.contains("进行中")
-            || low.contains("待处理");
     }
     false
 }
@@ -21058,5 +21140,77 @@ mod tests {
                 assert!(matches!(action, CrossTurnLoopAction::Break { period: 2, cycles: 6, .. }), "GUI loop must Break: {tool}");
             }
         }
+    }
+
+    #[test]
+    fn test_guard_task_list_status_fields_and_readonly_list() {
+        let todo_dsml = |rows: &str| {
+            let mut m = ChatMessage::text("assistant", "");
+            m.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"todo_write\"><｜DSML｜ parameter name=\"todos\">{rows}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            m
+        };
+        let list_dsml = |args: &str| {
+            let mut m = ChatMessage::text("assistant", "");
+            m.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"task_list\"><｜DSML｜ parameter name=\"filter\" string=\"true\">{args}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            m
+        };
+        // 1. Completed task CONTENT mentioning in_progress / 进行中 / 待处理 is NOT unfinished.
+        for content in ["确认 in_progress 队列已清空", "复查进行中工单", "清理待处理队列"] {
+            let rows = format!(
+                "[{{\"id\":\"1\",\"status\":\"completed\",\"content\":\"{content}\"}},{{\"id\":\"2\",\"status\":\"completed\",\"content\":\"上传源码\"}}]"
+            );
+            let msgs = vec![
+                ChatMessage::text("user", "部署并验收"),
+                todo_dsml(&rows),
+                ChatMessage::text("tool", "Todo updated"),
+            ];
+            assert!(!has_unfinished_task_list(&msgs), "completed content must not count: {content}");
+            assert!(!should_continue_premature_handoff(
+                &msgs,
+                "部署与真实采集均已验收通过，服务已在 8080 端口正常运行。"
+            ));
+        }
+        // 2. Real pending/in_progress status fields still trigger.
+        let pending_rows = "[{\"id\":\"1\",\"status\":\"in_progress\",\"content\":\"完成环境\"},{\"id\":\"2\",\"status\":\"pending\",\"content\":\"上传源码\"}]";
+        let mut msgs = vec![
+            ChatMessage::text("user", "继续完成全部任务"),
+            todo_dsml(pending_rows),
+            ChatMessage::text("tool", "Todo updated"),
+        ];
+        assert!(has_unfinished_task_list(&msgs));
+        // 3. A later read-only task_list must NOT mask the earlier unfinished todo_write.
+        msgs.push(list_dsml("all"));
+        msgs.push(ChatMessage::text("tool", "3 tasks: 2 pending, 1 in_progress"));
+        assert!(has_unfinished_task_list(&msgs), "read-only task_list must not mask pending todo");
+        assert!(should_continue_premature_handoff(
+            &msgs,
+            "当前状态：依赖安装遇到阻塞，正在排查 Python 环境与 pip 缺失原因。"
+        ));
+        // 4. task_list carrying a `pending` filter is still read-only (must not decide state).
+        let mut filter_only = vec![
+            ChatMessage::text("user", "check tasks"),
+            list_dsml("pending"),
+            ChatMessage::text("tool", "2 pending"),
+        ];
+        assert!(!has_unfinished_task_list(&filter_only));
+        // 5. Latest completed update after an older pending update wins.
+        filter_only.push(todo_dsml("[{\"id\":\"1\",\"status\":\"completed\",\"content\":\"完成环境\"}]"));
+        filter_only.push(ChatMessage::text("tool", "Todo updated"));
+        assert!(!has_unfinished_task_list(&filter_only));
+        // 6. Empty todo_write clears an older pending list.
+        let mut cleared = vec![
+            ChatMessage::text("user", "clear tasks"),
+            todo_dsml(pending_rows),
+            ChatMessage::text("tool", "Todo updated"),
+            todo_dsml("[]"),
+            ChatMessage::text("tool", "Todo updated"),
+        ];
+        assert!(!has_unfinished_task_list(&cleared));
+        cleared.push(list_dsml("all"));
+        assert!(!has_unfinished_task_list(&cleared));
     }
 }
