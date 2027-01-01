@@ -6345,14 +6345,22 @@ fn timeout_head_is_prose(head: &str) -> bool {
     if DOC_CUES.iter().any(|cue| sentence.contains(cue)) {
         return true;
     }
-    // Numeric default-policy statements (`default timeout 30s`, `default limit 20 items`,
-    // `default 30s timeout`) are config documentation; operational phrases like
-    // `default timeout exceeded` or `default gateway unreachable` stay real events (#241).
-    for prefix in ["default timeout ", "default limit ", "default retry "] {
-        if let Some(rest) = sentence.split(prefix).nth(1) {
-            if rest.trim_start().as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+    // Numeric default-policy statements (`default timeout 30s`, `default timeout: 30s`,
+    // `default timeout = 30s`, `default 30 seconds timeout`, `default limit 20 items`,
+    // `default value: 30s`) are config documentation; operational phrases like
+    // `default timeout exceeded` or `default gateway unreachable` stay real events (#241/#251).
+    for key in ["default timeout", "default limit", "default retry", "default value"] {
+        let mut from = 0usize;
+        while let Some(rel) = sentence[from..].find(key) {
+            let pos = from + rel;
+            let rest = sentence[pos + key.len()..]
+                .trim_start()
+                .trim_start_matches(|c: char| c == ':' || c == '=')
+                .trim_start();
+            if rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
                 return true;
             }
+            from = pos + key.len();
         }
     }
     let mut scan = sentence;
@@ -6360,12 +6368,16 @@ fn timeout_head_is_prose(head: &str) -> bool {
         let after = scan[pos + "default ".len()..].trim_start();
         let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 {
-            let unit_rest = &after[digits..];
+            let unit_rest = after[digits..].trim_start();
             let unit_len = unit_rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
             let unit = &unit_rest[..unit_len];
             let tail = unit_rest[unit_len..].trim_start();
-            if matches!(unit, "ms" | "s" | "sec" | "secs" | "m" | "min" | "mins" | "h" | "hr")
-                && (tail.starts_with("timeout") || tail.starts_with("limit") || tail.starts_with("window"))
+            if matches!(
+                unit,
+                "ms" | "s" | "sec" | "secs" | "m" | "min" | "mins" | "h" | "hr"
+                    | "second" | "seconds" | "minute" | "minutes" | "hour" | "hours"
+                    | "millisecond" | "milliseconds"
+            ) && (tail.starts_with("timeout") || tail.starts_with("limit") || tail.starts_with("window"))
             {
                 return true;
             }
@@ -19584,6 +19596,70 @@ mod tests {
         }
         for non_gui in ["browser_fetch", "browser_search", "browser_query", "browser_api", "browser_request"] {
             assert!(!is_gui_action_tool(non_gui), "data tool misclassified as GUI: {non_gui}");
+        }
+    }
+
+    #[test]
+    fn test_guard_numeric_default_syntax() {
+        // #251: numeric default-policy documentation with `:`/`=` separators or spelled-out time
+        // units stays prose; operational timeout events must stay real events.
+        for doc in [
+            "Config snapshot 1\nTimed out: default timeout: 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default timeout = 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default 30 seconds timeout.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default 60 seconds limit.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default value: 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default limit: 20 items.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default retry: 3 attempts.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default timeout 30 seconds.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default timeout is 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default timeout 30s.\nStatus: OK",
+            "Config snapshot 1\nTimed out: default 30s timeout.\nStatus: OK",
+        ] {
+            assert_eq!(
+                classify_tool_feedback(doc),
+                (false, false, false),
+                "numeric default doc must stay neutral: {doc}"
+            );
+            assert!(timeout_head_is_prose(doc.lines().nth(1).unwrap()), "numeric default doc misclassified: {doc}");
+        }
+        for ev in [
+            "Config snapshot 1\nTimed out: default timeout exceeded\nStatus: OK",
+            "Config snapshot 1\nTimed out: default gateway unreachable\nStatus: OK",
+            "Config snapshot 1\nTimed out: retrying\nStatus: OK",
+        ] {
+            assert_eq!(classify_tool_feedback(ev), (false, true, true), "real timeout event must stay timed_out: {ev}");
+            assert!(!timeout_head_is_prose(ev.lines().nth(1).unwrap()), "real timeout event misclassified as prose: {ev}");
+        }
+        // 6-turn doc read loop: numeric default docs -> None; real timeout events -> Break p1 c6.
+        for (mid, expect_break) in [
+            ("Timed out: default timeout: 30s.", false),
+            ("Timed out: default timeout = 30s.", false),
+            ("Timed out: default 30 seconds timeout.", false),
+            ("Timed out: default 60 seconds limit.", false),
+            ("Timed out: default value: 30s.", false),
+            ("Timed out: default limit: 20 items.", false),
+            ("Timed out: default retry: 3 attempts.", false),
+            ("Timed out: retrying", true),
+        ] {
+            let mut msgs = vec![ChatMessage::text("user", "Read the docs.")];
+            for k in 1..=6usize {
+                let mut a = ChatMessage::text("assistant", "");
+                a.dsml_calls = Some(format!(
+                    "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">doc-{k}.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+                ));
+                msgs.push(a);
+                msgs.push(ChatMessage::text("tool", format!("Config snapshot {k}\n{mid}\nStatus: OK")));
+            }
+            let action = detect_cross_turn_tool_loop(&msgs);
+            if expect_break {
+                assert!(
+                    matches!(action, CrossTurnLoopAction::Break { period: 1, cycles: 6, .. }),
+                    "event loop must Break: {mid} -> {action:?}"
+                );
+            } else {
+                assert_eq!(action, CrossTurnLoopAction::None, "doc loop must stay None: {mid} -> {action:?}");
+            }
         }
     }
 }
