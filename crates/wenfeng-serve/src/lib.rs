@@ -11031,7 +11031,20 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
         let mut stop_flt = StopFilter::new(&params.stop);
         let mut hit_stop = false;
         let mut in_think = params.thinking;
-        let (comp_toks, aborted) = run_generation(
+        let cont_eligible = has_tools
+            && !params.json_strict
+            && params.loop_guard
+            && vision_images.is_empty()
+            && state.gpu_tx.is_some()
+            && !matches!(&loop_action, CrossTurnLoopAction::Break { .. })
+            && messages
+                .iter()
+                .rev()
+                .find(|m| m.role != "system")
+                .is_some_and(|m| m.role == "tool");
+        let saved_prompt_ids = if cont_eligible { prompt_ids.clone() } else { Vec::new() };
+        let mut gen_toks_buf: Vec<i32> = if cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
+        let (mut comp_toks, aborted) = run_generation(
             stream,
             state,
             lease,
@@ -11042,6 +11055,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             false,
             &valid_tool_names,
             |tok| {
+                if cont_eligible && tok != TOKEN_EOS {
+                    gen_toks_buf.push(tok);
+                }
                 if tok == TOKEN_THINK_END {
                     if in_think {
                         think_text.push_str(&think_dec.finish());
@@ -11158,6 +11174,28 @@ fn handle_anthropic_messages(stream: &mut TcpStream, state: &AppState, body: &st
             }
             if !out_text.is_empty() || all_calls.is_empty() {
                 blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(&out_text)));
+            }
+        }
+        if all_calls.is_empty()
+            && cont_eligible
+            && !hit_stop
+            && !hit_length
+            && comp_toks < params.max_tokens
+            && should_continue_premature_handoff(&messages, &out_text)
+        {
+            if let Some((rec_calls, extra_toks)) = try_recover_premature_handoff_tool_calls(
+                state,
+                plugin,
+                &saved_prompt_ids,
+                &gen_toks_buf,
+                &params,
+                comp_toks,
+                sys_prefix_split_pos,
+                &valid_tool_names,
+                &msg_id,
+            ) {
+                comp_toks = comp_toks.saturating_add(extra_toks);
+                all_calls.extend(rec_calls);
             }
         }
         for (idx, c) in all_calls.iter().enumerate() {
@@ -11479,7 +11517,7 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
     apply_opt_in_context_guard(&val, &mut messages);
-    apply_cross_turn_tool_loop_guard(&mut messages, &mut has_tools, &mut params, &state.sched.metrics);
+    let loop_action = apply_cross_turn_tool_loop_guard(&mut messages, &mut has_tools, &mut params, &state.sched.metrics);
     let resp_id = next_unique_id("resp_wenfeng");
     let item_id = next_unique_id("msg_resp");
     let call_prefix = next_unique_id("fc_wenfeng");
@@ -11647,6 +11685,18 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         }
     };
     let cached_toks = lease.prefix_match.matched_tokens;
+    let cont_eligible = has_tools
+        && !params.json_strict
+        && params.loop_guard
+        && vision_images.is_empty()
+        && state.gpu_tx.is_some()
+        && !matches!(&loop_action, CrossTurnLoopAction::Break { .. })
+        && messages
+            .iter()
+            .rev()
+            .find(|m| m.role != "system")
+            .is_some_and(|m| m.role == "tool");
+    let saved_prompt_ids = if cont_eligible { prompt_ids.clone() } else { Vec::new() };
 
     if is_stream {
         let seq_no = std::cell::Cell::new(pre_seq_no);
@@ -11870,7 +11920,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             true
         };
 
-        let (comp_toks, aborted) = run_generation_with_idle(
+        let mut gen_toks_buf: Vec<i32> = if cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
+        let (mut comp_toks, aborted) = run_generation_with_idle(
             state,
             lease,
             prompt_ids,
@@ -11880,6 +11931,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             false,
             &valid_tool_names,
             |tok| {
+                if cont_eligible && tok != TOKEN_EOS {
+                    gen_toks_buf.push(tok);
+                }
                 if tok == TOKEN_THINK_END {
                     if !in_think {
                         return true;
@@ -12179,6 +12233,35 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
             state.sched.metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        if wire_ok
+            && cont_eligible
+            && emitted_calls.is_empty()
+            && !hit_stop
+            && comp_toks < params.max_tokens
+            && should_continue_premature_handoff(&messages, &full_text)
+        {
+            if let Some((rec_calls, extra_toks)) = try_recover_premature_handoff_tool_calls(
+                state,
+                plugin,
+                &saved_prompt_ids,
+                &gen_toks_buf,
+                &params,
+                comp_toks,
+                sys_prefix_split_pos,
+                &valid_tool_names,
+                &resp_id,
+            ) {
+                comp_toks = comp_toks.saturating_add(extra_toks);
+                wire_ok = emit_resp_calls(
+                    stream,
+                    rec_calls,
+                    &mut tool_parser.next_call_idx,
+                    &mut next_output_idx,
+                    &seq_no,
+                    &mut emitted_calls,
+                );
+            }
+        }
         if wire_ok && (msg_output_idx.is_some() || emitted_calls.is_empty()) {
             let midx = ensure_msg_idx(&mut msg_output_idx, &mut next_output_idx, &seq_no, stream, &mut wire_ok);
             let s_tdn = next_seq(&seq_no);
@@ -12287,7 +12370,8 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     let mut stop_flt = StopFilter::new(&params.stop);
     let mut hit_stop = false;
     let mut in_think = params.thinking;
-    let (comp_toks, aborted) = run_generation(
+    let mut gen_toks_buf: Vec<i32> = if cont_eligible { Vec::with_capacity(256) } else { Vec::new() };
+    let (mut comp_toks, aborted) = run_generation(
         stream,
         state,
         lease,
@@ -12298,6 +12382,9 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
         false,
         &valid_tool_names,
         |tok| {
+            if cont_eligible && tok != TOKEN_EOS {
+                gen_toks_buf.push(tok);
+            }
             if tok == TOKEN_THINK_END {
                 if in_think {
                     think_text.push_str(&think_dec.finish());
@@ -12394,6 +12481,28 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
                 "{{\"id\":\"{item_id}\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\"}}]}}",
                 json_escape(&final_txt)
             ));
+        }
+        if stored_calls.is_empty()
+            && cont_eligible
+            && !hit_stop
+            && !hit_length
+            && comp_toks < params.max_tokens
+            && should_continue_premature_handoff(&messages, &out_text)
+        {
+            if let Some((rec_calls, extra_toks)) = try_recover_premature_handoff_tool_calls(
+                state,
+                plugin,
+                &saved_prompt_ids,
+                &gen_toks_buf,
+                &params,
+                comp_toks,
+                sys_prefix_split_pos,
+                &valid_tool_names,
+                &resp_id,
+            ) {
+                comp_toks = comp_toks.saturating_add(extra_toks);
+                stored_calls.extend(rec_calls);
+            }
         }
         for (idx, c) in stored_calls.iter().enumerate() {
             out_items.push(format!(
