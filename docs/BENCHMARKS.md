@@ -173,13 +173,13 @@ Measured live on **4× GB10 (`<= 2,200 MHz`, `DWM v3.5` + Fast-Decode Profile wi
 
 ### 3.7 Pure Stock `--mode lossless` `0-ULP` Batch-Invariance & Vision Smoothness (`v1.31.0`, Issue #85)
 
-Measured live on **4× GB10 (`<= 2,200 MHz`)** in **pure stock `--mode lossless`** (`T = 0.0`, `max_tokens = 512`, `3` independent runs per concurrency, zero quantization/pruning) and with **12 fresh `1280×720` PNGs** injected during active streaming text decode (`WENFENG_VISION_QUANTUM_MS=40`):
+Measured live on **4× GB10 (`<= 2,200 MHz`)** in **pure stock `--mode lossless`** (`T = 0.0`, `max_tokens = 512`, `3` independent runs per concurrency, zero quantization/pruning) and with **12 fresh `1280×720` PNGs** injected during active streaming text decode (`WENFENG_VISION_QUANTUM_MS=40`, the default; set `0` to disable):
 
 | Verification Suite (`v1.31.0`) | Concurrency / Workload | Live Verified Result | Notes |
 |---|---|---|---|
 | **Pure `--mode lossless` `0-ULP` Batch-Invariance (`T=0`, `3` runs each)** | `C=1 (1/1)` · `C=2 (2/2)` · `C=4 (4/4)` · `C=8 (8/8)` · `C=16 (16/16)` | **`31/31` (`93/93`, `100.0%`) exact SHA-256** · **`p0_matches_C1=True` across ALL `C=1..16` (`15/15` identical SHA-256)** | `WENFENG_BINV_MAX_M=512` default + `M=17..512` 0-ULP TC kernels + GB10 `.sys` RDMA coherency + canonical ascending Top-512 sort + `S.smCnt` warp-race elimination (even under concurrent live production traffic!) |
 | **Pure `--mode lossless` First-Text TTFT & Throughput** | `C=8` / `C=16` (`512` tok) | `C=8` First-Text **`572 → 363–395 ms`** (`-31%..36%`) · `C=16` **`762 → 718–733 ms`** | Quiet-cluster pure lossless `C=1..16` up to **`69.6 / 97.7 / 138.2 / 186.1 / 252.4 tok/s`** |
-| **Vision Concurrency Smoothness (`WENFENG_VISION_QUANTUM_MS=40`)** | `12×` fresh `1280×720` PNGs during active streaming text decode | **`gap_p95 = 45.1 ms`** · **`worst_gap = 133.4 ms`** · **`>200 ms = 0`** · **`>300 ms = 0`** | Intra-image 32-layer ViT quantum slicing on all 4 ranks + L1 Engram async overlap + `lid == 2` yield boundary eliminates 11× `239–290 ms` waves & 12th `499–514 ms` pause |
+| **Vision Concurrency Smoothness (`WENFENG_VISION_QUANTUM_MS`, default `40`)** | `12×` fresh `1280×720` PNGs during active streaming text decode | **`gap_p95 = 45.1 ms`** · **`worst_gap = 133.4 ms`** · **`>200 ms = 0`** · **`>300 ms = 0`** | Intra-image 32-layer ViT quantum slicing on all 4 ranks + L1 Engram async overlap + `lid == 2` yield boundary eliminates 11× `239–290 ms` waves & 12th `499–514 ms` pause |
 
 ---
 
