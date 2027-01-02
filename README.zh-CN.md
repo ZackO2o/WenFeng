@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/实测解码-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
   <img src="https://img.shields.io/badge/开放质量与视觉-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="质量 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/无审查_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="无审查权重 DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/测试-321%2F321_PASS-3b82f6?style=flat-square" alt="321/321 通过" />
+  <img src="https://img.shields.io/badge/测试-323%2F323_PASS-3b82f6?style=flat-square" alt="323/323 通过" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -55,7 +55,7 @@
 | **长上下文准确度与记忆力** | **`16K–131K` 捞针 `24/24` 全中 · `0` 异常值** | 长文多跳检索 100% 精准命中，短文/32K 对数似然与原版完全一致（`ΔNLL = 0.000000`）。 |
 | **4 人同时发 16K 长文并回复** | **总耗时 `15.52 秒` · 最大停顿 `0.57 秒`** | 4 路重负载并发 `100%` 完整输出，流式体验顺滑无长卡顿。 |
 | **开放质量基准认证（`--suite quality`）** | **`9 / 9` 全过 · `3 / 3` 对抗 · `12 / 12` OCR · `-3.90 GiB` 显存复用** | 内置一键 9 项开放质量自检 + 3 项对抗测试 + **`v1.30.0` 生产真实负载治本修复与去臃肿精简**：**删除 `ultra_long_dec_tick % 2` 强制分时串行**、**默认 `WENFENG_MAX_ULTRA_LONG_SLOTS=0`**（由 KV 池真实水位调控 `>256K` 并发）、**锁外哈希 + `Arc` 零锁克隆 + `O(1)` 环形淘汰的 4,096 条精确消息与整段 DSML（`mode=3`）分词缓存**（`360-msg` 工具调用代理热 TTFT 从 `450–668 ms` 降至 **`150.2–163.0 ms`**，提速 `3×–4×`）、**SMEM 量化 Exact B&B 索引器**（直接复用 `S.smQ`/`S.smSFQ` 彻底消除 BF16-vs-MXFP8 6.25% 剪枝偏差与全局 `iq_all` 读取，修复 `M=1` 长文 7/8 Warp 闲置与 `C=49..64` `n_slot_grps<=128`，CUDA 净减 `13` 行、0 死内核），以及**交织边界增量页表同步**。完整透明的 `dec_tps` + `e2e_tps` 真实生产实测表见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
-| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` RDMA 丢包 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,197 MHz`、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT` 节能等待、流式 L1 Engram 预取与队头抢占、`PrematureStopGuard` + 长任务防误杀 `CrossTurnLoopGuard` + `RunawayGuard` 思考软收束、**`321/321`** 单测与 **`299/299`** CUDA 零溢出全过。 |
+| **长期稳定性与硬件安全** | **`0` GPU 报错 · `0` RDMA 丢包 · `0 MiB` Swap** | 四卡稳锁 `2,184–2,197 MHz`、`16/16 HCA packet_seq_err = 0`、ARM64 `FEAT_WFxT` 节能等待、流式 L1 Engram 预取与队头抢占、`PrematureStopGuard` + 长任务防误杀 `CrossTurnLoopGuard` + `RunawayGuard` 思考软收束、**`323/323`** 单测与 **`299/299`** CUDA 零溢出全过。 |
 
 ---
 
@@ -90,7 +90,7 @@
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 编译、跑完 319 项单元测试并做 CUDA 零溢出检查 (299/299)
+# 2. 编译、跑完 323 项单元测试并做 CUDA 零溢出检查 (299/299)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

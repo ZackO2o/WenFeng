@@ -17,7 +17,7 @@ Every benchmark and quality probe below is built directly into the zero-dependen
 | **Precision Policy** | Default `--mode lossless` (`0-ULP` FP8 dense + full Top-6 MoE); opt-in **`v1.25.0` Fast-Decode Profile**: `WENFENG_DEC_MXFP6=1`, `WENFENG_DEC_NVFP4=1`, `WENFENG_WOA_NVFP4=1`, `WENFENG_MOE_DIRECT_RED=1`, `WENFENG_MOE_W13_SK2=1`, `WENFENG_ROUTER_I8=1`, `WENFENG_CERT_FP4=1`, `WENFENG_DSPARK_NVFP4=0` (keeps D-Spark full precision for max acceptance), `WENFENG_DSPARK_HEAD_FP4=1`, `WENFENG_SPEC_CUM_TAU=0.05`, `WENFENG_SPEC_STEP_TAU=0.05`, `WENFENG_CHAIN2_TAU=0.20`, `WENFENG_MOE_SINGLETON_TAU=1.00`, `WENFENG_MOE_SINGLETON_MIN_K=3` (prefill & `L0/L1/L38/L39` 100% untouched Top-6; 100% of shared experts preserved) |
 | **KV Pool & Concurrency** | `WENFENG_KV_PAGES=262144` (**`6.71M` hot KV tokens**), `WENFENG_MAX_CONCURRENCY=64`, `WENFENG_SEG_GRAPH=1`, `WENFENG_SPEC_MEM=1` |
 | **Cluster Cold Boot** | **`74.3 s`** (`83.29 GiB` GPU resident on Rank 0 — **`-976 MiB/rank` / `-3.90 GiB` cluster total** via Phase 0/2/3 Static Liveness Activation Arena Coloring, `70,918 MiB` / `121` VMM-PK sorted 2 MiB weight slabs with `0 MiB` wasted, `24.1 GiB` post-boot `MemAvailable`, 4-node CX-7 Ring4 synced) |
-| **Static & Kernel Gates** | **`321/321`** workspace unit tests PASS (`RUSTFLAGS="-D warnings"`); **`299/299`** CUDA kernels PASS `wenfeng audit-sass` (`0` local/stack spills, `0` odd-UR `LDGSTS`, `0` dead kernels); `16/16 HCA packet_seq_err = 0`; `0 MiB` swap |
+| **Static & Kernel Gates** | **`323/323`** workspace unit tests PASS (`RUSTFLAGS="-D warnings"`); **`299/299`** CUDA kernels PASS `wenfeng audit-sass` (`0` local/stack spills, `0` odd-UR `LDGSTS`, `0` dead kernels); `16/16 HCA packet_seq_err = 0`; `0 MiB` swap |
 
 ---
 
@@ -195,7 +195,7 @@ Captured directly across all 4 DGX Spark nodes immediately after running the ful
 | `rank3` (Worker) | NVIDIA GB10 | `2,197 MHz` | `55°C` | `26,607 MiB` (`26.0 GiB`) | **`0 MiB`** | **`0`** | **`0`** |
 
 - **CUDA SASS Zero-Spill Gate**: `./target/release/wenfeng audit-sass ./target/release/wenfeng` → **`299/299 kernels PASS (0 LOCAL/STACK spills, 0 odd-UR LDGSTS)`**.
-- **Workspace Tests & Watchdog**: **`321/321` PASS (`RUSTFLAGS="-D warnings"`)**, `watchdog_tripped: false`, `watchdog_total_trips: 0`, `0` crashes, `0` OOMs.
+- **Workspace Tests & Watchdog**: **`323/323` PASS (`RUSTFLAGS="-D warnings"`)**, `watchdog_tripped: false`, `watchdog_total_trips: 0`, `0` crashes, `0` OOMs.
 
 ---
 

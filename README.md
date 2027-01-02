@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
   <img src="https://img.shields.io/badge/Quality_Battery-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="Quality 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/Tests-321%2F321_PASS-3b82f6?style=flat-square" alt="321/321 Tests" />
+  <img src="https://img.shields.io/badge/Tests-323%2F323_PASS-3b82f6?style=flat-square" alt="323/323 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -55,7 +55,7 @@ Measured on **4&times; NVIDIA DGX Spark (GB10)** locked at **`<= 2,200 MHz`** in
 | **Long-Context Accuracy** | **`24 / 24` recall (`16K–131K`) · `0` NaN/Inf** | Full long-context retrieval across every depth (`16K`, `32K`, `65K`, `131K`), exact native log-likelihood (`ΔNLL = 0.000000`). |
 | **4 Users × 16K Heavy Mixed Load** | **`15.52 s` total · `0.57 s` max pause** | `100%` completion across all 4 simultaneous long-prompt streams with smooth, stall-free streaming. |
 | **Open Quality Certification (`--suite quality`)** | **`9 / 9` PASS · `3 / 3` Adversarial · `12 / 12` OCR · `-3.90 GiB` Arena** | Built-in one-command quality verification (`9/9 PASS` + `3/3` adversarial) + **`v1.30.0` Production Reality & Occam's-Razor Fixes**: **deleted `ultra_long_dec_tick % 2`** forced `>256K`/`<=256K` serialization & defaulted **`WENFENG_MAX_ULTRA_LONG_SLOTS=0`** (KV-pool-governed concurrency), **lock-minimal O(1) 4,096-entry exact-message + whole-DSML (`mode=3`) tokenization cache** (`360-msg` 120-tool-turn warm TTFT **`150.2–163.0 ms`**, `3×–4×` faster, zero mutex contention), **SMEM-quantized Exact B&B Indexer** (eliminating 6.25% BF16-vs-MXFP8 pruning error + global `iq_all` reads, fixing `M=1` 7/8-warp starvation & `C=49..64` `n_slot_grps<=128`, net **`-13` CUDA LOC**, `0` dead kernels), and **delta page-table sync on interleave boundaries**, building on `v1.29.0`'s Static Liveness Arena (`-3.90 GiB`), `CacheSlide` FP4 RoPE shift, Anthropic billing-header anti-busting, and full-endpoint `PrematureStopGuard`. Full honest `dec_tps` + `e2e_tps` production tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. |
-| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` RDMA drops · `0 MiB` swap** | `2,184–2,197 MHz` strict lock, `16/16 HCA packet_seq_err = 0`, ARM64 `FEAT_WFxT` RDMA wait, streaming L1 Engram warm-ahead + HoL preemption, `PrematureStopGuard` + hardened `CrossTurnLoopGuard` + `RunawayGuard` think-pivot, **`321/321`** unit tests PASS, **`299/299`** zero-spill CUDA kernels. |
+| **Hardware Safety &amp; Stability** | **`0` GPU errors · `0` RDMA drops · `0 MiB` swap** | `2,184–2,197 MHz` strict lock, `16/16 HCA packet_seq_err = 0`, ARM64 `FEAT_WFxT` RDMA wait, streaming L1 Engram warm-ahead + HoL preemption, `PrematureStopGuard` + hardened `CrossTurnLoopGuard` + `RunawayGuard` think-pivot, **`323/323`** unit tests PASS, **`299/299`** zero-spill CUDA kernels. |
 
 ---
 
@@ -90,7 +90,7 @@ Requires **Rust `>= 1.80`**, **CUDA Toolkit `>= 13.0` (`sm_121a`)**, **`libibver
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. Build, run all 319 unit tests, and audit zero-spill CUDA kernels (299/299)
+# 2. Build, run all 323 unit tests, and audit zero-spill CUDA kernels (299/299)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

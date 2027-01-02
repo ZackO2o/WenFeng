@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
   <img src="https://img.shields.io/badge/Open_Quality_Bench-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="Quality 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/Tests-321%2F321_PASS-3b82f6?style=flat-square" alt="321/321 Tests" />
+  <img src="https://img.shields.io/badge/Tests-323%2F323_PASS-3b82f6?style=flat-square" alt="323/323 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -54,7 +54,7 @@
 | **긴 문맥 정확도 &amp; 기억력** | **`16K–131K` 검색 `24/24` 통과 · `0` NaN/Inf** | 모든 깊이에서 100% 정확 회수, 원본과 일치하는 로그 우도 (`short 1.2957` / `32K 0.5546`). |
 | **4명 × 16K 동시 혼합 부하** | **총 `15.52초` · 최대 멈춤 `0.57초`** | `100%` 완료 및 끊김 없는 부드러운 스트리밍. |
 | **오픈 품질 인증 (`--suite quality`)** | **`9 / 9` 통과 · `/v1/nll` `ΔNLL = 0.000000`** | 1글자 경계·노이즈 내성·정책 반전·콜드/웜 캐시 비트 일치·엄격 JSON·제로 리크 Tool Call·32K 3-NIAH·정밀 수학·숫자 공백 위생(`glue=false`)을 단일 명령으로 검증. 전체 실측표는 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** 참조. |
-| **안정성 &amp; 하드웨어 보호** | **Xid `0` · RDMA 손실 `0` · Swap `0 MiB`** | `2,177–2,197 MHz` 고정, `16/16 HCA packet_seq_err = 0`, 정적 라이프타임 아레나 공유(클러스터 `-3.90 GiB`), `CacheSlide` 인플레이스 FP4 RoPE 시프트, PAV 신뢰도 보정 + 32K Fleet SAM, Anthropic 빌링 헤더 KV 캐시 보존, 전 엔드포인트 `PrematureStopGuard`, **`321/321`** 단위 · **`299/299`** 제로스필 CUDA 검증 통과. |
+| **안정성 &amp; 하드웨어 보호** | **Xid `0` · RDMA 손실 `0` · Swap `0 MiB`** | `2,177–2,197 MHz` 고정, `16/16 HCA packet_seq_err = 0`, 정적 라이프타임 아레나 공유(클러스터 `-3.90 GiB`), `CacheSlide` 인플레이스 FP4 RoPE 시프트, PAV 신뢰도 보정 + 32K Fleet SAM, Anthropic 빌링 헤더 KV 캐시 보존, 전 엔드포인트 `PrematureStopGuard`, **`323/323`** 단위 · **`299/299`** 제로스필 CUDA 검증 통과. |
 
 ---
 
@@ -76,7 +76,7 @@
 # 1. 공식 가중치를 Node 0 에만 다운로드 (Worker 는 0 GiB)
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 빌드 · 단위 테스트 (319/319) · SASS 감사 (299/299)
+# 2. 빌드 · 단위 테스트 (323/323) · SASS 감사 (299/299)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

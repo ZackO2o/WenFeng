@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
   <img src="https://img.shields.io/badge/Open_Quality_Bench-9%2F9_%2B_12%2F12_OCR-0ea5e9?style=flat-square" alt="Quality 9/9 + 12/12 OCR" />
   <img src="https://img.shields.io/badge/Uncensored_DWM_v3.5-24%2F24_100%25-8b5cf6?style=flat-square" alt="Uncensored DWM v3.5 24/24" />
-  <img src="https://img.shields.io/badge/Tests-321%2F321_PASS-3b82f6?style=flat-square" alt="321/321 Tests" />
+  <img src="https://img.shields.io/badge/Tests-323%2F323_PASS-3b82f6?style=flat-square" alt="323/323 Tests" />
   <img src="https://img.shields.io/badge/license-MITNC--1.0-64748b?style=flat-square" alt="MITNC-1.0" />
 </p>
 
@@ -54,7 +54,7 @@
 | **長文記憶 &amp; 精度** | **`16K–131K` 検索 `24/24` 全正解 · `0` NaN/Inf** | すべての深さで取りこぼしゼロ、元モデルと一致する対数尤度（`short 1.2957` / `32K 0.5546`）。 |
 | **4 人×16K 同時混合負荷** | **合計 `15.52 秒` · 最大停止 `0.57 秒`** | `100%` 完了、ストリーミングの引っかかりなし。 |
 | **オープン品質認証 (`--suite quality`)** | **`9 / 9` 合格 · `/v1/nll` `ΔNLL = 0.000000`** | 1 文字境界・ノイズ耐性・ポリシー反転・冷/温キャッシュ bit 一致・厳格 JSON・ゼロリーク Tool Call・32K 3-NIAH・厳密計算・数字スペース衛生（`glue=false`）を 1 コマンドで検証。全実測値は **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。 |
-| **安定性 &amp; ハードウェア保護** | **Xid `0` · RDMA 欠落 `0` · Swap `0 MiB`** | `2,177–2,197 MHz` 厳格ロック、`16/16 HCA packet_seq_err = 0`、静的ライフタイムメモリ共有（クラスタ `-3.90 GiB`）、`CacheSlide` 原位 FP4 RoPE シフト、PAV 信頼度校正 + 32K Fleet SAM、Anthropic 課金ヘッダ KV 保活、全エンドポイント `PrematureStopGuard`、**`321/321`** 単体・**`299/299`** ゼロスピル CUDA 監査合格。 |
+| **安定性 &amp; ハードウェア保護** | **Xid `0` · RDMA 欠落 `0` · Swap `0 MiB`** | `2,177–2,197 MHz` 厳格ロック、`16/16 HCA packet_seq_err = 0`、静的ライフタイムメモリ共有（クラスタ `-3.90 GiB`）、`CacheSlide` 原位 FP4 RoPE シフト、PAV 信頼度校正 + 32K Fleet SAM、Anthropic 課金ヘッダ KV 保活、全エンドポイント `PrematureStopGuard`、**`323/323`** 単体・**`299/299`** ゼロスピル CUDA 監査合格。 |
 
 ---
 
@@ -76,7 +76,7 @@
 # 1. 公式重みを Node 0 のみにダウンロード（Worker は 0 GiB）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. ビルド・単体テスト (319/319)・SASS 監査 (299/299)
+# 2. ビルド・単体テスト (323/323)・SASS 監査 (299/299)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
