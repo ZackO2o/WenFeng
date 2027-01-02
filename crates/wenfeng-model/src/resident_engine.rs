@@ -350,6 +350,16 @@ fn collect_local_agree_fingerprint(cfg: &ClusterNodeConfig) -> ClusterAgreeFinge
     let vmm_kv = std::env::var("WENFENG_VMM_KV").as_deref() != Ok("0");
     let vision_on = std::env::var("WENFENG_VISION").as_deref() != Ok("0");
     let vision_dp = vision_on && std::env::var("WENFENG_VISION_DP").as_deref() != Ok("0");
+    let dec_nvfp4 = std::env::var("WENFENG_DEC_NVFP4").as_deref() == Ok("1");
+    let woa_nvfp4 = std::env::var("WENFENG_WOA_NVFP4").as_deref() == Ok("1");
+    let dec_mxfp6 = std::env::var("WENFENG_DEC_MXFP6").as_deref() == Ok("1");
+    let router_i8 = std::env::var("WENFENG_ROUTER_I8").as_deref() == Ok("1");
+    let cert_fp4 = std::env::var("WENFENG_CERT_FP4").as_deref() == Ok("1");
+    let dspark_head_fp4 = std::env::var("WENFENG_DSPARK_HEAD_FP4").as_deref() == Ok("1");
+    let dspark_nvfp4 = std::env::var("WENFENG_DSPARK_NVFP4").as_deref() == Ok("1");
+    let moe_direct_red = std::env::var("WENFENG_MOE_DIRECT_RED").as_deref() == Ok("1");
+    let moe_w13_sk2 = std::env::var("WENFENG_MOE_W13_SK2").as_deref() == Ok("1");
+    let page_kinds = std::env::var("WENFENG_PAGE_KINDS").as_deref() != Ok("0");
     let mut flags = 0u64;
     for (bit, on) in [
         (0u32, mode_turbo),
@@ -367,6 +377,16 @@ fn collect_local_agree_fingerprint(cfg: &ClusterNodeConfig) -> ClusterAgreeFinge
         (13, true), // async_mhc
         (14, vmm_kv),
         (15, true), // dspark_multi_graph
+        (16, dec_nvfp4),
+        (17, woa_nvfp4),
+        (18, dec_mxfp6),
+        (19, router_i8),
+        (20, cert_fp4),
+        (21, dspark_head_fp4),
+        (22, dspark_nvfp4),
+        (23, moe_direct_red),
+        (24, moe_w13_sk2),
+        (25, page_kinds),
     ] {
         if on {
             flags |= 1u64 << bit;
@@ -378,8 +398,25 @@ fn collect_local_agree_fingerprint(cfg: &ClusterNodeConfig) -> ClusterAgreeFinge
         .map(|v| v.min(512))
         .unwrap_or(if cfg.mode == PrecisionMode::Turbo { 48 } else { 512 });
     let idx_path = format!("{}/model.safetensors.index.json", cfg.model_dir.trim_end_matches('/'));
+    let mut ver_sig = String::from(env!("CARGO_PKG_VERSION"));
+    for k in [
+        "WENFENG_MOE_TAIL_PRUNE",
+        "WENFENG_MOE_SINGLETON_TAU",
+        "WENFENG_MOE_SINGLETON_MIN_K",
+        "WENFENG_SPEC_CUM_TAU",
+        "WENFENG_SPEC_STEP_TAU",
+        "WENFENG_CHAIN2_TAU",
+        "WENFENG_VISION_QUANTUM_MS",
+    ] {
+        ver_sig.push('|');
+        ver_sig.push_str(k);
+        ver_sig.push('=');
+        if let Ok(v) = std::env::var(k) {
+            ver_sig.push_str(v.trim());
+        }
+    }
     ClusterAgreeFingerprint {
-        ver_hash: fnv1a_bytes(env!("CARGO_PKG_VERSION").as_bytes()),
+        ver_hash: fnv1a_bytes(ver_sig.as_bytes()),
         exe_hash: fnv1a_file_or_zero("/proc/self/exe"),
         runtime_flags: flags,
         max_slots: cfg.max_slots as u32,

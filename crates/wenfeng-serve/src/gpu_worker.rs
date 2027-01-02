@@ -5593,9 +5593,19 @@ pub fn spawn_gpu_coordinator(
                                                             fsm_sim = Some(nxt);
                                                         } else if let Some(nxt2) = cur_fsm.try_step_token(tok, &json_vocab) {
                                                             fsm_sim = Some(nxt2);
+                                                        } else if cur_fsm.is_active() && tok != TOKEN_EOS {
+                                                            if k == 0 {
+                                                                need_masked_fallback = true;
+                                                            }
+                                                            break;
                                                         }
                                                     } else if let Some(nxt) = cur_fsm.try_step_token(tok, &json_vocab) {
                                                         fsm_sim = Some(nxt);
+                                                    } else if cur_fsm.is_active() && tok != TOKEN_EOS {
+                                                        if k == 0 {
+                                                            need_masked_fallback = true;
+                                                        }
+                                                        break;
                                                     }
                                                 }
                                                 if !j.ignore_eos && tok == TOKEN_EOS {
@@ -6286,9 +6296,19 @@ pub fn spawn_gpu_coordinator(
                                                             fsm_sim = Some(nxt);
                                                         } else if let Some(nxt2) = cur_fsm.try_step_token(tok, &json_vocab) {
                                                             fsm_sim = Some(nxt2);
+                                                        } else if cur_fsm.is_active() && tok != TOKEN_EOS {
+                                                            if k == 0 {
+                                                                need_masked_fallback = true;
+                                                            }
+                                                            break;
                                                         }
                                                     } else if let Some(nxt) = cur_fsm.try_step_token(tok, &json_vocab) {
                                                         fsm_sim = Some(nxt);
+                                                    } else if cur_fsm.is_active() && tok != TOKEN_EOS {
+                                                        if k == 0 {
+                                                            need_masked_fallback = true;
+                                                        }
+                                                        break;
                                                     }
                                                 }
                                                 if !j.ignore_eos && tok == TOKEN_EOS {
