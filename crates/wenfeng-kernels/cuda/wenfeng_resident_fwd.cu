@@ -270,6 +270,7 @@ struct NrEngineCtx {
     int            pk_fast_slabs;
     int            pk_slow_slabs;
     float          pk_spread_pct;
+    float          pk_mid_ms;
     CUmemGenericAllocationHandle pk_anchor;
     std::vector<CUmemGenericAllocationHandle> pk_fast;
     std::vector<CUmemGenericAllocationHandle> pk_slow;
@@ -1155,13 +1156,16 @@ static bool nr_vmm_pk_refill(NrEngineCtx* c, size_t n_new) {
         for (auto x : batch) api.p_release(x);
         return false;
     }
+    size_t mapped_pages = 0;
     bool map_ok = (api.p_map(va, kPg, 0, c->pk_anchor, 0) == CUDA_SUCCESS);
+    if (map_ok) mapped_pages = 1;
     for (size_t i = 0; map_ok && i < n_new; ++i) {
         map_ok = (api.p_map(va + (i + 1) * kPg, kPg, 0, batch[i], 0) == CUDA_SUCCESS);
+        if (map_ok) mapped_pages += 1;
     }
     if (map_ok) map_ok = (api.p_set_access(va, map_sz, &acc, 1) == CUDA_SUCCESS);
     if (!map_ok) {
-        api.p_unmap(va, map_sz);
+        if (mapped_pages > 0) api.p_unmap(va, mapped_pages * kPg);
         api.p_free(va, map_sz);
         for (auto x : batch) api.p_release(x);
         return false;
@@ -1213,11 +1217,14 @@ static bool nr_vmm_pk_refill(NrEngineCtx* c, size_t n_new) {
             nr_vmm_pk_flush_pool(c);
             return false;
         }
+        c->pk_mid_ms = 0.5f * (p10 + p90);
         c->pk_state = 1;
     }
-    const size_t half = n_new / 2;
-    for (size_t i = 0; i < half; ++i) c->pk_fast.push_back(batch[timed[i].second]);
-    for (size_t i = half; i < n_new; ++i) c->pk_slow.push_back(batch[timed[i].second]);
+    const float mid_ms = c->pk_mid_ms;
+    for (size_t i = 0; i < n_new; ++i) {
+        if (timed[i].first < mid_ms) c->pk_fast.push_back(batch[timed[i].second]);
+        else                         c->pk_slow.push_back(batch[timed[i].second]);
+    }
     return true;
 }
 
@@ -1261,12 +1268,14 @@ static cudaError_t nr_vmm_alloc_weight_slab(
                 slab.va = va;
                 slab.va_sz = va_sz;
                 slab.handles.reserve(n_pg);
+                size_t mapped_pgs = 0;
                 bool ok = true;
                 for (size_t i = 0; i < n_pg; ++i) {
                     CUmemGenericAllocationHandle h = bucket->back();
                     bucket->pop_back();
                     slab.handles.push_back(h);
                     if (api.p_map(va + i * kPg, kPg, 0, h, 0) != CUDA_SUCCESS) { ok = false; break; }
+                    mapped_pgs += 1;
                 }
                 if (ok) ok = (api.p_set_access(va, va_sz, &acc, 1) == CUDA_SUCCESS);
                 if (ok) {
@@ -1278,7 +1287,7 @@ static cudaError_t nr_vmm_alloc_weight_slab(
                     c->total_gpu_bytes += va_sz;
                     return cudaSuccess;
                 }
-                api.p_unmap(va, va_sz);
+                if (mapped_pgs > 0) api.p_unmap(va, mapped_pgs * kPg);
                 api.p_free(va, va_sz);
                 for (auto h : slab.handles) bucket->push_back(h);
             }
@@ -2863,6 +2872,8 @@ extern "C" int nr_engine_kv_copy_rope_shift(
     int max_pg = -1;
     for (int i = 0; i < n_entries; ++i) {
         if (h_dst_pages[i] < 0 || h_dst_pages[i] >= c->max_kv_pages || h_src_pages[i] < 0 || h_src_pages[i] >= c->max_kv_pages) return -3;
+        if (h_dst_offs[i] < 0 || h_dst_offs[i] >= 64 || h_src_offs[i] < 0 || h_src_offs[i] >= 64) return -3;
+        if (h_dst_pages[i] == h_src_pages[i]) return -5; // Disallow concurrent in-place same-page overlap across CTAs
         if (h_dst_pages[i] > max_pg) max_pg = h_dst_pages[i];
         if (h_src_pages[i] > max_pg) max_pg = h_src_pages[i];
     }
@@ -4159,19 +4170,20 @@ extern "C" int nr_engine_layer_ffn_batch(
     // Multimodal image rows use official `ffn.gate.bias_vl` (Issue #85; 0-cost nullptr on text-only batches).
     const float* rtr_bias_vl = (c->has_vis_rows && c->vision_bias_vl) ? L.gate_bias_vl : nullptr;
     const uint8_t* rtr_vis_mask = rtr_bias_vl ? c->d_vis_mask : nullptr;
+    const float moe_tp = (layer_id >= 3 && layer_id <= 36) ? c->moe_tail_prune : 0.0f;
     const float* rtr_bias_nobos = c->non_bos_guard ? L.gate_bias_nobos : nullptr;
     const int32_t* rtr_pos = rtr_bias_nobos ? c->d_pos : nullptr;
     if (M >= c->lt_min_m && M >= 41 && np4_cublaslt_bf16_f32(c->lt_handle, c->d_lt_ws, 64ULL << 20, c->stream, L.gate_w, c->d_x_bf16, c->d_r_raw, M, kNExp, kNH)) {
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, 0.0f, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
+        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, moe_tp, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
     } else if (M >= 1 && M <= std::max(40, c->binv_max_m) && M <= 512 && c->bf16_pack12 && L.gate_p12_data != nullptr) {
         const int rtr_sk = nr_launch_router_pack12_binv(c->stream, false, c->d_x_bf16, L.gate_p12_data, L.gate_p12_meta, L.gate_w, c->d_r_raw, M, kNExp);
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, rtr_sk, 0, 0.0f, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
+        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, rtr_sk, 0, moe_tp, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
     } else if (M >= 2 && M <= 16) {
         ntc_router_bf16_smallm_kernel<<<dim3((kNExp + 7) / 8, (M + 7) / 8), 256, 0, c->stream>>>(c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp);
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, 0.0f, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
+        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, moe_tp, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
     } else if (M >= 2) {
         ntc_gemm_bf16_sm121_kernel<<<dim3((kNExp + 63) / 64, (M + 31) / 32), 256, 0, c->stream>>>(c->d_x_bf16, L.gate_w, c->d_r_raw, M, kNExp, kNH);
-        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, 0.0f, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
+        ntc_moe_router_act_top6_batch_kernel<<<M, 128, 0, c->stream>>>(c->d_r_raw, L.gate_bias, c->d_top6_ids, c->d_top6_rw, M, nullptr, 1, 0, moe_tp, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
     } else {
         nr_moe_router_scores_batch_kernel<<<dim3((kNExp + 7) / 8, M), 256, 0, c->stream>>>(L.gate_w, L.gate_bias, c->d_x_bf16, c->d_r_raw, c->d_r_biased, M, rtr_bias_vl, rtr_vis_mask, rtr_bias_nobos, rtr_pos);
         nr_moe_top6_select_batch_kernel<<<M, 1, 0, c->stream>>>(c->d_r_raw, c->d_r_biased, c->d_top6_ids, c->d_top6_rw, M);
@@ -4264,10 +4276,11 @@ extern "C" int nr_engine_layer_ffn_batch(
         }
         ffn_wrote_bf16 = true;
     } else if (use_decode_moe_tc) {
+        const float moe_stau = (layer_id >= 2 && layer_id <= 37 && M >= 2 && M <= 16) ? c->moe_singleton_tau : 0.0f;
         ntc_moe_build_csr_kernel<<<1, 256, 0, c->stream>>>(
             c->d_top6_ids, c->d_top6_rw, c->d_csr_offs, c->d_csr_tok, c->d_csr_pair, c->d_csr_rw,
             c->d_csr_active_eid, c->d_csr_num_active, M, c->d_work_ctr,
-            c->d_slots, c->max_slots - 1);
+            c->d_slots, c->max_slots - 1, moe_stau, c->moe_singleton_min_k);
         // Disable lossy BF16 atomic reduction (direct_red_sh) in lossless mode: exact FP32 reduce6+sh gives 0.000000 determinism!
         const bool direct_red_sh = (c->prefill_mxfp4 != 0 && M >= 41 && sh_async && use_bf16);
         if (M <= 384) {
