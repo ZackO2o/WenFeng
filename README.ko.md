@@ -76,7 +76,7 @@
 # 1. 공식 가중치를 Node 0 에만 다운로드 (Worker 는 0 GiB)
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 빌드 · 단위 테스트 (319/319) · SASS 감사 (299/299)
+# 2. 빌드 · 단위 테스트 (321/321) · SASS 감사 (299/299)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

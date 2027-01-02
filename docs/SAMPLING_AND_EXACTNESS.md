@@ -48,6 +48,6 @@ This document states the exact engineering contracts, boundaries, and verificati
   - Emitted `logprobs.content` tokens are byte-aligned strictly to the final `message.content` so matched `stop` sequences and scrubbed DSML tags never appear in `logprobs.content`.
 - **Live 4× GB10 Production Certification**:
   - `299/299` active `sm_121a` CUDA kernels pass the dual SASS gate (`0 LOCAL/STACK` spills and `0` odd-UR `LDGSTS`).
-  - All workspace unit tests (`319/319`) pass with `RUSTFLAGS="-D warnings"`.
+  - All workspace unit tests (`321/321`) pass with `RUSTFLAGS="-D warnings"`.
   - Opt-in `WENFENG_NON_BOS_GUARD=1` (default OFF) masks the 22 BOS-sink MoE experts strictly on `pos != 0` while preserving `pos == 0` and default `--mode lossless` 100% bit-exact unmasked.
   - Real-silicon metrics reported in `README.md` are measured directly on a 4× NVIDIA DGX Spark (GB10) cluster (`ClockGuard <= 2,200 MHz`, `0` new Xids, `0 B` swap growth); reproducibility harnesses (`wenfeng bench --suite all`, `wenfeng audit-sass`, `POST /v1/nll`, `docs/NLL_PROVENANCE.md`) are included directly in this repository.

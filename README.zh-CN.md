@@ -89,7 +89,7 @@
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. 编译、跑完 319 项单元测试并做 CUDA 零溢出检查 (299/299)
+# 2. 编译、跑完 321 项单元测试并做 CUDA 零溢出检查 (299/299)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng

@@ -76,7 +76,7 @@
 # 1. 公式重みを Node 0 のみにダウンロード（Worker は 0 GiB）
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /data/models/deepseek-v4.1-flash-1214
 
-# 2. ビルド・単体テスト (319/319)・SASS 監査 (299/299)
+# 2. ビルド・単体テスト (321/321)・SASS 監査 (299/299)
 RUSTFLAGS="-D warnings" cargo build --release --bin wenfeng
 RUSTFLAGS="-D warnings" cargo test --release --workspace
 ./target/release/wenfeng audit-sass ./target/release/wenfeng
