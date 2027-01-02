@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.30.2</h1>
+<h1 align="center">WenFeng v1.31.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.30.2-10b981?style=flat-square" alt="Release v1.30.2" />
+  <img src="https://img.shields.io/badge/release-v1.31.0-10b981?style=flat-square" alt="Release v1.31.0" />
   <img src="https://img.shields.io/badge/Precision-100%25_Native_Lossless-059669?style=flat-square" alt="100% Native Lossless" />
   <img src="https://img.shields.io/badge/Clock_Cap-%E2%89%A4_2%2C200_MHz_Safe-14b8a6?style=flat-square" alt="Safe 2200 MHz" />
   <img src="https://img.shields.io/badge/Decode-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
@@ -31,7 +31,7 @@
 
 ## 仕組みをひと目で理解
 
-![WenFeng v1.30.2 — 仕組み](assets/wenfeng_overview.jpg)
+![WenFeng v1.31.0 — 仕組み](assets/wenfeng_overview.jpg)
 
 - **公式重みをそのまま起動**：未改変の **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`**（Vision・189 GiB Engram を含む）を Hugging Face `*.safetensors` から直接読み込み。変換不要・コア Python 不要・外部 Rust クレートゼロ、**Worker 3 ノードはローカルディスク `0 GiB`**。
 - **100% 無劣化 &amp; 安全クロック運用**：デフォルト `--mode lossless` で精度劣化ゼロ、全 4 GPU を **`<= 2,200 MHz`** に固定して低温（`52–59°C`）・無停止で安定稼働。
@@ -41,7 +41,7 @@
 
 ## 実測スピードと安定性
 
-![WenFeng v1.30.2 — 実測スピード一覧](assets/wenfeng_performance.jpg)
+![WenFeng v1.31.0 — 実測スピード一覧](assets/wenfeng_performance.jpg)
 
 **4&times; NVIDIA DGX Spark (GB10)**・**`<= 2,200 MHz` ロック**・外部トラフィック遮断のローカル環境（`127.0.0.1:8199`、`--mode lossless`）での実測値：
 

@@ -62,6 +62,11 @@ struct NrVisionCtx {
     std::vector<uint16_t> h_img_start;
     std::vector<uint16_t> h_img_newline;
     std::vector<uint16_t> h_img_end;
+
+    // Resumable intra-image quantum slicing state (0 extra VRAM — reuses persistent d_scratch!).
+    int cur_vit_h;
+    int cur_vit_w;
+    int cur_next_layer;
 };
 
 __global__ __launch_bounds__(256)
@@ -603,27 +608,30 @@ extern "C" void nr_vision_free(void* handle) {
     delete ctx;
 }
 
-extern "C" int nr_vision_encode_span_bf16(
-    void* handle,
-    const uint16_t* patches_bf16_host,
-    int n_vit_h,
-    int n_vit_w,
-    uint16_t* out_span_bf16_host
-) {
-    auto* ctx = static_cast<NrVisionCtx*>(handle);
-    if (!ctx || !patches_bf16_host || !out_span_bf16_host || n_vit_h <= 0 || n_vit_w <= 0) {
-        return -1;
-    }
+struct VisWorkPtrs {
+    int N, n_llm_h, n_llm_w, M_llm;
+    __nv_bfloat16* d_patches;
+    __nv_bfloat16* d_x;
+    __nv_bfloat16* d_norm;
+    __nv_bfloat16* d_qkv;
+    __nv_bfloat16* d_q;
+    __nv_bfloat16* d_k;
+    __nv_bfloat16* d_v;
+    __nv_bfloat16* d_unfold;
+    __nv_bfloat16* d_a1;
+    __nv_bfloat16* d_a2;
+    size_t total_ws;
+};
+
+static inline VisWorkPtrs nv_compute_work_ptrs(uint8_t* ws, int n_vit_h, int n_vit_w) {
     const int N       = n_vit_h * n_vit_w;
     const int D       = kVisHidden;
-    const int H       = kVisHeads;
     const int inter   = kVisInter;
     const int r       = kVisDownsample;
     const int out_dim = kVisOutDim;
     const int n_llm_h = (n_vit_h + r - 1) / r;
     const int n_llm_w = (n_vit_w + r - 1) / r;
     const int M_llm   = n_llm_h * n_llm_w;
-
     auto align256 = [](size_t n) -> size_t { return (n + 255) & ~static_cast<size_t>(255); };
     size_t sz_patches = align256(static_cast<size_t>(N) * kVisPatchDim * 2);
     size_t sz_x       = align256(static_cast<size_t>(N) * D * 2);
@@ -637,38 +645,45 @@ extern "C" int nr_vision_encode_span_bf16(
     size_t sz_a2      = align256(static_cast<size_t>(M_llm) * out_dim * 2);
     size_t vit_work   = sz_qkv + sz_q + sz_k + sz_v;
     size_t alg_work   = sz_unfold + sz_a1 + sz_a2;
-    size_t total_ws   = sz_patches + sz_x + sz_norm + (vit_work > alg_work ? vit_work : alg_work);
+    VisWorkPtrs p{};
+    p.N = N; p.n_llm_h = n_llm_h; p.n_llm_w = n_llm_w; p.M_llm = M_llm;
+    p.total_ws = sz_patches + sz_x + sz_norm + (vit_work > alg_work ? vit_work : alg_work);
+    if (ws) {
+        p.d_patches = reinterpret_cast<__nv_bfloat16*>(ws);
+        p.d_x       = reinterpret_cast<__nv_bfloat16*>(ws + sz_patches);
+        p.d_norm    = reinterpret_cast<__nv_bfloat16*>(ws + sz_patches + sz_x);
+        uint8_t* work_base = ws + sz_patches + sz_x + sz_norm;
+        p.d_qkv     = reinterpret_cast<__nv_bfloat16*>(work_base);
+        p.d_q       = reinterpret_cast<__nv_bfloat16*>(work_base + sz_qkv);
+        p.d_k       = reinterpret_cast<__nv_bfloat16*>(work_base + sz_qkv + sz_q);
+        p.d_v       = reinterpret_cast<__nv_bfloat16*>(work_base + sz_qkv + sz_q + sz_k);
+        p.d_unfold  = reinterpret_cast<__nv_bfloat16*>(work_base);
+        p.d_a1      = reinterpret_cast<__nv_bfloat16*>(work_base + sz_unfold);
+        p.d_a2      = reinterpret_cast<__nv_bfloat16*>(work_base + sz_unfold + sz_a1);
+    }
+    return p;
+}
 
-    // Persistent high-water-mark scratch arena (zero per-image cudaMalloc/cudaFree!)
-    if (total_ws > ctx->scratch_cap) {
+extern "C" int nr_vision_encode_begin(
+    void* handle,
+    const uint16_t* patches_bf16_host,
+    int n_vit_h,
+    int n_vit_w
+) {
+    auto* ctx = static_cast<NrVisionCtx*>(handle);
+    if (!ctx || !patches_bf16_host || n_vit_h <= 0 || n_vit_w <= 0) return -1;
+    VisWorkPtrs sizing = nv_compute_work_ptrs(nullptr, n_vit_h, n_vit_w);
+    if (sizing.total_ws > ctx->scratch_cap) {
         if (ctx->d_scratch) {
             cudaFree(ctx->d_scratch);
             ctx->d_scratch = nullptr;
             ctx->scratch_cap = 0;
         }
-        cudaError_t alloc_err = cudaMalloc(&ctx->d_scratch, total_ws);
+        cudaError_t alloc_err = cudaMalloc(&ctx->d_scratch, sizing.total_ws);
         if (alloc_err != cudaSuccess) return static_cast<int>(alloc_err);
-        ctx->scratch_cap = total_ws;
+        ctx->scratch_cap = sizing.total_ws;
     }
-    uint8_t* ws = ctx->d_scratch;
-    cudaError_t err = cudaSuccess;
-
-    __nv_bfloat16* d_patches = reinterpret_cast<__nv_bfloat16*>(ws);
-    __nv_bfloat16* d_x       = reinterpret_cast<__nv_bfloat16*>(ws + sz_patches);
-    __nv_bfloat16* d_norm    = reinterpret_cast<__nv_bfloat16*>(ws + sz_patches + sz_x);
-    uint8_t* work_base       = ws + sz_patches + sz_x + sz_norm;
-    __nv_bfloat16* d_qkv     = reinterpret_cast<__nv_bfloat16*>(work_base);
-    __nv_bfloat16* d_q       = reinterpret_cast<__nv_bfloat16*>(work_base + sz_qkv);
-    __nv_bfloat16* d_k       = reinterpret_cast<__nv_bfloat16*>(work_base + sz_qkv + sz_q);
-    __nv_bfloat16* d_v       = reinterpret_cast<__nv_bfloat16*>(work_base + sz_qkv + sz_q + sz_k);
-    __nv_bfloat16* d_unfold  = reinterpret_cast<__nv_bfloat16*>(work_base);
-    __nv_bfloat16* d_a1      = reinterpret_cast<__nv_bfloat16*>(work_base + sz_unfold);
-    __nv_bfloat16* d_a2      = reinterpret_cast<__nv_bfloat16*>(work_base + sz_unfold + sz_a1);
-
-    cudaStream_t st = ctx->stream;
-    cublasSetStream(ctx->cublas, st);
-
-    const size_t align_elems = static_cast<size_t>(M_llm) * out_dim;
+    const size_t align_elems = static_cast<size_t>(sizing.M_llm) * kVisOutDim;
     if (align_elems > ctx->h_align_cap) {
         if (ctx->h_align_pinned) {
             cudaFreeHost(ctx->h_align_pinned);
@@ -679,77 +694,125 @@ extern "C" int nr_vision_encode_span_bf16(
         if (herr != cudaSuccess) return static_cast<int>(herr);
         ctx->h_align_cap = align_elems;
     }
-    uint16_t* h_align = ctx->h_align_pinned;
+    VisWorkPtrs p = nv_compute_work_ptrs(ctx->d_scratch, n_vit_h, n_vit_w);
+    cudaStream_t st = ctx->stream;
+    cublasSetStream(ctx->cublas, st);
 
     // Avoid pageable H2D cudaMemcpyAsync on unified-memory GB10 (CUDA 13.5+ can stall on non-pinned async DMA).
-    err = cudaStreamSynchronize(st);
-    if (err != cudaSuccess) goto cleanup;
-    err = cudaMemcpy(d_patches, patches_bf16_host, static_cast<size_t>(N) * kVisPatchDim * 2, cudaMemcpyHostToDevice);
-    if (err != cudaSuccess) goto cleanup;
-    err = nv_gemm_bf16(ctx->cublas, d_patches, ctx->patch_w, d_x, N, D, kVisPatchDim);
-    if (err != cudaSuccess) goto cleanup;
-    nv_add_bias_bf16_kernel<<<(static_cast<size_t>(N) * D + 255) / 256, 256, 0, st>>>(
-        d_x, reinterpret_cast<const __nv_bfloat16*>(ctx->patch_b), N, D);
+    cudaError_t err = cudaStreamSynchronize(st);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    err = cudaMemcpy(p.d_patches, patches_bf16_host, static_cast<size_t>(p.N) * kVisPatchDim * 2, cudaMemcpyHostToDevice);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    err = nv_gemm_bf16(ctx->cublas, p.d_patches, ctx->patch_w, p.d_x, p.N, kVisHidden, kVisPatchDim);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    nv_add_bias_bf16_kernel<<<(static_cast<size_t>(p.N) * kVisHidden + 255) / 256, 256, 0, st>>>(
+        p.d_x, reinterpret_cast<const __nv_bfloat16*>(ctx->patch_b), p.N, kVisHidden);
+    ctx->cur_vit_h = n_vit_h;
+    ctx->cur_vit_w = n_vit_w;
+    ctx->cur_next_layer = 0;
+    return 0;
+}
 
-    for (int l = 0; l < kVisNumLayers; ++l) {
+// Advances the active ViT image by up to `max_layers` blocks and synchronizes `ctx->stream`.
+// Returns: 0 = more layers remaining, 1 = all 32 ViT layers complete, <0 or >1 = CUDA error.
+extern "C" int nr_vision_encode_step(void* handle, int max_layers) {
+    auto* ctx = static_cast<NrVisionCtx*>(handle);
+    if (!ctx || ctx->cur_vit_h <= 0 || ctx->cur_vit_w <= 0 || !ctx->d_scratch) return -1;
+    if (ctx->cur_next_layer >= kVisNumLayers) return 1;
+    const int step = (max_layers <= 0) ? kVisNumLayers : max_layers;
+    const int l_end = (ctx->cur_next_layer + step < kVisNumLayers) ? (ctx->cur_next_layer + step) : kVisNumLayers;
+    VisWorkPtrs p = nv_compute_work_ptrs(ctx->d_scratch, ctx->cur_vit_h, ctx->cur_vit_w);
+    const int N = p.N, D = kVisHidden, H = kVisHeads, inter = kVisInter;
+    cudaStream_t st = ctx->stream;
+    cublasSetStream(ctx->cublas, st);
+    cudaError_t err = cudaSuccess;
+
+    for (int l = ctx->cur_next_layer; l < l_end; ++l) {
         const auto& blk = ctx->blocks[l];
-        nv_rmsnorm_bf16_kernel<<<N, 256, 0, st>>>(d_x, reinterpret_cast<const __nv_bfloat16*>(blk.norm1), d_norm, N, D, 1e-6f);
-        err = nv_gemm_bf16(ctx->cublas, d_norm, blk.wqkv_w, d_qkv, N, 3 * D, D);
-        if (err != cudaSuccess) goto cleanup;
+        nv_rmsnorm_bf16_kernel<<<N, 256, 0, st>>>(p.d_x, reinterpret_cast<const __nv_bfloat16*>(blk.norm1), p.d_norm, N, D, 1e-6f);
+        err = nv_gemm_bf16(ctx->cublas, p.d_norm, blk.wqkv_w, p.d_qkv, N, 3 * D, D);
+        if (err != cudaSuccess) break;
         nv_qkv_rope_split_bf16_kernel<<<N, 256, 0, st>>>(
-            d_qkv, reinterpret_cast<const __nv_bfloat16*>(blk.wqkv_b), d_q, d_k, d_v, N, n_vit_w, H, D, kVisRopeTheta);
-        nv_flash_attn_bidir_d64_kernel<<<dim3((N + 63) / 64, H), 128, 0, st>>>(d_q, d_k, d_v, d_norm, N, H);
-        err = nv_gemm_bf16(ctx->cublas, d_norm, blk.wo_w, d_q, N, D, D);
-        if (err != cudaSuccess) goto cleanup;
+            p.d_qkv, reinterpret_cast<const __nv_bfloat16*>(blk.wqkv_b), p.d_q, p.d_k, p.d_v, N, ctx->cur_vit_w, H, D, kVisRopeTheta);
+        nv_flash_attn_bidir_d64_kernel<<<dim3((N + 63) / 64, H), 128, 0, st>>>(p.d_q, p.d_k, p.d_v, p.d_norm, N, H);
+        err = nv_gemm_bf16(ctx->cublas, p.d_norm, blk.wo_w, p.d_q, N, D, D);
+        if (err != cudaSuccess) break;
         nv_add_bias_residual_bf16_kernel<<<(static_cast<size_t>(N) * D + 255) / 256, 256, 0, st>>>(
-            d_x, d_q, reinterpret_cast<const __nv_bfloat16*>(blk.wo_b), N, D);
+            p.d_x, p.d_q, reinterpret_cast<const __nv_bfloat16*>(blk.wo_b), N, D);
 
-        nv_rmsnorm_bf16_kernel<<<N, 256, 0, st>>>(d_x, reinterpret_cast<const __nv_bfloat16*>(blk.norm2), d_norm, N, D, 1e-6f);
-        err = nv_gemm_bf16(ctx->cublas, d_norm, blk.mlp_w1, d_qkv, N, 2 * inter, D);
-        if (err != cudaSuccess) goto cleanup;
-        nv_swiglu_split_bf16_kernel<<<(static_cast<size_t>(N) * inter + 255) / 256, 256, 0, st>>>(d_qkv, d_q, N, inter);
-        err = nv_gemm_bf16(ctx->cublas, d_q, blk.mlp_w2, d_norm, N, D, inter);
-        if (err != cudaSuccess) goto cleanup;
-        nv_add_bias_residual_bf16_kernel<<<(static_cast<size_t>(N) * D + 255) / 256, 256, 0, st>>>(d_x, d_norm, nullptr, N, D);
+        nv_rmsnorm_bf16_kernel<<<N, 256, 0, st>>>(p.d_x, reinterpret_cast<const __nv_bfloat16*>(blk.norm2), p.d_norm, N, D, 1e-6f);
+        err = nv_gemm_bf16(ctx->cublas, p.d_norm, blk.mlp_w1, p.d_qkv, N, 2 * inter, D);
+        if (err != cudaSuccess) break;
+        nv_swiglu_split_bf16_kernel<<<(static_cast<size_t>(N) * inter + 255) / 256, 256, 0, st>>>(p.d_qkv, p.d_q, N, inter);
+        err = nv_gemm_bf16(ctx->cublas, p.d_q, blk.mlp_w2, p.d_norm, N, D, inter);
+        if (err != cudaSuccess) break;
+        nv_add_bias_residual_bf16_kernel<<<(static_cast<size_t>(N) * D + 255) / 256, 256, 0, st>>>(p.d_x, p.d_norm, nullptr, N, D);
     }
+    cudaError_t sync_err = cudaStreamSynchronize(st);
+    if (err != cudaSuccess) return -static_cast<int>(err);
+    if (sync_err != cudaSuccess) return -static_cast<int>(sync_err);
+    ctx->cur_next_layer = l_end;
+    return (l_end >= kVisNumLayers) ? 1 : 0;
+}
 
-    nv_rmsnorm_bf16_kernel<<<N, 256, 0, st>>>(d_x, reinterpret_cast<const __nv_bfloat16*>(ctx->norm_final), d_norm, N, D, 1e-6f);
-    {
-        size_t tot_u = static_cast<size_t>(M_llm) * kVisAlignIn;
-        nv_aligner_unfold_bf16_kernel<<<(tot_u + 255) / 256, 256, 0, st>>>(
-            d_norm, d_unfold, n_vit_h, n_vit_w, n_llm_h, n_llm_w, D, r);
-        err = nv_gemm_bf16(ctx->cublas, d_unfold, ctx->aligner_w1_w, d_a1, M_llm, out_dim, kVisAlignIn);
-        if (err != cudaSuccess) goto cleanup;
-        size_t tot_a = static_cast<size_t>(M_llm) * out_dim;
-        nv_gelu_bias_bf16_kernel<<<(tot_a + 255) / 256, 256, 0, st>>>(
-            d_a1, reinterpret_cast<const __nv_bfloat16*>(ctx->aligner_w1_b), M_llm, out_dim);
-        err = nv_gemm_bf16(ctx->cublas, d_a1, ctx->aligner_w2_w, d_a2, M_llm, out_dim, out_dim);
-        if (err != cudaSuccess) goto cleanup;
-        nv_add_bias_bf16_kernel<<<(tot_a + 255) / 256, 256, 0, st>>>(
-            d_a2, reinterpret_cast<const __nv_bfloat16*>(ctx->aligner_w2_b), M_llm, out_dim);
-        err = cudaMemcpyAsync(h_align, d_a2, tot_a * 2, cudaMemcpyDeviceToHost, st);
-        if (err != cudaSuccess) goto cleanup;
+extern "C" int nr_vision_encode_finish(void* handle, uint16_t* out_span_bf16_host) {
+    auto* ctx = static_cast<NrVisionCtx*>(handle);
+    if (!ctx || !out_span_bf16_host || ctx->cur_vit_h <= 0 || ctx->cur_vit_w <= 0 || !ctx->d_scratch || !ctx->h_align_pinned) {
+        return -1;
     }
+    VisWorkPtrs p = nv_compute_work_ptrs(ctx->d_scratch, ctx->cur_vit_h, ctx->cur_vit_w);
+    const int D = kVisHidden, r = kVisDownsample, out_dim = kVisOutDim;
+    cudaStream_t st = ctx->stream;
+    cublasSetStream(ctx->cublas, st);
+    cudaError_t err = cudaSuccess;
 
-    err = cudaStreamSynchronize(st);
+    nv_rmsnorm_bf16_kernel<<<p.N, 256, 0, st>>>(p.d_x, reinterpret_cast<const __nv_bfloat16*>(ctx->norm_final), p.d_norm, p.N, D, 1e-6f);
+    size_t tot_u = static_cast<size_t>(p.M_llm) * kVisAlignIn;
+    nv_aligner_unfold_bf16_kernel<<<(tot_u + 255) / 256, 256, 0, st>>>(
+        p.d_norm, p.d_unfold, ctx->cur_vit_h, ctx->cur_vit_w, p.n_llm_h, p.n_llm_w, D, r);
+    err = nv_gemm_bf16(ctx->cublas, p.d_unfold, ctx->aligner_w1_w, p.d_a1, p.M_llm, out_dim, kVisAlignIn);
     if (err == cudaSuccess) {
-        // Assemble exact span: [image_start] + ([row] * n_llm_w + [image_newline]) * n_llm_h + [image_end]
-        uint16_t* dst = out_span_bf16_host;
-        std::memcpy(dst, ctx->h_img_start.data(), out_dim * 2);
-        dst += out_dim;
-        for (int hr = 0; hr < n_llm_h; ++hr) {
-            const size_t row_elems = static_cast<size_t>(n_llm_w) * out_dim;
-            std::memcpy(dst, h_align + static_cast<size_t>(hr) * row_elems, row_elems * 2);
-            dst += row_elems;
-            std::memcpy(dst, ctx->h_img_newline.data(), out_dim * 2);
-            dst += out_dim;
+        size_t tot_a = static_cast<size_t>(p.M_llm) * out_dim;
+        nv_gelu_bias_bf16_kernel<<<(tot_a + 255) / 256, 256, 0, st>>>(
+            p.d_a1, reinterpret_cast<const __nv_bfloat16*>(ctx->aligner_w1_b), p.M_llm, out_dim);
+        err = nv_gemm_bf16(ctx->cublas, p.d_a1, ctx->aligner_w2_w, p.d_a2, p.M_llm, out_dim, out_dim);
+        if (err == cudaSuccess) {
+            nv_add_bias_bf16_kernel<<<(tot_a + 255) / 256, 256, 0, st>>>(
+                p.d_a2, reinterpret_cast<const __nv_bfloat16*>(ctx->aligner_w2_b), p.M_llm, out_dim);
+            err = cudaMemcpyAsync(ctx->h_align_pinned, p.d_a2, tot_a * 2, cudaMemcpyDeviceToHost, st);
         }
-        std::memcpy(dst, ctx->h_img_end.data(), out_dim * 2);
     }
+    cudaError_t sync_err = cudaStreamSynchronize(st);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
 
-cleanup:
-    if (err != cudaSuccess) {
-        (void)cudaStreamSynchronize(st);
+    uint16_t* dst = out_span_bf16_host;
+    std::memcpy(dst, ctx->h_img_start.data(), out_dim * 2);
+    dst += out_dim;
+    for (int hr = 0; hr < p.n_llm_h; ++hr) {
+        const size_t row_elems = static_cast<size_t>(p.n_llm_w) * out_dim;
+        std::memcpy(dst, ctx->h_align_pinned + static_cast<size_t>(hr) * row_elems, row_elems * 2);
+        dst += row_elems;
+        std::memcpy(dst, ctx->h_img_newline.data(), out_dim * 2);
+        dst += out_dim;
     }
-    return static_cast<int>(err);
+    std::memcpy(dst, ctx->h_img_end.data(), out_dim * 2);
+    ctx->cur_vit_h = 0;
+    ctx->cur_vit_w = 0;
+    ctx->cur_next_layer = 0;
+    return 0;
+}
+
+extern "C" int nr_vision_encode_span_bf16(
+    void* handle,
+    const uint16_t* patches_bf16_host,
+    int n_vit_h,
+    int n_vit_w,
+    uint16_t* out_span_bf16_host
+) {
+    int rc = nr_vision_encode_begin(handle, patches_bf16_host, n_vit_h, n_vit_w);
+    if (rc != 0) return rc;
+    rc = nr_vision_encode_step(handle, kVisNumLayers);
+    if (rc < 0) return -rc;
+    return nr_vision_encode_finish(handle, out_span_bf16_host);
 }

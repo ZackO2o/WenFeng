@@ -590,6 +590,17 @@ extern "C" {
     pub fn nr_vision_load_from_mem(data: *const u8, nbytes: usize) -> *mut std::ffi::c_void;
     pub fn nr_vision_trim_scratch(handle: *mut std::ffi::c_void);
     pub fn nr_vision_free(handle: *mut std::ffi::c_void);
+    pub fn nr_vision_encode_begin(
+        handle: *mut std::ffi::c_void,
+        patches_bf16_host: *const u16,
+        n_vit_h: i32,
+        n_vit_w: i32,
+    ) -> i32;
+    pub fn nr_vision_encode_step(handle: *mut std::ffi::c_void, max_layers: i32) -> i32;
+    pub fn nr_vision_encode_finish(
+        handle: *mut std::ffi::c_void,
+        out_span_bf16_host: *mut u16,
+    ) -> i32;
     pub fn nr_vision_encode_span_bf16(
         handle: *mut std::ffi::c_void,
         patches_bf16_host: *const u16,

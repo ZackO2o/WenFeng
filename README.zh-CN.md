@@ -2,7 +2,7 @@
   <img src="assets/wenfeng_logo.png" alt="WenFeng" width="156" />
 </p>
 
-<h1 align="center">WenFeng v1.30.2</h1>
+<h1 align="center">WenFeng v1.31.0</h1>
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.30.2-10b981?style=flat-square" alt="Release v1.30.2" />
+  <img src="https://img.shields.io/badge/release-v1.31.0-10b981?style=flat-square" alt="Release v1.31.0" />
   <img src="https://img.shields.io/badge/精度模式-100%25_原生无损-059669?style=flat-square" alt="100% 原生无损" />
   <img src="https://img.shields.io/badge/硬件安全-%E2%89%A4_2%2C200_MHz_锁频-14b8a6?style=flat-square" alt="安全锁频" />
   <img src="https://img.shields.io/badge/实测解码-C4_Pred_1%2C024.3_%C2%B7_C32_423.7_%C2%B7_C1_Code_179.3_tok%2Fs-f59e0b?style=flat-square" alt="C4 Pred 1024.3 / C32 423.7 / C1 Code 179.3 tok/s" />
@@ -31,7 +31,7 @@
 
 ## 工作原理一目了然
 
-![WenFeng v1.30.2 — 架构与工作原理](assets/wenfeng_overview.jpg)
+![WenFeng v1.31.0 — 架构与工作原理](assets/wenfeng_overview.jpg)
 
 - **下载官方模型直接跑**：直读未改动的 **552B `deepseek-ai/DeepSeek-V4.1-Flash-1214`** 官方 Hugging Face `*.safetensors`（含 32 层视觉塔与 189 GiB 条件记忆表）。无需离线转格式、内核不依赖 Python、零外部 Rust 第三方包，且 **3 台 Worker 节点只需 `0 GiB` 本地硬盘**。
 - **默认 100% 原生无损 + 硬件安全锁频**：默认 `--mode lossless`（不做降精度量化或剪枝），四机锁定 **`<= 2,200 MHz`**，满载温度仅 **`52–59°C`**，长期运行稳健不炸卡。
@@ -41,7 +41,7 @@
 
 ## 真实使用速度与稳定性
 
-![WenFeng v1.30.2 — 实测速度与质量一览](assets/wenfeng_performance.jpg)
+![WenFeng v1.31.0 — 实测速度与质量一览](assets/wenfeng_performance.jpg)
 
 以下数据在 **4 台 NVIDIA DGX Spark (GB10)**、安全锁频 **`<= 2,200 MHz`**、本地零外部干扰环境（`127.0.0.1:8199`，默认 `--mode lossless`）下实测所得：
 
@@ -49,6 +49,7 @@
 |---|---:|---|
 | **单人打字输出（`C=1`，`<= 2,200 MHz`）** | **预测 `374.8` · 代码 `179.3` · 长文 `110.4 tok/s`** | `0-ULP` 预测改写秒出（`369.8–374.8`），代码极速输出（`179.3` `T=0` / `129.1` `T=1.0`），长文流畅（均 `104.4` / 峰 `110.4`，数学 `97.6`）。 |
 | **团队多人并发（`ext_done=0` 零干扰）** | **`C=4 211.5` · `C=8 223.1` · `C=16 309.1` · `C=32 423.7 tok/s`** | 32 路并发无掉线高吞吐（**`423.7 tok/s`** `T=0.0`、**`394.2 tok/s`** `T=1.0`，`C=4` 预测重写达 **`1,024.3 tok/s`**）。 |
+| **纯 `--mode lossless` 零偏差批不变性与 Vision 平滑度（`v1.31.0`）** | **`C=1..16` `31/31`（`93/93`）逐位一致 · Vision `>200 ms = 0`** | 默认 `WENFENG_BINV_MAX_M=512` + `M=17..512` 0-ULP TC 核 + GB10 `.sys` RDMA 一致性 + Top-512 规范升序 + `S.smCnt` Warp 竞争根治，实现 `C=1..16` 全档 **`p0_matches_C1=True`** 与 `C=8` 首字 TTFT **`572 → 363–395 ms`**；开启 `WENFENG_VISION_QUANTUM_MS=40` 后 12 张 `1280×720` PNG 并发解码 **`gap_p95=45.1 ms`**、**最大停顿 `133.4 ms`**、**`0` 次 `>200 ms` 卡顿**。 |
 | **长短上下文与结构化混合并发** | **`280K+64K+2×短`: `220.1` · `C=4 JSON`: `226.5` · `C=4 <think>`: `203.3 tok/s`** | `v1.30.2` 将 `0-ULP` JSON 投机解码扩展至全并发（`C=4 json_object` `185.7 → 226.5 tok/s`, `+22.0%`，零 2× 批拆分）、194K/30-tool 热 CPU TTFT 降至 **`11.2 ms`**，并根治长任务 `CrossTurnLoopGuard` 误熔断/误冷却与全协议 `PrematureStopGuard` 续调（`280K` 单流 **`141.1`**、`64K <think>` **`105.0 tok/s`**）。 |
 | **读长代码库 / 长文档（冷 → 热）** | **`32K` `2.0–2.3 秒` → `5 ms` · `131K` `7.7 秒` · `262K` `15.8 秒`** | 冷读高达 **`17.0K tok/s`**（`91K` **`15,773 tok/s`**）；`32K` 缓存命中仅 **`5 ms`**（**`465×`** 加速）。 |
 | **长上下文准确度与记忆力** | **`16K–131K` 捞针 `24/24` 全中 · `0` 异常值** | 长文多跳检索 100% 精准命中，短文/32K 对数似然与原版完全一致（`ΔNLL = 0.000000`）。 |

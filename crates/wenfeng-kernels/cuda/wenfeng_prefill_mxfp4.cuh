@@ -17,6 +17,30 @@
 #include <cstdint>
 #include <cstring>
 
+__device__ __forceinline__ void np4_sort512_idx_asc(int32_t* sm_idx, int tid) {
+    // Canonical unsigned-ascending bitonic sort of sm_idx[0..511] (valid >=0 ascending, -1 last).
+    // Guarantees 0-ULP identical Top-512 attention accumulation order across ALL indexer paths & batch sizes!
+    #pragma unroll
+    for (int k = 2; k <= 512; k <<= 1) {
+        #pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            if (tid < 256) {
+                const int mask = j - 1;
+                const int i0 = ((tid & ~mask) << 1) | (tid & mask);
+                const int i1 = i0 + j;
+                const int32_t a = sm_idx[i0], b = sm_idx[i1];
+                const bool asc = ((i0 & k) == 0);
+                if (asc ? (static_cast<uint32_t>(a) > static_cast<uint32_t>(b))
+                        : (static_cast<uint32_t>(a) < static_cast<uint32_t>(b))) {
+                    sm_idx[i0] = b;
+                    sm_idx[i1] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
 // ============================================================================
 // 1. Blackwell sm_121a Native m16n8k64 MXFP4 x MXFP4, ldmatrix & red.bf16x2
 // ============================================================================
@@ -2448,14 +2472,13 @@ void np4_idx_q1_cand2048_mxfp4_top512_kernel(
         // Filter 128 new candidates into S.smSortV/I (0 global traffic!)
         const int32_t kt = (tid < 128) ? S.smKeyId[cur][tid] : -1;
         const float   sc = (tid < 128) ? S.smScore[tid] : -1e30f;
-        const int cur_cnt = S.smCnt;
         if (it < 4) {
             if (tid < 128) {
-                const int pos = cur_cnt + tid;
+                const int pos = (it << 7) + tid;
                 S.smSortV[pos] = (kt >= 0) ? sc : -1e30f;
                 S.smSortI[pos] = kt;
             }
-            if (tid == 0) S.smCnt = cur_cnt + 128;
+            if (tid == 0) S.smCnt = (it + 1) << 7;
             __syncthreads();
             if (it == 3) {
                 ntc_bitonic512(S.smSortV, S.smSortI, tid);
@@ -2463,7 +2486,7 @@ void np4_idx_q1_cand2048_mxfp4_top512_kernel(
                 __syncthreads();
             }
         } else {
-            const bool keep = (tid < 128) && (kt >= 0) && (sc > S.smTau);
+            const bool keep = (tid < 128) && (kt >= 0) && ntc_idx_gt(sc, kt, S.smTau, S.smSortI[511]);
             const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
             if (lane == 0) S.smWOff[wid] = __popc(mask);
             __syncthreads();
@@ -2486,6 +2509,7 @@ void np4_idx_q1_cand2048_mxfp4_top512_kernel(
         }
     }
     merge_top512();
+    np4_sort512_idx_asc(S.smSortI, tid);
     int32_t* dst = out_topk + static_cast<size_t>(mq) * 512ULL;
     dst[tid]       = S.smSortI[tid];
     dst[tid + 256] = S.smSortI[tid + 256];
@@ -2692,14 +2716,13 @@ void np4_idx_paged_mxfp4_top512_batch_kernel(
         const bool valid_k = (tid < 128) && (kt_raw < my_cl) && ((kt_raw >> 6) < kNtcMaxPagesPerSlot) && (pt_row[kt_raw >> 6] >= 0);
         const int32_t kt = valid_k ? kt_raw : -1;
         const float   sc = valid_k ? ((kt_raw < 32 || kt_raw + 32 >= my_cl) ? 1e15f : S.smScore[tid]) : -1e30f;
-        const int cur_cnt = S.smCnt;
         if (it < 4) {
             if (tid < 128) {
-                const int pos_w = cur_cnt + tid;
+                const int pos_w = (it << 7) + tid;
                 S.smSortV[pos_w] = sc;
                 S.smSortI[pos_w] = kt;
             }
-            if (tid == 0) S.smCnt = cur_cnt + 128;
+            if (tid == 0) S.smCnt = (it + 1) << 7;
             __syncthreads();
             if (it == 3) {
                 ntc_bitonic512(S.smSortV, S.smSortI, tid);
@@ -2707,7 +2730,7 @@ void np4_idx_paged_mxfp4_top512_batch_kernel(
                 __syncthreads();
             }
         } else {
-            const bool keep = valid_k && (sc > S.smTau);
+            const bool keep = valid_k && ntc_idx_gt(sc, kt, S.smTau, S.smSortI[511]);
             const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
             if (lane == 0) S.smWOff[wid] = __popc(mask);
             __syncthreads();
@@ -2730,6 +2753,7 @@ void np4_idx_paged_mxfp4_top512_batch_kernel(
         }
     }
     merge_top512();
+    np4_sort512_idx_asc(S.smSortI, tid);
     int32_t* dst = out_topk + static_cast<size_t>(mq) * 512ULL;
     dst[tid]       = S.smSortI[tid];
     dst[tid + 256] = S.smSortI[tid + 256];
@@ -9269,7 +9293,11 @@ void wf_idx_q16_regq_mxfp8_top512_kernel(
             if (cnt <= 512) {
                 if (mode != 0) {
                     if (q_final) {
-                        out_topk[static_cast<size_t>(mq) * 512ULL + tid] = ci[tid];
+                        S.smSortI[tid] = ci[tid];
+                        __syncthreads();
+                        np4_sort512_idx_asc(S.smSortI, tid);
+                        out_topk[static_cast<size_t>(mq) * 512ULL + tid] = S.smSortI[tid];
+                        __syncthreads();
                     } else if (is_first) {
                         topv_buf[static_cast<size_t>(mq) * 512ULL + tid] = cv[tid];
                         topi_buf[static_cast<size_t>(mq) * 512ULL + tid] = ci[tid];
@@ -9302,6 +9330,7 @@ void wf_idx_q16_regq_mxfp8_top512_kernel(
                 ci[tid] = S.smSortI[tid];
                 if (tid == 0) { S.smTau[q] = S.smSortV[511]; S.smCnt[q] = 512; }
             } else if (q_final) {
+                np4_sort512_idx_asc(S.smSortI, tid);
                 out_topk[static_cast<size_t>(mq) * 512ULL + tid] = S.smSortI[tid];
             } else {
                 topv_buf[static_cast<size_t>(mq) * 512ULL + tid] = S.smSortV[tid];
@@ -9546,9 +9575,14 @@ void np4_idx_q8_mxfp8_top512_kernel(
             int32_t* ci = cand_i + static_cast<size_t>(slot_q) * 1024ULL;
             if (cnt <= 512) {
                 if (!write_back) {
+                    S.smSortI[tid]       = ci[tid];
+                    S.smSortI[tid + 256] = ci[tid + 256];
+                    __syncthreads();
+                    np4_sort512_idx_asc(S.smSortI, tid);
                     int32_t* dst = out_topk + static_cast<size_t>(mq) * 512ULL;
-                    dst[tid]       = ci[tid];
-                    dst[tid + 256] = ci[tid + 256];
+                    dst[tid]       = S.smSortI[tid];
+                    dst[tid + 256] = S.smSortI[tid + 256];
+                    __syncthreads();
                 }
                 return;
             }
@@ -9577,6 +9611,7 @@ void np4_idx_q8_mxfp8_top512_kernel(
                 ci[tid + 256] = S.smSortI[tid + 256];
                 if (tid == 0) { S.smTau[q] = S.smSortV[511]; S.smCnt[q] = 512; }
             } else {
+                np4_sort512_idx_asc(S.smSortI, tid);
                 int32_t* dst = out_topk + static_cast<size_t>(mq) * 512ULL;
                 dst[tid]       = S.smSortI[tid];
                 dst[tid + 256] = S.smSortI[tid + 256];
@@ -9874,9 +9909,14 @@ void np4_idx_q16_mxfp8_l2slab_top512_kernel(
             if (cnt <= 512) {
                 if (mode != 0) {
                     if (q_final) {
+                        S.smSortI[tid]       = ci[tid];
+                        S.smSortI[tid + 256] = ci[tid + 256];
+                        __syncthreads();
+                        np4_sort512_idx_asc(S.smSortI, tid);
                         int32_t* dst = out_topk + static_cast<size_t>(mq) * 512ULL;
-                        dst[tid]       = ci[tid];
-                        dst[tid + 256] = ci[tid + 256];
+                        dst[tid]       = S.smSortI[tid];
+                        dst[tid + 256] = S.smSortI[tid + 256];
+                        __syncthreads();
                     } else if (is_first) {
                         float*   tv = topv_buf + static_cast<size_t>(mq) * 512ULL;
                         int32_t* tp = topi_buf + static_cast<size_t>(mq) * 512ULL;
@@ -9914,6 +9954,7 @@ void np4_idx_q16_mxfp8_l2slab_top512_kernel(
                 ci[tid + 256] = S.smSortI[tid + 256];
                 if (tid == 0) { S.smTau[q] = S.smSortV[511]; S.smCnt[q] = 512; }
             } else if (q_final) {
+                np4_sort512_idx_asc(S.smSortI, tid);
                 int32_t* dst = out_topk + static_cast<size_t>(mq) * 512ULL;
                 dst[tid]       = S.smSortI[tid];
                 dst[tid + 256] = S.smSortI[tid + 256];
@@ -10256,14 +10297,13 @@ void np4_idx_paged_mxfp8_top512_batch_kernel(
         const bool valid_k = (tid < 64) && (kt_raw < my_cl) && (pi < kNtcMaxPagesPerSlot) && (__ldg(pt_row + pi) >= 0);
         const int32_t kt = valid_k ? kt_raw : -1;
         const float   sc = valid_k ? S.smScore[tid] : -1e30f;
-        const int cur_cnt = S.smCnt;
         if (pi < 8) {
             if (tid < 64) {
-                const int pos_w = cur_cnt + tid;
+                const int pos_w = (pi << 6) + tid;
                 S.smSortV[pos_w] = sc;
                 S.smSortI[pos_w] = kt;
             }
-            if (tid == 0) S.smCnt = cur_cnt + 64;
+            if (tid == 0) S.smCnt = (pi + 1) << 6;
             __syncthreads();
             if (pi == 7) {
                 ntc_bitonic512(S.smSortV, S.smSortI, tid);
@@ -10271,7 +10311,7 @@ void np4_idx_paged_mxfp8_top512_batch_kernel(
                 __syncthreads();
             }
         } else {
-            const bool keep = valid_k && (sc > S.smTau);
+            const bool keep = valid_k && ntc_idx_gt(sc, kt, S.smTau, S.smSortI[511]);
             const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
             if (lane == 0) S.smWOff[wid] = __popc(mask);
             __syncthreads();
@@ -10294,6 +10334,7 @@ void np4_idx_paged_mxfp8_top512_batch_kernel(
         }
     }
     merge_top512();
+    np4_sort512_idx_asc(S.smSortI, tid);
     int32_t* dst = out_topk + static_cast<size_t>(mq) * 512ULL;
     dst[tid]       = S.smSortI[tid];
     dst[tid + 256] = S.smSortI[tid + 256];
@@ -10808,6 +10849,7 @@ void np4_idx_splitk_merge_top512_kernel(
         ntc_bitonic512(smV, smI, tid);
     }
 
+    np4_sort512_idx_asc(smI, tid);
     int32_t* dst = out_topk + static_cast<size_t>(q) * 512ULL;
     dst[tid]       = smI[tid];
     dst[tid + 256] = smI[tid + 256];
@@ -11384,6 +11426,7 @@ void np4_idx_grouped_merge_top512_kernel(
         ntc_bitonic512(smV, smI, tid);
     }
 
+    np4_sort512_idx_asc(smI, tid);
     int32_t* dst = out_topk + static_cast<size_t>(q) * 512ULL;
     dst[tid]       = smI[tid];
     dst[tid + 256] = smI[tid + 256];
@@ -11752,21 +11795,7 @@ void np4_idx_radix_top512_batch_kernel(
     __syncthreads();
 
     // Canonical ascending sort of sm_out_idx[0..511] (100% BINV=1 determinism!)
-    for (int k = 2; k <= 512; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            const int mask = j - 1;
-            const int i0 = ((tid & ~mask) << 1) | (tid & mask);
-            const int i1 = i0 + j;
-            const int32_t a = sm_out_idx[i0], b = sm_out_idx[i1];
-            const bool asc = ((i0 & k) == 0);
-            if (asc ? (static_cast<uint32_t>(a) > static_cast<uint32_t>(b))
-                    : (static_cast<uint32_t>(a) < static_cast<uint32_t>(b))) {
-                sm_out_idx[i0] = b;
-                sm_out_idx[i1] = a;
-            }
-            __syncthreads();
-        }
-    }
+    np4_sort512_idx_asc(sm_out_idx, tid);
     out_idx[tid]       = sm_out_idx[tid];
     out_idx[tid + 256] = sm_out_idx[tid + 256];
 }

@@ -14,7 +14,33 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
+
+// System-coherent stores for Grace-Blackwell GB10 GPU -> CX-7 RDMA mapped slab inside CUDA Graph SEG_GRAPH.
+// Plain `st.global` stays dirty in GPU L2 without a host `cudaStreamSynchronize`, causing CX-7 NIC DMA and
+// `np4_ld_sys_u4` to observe stale lines across back-to-back in-graph layers.
+__device__ __forceinline__ void ntc_st_sys_bf16x2(__nv_bfloat16* p, float a, float b) {
+    const __nv_bfloat162 v = __halves2bfloat162(__float2bfloat16(a), __float2bfloat16(b));
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(u) : "memory");
+#else
+    *reinterpret_cast<uint32_t*>(p) = u;
+#endif
+}
+__device__ __forceinline__ void ntc_st_sys_v4(void* p, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint64_t lo = static_cast<uint64_t>(v.x) | (static_cast<uint64_t>(v.y) << 32);
+    const uint64_t hi = static_cast<uint64_t>(v.z) | (static_cast<uint64_t>(v.w) << 32);
+    uint64_t* p64 = reinterpret_cast<uint64_t*>(p);
+    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(p64 + 0), "l"(lo) : "memory");
+    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(p64 + 1), "l"(hi) : "memory");
+#else
+    *reinterpret_cast<uint4*>(p) = v;
+#endif
+}
 
 // ============================================================================
 // Blackwell sm_121a Native MMA Intrinsics (with Hardware bidA/bidB Immediate Selectors!)
@@ -660,7 +686,8 @@ void ntc_gemm_mxfp8_m16_n16_sm121_kernel(
     float* __restrict__ Y_f32,             // [M, y_stride] (nullable)
     int M, int N, int K, int add_f32,
     int a_stride, int y_stride,
-    int a_grp_off, int y_grp_off, int w_grp_rows
+    int a_grp_off, int y_grp_off, int w_grp_rows,
+    int sys_store = 0
 ) {
     const int n0  = static_cast<int>(blockIdx.x) * 16;
     const int m0  = static_cast<int>(blockIdx.y) * 16;
@@ -755,12 +782,18 @@ void ntc_gemm_mxfp8_m16_n16_sm121_kernel(
     const int gc0 = n0 + wn + t * 2, yc0 = grp * y_grp_off + gc0;
     if (gr0 < M && gc0 + 1 < N) {
         const size_t i0 = static_cast<size_t>(gr0) * y_stride + yc0;
-        if (Y_bf16) { Y_bf16[i0] = __float2bfloat16(d0); Y_bf16[i0 + 1] = __float2bfloat16(d1); }
+        if (Y_bf16) {
+            if (sys_store) ntc_st_sys_bf16x2(Y_bf16 + i0, d0, d1);
+            else { Y_bf16[i0] = __float2bfloat16(d0); Y_bf16[i0 + 1] = __float2bfloat16(d1); }
+        }
         if (Y_f32)  { Y_f32[i0] = add_f32 ? (Y_f32[i0] + d0) : d0; Y_f32[i0 + 1] = add_f32 ? (Y_f32[i0 + 1] + d1) : d1; }
     }
     if (gr1 < M && gc0 + 1 < N) {
         const size_t i1 = static_cast<size_t>(gr1) * y_stride + yc0;
-        if (Y_bf16) { Y_bf16[i1] = __float2bfloat16(d2); Y_bf16[i1 + 1] = __float2bfloat16(d3); }
+        if (Y_bf16) {
+            if (sys_store) ntc_st_sys_bf16x2(Y_bf16 + i1, d2, d3);
+            else { Y_bf16[i1] = __float2bfloat16(d2); Y_bf16[i1 + 1] = __float2bfloat16(d3); }
+        }
         if (Y_f32)  { Y_f32[i1] = add_f32 ? (Y_f32[i1] + d2) : d2; Y_f32[i1 + 1] = add_f32 ? (Y_f32[i1 + 1] + d3) : d3; }
     }
     nr_pdl_launch_dependents();
@@ -783,7 +816,8 @@ void ntc_gemm_mxfp8_m16_n32_k256_sm121_kernel(
     float* __restrict__ Y_f32,             // [M, y_stride] (nullable)
     int M, int N, int K, int add_f32,
     int a_stride, int y_stride,
-    int a_grp_off, int y_grp_off, int w_grp_rows
+    int a_grp_off, int y_grp_off, int w_grp_rows,
+    int sys_store = 0
 ) {
     const int n0  = static_cast<int>(blockIdx.x) * 32;
     const int m0  = static_cast<int>(blockIdx.y) * 16;
@@ -885,12 +919,18 @@ void ntc_gemm_mxfp8_m16_n32_k256_sm121_kernel(
     const int gc0 = n0 + wn + t * 2, yc0 = grp * y_grp_off + gc0;
     if (gr0 < M && gc0 + 1 < N) {
         const size_t i0 = static_cast<size_t>(gr0) * y_stride + yc0;
-        if (Y_bf16) { Y_bf16[i0] = __float2bfloat16(d0); Y_bf16[i0 + 1] = __float2bfloat16(d1); }
+        if (Y_bf16) {
+            if (sys_store) ntc_st_sys_bf16x2(Y_bf16 + i0, d0, d1);
+            else { Y_bf16[i0] = __float2bfloat16(d0); Y_bf16[i0 + 1] = __float2bfloat16(d1); }
+        }
         if (Y_f32)  { Y_f32[i0] = add_f32 ? (Y_f32[i0] + d0) : d0; Y_f32[i0 + 1] = add_f32 ? (Y_f32[i0 + 1] + d1) : d1; }
     }
     if (gr1 < M && gc0 + 1 < N) {
         const size_t i1 = static_cast<size_t>(gr1) * y_stride + yc0;
-        if (Y_bf16) { Y_bf16[i1] = __float2bfloat16(d2); Y_bf16[i1 + 1] = __float2bfloat16(d3); }
+        if (Y_bf16) {
+            if (sys_store) ntc_st_sys_bf16x2(Y_bf16 + i1, d2, d3);
+            else { Y_bf16[i1] = __float2bfloat16(d2); Y_bf16[i1 + 1] = __float2bfloat16(d3); }
+        }
         if (Y_f32)  { Y_f32[i1] = add_f32 ? (Y_f32[i1] + d2) : d2; Y_f32[i1 + 1] = add_f32 ? (Y_f32[i1 + 1] + d3) : d3; }
     }
     if (n_stages <= 0) nr_pdl_launch_dependents();
@@ -1448,7 +1488,8 @@ void ntc_gemm_mxfp8_bm_n32_binv_kernel(
     float* __restrict__ Y_f32,             // [M, y_stride] (nullable)
     int M, int N, int K, int add_f32,
     int a_stride, int y_stride,
-    int a_grp_off, int y_grp_off, int w_grp_rows
+    int a_grp_off, int y_grp_off, int w_grp_rows,
+    int sys_store = 0
 ) {
     constexpr int BM = M_SUB * 16;
     constexpr int U4_PER_ROW = KS_STG * 2; // 8 (BK=128) or 4 (BK=64)
@@ -1569,12 +1610,18 @@ void ntc_gemm_mxfp8_bm_n32_binv_kernel(
             const int gr0 = m0 + ms * 16 + g, gr1 = gr0 + 8;
             if (gr0 < M) {
                 const size_t i0 = static_cast<size_t>(gr0) * y_stride + yc0;
-                if (Y_bf16) { Y_bf16[i0] = __float2bfloat16(d0[ms]); Y_bf16[i0 + 1] = __float2bfloat16(d1[ms]); }
+                if (Y_bf16) {
+                    if (sys_store) ntc_st_sys_bf16x2(Y_bf16 + i0, d0[ms], d1[ms]);
+                    else { Y_bf16[i0] = __float2bfloat16(d0[ms]); Y_bf16[i0 + 1] = __float2bfloat16(d1[ms]); }
+                }
                 if (Y_f32)  { Y_f32[i0] = add_f32 ? (Y_f32[i0] + d0[ms]) : d0[ms]; Y_f32[i0 + 1] = add_f32 ? (Y_f32[i0 + 1] + d1[ms]) : d1[ms]; }
             }
             if (gr1 < M) {
                 const size_t i1 = static_cast<size_t>(gr1) * y_stride + yc0;
-                if (Y_bf16) { Y_bf16[i1] = __float2bfloat16(d2[ms]); Y_bf16[i1 + 1] = __float2bfloat16(d3[ms]); }
+                if (Y_bf16) {
+                    if (sys_store) ntc_st_sys_bf16x2(Y_bf16 + i1, d2[ms], d3[ms]);
+                    else { Y_bf16[i1] = __float2bfloat16(d2[ms]); Y_bf16[i1 + 1] = __float2bfloat16(d3[ms]); }
+                }
                 if (Y_f32)  { Y_f32[i1] = add_f32 ? (Y_f32[i1] + d2[ms]) : d2[ms]; Y_f32[i1 + 1] = add_f32 ? (Y_f32[i1 + 1] + d3[ms]) : d3[ms]; }
             }
         }
@@ -3649,7 +3696,13 @@ __global__ void ntc_moe_router_act_top6_batch_kernel(
     const size_t part_stride = static_cast<size_t>(M) * 384ULL;
     for (int e = tid; e < 384; e += 128) {
         float d = dots[static_cast<size_t>(m) * 384ULL + e];
-        if (sk_parts > 1) {
+        if (sk_parts == 4) {
+            // Balanced binary-tree reduction `(d0+d1)+(d2+d3)` for 0-ULP parity with `ntc_router_pack12_bm_tc_kernel`!
+            const float d1 = dots[1ULL * part_stride + static_cast<size_t>(m) * 384ULL + e];
+            const float d2 = dots[2ULL * part_stride + static_cast<size_t>(m) * 384ULL + e];
+            const float d3 = dots[3ULL * part_stride + static_cast<size_t>(m) * 384ULL + e];
+            d = (d + d1) + (d2 + d3);
+        } else if (sk_parts > 1) {
             for (int sp = 1; sp < sk_parts; ++sp) {
                 d += dots[static_cast<size_t>(sp) * part_stride + static_cast<size_t>(m) * 384ULL + e];
             }
@@ -5318,12 +5371,15 @@ void ntc_moe_decode_w2_fast576_sm121_kernel(
 __global__ void ntc_bf16_copy_v4_kernel(
     const __nv_bfloat16* __restrict__ src,
     __nv_bfloat16* __restrict__ dst,
-    int n_bf16
+    int n_bf16,
+    int sys_store = 0
 ) {
     const int n8 = n_bf16 >> 3;
     const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
     if (idx < n8) {
-        reinterpret_cast<uint4*>(dst)[idx] = __ldg(reinterpret_cast<const uint4*>(src) + idx);
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(src) + idx);
+        if (sys_store) ntc_st_sys_v4(reinterpret_cast<uint4*>(dst) + idx, v);
+        else           reinterpret_cast<uint4*>(dst)[idx] = v;
     }
 }
 
@@ -5335,7 +5391,8 @@ __global__ void ntc_moe_reduce6_plus_sh_bf16_kernel(
     int M,
     const int32_t* __restrict__ top6_ids = nullptr, // optional mask: skip pruned slots (< 0) deterministically
     int col_base = 0,
-    int strip_cols = 5120
+    int strip_cols = 5120,
+    int sys_store = 0
 ) {
     nr_pdl_wait();
     const int m  = static_cast<int>(blockIdx.y);
@@ -5372,7 +5429,8 @@ __global__ void ntc_moe_reduce6_plus_sh_bf16_kernel(
     __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&out);
     #pragma unroll
     for (int j = 0; j < 4; ++j) po[j] = __floats2bfloat162_rn(s[j * 2 + 0], s[j * 2 + 1]);
-    *reinterpret_cast<uint4*>(out_bf16 + out_off) = out;
+    if (sys_store) ntc_st_sys_v4(out_bf16 + out_off, out);
+    else           *reinterpret_cast<uint4*>(out_bf16 + out_off) = out;
     nr_pdl_launch_dependents();
 }
 
@@ -7781,17 +7839,17 @@ void ntc_mqa16_split4_combine_kernel(
         float amax = fmaxf(fabsf(qv0), fabsf(qv1));
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-        uint8_t sc = 0u;
-        if (amax > 0.0f) {
-            const float ratio = amax * (1.0f / 448.0f);
+        uint8_t sc = 1u;
+        {
+            const float clamped = (amax >= 1e-4f) ? amax : ((amax == amax) ? 1e-4f : amax);
+            const float ratio = clamped * (1.0f / 448.0f);
             const uint32_t bits = __float_as_uint(ratio);
-            int exp_i = static_cast<int>((bits >> 23) & 0xFFu);
-            if ((bits & 0x007FFFFFu) != 0u) exp_i += 1;
-            if (exp_i < 0) exp_i = 0;
-            if (exp_i > 254) exp_i = 254;
+            uint32_t exp_i = (bits >> 23) & 0xFFu;
+            if ((bits & 0x007FFFFFu) != 0u && exp_i < 254u) exp_i += 1u;
+            if (exp_i == 0u) exp_i = 1u;
             sc = static_cast<uint8_t>(exp_i);
         }
-        const float inv_s = (sc == 0u) ? 0.0f : __uint_as_float((254u - static_cast<uint32_t>(sc)) << 23);
+        const float inv_s = __uint_as_float(((sc >= 254u) ? 1u : (254u - static_cast<uint32_t>(sc))) << 23);
         const __nv_fp8_e4m3 f0(fmaxf(-448.0f, fminf(448.0f, qv0 * inv_s)));
         const __nv_fp8_e4m3 f1(fmaxf(-448.0f, fminf(448.0f, qv1 * inv_s)));
         const uint32_t b01 = static_cast<uint32_t>(*reinterpret_cast<const uint8_t*>(&f0))
@@ -8065,17 +8123,17 @@ void ntc_swa_mqa16_tc_s1_fused_sm121_kernel(
             float amax = fmaxf(fabsf(qv0), fabsf(qv1));
             #pragma unroll
             for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-            uint8_t sc = 0u;
-            if (amax > 0.0f) {
-                const float ratio = amax * (1.0f / 448.0f);
+            uint8_t sc = 1u;
+            {
+                const float clamped = (amax >= 1e-4f) ? amax : ((amax == amax) ? 1e-4f : amax);
+                const float ratio = clamped * (1.0f / 448.0f);
                 const uint32_t bits = __float_as_uint(ratio);
-                int exp_i = static_cast<int>((bits >> 23) & 0xFFu);
-                if ((bits & 0x007FFFFFu) != 0u) exp_i += 1;
-                if (exp_i < 0) exp_i = 0;
-                if (exp_i > 254) exp_i = 254;
+                uint32_t exp_i = (bits >> 23) & 0xFFu;
+                if ((bits & 0x007FFFFFu) != 0u && exp_i < 254u) exp_i += 1u;
+                if (exp_i == 0u) exp_i = 1u;
                 sc = static_cast<uint8_t>(exp_i);
             }
-            const float inv_s = (sc == 0u) ? 0.0f : __uint_as_float((254u - static_cast<uint32_t>(sc)) << 23);
+            const float inv_s = __uint_as_float(((sc >= 254u) ? 1u : (254u - static_cast<uint32_t>(sc))) << 23);
             const __nv_fp8_e4m3 f0(fmaxf(-448.0f, fminf(448.0f, qv0 * inv_s)));
             const __nv_fp8_e4m3 f1(fmaxf(-448.0f, fminf(448.0f, qv1 * inv_s)));
             const uint32_t b01 = static_cast<uint32_t>(*reinterpret_cast<const uint8_t*>(&f0))
@@ -8188,7 +8246,8 @@ void ntc_gemm_mxfp6_m16_n32_k256_sm121_kernel(
     float* __restrict__ Y_f32,             // [M, y_stride] (nullable)
     int M, int N, int K, int add_f32,
     int a_stride, int y_stride,
-    int a_grp_off, int y_grp_off, int w_grp_rows
+    int a_grp_off, int y_grp_off, int w_grp_rows,
+    int sys_store = 0
 ) {
     const int n0  = static_cast<int>(blockIdx.x) * 32;
     const int m0  = static_cast<int>(blockIdx.y) * 16;
@@ -8315,12 +8374,18 @@ void ntc_gemm_mxfp6_m16_n32_k256_sm121_kernel(
     if (gc0 + 1 < N) {
         if (gr0 < M) {
             const size_t i0 = static_cast<size_t>(gr0) * y_stride + yc0;
-            if (Y_bf16) { Y_bf16[i0] = __float2bfloat16(d0); Y_bf16[i0 + 1] = __float2bfloat16(d1); }
+            if (Y_bf16) {
+                if (sys_store) ntc_st_sys_bf16x2(Y_bf16 + i0, d0, d1);
+                else { Y_bf16[i0] = __float2bfloat16(d0); Y_bf16[i0 + 1] = __float2bfloat16(d1); }
+            }
             if (Y_f32)  { Y_f32[i0] = add_f32 ? (Y_f32[i0] + d0) : d0; Y_f32[i0 + 1] = add_f32 ? (Y_f32[i0 + 1] + d1) : d1; }
         }
         if (gr1 < M) {
             const size_t i1 = static_cast<size_t>(gr1) * y_stride + yc0;
-            if (Y_bf16) { Y_bf16[i1] = __float2bfloat16(d2); Y_bf16[i1 + 1] = __float2bfloat16(d3); }
+            if (Y_bf16) {
+                if (sys_store) ntc_st_sys_bf16x2(Y_bf16 + i1, d2, d3);
+                else { Y_bf16[i1] = __float2bfloat16(d2); Y_bf16[i1 + 1] = __float2bfloat16(d3); }
+            }
             if (Y_f32)  { Y_f32[i1] = add_f32 ? (Y_f32[i1] + d2) : d2; Y_f32[i1 + 1] = add_f32 ? (Y_f32[i1 + 1] + d3) : d3; }
         }
     }
@@ -9412,7 +9477,8 @@ void ntc_gemm_nvfp4_m16_n16_k256_kernel(
     const uint8_t* __restrict__ W_q,       // [N, K/2]
     const uint8_t* __restrict__ W_s,       // [N, K/16]
     __nv_bfloat16* __restrict__ Y_bf16,    // [M, N]
-    int M, int N, int K
+    int M, int N, int K,
+    int sys_store = 0
 ) {
     const int n0 = static_cast<int>(blockIdx.x) * 16;
     const int m0 = static_cast<int>(blockIdx.y) * 16;
@@ -9512,12 +9578,14 @@ void ntc_gemm_nvfp4_m16_n16_k256_kernel(
     const int gr0 = m0 + g, gr1 = m0 + g + 8;
     if (gr0 < M) {
         const size_t i0 = static_cast<size_t>(gr0) * N + gc;
-        *reinterpret_cast<__nv_bfloat162*>(Y_bf16 + i0) = __float22bfloat162_rn(make_float2(d0 * kAlpha, d1 * kAlpha));
+        if (sys_store) ntc_st_sys_bf16x2(Y_bf16 + i0, d0 * kAlpha, d1 * kAlpha);
+        else *reinterpret_cast<__nv_bfloat162*>(Y_bf16 + i0) = __float22bfloat162_rn(make_float2(d0 * kAlpha, d1 * kAlpha));
     }
     if constexpr (!M_LE_8) {
         if (gr1 < M) {
             const size_t i1 = static_cast<size_t>(gr1) * N + gc;
-            *reinterpret_cast<__nv_bfloat162*>(Y_bf16 + i1) = __float22bfloat162_rn(make_float2(d2 * kAlpha, d3 * kAlpha));
+            if (sys_store) ntc_st_sys_bf16x2(Y_bf16 + i1, d2 * kAlpha, d3 * kAlpha);
+            else *reinterpret_cast<__nv_bfloat162*>(Y_bf16 + i1) = __float22bfloat162_rn(make_float2(d2 * kAlpha, d3 * kAlpha));
         }
     }
     nr_pdl_launch_dependents();

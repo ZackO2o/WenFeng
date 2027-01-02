@@ -112,6 +112,11 @@ pub const CMD_OP_LM_HEAD_REPLAY: u32 = 35;
 /// Issue #85: 4-rank data-parallel 32L BF16 ViT image encoding (`<= 4` distinct images in parallel).
 pub const CMD_OP_VISION_DP_ENCODE: u32 = 36;
 pub const CMD_OP_KV_COPY_ROPE_SHIFT: u32 = 37;
+/// Issue #85: Resumable layer-sliced 4-rank Vision DP (`WENFENG_VISION_QUANTUM_MS`, default 40 ms
+/// when active text decode is running; 0 extra VRAM, 100% 0-ULP identical to whole-image encode).
+pub const CMD_OP_VISION_DP_BEGIN: u32 = 38;
+pub const CMD_OP_VISION_DP_STEP: u32 = 39;
+pub const CMD_OP_VISION_DP_FINISH: u32 = 40;
 
 /// Exact 129,280-vocab FP64 NLL / Perplexity verification result (`POST /v1/nll`).
 #[derive(Debug, Clone)]
@@ -370,7 +375,8 @@ fn collect_local_agree_fingerprint(cfg: &ClusterNodeConfig) -> ClusterAgreeFinge
     let local_binv_u32: u32 = std::env::var("WENFENG_BINV_MAX_M")
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(16);
+        .map(|v| v.min(512))
+        .unwrap_or(if cfg.mode == PrecisionMode::Turbo { 48 } else { 512 });
     let idx_path = format!("{}/model.safetensors.index.json", cfg.model_dir.trim_end_matches('/'));
     ClusterAgreeFingerprint {
         ver_hash: fnv1a_bytes(env!("CARGO_PKG_VERSION").as_bytes()),
@@ -700,6 +706,8 @@ pub struct ResidentClusterEngine {
     #[cfg(target_os = "linux")]
     vision_ctx: *mut std::ffi::c_void,
     vision_dp_enabled: bool,
+    /// Active sliced Vision DP wave state: `(n_imgs, max_out_u16, my_nh, my_nw, my_ntok)`.
+    dp_vis_active: Option<(usize, usize, usize, usize, usize)>,
     pub gpu_bytes_allocated: u64,
     pub boot_sec: f64,
     dspark_enabled: bool,
@@ -1318,13 +1326,14 @@ impl ResidentClusterEngine {
                 gpu,
                 vision_ctx,
                 vision_dp_enabled,
+                dp_vis_active: None,
                 gpu_bytes_allocated,
                 boot_sec,
                 dspark_enabled,
                 sp4_enabled,
                 pad_slot: cfg.max_slots as i32,
                 max_kv_pages: cfg.max_kv_pages,
-                ilv_layer_us_ewma_16k: 32_000,
+                ilv_layer_us_ewma_16k: if cfg.mode == PrecisionMode::Lossless { 48_000 } else { 32_000 },
                 pending_vis_rows: Vec::new(),
                 pending_vis_bf16: Vec::new(),
                 eng_raw_buf: Vec::new(),
@@ -1832,6 +1841,261 @@ impl ResidentClusterEngine {
             self.ring
                 .allgather_bytes(&my_out_bytes[ooff..ooff + chunk], &mut recv_4x)
                 .map_err(|e| format!("allgather VISION_DP_ENCODE out off={ooff} rc={e}"))?;
+            for r in 0..n_imgs {
+                let dst_bytes_len = results[r].len() * 2;
+                if ooff < dst_bytes_len {
+                    let copy_n = (dst_bytes_len - ooff).min(chunk);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            recv_4x.as_ptr().add(r * chunk),
+                            (results[r].as_mut_ptr() as *mut u8).add(ooff),
+                            copy_n,
+                        );
+                    }
+                }
+            }
+            ooff += chunk;
+        }
+        Ok(results)
+    }
+
+    /// Returns `true` when running in default `--mode lossless` (`PrecisionMode::Lossless`).
+    pub fn is_lossless_mode(&self) -> bool {
+        self.mode == PrecisionMode::Lossless
+    }
+
+    /// Local single-rank Vision begin/step/finish helpers (0 extra VRAM, 100% 0-ULP identical to whole-image).
+    fn vision_encode_begin_local(&self, patches_bf16: &[u16], n_vit_h: usize, n_vit_w: usize) -> Result<(), String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (patches_bf16, n_vit_h, n_vit_w);
+            return Err("vision encoder requires Linux + CUDA".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.vision_ctx.is_null() {
+                return Err("vision engine not loaded".into());
+            }
+            let expected_patches = n_vit_h * n_vit_w * 3 * 14 * 14;
+            if patches_bf16.len() != expected_patches {
+                return Err(format!("vision patch mismatch: got {} expected {}", patches_bf16.len(), expected_patches));
+            }
+            let rc = unsafe {
+                wenfeng_kernels::nr_vision_encode_begin(
+                    self.vision_ctx, patches_bf16.as_ptr(), n_vit_h as i32, n_vit_w as i32,
+                )
+            };
+            if rc != 0 { return Err(format!("nr_vision_encode_begin failed rc={rc}")); }
+            Ok(())
+        }
+    }
+
+    fn vision_encode_step_local(&self, max_layers: i32) -> Result<bool, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = max_layers;
+            return Err("vision encoder requires Linux + CUDA".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.vision_ctx.is_null() {
+                return Err("vision engine not loaded".into());
+            }
+            let rc = unsafe { wenfeng_kernels::nr_vision_encode_step(self.vision_ctx, max_layers) };
+            if rc < 0 || rc > 1 { return Err(format!("nr_vision_encode_step failed rc={rc}")); }
+            Ok(rc == 1)
+        }
+    }
+
+    fn vision_encode_finish_local(&self, total_llm_tokens: usize) -> Result<Vec<u16>, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = total_llm_tokens;
+            return Err("vision encoder requires Linux + CUDA".into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.vision_ctx.is_null() {
+                return Err("vision engine not loaded".into());
+            }
+            let mut out = vec![0u16; total_llm_tokens * HIDDEN_SIZE];
+            let rc = unsafe { wenfeng_kernels::nr_vision_encode_finish(self.vision_ctx, out.as_mut_ptr()) };
+            if rc != 0 { return Err(format!("nr_vision_encode_finish failed rc={rc}")); }
+            Ok(out)
+        }
+    }
+
+    /// Issue #85: Begin a layer-sliced Vision DP wave (`<= 4` images across 4 sparks, or 1 image locally).
+    /// Scatters patches and runs patch-embedding ONLY (`< 10 ms`), leaving all 32 ViT layers ready for
+    /// `step_vision_dp_wave_head(max_layers)` interleaved with active text decode!
+    pub fn begin_vision_dp_wave_head(
+        &mut self,
+        imgs: &[(&[u16], usize, usize, usize)],
+    ) -> Result<(), String> {
+        if imgs.is_empty() || imgs.len() > 4 {
+            return Err(format!("begin_vision_dp_wave_head expects 1..=4 images, got {}", imgs.len()));
+        }
+        if imgs.len() == 1 || !self.has_vision_dp() {
+            let (patches, nh, nw, ntok) = imgs[0];
+            self.vision_encode_begin_local(patches, nh, nw)?;
+            self.dp_vis_active = Some((1, ntok * HIDDEN_SIZE, nh, nw, ntok));
+            return Ok(());
+        }
+        let n_imgs = imgs.len();
+        let mut max_in_u16 = 0usize;
+        let mut max_out_u16 = 0usize;
+        let mut meta = [0u8; 48];
+        for (r, &(patches, nh, nw, ntok)) in imgs.iter().enumerate() {
+            let expected_patches = nh * nw * 3 * 14 * 14;
+            if patches.len() != expected_patches {
+                return Err(format!("vision DP begin patch mismatch img[{r}]: got {} expected {}", patches.len(), expected_patches));
+            }
+            max_in_u16 = max_in_u16.max(patches.len());
+            max_out_u16 = max_out_u16.max(ntok * HIDDEN_SIZE);
+            meta[r * 12..r * 12 + 4].copy_from_slice(&(nh as u32).to_le_bytes());
+            meta[r * 12 + 4..r * 12 + 8].copy_from_slice(&(nw as u32).to_le_bytes());
+            meta[r * 12 + 8..r * 12 + 12].copy_from_slice(&(ntok as u32).to_le_bytes());
+        }
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_VISION_DP_BEGIN.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(n_imgs as u32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&(max_in_u16 as u32).to_le_bytes());
+        hdr[12..16].copy_from_slice(&(max_out_u16 as u32).to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast VISION_DP_BEGIN hdr rc={e}"))?;
+        self.ring.bcast_cmd(&mut meta).map_err(|e| format!("bcast VISION_DP_BEGIN meta rc={e}"))?;
+
+        let in_stride_bytes = ((max_in_u16 * 2) + 255) & !255;
+        let mut my_in_bytes = vec![0u8; in_stride_bytes];
+        const DP_CHUNK: usize = 16 * 1024 * 1024;
+        let mut off = 0usize;
+        while off < in_stride_bytes {
+            let chunk = (in_stride_bytes - off).min(DP_CHUNK);
+            let mut send_4x = vec![0u8; chunk * 4];
+            for (r, &(patches, _, _, _)) in imgs.iter().enumerate() {
+                let p_bytes_len = patches.len() * 2;
+                if off < p_bytes_len {
+                    let copy_n = (p_bytes_len - off).min(chunk);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (patches.as_ptr() as *const u8).add(off),
+                            send_4x.as_mut_ptr().add(r * chunk),
+                            copy_n,
+                        );
+                    }
+                }
+            }
+            self.ring.scatter_bytes(Some(&send_4x), &mut my_in_bytes[off..off + chunk])
+                .map_err(|e| format!("scatter VISION_DP_BEGIN off={off} rc={e}"))?;
+            off += chunk;
+        }
+        let (nh0, nw0, ntok0) = (imgs[0].1, imgs[0].2, imgs[0].3);
+        let my_in_u16_len = nh0 * nw0 * 3 * 14 * 14;
+        let mut my_in_u16 = vec![0u16; my_in_u16_len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(my_in_bytes.as_ptr(), my_in_u16.as_mut_ptr() as *mut u8, my_in_u16_len * 2);
+        }
+        let mut my_rc: i32 = 0;
+        if let Err(e) = self.vision_encode_begin_local(&my_in_u16, nh0, nw0) {
+            eprintln!("[WenFeng rank=0] VISION_DP_BEGIN img[0] failed: {e}");
+            my_rc = -1;
+        }
+        let mut rc_4x = [0u8; 16];
+        self.ring.allgather_bytes(&my_rc.to_le_bytes(), &mut rc_4x)
+            .map_err(|e| format!("allgather VISION_DP_BEGIN rc failed: {e}"))?;
+        for r in 0..4 {
+            let rrc = i32::from_le_bytes(rc_4x[r * 4..r * 4 + 4].try_into().unwrap());
+            if rrc != 0 {
+                return Err(format!("VISION_DP_BEGIN failed on rank={r} rc={rrc}"));
+            }
+        }
+        self.dp_vis_active = Some((n_imgs, max_out_u16, nh0, nw0, ntok0));
+        Ok(())
+    }
+
+    /// Issue #85: Advance all participating ranks in the active Vision DP wave by up to `max_layers`
+    /// ViT blocks in lockstep (`~40 ms` quantum) and return `Ok(true)` once all 32 layers finish.
+    pub fn step_vision_dp_wave_head(&mut self, max_layers: i32) -> Result<bool, String> {
+        let Some((n_imgs, _, _, _, _)) = self.dp_vis_active else {
+            return Err("step_vision_dp_wave_head called with no active wave".into());
+        };
+        if n_imgs == 1 || !self.has_vision_dp() {
+            return self.vision_encode_step_local(max_layers);
+        }
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_VISION_DP_STEP.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(max_layers.max(1) as u32).to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast VISION_DP_STEP rc={e}"))?;
+        let my_code: i32 = match self.vision_encode_step_local(max_layers) {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(e) => {
+                eprintln!("[WenFeng rank=0] VISION_DP_STEP failed: {e}");
+                -1
+            }
+        };
+        let mut rc_4x = [0u8; 16];
+        self.ring.allgather_bytes(&my_code.to_le_bytes(), &mut rc_4x)
+            .map_err(|e| format!("allgather VISION_DP_STEP rc failed: {e}"))?;
+        let mut all_done = true;
+        for r in 0..4 {
+            let rrc = i32::from_le_bytes(rc_4x[r * 4..r * 4 + 4].try_into().unwrap());
+            if rrc < 0 {
+                self.dp_vis_active = None;
+                return Err(format!("VISION_DP_STEP failed on rank={r} rc={rrc}"));
+            }
+            if r < n_imgs && rrc == 0 {
+                all_done = false;
+            }
+        }
+        Ok(all_done)
+    }
+
+    /// Issue #85: Run final ViT norm + 3x3 aligner + gather BF16 embedding spans back to Rank 0.
+    pub fn finish_vision_dp_wave_head(&mut self, imgs_ntok: &[usize]) -> Result<Vec<Vec<u16>>, String> {
+        let Some((n_imgs, max_out_u16, _, _, ntok0)) = self.dp_vis_active.take() else {
+            return Err("finish_vision_dp_wave_head called with no active wave".into());
+        };
+        if n_imgs != imgs_ntok.len() {
+            return Err(format!("finish_vision_dp_wave_head len mismatch: active={n_imgs} got={}", imgs_ntok.len()));
+        }
+        if n_imgs == 1 || !self.has_vision_dp() {
+            return Ok(vec![self.vision_encode_finish_local(ntok0)?]);
+        }
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_VISION_DP_FINISH.to_le_bytes());
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("bcast VISION_DP_FINISH rc={e}"))?;
+        let out_stride_bytes = ((max_out_u16 * 2) + 255) & !255;
+        let mut my_out_bytes = vec![0u8; out_stride_bytes];
+        let mut my_rc: i32 = 0;
+        match self.vision_encode_finish_local(ntok0) {
+            Ok(v) => unsafe {
+                std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, my_out_bytes.as_mut_ptr(), v.len() * 2);
+            },
+            Err(e) => {
+                eprintln!("[WenFeng rank=0] VISION_DP_FINISH img[0] failed: {e}");
+                my_rc = -1;
+            }
+        }
+        let mut rc_4x = [0u8; 16];
+        self.ring.allgather_bytes(&my_rc.to_le_bytes(), &mut rc_4x)
+            .map_err(|e| format!("allgather VISION_DP_FINISH rc failed: {e}"))?;
+        for r in 0..4 {
+            let rrc = i32::from_le_bytes(rc_4x[r * 4..r * 4 + 4].try_into().unwrap());
+            if rrc != 0 {
+                return Err(format!("VISION_DP_FINISH failed on rank={r} rc={rrc}"));
+            }
+        }
+        let mut results: Vec<Vec<u16>> = imgs_ntok
+            .iter()
+            .map(|&ntok| vec![0u16; ntok * HIDDEN_SIZE])
+            .collect();
+        const DP_CHUNK: usize = 16 * 1024 * 1024;
+        let mut ooff = 0usize;
+        while ooff < out_stride_bytes {
+            let chunk = (out_stride_bytes - ooff).min(DP_CHUNK);
+            let mut recv_4x = vec![0u8; chunk * 4];
+            self.ring.allgather_bytes(&my_out_bytes[ooff..ooff + chunk], &mut recv_4x)
+                .map_err(|e| format!("allgather VISION_DP_FINISH out off={ooff} rc={e}"))?;
             for r in 0..n_imgs {
                 let dst_bytes_len = results[r].len() * 2;
                 if ooff < dst_bytes_len {
@@ -4071,6 +4335,104 @@ impl ResidentClusterEngine {
                         }
                     }
                 }
+                CMD_OP_VISION_DP_BEGIN => {
+                    let n_imgs = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                    let max_in_u16 = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+                    let max_out_u16 = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                    let mut meta = [0u8; 48];
+                    self.ring.bcast_cmd(&mut meta).map_err(|e| format!("worker recv VISION_DP_BEGIN meta rc={e}"))?;
+                    let r = self.rank as usize;
+                    let nh = u32::from_le_bytes(meta[r * 12..r * 12 + 4].try_into().unwrap()) as usize;
+                    let nw = u32::from_le_bytes(meta[r * 12 + 4..r * 12 + 8].try_into().unwrap()) as usize;
+                    let ntok = u32::from_le_bytes(meta[r * 12 + 8..r * 12 + 12].try_into().unwrap()) as usize;
+
+                    let in_stride_bytes = ((max_in_u16 * 2) + 255) & !255;
+                    let mut my_in_bytes = vec![0u8; in_stride_bytes];
+                    const DP_CHUNK: usize = 16 * 1024 * 1024;
+                    let mut off = 0usize;
+                    while off < in_stride_bytes {
+                        let chunk = (in_stride_bytes - off).min(DP_CHUNK);
+                        self.ring.scatter_bytes(None, &mut my_in_bytes[off..off + chunk])
+                            .map_err(|e| format!("worker scatter VISION_DP_BEGIN off={off} rc={e}"))?;
+                        off += chunk;
+                    }
+                    let mut my_rc: i32 = 0;
+                    if r < n_imgs && nh > 0 && nw > 0 && ntok > 0 {
+                        let my_in_u16_len = nh * nw * 3 * 14 * 14;
+                        let mut my_in_u16 = vec![0u16; my_in_u16_len];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(my_in_bytes.as_ptr(), my_in_u16.as_mut_ptr() as *mut u8, my_in_u16_len * 2);
+                        }
+                        if let Err(e) = self.vision_encode_begin_local(&my_in_u16, nh, nw) {
+                            eprintln!("[WenFeng rank={r}] VISION_DP_BEGIN failed: {e}");
+                            my_rc = -1;
+                        }
+                    }
+                    let mut rc_4x = [0u8; 16];
+                    self.ring.allgather_bytes(&my_rc.to_le_bytes(), &mut rc_4x)
+                        .map_err(|e| format!("worker allgather VISION_DP_BEGIN rc failed: {e}"))?;
+                    let any_err = (0..4).any(|rr| i32::from_le_bytes(rc_4x[rr * 4..rr * 4 + 4].try_into().unwrap()) != 0);
+                    self.dp_vis_active = if any_err { None } else { Some((n_imgs, max_out_u16, nh, nw, ntok)) };
+                }
+                CMD_OP_VISION_DP_STEP => {
+                    let max_layers = u32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(1) as i32;
+                    let r = self.rank as usize;
+                    let my_code: i32 = if let Some((n_imgs, _, nh, nw, ntok)) = self.dp_vis_active {
+                        if r < n_imgs && nh > 0 && nw > 0 && ntok > 0 {
+                            match self.vision_encode_step_local(max_layers) {
+                                Ok(true) => 1,
+                                Ok(false) => 0,
+                                Err(e) => {
+                                    eprintln!("[WenFeng rank={r}] VISION_DP_STEP failed: {e}");
+                                    -1
+                                }
+                            }
+                        } else {
+                            1
+                        }
+                    } else {
+                        -1
+                    };
+                    let mut rc_4x = [0u8; 16];
+                    self.ring.allgather_bytes(&my_code.to_le_bytes(), &mut rc_4x)
+                        .map_err(|e| format!("worker allgather VISION_DP_STEP rc failed: {e}"))?;
+                    if (0..4).any(|rr| i32::from_le_bytes(rc_4x[rr * 4..rr * 4 + 4].try_into().unwrap()) < 0) {
+                        self.dp_vis_active = None;
+                    }
+                }
+                CMD_OP_VISION_DP_FINISH => {
+                    let r = self.rank as usize;
+                    let (n_imgs, max_out_u16, nh, nw, ntok) = self.dp_vis_active.take().unwrap_or((0, 0, 0, 0, 0));
+                    let out_stride_bytes = ((max_out_u16 * 2) + 255) & !255;
+                    let mut my_out_bytes = vec![0u8; out_stride_bytes];
+                    let mut my_rc: i32 = 0;
+                    if r < n_imgs && nh > 0 && nw > 0 && ntok > 0 {
+                        match self.vision_encode_finish_local(ntok) {
+                            Ok(v) => unsafe {
+                                std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, my_out_bytes.as_mut_ptr(), v.len() * 2);
+                            },
+                            Err(e) => {
+                                eprintln!("[WenFeng rank={r}] VISION_DP_FINISH failed: {e}");
+                                my_rc = -1;
+                            }
+                        }
+                    }
+                    let mut rc_4x = [0u8; 16];
+                    self.ring.allgather_bytes(&my_rc.to_le_bytes(), &mut rc_4x)
+                        .map_err(|e| format!("worker allgather VISION_DP_FINISH rc failed: {e}"))?;
+                    let any_err = (0..4).any(|rr| i32::from_le_bytes(rc_4x[rr * 4..rr * 4 + 4].try_into().unwrap()) != 0);
+                    if !any_err {
+                        const DP_CHUNK: usize = 16 * 1024 * 1024;
+                        let mut ooff = 0usize;
+                        while ooff < out_stride_bytes {
+                            let chunk = (out_stride_bytes - ooff).min(DP_CHUNK);
+                            let mut recv_4x = vec![0u8; chunk * 4];
+                            self.ring.allgather_bytes(&my_out_bytes[ooff..ooff + chunk], &mut recv_4x)
+                                .map_err(|e| format!("worker allgather VISION_DP_FINISH out off={ooff} rc={e}"))?;
+                            ooff += chunk;
+                        }
+                    }
+                }
                 CMD_OP_VOCAB_MASK => {
                     let n_words = i32::from_le_bytes(hdr[4..8].try_into().unwrap()).max(0) as usize;
                     let n_rows_raw = i32::from_le_bytes(hdr[8..12].try_into().unwrap()).max(0) as usize;
@@ -4458,10 +4820,12 @@ impl ResidentClusterEngine {
 
             // Cumulative-survival `mtp.2.confidence_head` pruning on C=1 (`j >= 1` floor):
             // supports 1-pass blk=5 or blk=7 + optional CHAIN2 (+5 -> up to 12 drafts, 0.00000 KL!).
-            let surv_tau_c1: f32 = rcfg.spec_step_tau.unwrap_or(0.08);
-            let cum_surv_tau_c1: f32 = rcfg.spec_cum_tau.unwrap_or(if inv_temp > 0.0 { 0.10 } else { 0.08 });
+            // Default 0.05/0.05/0.20 (T=0) lets drafts #4-#5 survive inside the same bandwidth-bound
+            // verify step on open English prose (100% 0-ULP lossless target verify).
+            let surv_tau_c1: f32 = rcfg.spec_step_tau.unwrap_or(0.05);
+            let cum_surv_tau_c1: f32 = rcfg.spec_cum_tau.unwrap_or(if inv_temp > 0.0 { 0.08 } else { 0.05 });
             let chain2_on = rcfg.chain2_on;
-            let chain2_cum_tau: f32 = rcfg.chain2_tau.unwrap_or(if inv_temp > 0.0 { 0.30 } else { 0.24 });
+            let chain2_cum_tau: f32 = rcfg.chain2_tau.unwrap_or(if inv_temp > 0.0 { 0.28 } else { 0.20 });
             let chain2_r2_cum_tau: f32 = 0.14;
             let mut drafts = Vec::with_capacity(if chain2_on { blk + DSPARK_BLOCK_SIZE } else { blk });
             let mut prev_tok = anchor_tok;
@@ -5142,7 +5506,7 @@ impl ResidentClusterEngine {
                         if m <= 512 {
                             let rc = unsafe { wenfeng_kernels::nr_engine_engram_sharded_proj_raw264(gpu, 1, rdma_ptr as *const u8, m as i32) };
                             if rc != 0 { return Err(format!("engram_sharded_proj_raw264 L1 rc={rc}")); }
-                            ring.allgather4_bf16(m * 6400, 0).map_err(|e| format!("AG4 engram L1: {e}"))?;
+                            ring.allgather4_bf16(m * 6400, 1).map_err(|e| format!("AG4 engram L1: {e}"))?;
                             let rc2 = unsafe { wenfeng_kernels::nr_engine_engram_gate_add_4slot(gpu, 1, m as i32) };
                             if rc2 != 0 { return Err(format!("engram_gate_add_4slot L1 rc={rc2}")); }
                         } else {
@@ -5170,7 +5534,7 @@ impl ResidentClusterEngine {
                         if m <= 512 {
                             let rc = unsafe { wenfeng_kernels::nr_engine_engram_sharded_proj_raw264(gpu, 14, rdma_ptr as *const u8, m as i32) };
                             if rc != 0 { return Err(format!("engram_sharded_proj_raw264 L14 rc={rc}")); }
-                            ring.allgather4_bf16(m * 6400, 0).map_err(|e| format!("AG4 engram L14: {e}"))?;
+                            ring.allgather4_bf16(m * 6400, 1).map_err(|e| format!("AG4 engram L14: {e}"))?;
                             let rc2 = unsafe { wenfeng_kernels::nr_engine_engram_gate_add_4slot(gpu, 14, m as i32) };
                             if rc2 != 0 { return Err(format!("engram_gate_add_4slot L14 rc={rc2}")); }
                         } else {
@@ -5673,13 +6037,41 @@ impl ResidentClusterEngine {
             let _ = (tx_l1, rx_l1, tx_l14, rx_l14, tx_rids14, rx_rids14, tx_next_l1, rx_next_l1, next_l1_job);
             ret_b_next = Some(b_next);
             let mut ilv_pre_l1 = pre_l1_opt;
+            // Issue #85: Overlap L1 Engram NVMe fetch behind L0 in `interleave_sp4` (saves 40-90 ms on
+            // the Vision-to-prefill transition!). Finishes & returns `engram_worker` BEFORE `lid == 1`
+            // and BEFORE any `on_boundary` decode yield can occur.
+            let mut ilv_l1_join: Option<std::thread::JoinHandle<Result<(Vec<u8>, [u32; 4]), String>>> =
+                if ilv_pre_l1.is_none() {
+                    if let Some(ref w) = self.engram_worker {
+                        let mut rids1 = vec![0u64; m * ENGRAM_ROWS_PER_LAYER];
+                        for (mi, toks4) in engram_toks4.iter().enumerate() {
+                            rids1[mi * ENGRAM_ROWS_PER_LAYER..(mi + 1) * ENGRAM_ROWS_PER_LAYER]
+                                .copy_from_slice(&self.engram_hash.row_ids(0, *toks4));
+                        }
+                        let mut rdr = w.take_reader();
+                        let mut b1_bg = std::mem::take(&mut b1);
+                        let w_tx = w.tx.clone();
+                        Some(std::thread::spawn(move || {
+                            let res = rdr.fetch_sp4_packed(1, &rids1, m, &mut b1_bg, eng_alloc_stride);
+                            let _ = w_tx.send(EngramWorkerCmd::PutReader(rdr));
+                            res.map(|c| (b1_bg, c))
+                        }))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
             unsafe { wenfeng_kernels::nr_engine_sp4_set_mb(self.gpu, 0, 0, 0, 0, w2_nb); }
             let rc = unsafe {
                 wenfeng_kernels::nr_engine_sp4_embed_batch(
                     self.gpu, tokens.as_ptr(), slots.as_ptr(), positions.as_ptr(), m as i32,
                 )
             };
-            if rc != 0 { return Err(format!("sp4_embed_batch(ilv) rc={rc}")); }
+            if rc != 0 {
+                if let Some(jh) = ilv_l1_join.take() { let _ = jh.join(); }
+                return Err(format!("sp4_embed_batch(ilv) rc={rc}"));
+            }
             if !sp_vis_rows_ref.is_empty() {
                 let vrc = unsafe {
                     wenfeng_kernels::nr_engine_inject_vision_h4(
@@ -5687,7 +6079,10 @@ impl ResidentClusterEngine {
                         sp_vis_rows_ref.len() as i32, m_sp as i32,
                     )
                 };
-                if vrc != 0 { return Err(format!("inject_vision_h4 sp4(ilv) rc={vrc}")); }
+                if vrc != 0 {
+                    if let Some(jh) = ilv_l1_join.take() { let _ = jh.join(); }
+                    return Err(format!("inject_vision_h4 sp4(ilv) rc={vrc}"));
+                }
             }
             let mut prev_post_mode: i32 = 0;
             let mut slice_t0 = Instant::now();
@@ -5698,6 +6093,14 @@ impl ResidentClusterEngine {
                         let pre = ilv_pre_l1.take().unwrap();
                         b1 = pre.buf;
                         (&mut b1, pre.cnts, pre.alloc_stride)
+                    } else if lid == 1 && ilv_l1_join.is_some() {
+                        let (b1_done, c) = ilv_l1_join
+                            .take()
+                            .unwrap()
+                            .join()
+                            .map_err(|_| "ilv async L1 engram panicked".to_string())??;
+                        b1 = b1_done;
+                        (&mut b1, c, eng_alloc_stride)
                     } else {
                         let mut rids = vec![0u64; m * ENGRAM_ROWS_PER_LAYER];
                         let el_idx = if lid == 1 { 0 } else { 1 };
@@ -5841,8 +6244,11 @@ impl ResidentClusterEngine {
 
                 // Adaptive microsecond-EWMA layer-boundary cadence (`ilv_plan_code` broadcast identically
                 // to all 4 ranks in CMD_OP_STEP bits 20..21; strictly avoids L13/L14 Engram boundary).
+                // Issue #85: On vision SP4 chunks, also yield right after `lid == 2` so vision_inject +
+                // embed + L0..L2 yields back to active text decode in ~150-200 ms instead of ~500 ms!
                 slice_layers += 1;
-                let is_ilv_boundary = is_adaptive_ilv_boundary(lid, ilv_plan_code);
+                let is_ilv_boundary = is_adaptive_ilv_boundary(lid, ilv_plan_code)
+                    || (lid == 2 && !vis_rows_all.is_empty());
                 let must_flush_post = self.active_batch_has_plugins || is_ilv_boundary || lid == 0 || lid == 13 || lid == 39;
                 if must_flush_post {
                     let rc = unsafe {
@@ -6485,7 +6891,7 @@ impl ResidentClusterEngine {
                         lm_m = 1;
                     }
                 }
-                let use_bf16 = if run_m >= 4 && run_m <= 512 { 2 } else if run_m >= 4 { 1 } else { 0 };
+                let use_bf16 = if run_m >= 1 && run_m <= 512 { 2 } else if run_m >= 4 { 1 } else { 0 };
                 let n_floats = run_m * HIDDEN_SIZE;
                 let rc = unsafe {
                     wenfeng_kernels::nr_engine_layer_attn_batch(
@@ -7110,7 +7516,8 @@ mod hw4_keepalive_tests {
             CMD_OP_GLP_CLEAR, CMD_OP_GLP_LOAD_LAYER, CMD_OP_SET_BATCH_PLUGINS,
             CMD_OP_COPY_KV_PAGES, CMD_OP_LM_HEAD_NLL, CMD_OP_RECLAIM_MEMORY,
             CMD_OP_APPEND_PT, CMD_OP_LAST_HIDDEN_SAVE, CMD_OP_LM_HEAD_REPLAY,
-            CMD_OP_VISION_DP_ENCODE,
+            CMD_OP_VISION_DP_ENCODE, CMD_OP_KV_COPY_ROPE_SHIFT,
+            CMD_OP_VISION_DP_BEGIN, CMD_OP_VISION_DP_STEP, CMD_OP_VISION_DP_FINISH,
         ];
         assert!(all_ops.iter().all(|&op| op != CMD_OP_NOP));
         // Keepalive cadence (15 s idle wake) must stay strictly below the bounded

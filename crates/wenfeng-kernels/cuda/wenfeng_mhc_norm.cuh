@@ -144,9 +144,9 @@ __global__ void nr_mhc_pre_rmsnorm_quant_batch_kernel(
     const float w0 = pre_mix[m * 4 + 0], w1 = pre_mix[m * 4 + 1];
     const float w2 = pre_mix[m * 4 + 2], w3 = pre_mix[m * 4 + 3];
     __shared__ __align__(16) __nv_bfloat16 sm_x[kNH];
-    __shared__ float sm_sq[8];
+    __shared__ double sm_sq[8];
 
-    float sq = 0.0f;
+    double sq = 0.0;
     // 5120 BF16 = 640 uint4s -> 256 threads x 2..3 iters (100% coalesced 128-bit loads!)
     for (int d8 = tid; d8 < (kNH >> 3); d8 += 256) {
         const uint4 u0 = __ldg(h0 + d8), u1 = __ldg(h1 + d8);
@@ -166,7 +166,8 @@ __global__ void nr_mhc_pre_rmsnorm_quant_batch_kernel(
             __nv_bfloat162 rb = __float22bfloat162_rn(make_float2(rx, ry));
             po[k] = rb;
             float2 rf = __bfloat1622float2(rb);
-            sq = fmaf(rf.x, rf.x, fmaf(rf.y, rf.y, sq));
+            sq += static_cast<double>(rf.x) * static_cast<double>(rf.x)
+                + static_cast<double>(rf.y) * static_cast<double>(rf.y);
         }
         reinterpret_cast<uint4*>(sm_x)[d8] = out_u;
     }
@@ -174,12 +175,13 @@ __global__ void nr_mhc_pre_rmsnorm_quant_batch_kernel(
     for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
     if (lane == 0) sm_sq[wid] = sq;
     __syncthreads();
-    const float tot = (sm_sq[0] + sm_sq[1]) + (sm_sq[2] + sm_sq[3]) + (sm_sq[4] + sm_sq[5]) + (sm_sq[6] + sm_sq[7]);
+    const double tot = ((sm_sq[0] + sm_sq[1]) + (sm_sq[2] + sm_sq[3]))
+                     + ((sm_sq[4] + sm_sq[5]) + (sm_sq[6] + sm_sq[7]));
     // Propagate canonical quiet NaN on NaN/Inf or extreme runaway residual (|RMS| > ~1.4e6, tot >= 1e16)
     // instead of letting rsqrtf(Inf) silently collapse a corrupted row to zeros.
-    const float inv_rms = (!isfinite(tot) || tot >= 1.0e16f)
+    const float inv_rms = (!isfinite(tot) || tot >= 1.0e16)
         ? __int_as_float(0x7fc00000)
-        : rsqrtf(tot * (1.0f / static_cast<float>(kNH)) + kNEps);
+        : static_cast<float>(1.0 / sqrt(tot / static_cast<double>(kNH) + static_cast<double>(kNEps)));
 
     uint4* xb8 = reinterpret_cast<uint4*>(x_bf16 + static_cast<size_t>(m) * kNH);
     const uint4* nw8 = reinterpret_cast<const uint4*>(norm_w);
@@ -548,10 +550,10 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
     const float w2 = next_pre_mix[m * 4 + 2], w3 = next_pre_mix[m * 4 + 3];
 
     __shared__ __align__(16) __nv_bfloat16 sm_x[kNH];
-    __shared__ float sm_sq[20];
+    __shared__ double sm_sq[20];
     __shared__ float sm_inv_rms;
 
-    float sq = 0.0f;
+    double sq = 0.0;
     {
         const int d8 = tid; // 0..639 exact 1-shot!
         const uint4 u0 = h0[d8], u1 = h1[d8], u2 = h2[d8], u3 = h3[d8];
@@ -620,7 +622,8 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
             __nv_bfloat162 rb = __float22bfloat162_rn(make_float2(rx, ry));
             po[k] = rb;
             float2 rf = __bfloat1622float2(rb);
-            sq = fmaf(rf.x, rf.x, fmaf(rf.y, rf.y, sq));
+            sq += static_cast<double>(rf.x) * static_cast<double>(rf.x)
+                + static_cast<double>(rf.y) * static_cast<double>(rf.y);
         }
         h0[d8] = o0; h1[d8] = o1; h2[d8] = o2; h3[d8] = o3;
         if constexpr (DO_TAP) {
@@ -637,13 +640,13 @@ void nr_mhc_post4way_pre_rmsnorm_quant_kernel(
     if (lane == 0) sm_sq[wid] = sq;
     __syncthreads();
     if (wid == 0) {
-        float wv = (lane < 20) ? sm_sq[lane] : 0.0f;
+        double wv = (lane < 20) ? sm_sq[lane] : 0.0;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) wv += __shfl_down_sync(0xFFFFFFFFu, wv, off);
         if (lane == 0) {
-            sm_inv_rms = (!isfinite(wv) || wv >= 1.0e16f)
+            sm_inv_rms = (!isfinite(wv) || wv >= 1.0e16)
                 ? __int_as_float(0x7fc00000)
-                : rsqrtf(wv * (1.0f / static_cast<float>(kNH)) + kNEps);
+                : static_cast<float>(1.0 / sqrt(wv / static_cast<double>(kNH) + static_cast<double>(kNEps)));
         }
     }
     __syncthreads();
@@ -744,10 +747,10 @@ __global__ void nr_rdma_mailbox_ag4_kernel(
 
     const uint64_t next_seq = (*d_mb_seq) + 1ULL;
     *d_mb_seq = next_seq;
-    *req_elems = n_elems;
-    *req_buf_idx = buf_idx;
-    __threadfence_system();
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(req_elems), "r"(n_elems) : "memory");
+    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(req_buf_idx), "r"(buf_idx) : "memory");
+    __threadfence_system();
     asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(gpu_req_seq), "l"(next_seq) : "memory");
     for (;;) {
         uint64_t ack = 0ULL;

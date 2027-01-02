@@ -3598,11 +3598,41 @@ pub fn spawn_gpu_coordinator(
         let base_prefill_chunk = prefill_chunk_size();
         let interactive_chunk = interactive_prefill_chunk_size();
         let interactive_burst = interactive_decode_burst_size();
-        let max_pack_m: usize = std::env::var("WENFENG_MAX_PACK_M")
+        let max_pack_m_env: usize = std::env::var("WENFENG_MAX_PACK_M")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(4096)
             .clamp(64, 8192);
+        // Issue #85: In default `--mode lossless`, cap `LM_HEAD_SLOT_ENDS` packed short prefills
+        // to `<= min(binv_max_m, 512)` (default 512) so C=1..16 concurrent short prefills NEVER fall
+        // off the `M > 512` AllReduce/unsharded-Engram/sequential-Shared-Expert cliff AND stay
+        // 100% 0-ULP batch-invariant (`3/3` exact repeatability across C=1, 2, 4, 8, 16!).
+        let lossless_binv_cap: usize = std::env::var("WENFENG_BINV_MAX_M")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| if v == 0 { 512 } else { v.clamp(64, 512) })
+            .unwrap_or(512);
+        let max_pack_m: usize = if engine.is_lossless_mode() {
+            max_pack_m_env.min(lossless_binv_cap)
+        } else {
+            max_pack_m_env
+        };
+        // Issue #85: Intra-image ViT layer quantum budget (ms) when active text decode is running
+        // (`0` = full-image waves; default `40 ms` slices 32 ViT layers across 4 ranks in lockstep
+        // so concurrent text chat sees <= ~50-80 ms gaps instead of 240-290 ms full-image pauses).
+        let vision_quantum_ms: u64 = std::env::var("WENFENG_VISION_QUANTUM_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(40)
+            .clamp(0, 1000);
+        struct ActiveVisionWave {
+            slot_id: i32,
+            wave: Vec<(usize, [u64; 2], crate::vision::PreparedImage)>,
+            wave_dups: Vec<(usize, usize, [u64; 2])>,
+            layers_per_step: i32,
+            ewma_layer_us: u64,
+        }
+        let mut active_vis_wave: Option<ActiveVisionWave> = None;
         let interactive_pack_wait_ms: u64 = std::env::var("WENFENG_INTERACTIVE_PACK_WAIT_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -3896,14 +3926,90 @@ pub fn spawn_gpu_coordinator(
                 .iter()
                 .any(|j| j.ready_to_decode && !j.cancel.load(Ordering::Acquire));
 
-            // 1.5. Issue #85: 4-Rank Distributed Vision Micro-Batching + Interleaved Text Decode!
-            // Encode at most ONE micro-batch (`<= 4` distinct uncached images in parallel across all 4
-            // DGX Sparks, or `1` image when WENFENG_VISION_DP=0) per scheduler turn. When active text
-            // streams are decoding (`has_ready_decode`), yield immediately to the decode loop after
-            // each micro-batch so ongoing text streams experience <= 1 single-image pause (~0.25-0.45s)
-            // instead of stalling for the entire multi-image batch!
+            // 1.5. Issue #85: 4-Rank Distributed Vision Micro-Batching + Layer-Quantum Slicing!
+            // When active text decode is running and `WENFENG_VISION_QUANTUM_MS > 0` (default 40 ms),
+            // slice the 32-layer ViT across all 4 sparks in lockstep (~40 ms/turn) and yield back to
+            // text decode after every slice! When idle (no active text decode), run the whole 4-image
+            // wave in one shot at 100% peak throughput.
             let mut skip_prefill_this_tick = false;
-            if let Some(vidx) = active
+            if let Some(mut avw) = active_vis_wave.take() {
+                let job_pos = active
+                    .iter()
+                    .position(|j| j.slot_id == avw.slot_id && !j.cancel.load(Ordering::Acquire));
+                let step_layers = if !has_ready_decode || vision_quantum_ms == 0 || job_pos.is_none() {
+                    32
+                } else {
+                    avw.layers_per_step.clamp(1, 32)
+                };
+                let t_vs = Instant::now();
+                match engine.step_vision_dp_wave_head(step_layers) {
+                    Ok(done) => {
+                        let elapsed_us = t_vs.elapsed().as_micros() as u64;
+                        if step_layers > 0 && !done {
+                            let per_l = (elapsed_us / (step_layers as u64)).clamp(500, 100_000);
+                            avw.ewma_layer_us = (avw.ewma_layer_us * 3 + per_l) / 4;
+                            let target_us = vision_quantum_ms.saturating_mul(1000).max(5_000);
+                            avw.layers_per_step = ((target_us / avw.ewma_layer_us.max(1)).clamp(1, 16)) as i32;
+                        }
+                        if done {
+                            let ntoks: Vec<usize> = avw.wave.iter().map(|(_, _, img)| img.total_llm_tokens()).collect();
+                            match engine.finish_vision_dp_wave_head(&ntoks) {
+                                Ok(encoded_list) => {
+                                    if let Some(vidx) = job_pos {
+                                        let j = &mut active[vidx];
+                                        let wave_start = j.vision_spans.len();
+                                        let mut wave_keys: Vec<([u64; 2], usize)> = Vec::with_capacity(avw.wave.len());
+                                        for ((pos, hash, img), emb) in avw.wave.into_iter().zip(encoded_list.into_iter()) {
+                                            let n_tok = img.total_llm_tokens();
+                                            let arc_emb = Arc::new(emb);
+                                            crate::vision::vision_embed_cache_put(hash, n_tok, Arc::clone(&arc_emb));
+                                            wave_keys.push((hash, n_tok));
+                                            j.vision_spans.push((pos, n_tok, arc_emb));
+                                        }
+                                        if let Err(e) = append_wave_dup_spans(&mut j.vision_spans, wave_start, &wave_keys, &avw.wave_dups) {
+                                            eprintln!("[WenFeng GPU] vision DP dup attach error slot={}: {e}", j.slot_id);
+                                            let _ = j.out_tx.send(GpuTokenEvent::Error);
+                                            active.remove(vidx);
+                                        } else {
+                                            j.last_prefill_progress = Instant::now();
+                                            if j.pending_vision_images.is_empty() {
+                                                j.vision_spans.sort_by_key(|&(pos, _, _)| pos);
+                                            }
+                                            if has_ready_decode {
+                                                skip_prefill_this_tick = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[WenFeng GPU] vision DP finish error slot={}: {e}", avw.slot_id);
+                                    if let Some(vidx) = job_pos {
+                                        let _ = active[vidx].out_tx.send(GpuTokenEvent::Error);
+                                        active.remove(vidx);
+                                    }
+                                    exit_if_fatal_cluster_err("vision_dp_finish", &e);
+                                }
+                            }
+                        } else {
+                            if let Some(vidx) = job_pos {
+                                active[vidx].last_prefill_progress = Instant::now();
+                            }
+                            active_vis_wave = Some(avw);
+                            if has_ready_decode {
+                                skip_prefill_this_tick = true;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[WenFeng GPU] vision DP step error slot={}: {e}", avw.slot_id);
+                        if let Some(vidx) = job_pos {
+                            let _ = active[vidx].out_tx.send(GpuTokenEvent::Error);
+                            active.remove(vidx);
+                        }
+                        exit_if_fatal_cluster_err("vision_dp_step", &e);
+                    }
+                }
+            } else if let Some(vidx) = active
                 .iter()
                 .enumerate()
                 .filter(|(_, j)| !j.pending_vision_images.is_empty() && !j.cancel.load(Ordering::Acquire))
@@ -3911,6 +4017,7 @@ pub fn spawn_gpu_coordinator(
                 .map(|(i, _)| i)
             {
                 let max_wave = if engine.has_vision_dp() { 4 } else { 1 };
+                let slot_id = active[vidx].slot_id;
                 let (wave, wave_dups) = {
                     let j = &mut active[vidx];
                     pop_vision_microbatch(&mut j.pending_vision_images, &mut j.vision_spans, max_wave)
@@ -3928,29 +4035,79 @@ pub fn spawn_gpu_coordinator(
                             )
                         })
                         .collect();
-                    match engine.encode_image_spans_dp_head(&refs) {
-                        Ok(encoded_list) => {
-                            let j = &mut active[vidx];
-                            let wave_start = j.vision_spans.len();
-                            let mut wave_keys: Vec<([u64; 2], usize)> = Vec::with_capacity(wave.len());
-                            for ((pos, hash, img), emb) in wave.into_iter().zip(encoded_list.into_iter()) {
-                                let n_tok = img.total_llm_tokens();
-                                let arc_emb = Arc::new(emb);
-                                crate::vision::vision_embed_cache_put(hash, n_tok, Arc::clone(&arc_emb));
-                                wave_keys.push((hash, n_tok));
-                                j.vision_spans.push((pos, n_tok, arc_emb));
-                            }
-                            if let Err(e) = append_wave_dup_spans(&mut j.vision_spans, wave_start, &wave_keys, &wave_dups) {
-                                vis_failed = Some(e);
-                            } else {
-                                j.last_prefill_progress = Instant::now();
-                                if has_ready_decode {
-                                    skip_prefill_this_tick = true;
+                    if has_ready_decode && vision_quantum_ms > 0 {
+                        let init_layers: i32 = ((vision_quantum_ms / 10).clamp(2, 8)) as i32;
+                        let t_vb = Instant::now();
+                        match engine.begin_vision_dp_wave_head(&refs) {
+                            Ok(()) => match engine.step_vision_dp_wave_head(init_layers) {
+                                Ok(done) => {
+                                    let elapsed_us = t_vb.elapsed().as_micros() as u64;
+                                    let ewma_l = (elapsed_us / (init_layers as u64).max(1)).clamp(1_000, 100_000);
+                                    let next_k = ((vision_quantum_ms.saturating_mul(1000) / ewma_l).clamp(1, 16)) as i32;
+                                    if done {
+                                        let ntoks: Vec<usize> = wave.iter().map(|(_, _, img)| img.total_llm_tokens()).collect();
+                                        match engine.finish_vision_dp_wave_head(&ntoks) {
+                                            Ok(encoded_list) => {
+                                                let j = &mut active[vidx];
+                                                let wave_start = j.vision_spans.len();
+                                                let mut wave_keys: Vec<([u64; 2], usize)> = Vec::with_capacity(wave.len());
+                                                for ((pos, hash, img), emb) in wave.into_iter().zip(encoded_list.into_iter()) {
+                                                    let n_tok = img.total_llm_tokens();
+                                                    let arc_emb = Arc::new(emb);
+                                                    crate::vision::vision_embed_cache_put(hash, n_tok, Arc::clone(&arc_emb));
+                                                    wave_keys.push((hash, n_tok));
+                                                    j.vision_spans.push((pos, n_tok, arc_emb));
+                                                }
+                                                if let Err(e) = append_wave_dup_spans(&mut j.vision_spans, wave_start, &wave_keys, &wave_dups) {
+                                                    vis_failed = Some(e);
+                                                } else {
+                                                    j.last_prefill_progress = Instant::now();
+                                                    skip_prefill_this_tick = true;
+                                                }
+                                            }
+                                            Err(e) => vis_failed = Some(e),
+                                        }
+                                    } else {
+                                        active[vidx].last_prefill_progress = Instant::now();
+                                        active_vis_wave = Some(ActiveVisionWave {
+                                            slot_id,
+                                            wave,
+                                            wave_dups,
+                                            layers_per_step: next_k,
+                                            ewma_layer_us: ewma_l,
+                                        });
+                                        skip_prefill_this_tick = true;
+                                    }
+                                }
+                                Err(e) => vis_failed = Some(e),
+                            },
+                            Err(e) => vis_failed = Some(e),
+                        }
+                    } else {
+                        match engine.encode_image_spans_dp_head(&refs) {
+                            Ok(encoded_list) => {
+                                let j = &mut active[vidx];
+                                let wave_start = j.vision_spans.len();
+                                let mut wave_keys: Vec<([u64; 2], usize)> = Vec::with_capacity(wave.len());
+                                for ((pos, hash, img), emb) in wave.into_iter().zip(encoded_list.into_iter()) {
+                                    let n_tok = img.total_llm_tokens();
+                                    let arc_emb = Arc::new(emb);
+                                    crate::vision::vision_embed_cache_put(hash, n_tok, Arc::clone(&arc_emb));
+                                    wave_keys.push((hash, n_tok));
+                                    j.vision_spans.push((pos, n_tok, arc_emb));
+                                }
+                                if let Err(e) = append_wave_dup_spans(&mut j.vision_spans, wave_start, &wave_keys, &wave_dups) {
+                                    vis_failed = Some(e);
+                                } else {
+                                    j.last_prefill_progress = Instant::now();
+                                    if has_ready_decode {
+                                        skip_prefill_this_tick = true;
+                                    }
                                 }
                             }
-                        }
-                        Err(e) => {
-                            vis_failed = Some(e);
+                            Err(e) => {
+                                vis_failed = Some(e);
+                            }
                         }
                     }
                 }
@@ -3959,7 +4116,7 @@ pub fn spawn_gpu_coordinator(
                     let _ = active[vidx].out_tx.send(GpuTokenEvent::Error);
                     active.remove(vidx);
                     exit_if_fatal_cluster_err("vision_dp_encode", &e);
-                } else if active[vidx].pending_vision_images.is_empty() {
+                } else if active_vis_wave.is_none() && active[vidx].pending_vision_images.is_empty() {
                     // Restore exact original prompt-order across cached + DP-encoded image spans.
                     active[vidx].vision_spans.sort_by_key(|&(pos, _, _)| pos);
                 }
@@ -4090,6 +4247,7 @@ pub fn spawn_gpu_coordinator(
                         !j.ready_to_decode
                             && j.donor_leader_slot.is_none()
                             && j.pending_vision_images.is_empty()
+                            && active_vis_wave.as_ref().map(|w| w.slot_id) != Some(j.slot_id)
                             && !j.cancel.load(Ordering::Acquire)
                     })
                     .map(|(idx, j)| {
@@ -4429,10 +4587,15 @@ pub fn spawn_gpu_coordinator(
                 // so newly arriving short/cached queries bypass at the next ~300ms layer boundary instead
                 // of stalling behind a 1.85s non-interleaved 32K chunk! Solo keeps full `base_chunk` (32K).
                 let has_other_active = has_ready_decode || active_count > 1;
+                let eff_ilv_min_rem = if !job.vision_spans.is_empty() && has_ready_decode {
+                    sp4_interleave_min_rem.min(2048)
+                } else {
+                    sp4_interleave_min_rem
+                };
                 let want_sp4_interleave = sp4_interleave_on
                     && !in_swa_bridge
                     && !job_has_plugins
-                    && rem_total >= sp4_interleave_min_rem;
+                    && rem_total >= eff_ilv_min_rem;
                 let pchunk = if in_swa_bridge {
                     if has_ready_decode { base_chunk.min(2048) } else { base_chunk }
                 } else if want_sp4_interleave {
