@@ -8530,7 +8530,7 @@ const TASK_TOOLS: &[&str] = &[
     // Common write/update names seen in coding-agent harnesses (read-only list names such as
     // `list_todos`/`todo_list` stay out of this whitelist and are ignored while scanning older turns).
     "update_todo", "update_todos", "todo_update", "create_todo", "create_todos",
-    "write_todo", "update_task", "task_update",
+    "write_todo", "update_task", "task_update", "update_todo_status", "update_task_status",
 ];
 
 /// Base tool name (strips an optional `namespace.` prefix) lowercased for whitelist matching.
@@ -8566,10 +8566,46 @@ fn task_status_is_unfinished(status: &str) -> bool {
         .replace(' ', "_");
     matches!(
         norm.as_str(),
-        "pending" | "in_progress" | "todo" | "running" | "open" | "not_started"
+        "pending" | "in_progress" | "todo" | "to_do" | "not_done" | "incomplete"
+            | "running" | "open" | "not_started" | "active" | "started" | "ongoing" | "working"
             | "blocked" | "waiting" | "paused" | "queued" | "on_hold" | "in_review"
             | "进行中" | "待处理"
     )
+}
+
+/// Unknown task-tool name that is obviously a read-only listing (`list_todos`, `get_tasks`, ...):
+/// these must never mask an earlier unfinished status update.
+fn task_tool_unknown_is_read_only(base: &str) -> bool {
+    base.contains("list") || base.starts_with("get_") || base.starts_with("show_") || base.starts_with("read_")
+}
+
+/// Heuristic for tool names outside `TASK_TOOLS`: the arguments carry a task-like list
+/// (`todos`/`tasks`/`steps`/`plan`) of objects that have both a structured `status` and task text
+/// (`content`/`title`/`step`/`description`/`subject`). Lets common third-party todo tool names
+/// participate in unfinished-task detection without guessing every name in advance.
+fn task_tool_args_look_like_task_list(args_json: &str) -> bool {
+    fn task_entry(v: &JsonVal) -> bool {
+        let JsonVal::Obj(map) = v else { return false; };
+        let has_status = map
+            .iter()
+            .any(|(k, val)| k.eq_ignore_ascii_case("status") && val.as_str().is_some());
+        let has_text = map.iter().any(|(k, val)| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "content" | "title" | "step" | "description" | "subject" | "task"
+            ) && val.as_str().is_some()
+        });
+        has_status && has_text
+    }
+    let Ok(parsed) = parse_json(args_json) else { return false; };
+    let JsonVal::Obj(map) = &parsed else { return false; };
+    let matched = map.iter().any(|(k, val)| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "todos" | "todo" | "tasks" | "steps" | "plan"
+        ) && matches!(val, JsonVal::Arr(arr) if arr.iter().any(task_entry))
+    });
+    matched
 }
 
 /// Inspects only structured `status` **field values** (recursively) in task-tool arguments.
@@ -8632,8 +8668,13 @@ fn has_unfinished_task_list(messages: &[ChatMessage]) -> bool {
         let mut saw_list_only = false;
         for call in &parsed.calls {
             let base = task_tool_base_name(&call.name);
-            if !TASK_TOOLS.contains(&base.as_str()) {
-                continue;
+            let known = TASK_TOOLS.contains(&base.as_str());
+            if !known {
+                if task_tool_unknown_is_read_only(&base)
+                    || !task_tool_args_look_like_task_list(&call.arguments_json)
+                {
+                    continue;
+                }
             }
             if task_tool_is_read_only_list(&base) {
                 saw_list_only = true;
@@ -21696,5 +21737,64 @@ mod tests {
         msgs.push(todo_dsml("update_todo", "[{\"id\":\"1\",\"status\":\"completed\",\"content\":\"done\"}]"));
         msgs.push(ChatMessage::text("tool", "Todo updated"));
         assert!(!has_unfinished_task_list(&msgs));
+    }
+
+    #[test]
+    fn test_guard_task_shape_fallback_and_extra_statuses() {
+        let todo_dsml = |tool: &str, args_json: &str| {
+            let mut m = ChatMessage::text("assistant", "");
+            m.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"todos\" string=\"false\">{args_json}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            m
+        };
+        // 1. Unknown tool name whose arguments carry a task-like list with pending statuses.
+        for tool in ["update_todo_status", "sync_tasks", "apply_plan_update"] {
+            let rows = "[{\"id\":\"1\",\"status\":\"pending\",\"content\":\"上传源码\"}]";
+            let msgs = vec![
+                ChatMessage::text("user", "继续任务"),
+                todo_dsml(tool, rows),
+                ChatMessage::text("tool", "Todo updated"),
+            ];
+            assert!(has_unfinished_task_list(&msgs), "unknown task tool {tool} must be recognized by shape");
+        }
+        // 2. Unknown task tool with all rows completed still clears the state.
+        let rows_done = "[{\"id\":\"1\",\"status\":\"completed\",\"title\":\"done\"}]";
+        let msgs = vec![
+            ChatMessage::text("user", "done"),
+            todo_dsml("sync_tasks", rows_done),
+            ChatMessage::text("tool", "Todo updated"),
+        ];
+        assert!(!has_unfinished_task_list(&msgs));
+        // 3. Unknown read-only listing names must NOT mask an earlier pending update.
+        let msgs = vec![
+            ChatMessage::text("user", "继续任务"),
+            todo_dsml("update_todo", "[{\"id\":\"1\",\"status\":\"pending\",\"content\":\"上传源码\"}]"),
+            ChatMessage::text("tool", "Todo updated"),
+            todo_dsml("list_todos", "[{\"id\":\"1\",\"status\":\"pending\",\"content\":\"上传源码\"}]"),
+            ChatMessage::text("tool", "list"),
+        ];
+        assert!(has_unfinished_task_list(&msgs));
+        // 4. Generic non-task records (status + description under a non-task key) stay ignored.
+        let mut deploy = ChatMessage::text("assistant", "");
+        deploy.dsml_calls = Some(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"deploy_status\"><｜DSML｜ parameter name=\"items\" string=\"false\">[{\"status\":\"pending\",\"description\":\"x\"}]</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>".into()
+        );
+        let msgs = vec![
+            ChatMessage::text("user", "check"),
+            deploy,
+            ChatMessage::text("tool", "ok"),
+        ];
+        assert!(!has_unfinished_task_list(&msgs));
+        // 5. Additional unfinished status spellings.
+        for status in ["incomplete", "to_do", "not_done", "active", "started", "ongoing", "working"] {
+            let rows = format!("[{{\"id\":\"1\",\"status\":\"{status}\",\"content\":\"任务\"}}]");
+            let msgs = vec![
+                ChatMessage::text("user", "继续任务"),
+                todo_dsml("todo_write", &rows),
+                ChatMessage::text("tool", "Todo updated"),
+            ];
+            assert!(has_unfinished_task_list(&msgs), "status {status} must count as unfinished");
+        }
     }
 }
