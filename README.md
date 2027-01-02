@@ -132,7 +132,7 @@ python3 tools/wenfeng-lora-trainer/bake_orth_lora.py \
 |---|---|
 | `crates/wenfeng-{cli,serve,model,kernels,fabric,engram,pack,guard}` | 8 zero-external-crate Rust + Blackwell `sm_121a` engine crates |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Hardware roofline, CUDA kernel design, 200GbE RoCEv2 Ring4 &amp; D-Spark MTP |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full live `v1.27.1` performance tables, `9/9 + 12/12 OCR + DWM v3.5` certification &amp; reproduction commands |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full live `v1.31.0` performance tables, `9/9 + 12/12 OCR + DWM v3.5` certification &amp; reproduction commands |
 | [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md) | 1M-context paged KV budget, CUDA VMM reclamation &amp; anti-OOM guardrails |
 | [docs/NLL_PROVENANCE.md](docs/NLL_PROVENANCE.md) | Exact FP64 LogSumExp NLL verification &amp; reproduction commands |
 | [docs/SAMPLING_AND_EXACTNESS.md](docs/SAMPLING_AND_EXACTNESS.md) | Exact sampling contract, live LoRA unload safety &amp; network security |
