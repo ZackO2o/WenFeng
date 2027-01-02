@@ -3647,6 +3647,13 @@ pub fn spawn_gpu_coordinator(
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| v.clamp(4096, 65536))
             .unwrap_or(8192);
+        // Longest slice of a prefill below `sp4_interleave_min_rem` while three to eight slots decode. Agent turns often
+        // bring 2,000 to 4,000 new tokens; at the default they take two or three slices, at 4096 one.
+        let dec_prefill_cap: usize = std::env::var("WENFENG_DEC_PREFILL_CAP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.clamp(1024, 8192) & !127)
+            .unwrap_or(1536);
         let sp4_interleave_chunk: usize = std::env::var("WENFENG_INTERLEAVE_CHUNK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -4610,9 +4617,9 @@ pub fn spawn_gpu_coordinator(
                     let dec_cap = if n_dec_ready > 8 {
                         1024
                     } else if n_dec_ready > 2 {
-                        1536
+                        dec_prefill_cap
                     } else {
-                        2048
+                        dec_prefill_cap.max(2048)
                     };
                     let ic = base_chunk.min(interactive_chunk).min(dec_cap);
                     if rem_total <= ic + 512 {
