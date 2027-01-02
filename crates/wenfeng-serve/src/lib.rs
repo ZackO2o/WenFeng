@@ -8527,6 +8527,10 @@ fn apply_cross_turn_tool_loop_guard(
 const TASK_TOOLS: &[&str] = &[
     "todo_write", "todowrite", "write_todos", "update_plan", "update_steps",
     "task_write", "manage_tasks", "set_todos", "update_todo_list", "task_list",
+    // Common write/update names seen in coding-agent harnesses (read-only list names such as
+    // `list_todos`/`todo_list` stay out of this whitelist and are ignored while scanning older turns).
+    "update_todo", "update_todos", "todo_update", "create_todo", "create_todos",
+    "write_todo", "update_task", "task_update",
 ];
 
 /// Base tool name (strips an optional `namespace.` prefix) lowercased for whitelist matching.
@@ -8552,6 +8556,22 @@ fn task_tool_raw_has_unfinished(low: &str) -> bool {
         || low.contains("待处理")
 }
 
+/// Unfinished task status values, normalized for case and hyphen/space spelling
+/// (`in progress` / `in-progress` / `in_progress`, `not started`, `on hold`, ...).
+fn task_status_is_unfinished(status: &str) -> bool {
+    let norm = status
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_")
+        .replace(' ', "_");
+    matches!(
+        norm.as_str(),
+        "pending" | "in_progress" | "todo" | "running" | "open" | "not_started"
+            | "blocked" | "waiting" | "paused" | "queued" | "on_hold" | "in_review"
+            | "进行中" | "待处理"
+    )
+}
+
 /// Inspects only structured `status` **field values** (recursively) in task-tool arguments.
 /// Returns `Some(true)` if any status is unfinished, `Some(false)` if status fields exist but
 /// all are finished, and `None` if the arguments carry no status fields at all.
@@ -8563,10 +8583,7 @@ fn task_tool_status_summary(args_json: &str) -> Option<bool> {
                     if k.eq_ignore_ascii_case("status") {
                         if let Some(s) = val.as_str() {
                             *saw_status = true;
-                            if matches!(
-                                s.to_ascii_lowercase().as_str(),
-                                "pending" | "in_progress" | "in-progress" | "todo" | "running" | "open" | "not_started" | "进行中" | "待处理"
-                            ) {
+                            if task_status_is_unfinished(s) {
                                 *unfinished = true;
                             }
                         }
@@ -21526,5 +21543,75 @@ mod tests {
         assert_eq!(ma[0].role, "system");
         assert_eq!(ma[0].content, "You are a coding assistant.");
         assert_eq!(ma[0].content, mb[0].content);
+    }
+
+    #[test]
+    fn test_guard_task_tool_names_and_status_coverage() {
+        let todo_dsml = |tool: &str, rows: &str| {
+            let mut m = ChatMessage::text("assistant", "");
+            m.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"{tool}\"><｜DSML｜ parameter name=\"todos\">{rows}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            m
+        };
+        let list_dsml = |tool: &str| {
+            let mut m = ChatMessage::text("assistant", "");
+            m.dsml_calls = Some(format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"{tool}\"></｜DSML｜ invoke></｜DSML｜ calls>"
+            ));
+            m
+        };
+        let pending_rows = "[{\"id\":\"1\",\"status\":\"pending\",\"content\":\"上传源码\"}]";
+        // 1. Common todo write/update tool names outside the old whitelist still establish unfinished state.
+        for tool in [
+            "update_todo", "update_todos", "todo_update", "create_todo", "create_todos",
+            "write_todo", "update_task", "task_update",
+        ] {
+            let msgs = vec![
+                ChatMessage::text("user", "继续任务"),
+                todo_dsml(tool, pending_rows),
+                ChatMessage::text("tool", "Todo updated"),
+            ];
+            assert!(has_unfinished_task_list(&msgs), "task tool {tool} must be recognized");
+        }
+        // 2. Unfinished status spellings beyond the old pending/in_progress set.
+        for status in [
+            "pending", "in_progress", "in-progress", "in progress", "todo", "running", "open",
+            "not_started", "not started", "blocked", "waiting", "paused", "queued", "on_hold",
+            "on hold", "in_review", "in review", "进行中", "待处理",
+        ] {
+            let rows = format!("[{{\"id\":\"1\",\"status\":\"{status}\",\"content\":\"任务\"}}]");
+            let msgs = vec![
+                ChatMessage::text("user", "继续任务"),
+                todo_dsml("todo_write", &rows),
+                ChatMessage::text("tool", "Todo updated"),
+            ];
+            assert!(has_unfinished_task_list(&msgs), "status {status} must count as unfinished");
+        }
+        // 3. Completed rows whose content mentions status words stay neutral (structured status only).
+        for tool in ["todo_write", "update_todo"] {
+            let rows = "[{\"id\":\"1\",\"status\":\"completed\",\"content\":\"in_progress 清空\"}]";
+            let msgs = vec![
+                ChatMessage::text("user", "done"),
+                todo_dsml(tool, rows),
+                ChatMessage::text("tool", "Todo updated"),
+            ];
+            assert!(!has_unfinished_task_list(&msgs), "completed content must stay neutral for {tool}");
+        }
+        // 4. Read-only list calls never mask an earlier pending update.
+        let mut msgs = vec![
+            ChatMessage::text("user", "继续任务"),
+            todo_dsml("update_todo", pending_rows),
+            ChatMessage::text("tool", "Todo updated"),
+            list_dsml("task_list"),
+            ChatMessage::text("tool", "tasks"),
+            list_dsml("list_todos"),
+            ChatMessage::text("tool", "tasks"),
+        ];
+        assert!(has_unfinished_task_list(&msgs));
+        // 5. A later all-completed update clears the unfinished state.
+        msgs.push(todo_dsml("update_todo", "[{\"id\":\"1\",\"status\":\"completed\",\"content\":\"done\"}]"));
+        msgs.push(ChatMessage::text("tool", "Todo updated"));
+        assert!(!has_unfinished_task_list(&msgs));
     }
 }
