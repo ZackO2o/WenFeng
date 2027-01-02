@@ -8681,9 +8681,33 @@ fn done_cue_context_is_partial(low_full: &str, cue_end: usize) -> bool {
     let trimmed = clause.trim_start();
     const PARTIAL_IMMEDIATE: &[&str] = &[
         "的部分", "部分", "还需要", "还需", "尚需", "需要", "还差", "前", "之前",
+        // Fractional/partial completion (`任务已完成大半`, `任务已完成约 80%`, `任务已完成一半`,
+        // `任务已完成八成`) and suffix negation (`全部完成不了`).
+        "大半", "大部分", "一半", "过半", "多半", "多数", "约", "近", "将近", "大约", "大概",
+        "差不多", "八成", "九成", "七成", "六成", "五成", "四成", "三成", "二成", "一成",
+        "不了", "不成",
     ];
     if PARTIAL_IMMEDIATE.iter().any(|p| trimmed.starts_with(p)) {
         return true;
+    }
+    // Numeric percentage/fraction right after the cue: `< 100%` / `< 10成` is partial,
+    // while `100%` / `十成` is a genuine completion declaration.
+    {
+        let bytes = trimmed.as_bytes();
+        let mut n = 0usize;
+        while n < bytes.len() && bytes[n].is_ascii_digit() {
+            n += 1;
+        }
+        if n > 0 {
+            let value: u32 = trimmed[..n].parse().unwrap_or(0);
+            let tail = trimmed[n..].trim_start();
+            if (tail.starts_with('%') || tail.starts_with('％')) && value < 100 {
+                return true;
+            }
+            if tail.starts_with('成') && value < 10 {
+                return true;
+            }
+        }
     }
     // Remaining-time continuations after a short pause/comma are still partial
     // (`全部完成，还需要约 5 分钟`).
@@ -8697,12 +8721,21 @@ fn done_cue_context_is_partial(low_full: &str, cue_end: usize) -> bool {
     if ["但", "不过", "然而", "却"].iter().any(|k| clause.contains(k)) {
         return true;
     }
-    if clause.contains("apart from") || clause.contains("so far") {
+    if ["apart from", "so far", "for the most part", "in part", "to some extent"]
+        .iter()
+        .any(|p| clause.contains(p))
+    {
         return true;
     }
     clause
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
-        .any(|w| matches!(w, "but" | "however" | "except" | "excluding"))
+        .any(|w| {
+            matches!(
+                w,
+                "but" | "however" | "except" | "excluding" | "mostly" | "partially" | "partly"
+                    | "halfway" | "largely"
+            )
+        })
 }
 
 /// True iff at least one completion cue occurs without a negation directly before it and
@@ -21696,5 +21729,38 @@ mod tests {
         msgs.push(todo_dsml("update_todo", "[{\"id\":\"1\",\"status\":\"completed\",\"content\":\"done\"}]"));
         msgs.push(ChatMessage::text("tool", "Todo updated"));
         assert!(!has_unfinished_task_list(&msgs));
+    }
+
+    #[test]
+    fn test_guard_done_cue_fractional_and_suffix_negation() {
+        for prose in [
+            "当前状态：任务已完成大半，剩余上传因 pip 缺失阻塞；下一步需要重新引导 pip。",
+            "当前状态：任务已完成约 80%，剩余上传因 pip 缺失阻塞；下一步需要重新引导 pip。",
+            "当前状态：任务已完成 80%，剩余上传因 pip 缺失阻塞；下一步需要重新引导 pip。",
+            "当前状态：任务已完成一半，剩余上传因 pip 缺失阻塞；下一步需要重新引导 pip。",
+            "当前状态：任务已完成八成，剩余上传因 pip 缺失阻塞；下一步需要重新引导 pip。",
+            "当前状态：依赖安装全部完成不了，pip 缺失；下一步需要重新引导 pip。",
+            "All tasks completed mostly; next step: upload the remaining artifacts.",
+            "All tasks completed, for the most part; next step: upload the remaining artifacts.",
+        ] {
+            assert!(
+                detect_premature_handoff_prose(prose, true),
+                "fractional/suffix-negated completion must not suppress guard: {prose}"
+            );
+        }
+        for prose in [
+            "任务已完成 100%，服务运行中。",
+            "任务已完成 100%，服务已在 8080 端口正常运行。",
+            "任务已完成十成，服务运行中。",
+            "全部完成，服务已启动。",
+            "全部完成。服务已启动。",
+            "All tasks completed successfully. Service is live on port 8080.",
+            "各阶段不同部分已全部完成，服务运行中。",
+        ] {
+            assert!(
+                !detect_premature_handoff_prose(prose, true),
+                "genuine completion must suppress guard: {prose}"
+            );
+        }
     }
 }
