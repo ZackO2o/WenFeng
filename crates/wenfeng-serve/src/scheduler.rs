@@ -657,13 +657,19 @@ impl SamplingParams {
     }
 }
 
+pub const TTFT_HIST_BOUNDS_S: [f64; 10] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 120.0];
+
 pub struct ServerMetrics {
     pub requests_total: AtomicU64,
     pub requests_completed: AtomicU64,
     pub requests_aborted: AtomicU64,
     pub requests_backpressured: AtomicU64,
     pub waiting_requests: AtomicU64,
+    pub prompt_tokens_total: AtomicU64,
     pub tokens_generated: AtomicU64,
+    pub ttft_hist_buckets: [AtomicU64; 10],
+    pub ttft_hist_count: AtomicU64,
+    pub ttft_hist_sum_ms: AtomicU64,
     pub guard_budget_triggers: AtomicU64,
     pub guard_loop_triggers: AtomicU64,
     /// Split of `guard_loop_triggers` by cause: RunawayDetector (gpu_worker)
@@ -692,7 +698,11 @@ impl Default for ServerMetrics {
             requests_aborted: AtomicU64::new(0),
             requests_backpressured: AtomicU64::new(0),
             waiting_requests: AtomicU64::new(0),
+            prompt_tokens_total: AtomicU64::new(0),
             tokens_generated: AtomicU64::new(0),
+            ttft_hist_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            ttft_hist_count: AtomicU64::new(0),
+            ttft_hist_sum_ms: AtomicU64::new(0),
             guard_budget_triggers: AtomicU64::new(0),
             guard_loop_triggers: AtomicU64::new(0),
             guard_loop_triggers_runaway: AtomicU64::new(0),
@@ -704,6 +714,22 @@ impl Default for ServerMetrics {
             mem_reclaim_requested: AtomicBool::new(false),
             cluster_workers_alive: AtomicUsize::new(3),
         }
+    }
+}
+
+impl ServerMetrics {
+    pub fn observe_ttft_ms(&self, ttft_ms: f64) {
+        if !ttft_ms.is_finite() || ttft_ms < 0.0 {
+            return;
+        }
+        let s = ttft_ms * 1e-3;
+        for (i, &le) in TTFT_HIST_BOUNDS_S.iter().enumerate() {
+            if s <= le {
+                self.ttft_hist_buckets[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.ttft_hist_count.fetch_add(1, Ordering::Relaxed);
+        self.ttft_hist_sum_ms.fetch_add(ttft_ms.round() as u64, Ordering::Relaxed);
     }
 }
 

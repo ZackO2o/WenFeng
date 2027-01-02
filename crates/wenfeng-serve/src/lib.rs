@@ -5293,6 +5293,7 @@ where
             &tc_hash,
         );
     };
+    let prompt_len_u64 = prompt_ids.len() as u64;
     if let Some(ref gpu_tx) = state.gpu_tx {
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
@@ -5422,6 +5423,8 @@ where
                     }
                     if comp_toks == 0 {
                         ttft_ms = t_gen.elapsed().as_secs_f64() * 1e3;
+                        state.sched.metrics.prompt_tokens_total.fetch_add(prompt_len_u64, Ordering::Relaxed);
+                        state.sched.metrics.observe_ttft_ms(ttft_ms);
                     }
                     if in_think_ev {
                         if tok == TOKEN_THINK_END {
@@ -5500,6 +5503,8 @@ where
             }
             if comp_toks == 0 {
                 ttft_ms = t_gen.elapsed().as_secs_f64() * 1e3;
+                state.sched.metrics.prompt_tokens_total.fetch_add(prompt_len_u64, Ordering::Relaxed);
+                state.sched.metrics.observe_ttft_ms(ttft_ms);
             }
             if in_think_ev {
                 if tok == TOKEN_THINK_END {
@@ -5702,6 +5707,36 @@ fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<(
         wd_tripped, wd_trips, avail_mib, swap_mib
     );
     body.push_str(&observability_metrics_lines(m));
+    // vLLM-compatible Prometheus aliases for downstream dashboards (sparkdash / RK3588 kiosk / engine-state).
+    {
+        use std::fmt::Write as _;
+        let p_tot = m.prompt_tokens_total.load(Ordering::Relaxed);
+        let g_tot = m.tokens_generated.load(Ordering::Relaxed);
+        let kv_frac = if total_pages > 0 {
+            (used_p as f64 / total_pages as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let _ = writeln!(body, "wenfeng_prompt_tokens_total {p_tot}");
+        let _ = writeln!(body, "vllm:prompt_tokens_total {p_tot}");
+        let _ = writeln!(body, "vllm:prompt_tokens_cached_total {p_saved}");
+        let _ = writeln!(body, "vllm:generation_tokens_total {g_tot}");
+        let _ = writeln!(body, "vllm:num_requests_running {active}");
+        let _ = writeln!(body, "vllm:num_requests_waiting {waiting}");
+        let _ = writeln!(body, "vllm:kv_cache_usage_perc {kv_frac:.6}");
+        let _ = writeln!(body, "vllm:num_preemptions_total 0");
+        let _ = writeln!(body, "vllm:prefix_cache_hits_total {p_saved}");
+        let _ = writeln!(body, "vllm:prefix_cache_queries_total {p_tot}");
+        let ttft_cnt = m.ttft_hist_count.load(Ordering::Relaxed);
+        let ttft_sum_s = (m.ttft_hist_sum_ms.load(Ordering::Relaxed) as f64) * 1e-3;
+        for (i, &le) in crate::scheduler::TTFT_HIST_BOUNDS_S.iter().enumerate() {
+            let b = m.ttft_hist_buckets[i].load(Ordering::Relaxed);
+            let _ = writeln!(body, "vllm:time_to_first_token_seconds_bucket{{le=\"{le}\"}} {b}");
+        }
+        let _ = writeln!(body, "vllm:time_to_first_token_seconds_bucket{{le=\"+Inf\"}} {ttft_cnt}");
+        let _ = writeln!(body, "vllm:time_to_first_token_seconds_sum {ttft_sum_s:.6}");
+        let _ = writeln!(body, "vllm:time_to_first_token_seconds_count {ttft_cnt}");
+    }
     if let Some(t) = gt.gpu_temp_c {
         body.push_str(&format!("wenfeng_gpu_temp_celsius {t:.1}\n"));
     }
