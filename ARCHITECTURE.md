@@ -130,6 +130,7 @@ WENFENG_MAX_HTTP_BODY_MB=256          # Max HTTP request body (clamped 16..=1024
 WENFENG_WATCHDOG_SECS=90              # GPU stall watchdog (0 disables; exit 3 for systemd restart)
 WENFENG_L2_PERSIST_MB=0               # Optional static persisting-L2 for d_h4 (clamped <= 12 MiB; 0 = full 24 MiB MoE L2)
 WENFENG_INTERLEAVE_MIN_REM=8192       # Min remaining SP4 prefill tokens before interactive interleave (18432 -> 8192)
+WENFENG_DEC_PREFILL_CAP=1536          # Longest prefill slice below WENFENG_INTERLEAVE_MIN_REM while 3..=8 slots decode (clamped 1024..=8192, multiple of 128; also bounded by WENFENG_INTERACTIVE_CHUNK)
 WENFENG_INTERACTIVE_BURST=2           # Interactive decode burst during interleave (clamped 1..=16)
 WENFENG_MAX_PACK_M=512                # Max packed M for lossless short-prefill bursts (64..=8192; 1024 turbo)
 WENFENG_ROCE_TIMEOUT=16               # IB QP timeout exponent (0..=31; Ring4 2-way RTR + bcast credit ACK)
