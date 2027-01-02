@@ -8640,7 +8640,7 @@ fn done_cue_prefix_is_negated(prefix: &str) -> bool {
     let p = prefix.trim_end();
     const CJK_NEG_SUFFIXES: &[&str] = &[
         "未", "没", "不", "非", "不能", "未能", "没有", "无法", "不能算", "不算", "不是", "并非",
-        "并未", "尚未", "还没", "并不", "不再",
+        "并未", "尚未", "还没", "并不", "不再", "没能", "不可能", "难以",
     ];
     if CJK_NEG_SUFFIXES.iter().any(|n| p.ends_with(n)) {
         return true;
@@ -8651,7 +8651,45 @@ fn done_cue_prefix_is_negated(prefix: &str) -> bool {
         .any(|w| matches!(w, "not" | "never" | "cannot") || w.ends_with("n't"))
 }
 
-/// True iff at least one completion cue occurs without a negation directly before it.
+/// True when the text right after a completion cue shows it is NOT a completion declaration:
+/// an attributive/partial phrase (`任务已完成的部分`, `任务已完成部分工作`), a remaining/future
+/// amount (`全部完成还需要`, `全部完成前`), or a contrast/exception in the same sentence
+/// (`主体任务已完成，但上传尚未开始`, `all tasks completed except ...`).
+fn done_cue_context_is_partial(low_full: &str, cue_end: usize) -> bool {
+    let rest = &low_full[cue_end..];
+    let sentence_end = rest
+        .find(|c: char| matches!(c, '。' | '；' | '！' | '？' | '!' | '?' | ';' | '\n' | '.'))
+        .unwrap_or(rest.len());
+    let clause = &rest[..sentence_end];
+    let trimmed = clause.trim_start();
+    const PARTIAL_IMMEDIATE: &[&str] = &[
+        "的部分", "部分", "还需要", "还需", "尚需", "需要", "还差", "前", "之前",
+    ];
+    if PARTIAL_IMMEDIATE.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    // Remaining-time continuations after a short pause/comma are still partial
+    // (`全部完成，还需要约 5 分钟`).
+    let resumed = trimmed.trim_start_matches(|c: char| matches!(c, '，' | ',' | '、' | ' ' | '\t'));
+    if ["还需要", "还需", "尚需", "还差", "仍需", "仍需要"]
+        .iter()
+        .any(|p| resumed.starts_with(p))
+    {
+        return true;
+    }
+    if ["但", "不过", "然而", "却"].iter().any(|k| clause.contains(k)) {
+        return true;
+    }
+    if clause.contains("apart from") || clause.contains("so far") {
+        return true;
+    }
+    clause
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .any(|w| matches!(w, "but" | "however" | "except" | "excluding"))
+}
+
+/// True iff at least one completion cue occurs without a negation directly before it and
+/// without partial/contrast context right after it.
 fn contains_unnegated_done_cue(low_full: &str, cues: &[&str]) -> bool {
     for cue in cues {
         let mut from = 0usize;
@@ -8661,7 +8699,9 @@ fn contains_unnegated_done_cue(low_full: &str, cues: &[&str]) -> bool {
             while w < idx && !low_full.is_char_boundary(w) {
                 w += 1;
             }
-            if !done_cue_prefix_is_negated(&low_full[w..idx]) {
+            if !done_cue_prefix_is_negated(&low_full[w..idx])
+                && !done_cue_context_is_partial(low_full, idx + cue.len())
+            {
                 return true;
             }
             from = idx + cue.len();
@@ -21526,5 +21566,48 @@ mod tests {
         assert_eq!(ma[0].role, "system");
         assert_eq!(ma[0].content, "You are a coding assistant.");
         assert_eq!(ma[0].content, mb[0].content);
+    }
+
+    #[test]
+    fn test_guard_done_cue_partial_context_edges() {
+        // Partial / remaining / contrast / exception / negation contexts must NOT suppress the guard.
+        for prose in [
+            "当前状态：任务已完成的部分约占 80%，剩余部分因 pip 缺失阻塞；下一步需要重新引导 pip。",
+            "当前状态：依赖安装尚未就绪，全部完成还需要约 5 分钟；下一步需要继续等待安装完成。",
+            "当前状态：依赖安装尚未就绪，全部完成，还需要约 5 分钟；下一步需要继续等待安装完成。",
+            "当前状态：主体任务已完成，但上传尚未开始；下一步需要上传源码。",
+            "当前状态：任务已完成部分工作，剩余上传尚未开始；下一步需要上传源码。",
+            "Current state: all tasks completed except the final upload; next step: upload the artifacts.",
+            "Current state: all tasks completed so far; next step: upload the remaining artifacts.",
+            "当前状态：依赖安装没能全部完成，pip 缺失；下一步需要重新引导 pip。",
+        ] {
+            assert!(
+                detect_premature_handoff_prose(prose, true),
+                "partial/negated completion must not suppress guard: {prose}"
+            );
+        }
+        // Genuine completion declarations still suppress the guard.
+        for prose in [
+            "已全部完成，服务已在 8080 端口运行。",
+            "全部部署和真实采集已全部完成，服务运行中。",
+            "任务已完成，服务已在 8080 端口正常运行。",
+            "全部完成。服务已启动。",
+            "全部完成，服务已启动。",
+            "已完成全部迁移，服务运行中。",
+            "All tasks completed successfully. Service is live on port 8080.",
+            "All tasks completed; the service is live on port 8080.",
+            "各阶段不同部分已全部完成，服务运行中。",
+            "No doubt all tasks completed successfully.",
+        ] {
+            assert!(
+                !detect_premature_handoff_prose(prose, true),
+                "genuine completion must suppress guard: {prose}"
+            );
+        }
+        // Existing handoff/question safety unchanged.
+        assert!(!detect_premature_handoff_prose(
+            "下一步需要登录目标服务器，请提供 .61 的管理员密码？",
+            true
+        ));
     }
 }
